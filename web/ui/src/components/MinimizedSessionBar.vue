@@ -1,9 +1,11 @@
 <script setup lang="ts">
+import { vTip } from "@/components/base/tip";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { fitMinimizedSession } from "@/agent/minimizedSessionLayout";
 import { sessionProgressTone, type SessionProgressEvent } from "@/agent/sessionProgress";
 import type { FloatingRect } from "@/agent/immersiveLayout";
+import { Close } from "@/components/icons/lineIcons";
 
 const props = defineProps<{
   title: string;
@@ -147,24 +149,24 @@ onBeforeUnmount(() => {
 <template>
   <section ref="root" class="immersive-minibar" data-testid="minimized-session" :class="{ dragging }" :style="position" :aria-label="t('immersiveBrowser.mini.label')" @keydown="escape">
     <div class="mini-head">
-      <button type="button" class="mini-move" data-testid="minimized-session-grip" :title="t('immersiveBrowser.mini.move')" :aria-label="t('immersiveBrowser.mini.move')"
+      <button type="button" class="mini-move" data-testid="minimized-session-grip" v-tip="t('immersiveBrowser.mini.move')" :aria-label="t('immersiveBrowser.mini.move')"
         @pointerdown="beginDrag" @keydown="adjustKey" @click="movedClick">
         <svg class="mini-grip" width="10" height="16" viewBox="0 0 10 16" aria-hidden="true"><path d="M2 3h.01M7 3h.01M2 8h.01M7 8h.01M2 13h.01M7 13h.01" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" /></svg>
-        <span class="mini-title" :title="title">{{ title }}</span>
+        <span class="mini-title" v-tip="title">{{ title }}</span>
       </button>
       <span class="mini-state" :data-tone="disconnected ? 'error' : attention ? 'attention' : busy ? 'working' : tone">{{ status }}</span>
-      <button type="button" class="mini-action immersive-chat-restore" :title="t('immersiveBrowser.restore')" :aria-label="t('immersiveBrowser.restore')" :aria-controls="controlsId" aria-expanded="false" @click="emit('restore')">
-        <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="3" width="14" height="14" rx="2" /><path d="M3 8h14m-7 3v4m-2-2 2-2 2 2" /></svg>
+      <button type="button" class="mini-action immersive-chat-restore" v-tip="t('immersiveBrowser.restore')" :aria-label="t('immersiveBrowser.restore')" :aria-controls="controlsId" aria-expanded="false" @click="emit('restore')">
+        <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.46" aria-hidden="true"><rect x="3" y="3" width="14" height="14" rx="2" /><path d="M3 8h14m-7 3v4m-2-2 2-2 2 2" /></svg>
       </button>
-      <button type="button" class="mini-action" :title="t('immersiveBrowser.exitTip')" :aria-label="t('immersiveBrowser.exit')" @click="emit('exit')">
-        <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="m5 5 10 10M5 15 15 5" /></svg>
+      <button type="button" class="mini-action" v-tip="t('immersiveBrowser.exitTip')" :aria-label="t('immersiveBrowser.exit')" @click="emit('exit')">
+        <Close width="16" height="16" />
       </button>
     </div>
     <div class="mini-event-row">
       <span class="mini-event-dot" :data-tone="tone" aria-hidden="true" />
-      <span ref="eventLine" class="mini-event-text" data-testid="minimized-session-event" role="status" aria-live="polite" aria-atomic="true" :title="latestText" tabindex="0">{{ latestText }}</span>
-      <button type="button" class="mini-event-toggle" :title="t('immersiveBrowser.mini.recent')" :aria-label="t('immersiveBrowser.mini.recent')" :aria-expanded="historyOpen" :disabled="!events.length" @click="historyOpen = !historyOpen">
-        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path :d="historyOpen ? 'm4 10 4-4 4 4' : 'm4 6 4 4 4-4'" /></svg>
+      <span ref="eventLine" class="mini-event-text" data-testid="minimized-session-event" role="status" aria-live="polite" aria-atomic="true" v-tip="latestText" tabindex="0">{{ latestText }}</span>
+      <button type="button" class="mini-event-toggle" v-tip="t('immersiveBrowser.mini.recent')" :aria-label="t('immersiveBrowser.mini.recent')" :aria-expanded="historyOpen" :disabled="!events.length" @click="historyOpen = !historyOpen">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.17" aria-hidden="true"><path :d="historyOpen ? 'm4 10 4-4 4 4' : 'm4 6 4 4 4-4'" /></svg>
       </button>
     </div>
     <div v-if="historyOpen" class="mini-history" :class="{ above: historyAbove }" :style="{ maxHeight: `${historyHeight}px` }" role="region" :aria-label="t('immersiveBrowser.mini.recent')">
@@ -175,16 +177,16 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.immersive-minibar { position: fixed; right: 16px; bottom: 20px; z-index: 120; width: 332px; height: 72px; box-sizing: border-box; padding: 5px 8px 6px; border: 1px solid var(--el-border-color); border-radius: 14px; background: var(--el-bg-color); color: var(--el-text-color-primary); box-shadow: 0 6px 24px #0002; font-size: 12px; }
+.immersive-minibar { position: fixed; right: 16px; bottom: 20px; z-index: 120; width: 332px; height: 72px; box-sizing: border-box; padding: 5px 8px 6px; border: 1px solid var(--el-border-color); border-radius: var(--pg-radius-card); background: var(--el-bg-color); color: var(--el-text-color-primary); box-shadow: 0 6px 24px #0002; font-size: 0.75rem; }
 .mini-head { display: flex; align-items: center; gap: 5px; height: 31px; }
-.mini-move { display: flex; flex: 1; align-items: center; gap: 7px; min-width: 0; height: 30px; padding: 0 3px; border: 0; border-radius: 5px; color: inherit; background: none; text-align: left; font: inherit; cursor: grab; touch-action: none; user-select: none; }
+.mini-move { display: flex; flex: 1; align-items: center; gap: 7px; min-width: 0; height: 30px; padding: 0 3px; border: 0; border-radius: var(--pg-radius-tag); color: inherit; background: none; text-align: left; font: inherit; cursor: grab; touch-action: none; user-select: none; }
 .dragging .mini-move { cursor: grabbing; }
 .mini-grip { flex-shrink: 0; opacity: .4; }
-.mini-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 600; }
-.mini-state { flex-shrink: 0; font-size: 10px; color: var(--el-text-color-secondary); }
-.mini-state[data-tone="attention"] { color: var(--el-color-warning); }
-.mini-state[data-tone="error"] { color: var(--el-color-danger); }
-.mini-action { display: grid; flex: 0 0 27px; place-items: center; width: 27px; height: 28px; padding: 0; border: 0; border-radius: 6px; background: none; color: var(--el-text-color-secondary); cursor: pointer; }
+.mini-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.75rem; font-weight: 600; }
+.mini-state { flex-shrink: 0; font-size: var(--pg-font-note); color: var(--el-text-color-secondary); }
+.mini-state[data-tone="attention"] { color: var(--pg-warning-text); }
+.mini-state[data-tone="error"] { color: var(--pg-danger-text); }
+.mini-action { display: grid; flex: 0 0 27px; place-items: center; width: 27px; height: 28px; padding: 0; border: 0; border-radius: var(--pg-radius-tag); background: none; color: var(--el-text-color-secondary); cursor: pointer; }
 .mini-action:hover, .mini-event-toggle:hover:not(:disabled) { background: var(--el-fill-color); color: var(--el-text-color-primary); }
 .mini-action:focus-visible, .mini-move:focus-visible, .mini-event-toggle:focus-visible, .mini-event-text:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: 1px; }
 .mini-event-row { display: flex; align-items: center; gap: 8px; height: 25px; margin: 1px 1px 0 5px; border-top: 1px solid var(--el-border-color-lighter); padding-top: 2px; }
@@ -193,17 +195,17 @@ onBeforeUnmount(() => {
 .mini-event-dot[data-tone="done"] { background: var(--el-color-success); }
 .mini-event-dot[data-tone="attention"] { background: var(--el-color-warning); }
 .mini-event-dot[data-tone="error"] { background: var(--el-color-danger); }
-.mini-event-text { display: block; flex: 1; min-width: 0; overflow-x: auto; overflow-y: hidden; white-space: nowrap; scrollbar-width: none; color: var(--el-text-color-secondary); font-size: 11px; line-height: 20px; }
+.mini-event-text { display: block; flex: 1; min-width: 0; overflow-x: auto; overflow-y: hidden; white-space: nowrap; scrollbar-width: none; color: var(--el-text-color-secondary); font-size: var(--pg-font-note); line-height: 1.25rem; }
 .mini-event-text::-webkit-scrollbar { display: none; }
-.mini-event-toggle { display: grid; flex: 0 0 24px; width: 24px; height: 22px; padding: 0; place-items: center; border: 0; border-radius: 5px; background: none; color: var(--el-text-color-secondary); cursor: pointer; }
+.mini-event-toggle { display: grid; flex: 0 0 24px; width: 24px; height: 22px; padding: 0; place-items: center; border: 0; border-radius: var(--pg-radius-tag); background: none; color: var(--el-text-color-secondary); cursor: pointer; }
 .mini-event-toggle:disabled { opacity: .35; cursor: default; }
-.mini-history { position: absolute; top: calc(100% + 7px); left: 0; right: 0; box-sizing: border-box; max-height: min(250px, 45dvh); overflow-y: auto; padding: 10px 11px; border: 1px solid var(--el-border-color); border-radius: 12px; background: var(--el-bg-color); box-shadow: 0 6px 24px #0002; }
+.mini-history { position: absolute; top: calc(100% + 7px); left: 0; right: 0; box-sizing: border-box; max-height: min(250px, 45dvh); overflow-y: auto; padding: 10px 11px; border: 1px solid var(--el-border-color); border-radius: var(--pg-radius-card); background: var(--el-bg-color); box-shadow: 0 6px 24px #0002; }
 .mini-history.above { top: auto; bottom: calc(100% + 7px); }
-.mini-history-head { display: flex; justify-content: space-between; margin: 0 0 8px; font-weight: 600; font-size: 11px; }
-.mini-history-head span { font-weight: 400; color: var(--el-text-color-placeholder); font-size: 10px; }
+.mini-history-head { display: flex; justify-content: space-between; margin: 0 0 8px; font-weight: 600; font-size: var(--pg-font-note); }
+.mini-history-head span { font-weight: 400; color: var(--el-text-color-placeholder); font-size: var(--pg-font-note); }
 .mini-history ol { margin: 0; padding: 0; list-style: none; }
-.mini-history li { display: flex; align-items: baseline; gap: 8px; padding: 6px 0; font-size: 11px; line-height: 1.5; }
+.mini-history li { display: flex; align-items: baseline; gap: 8px; padding: 6px 0; font-size: var(--pg-font-note); line-height: 1.5; }
 .mini-history li > span:nth-child(2) { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-.mini-history time { font-size: 10px; color: var(--el-text-color-placeholder); white-space: nowrap; }
+.mini-history time { font-size: var(--pg-font-note); color: var(--el-text-color-placeholder); white-space: nowrap; }
 @media (pointer: coarse) { .mini-action { flex-basis: 30px; width: 30px; height: 31px; } .mini-event-toggle { flex-basis: 30px; width: 30px; } }
 </style>

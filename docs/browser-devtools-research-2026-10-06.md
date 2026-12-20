@@ -83,15 +83,15 @@ Pogo 应继续保留已有 Playwright 连接。不要仅为接入 DevTools，就
 
 | 模块 | 当前事实 | 转向后的处理 |
 | --- | --- | --- |
-| Chromium worker | 一个共享 Chromium，各会话创建独立非持久 BrowserContext。[server.js:40](/Users/wangy/Documents/DiscoverAgent/pogo/browser-runtime/src/server.js:40) | 保留运行时；完整 CDP 场景需重新选择进程与会话隔离方式 |
-| 浏览器面板 | 展示服务器页面截图，转发鼠标键盘，支持人工接管；没有标准 DevTools 前端。[NativeBrowserPane.vue:177](/Users/wangy/Documents/DiscoverAgent/pogo/web/ui/src/components/NativeBrowserPane.vue:177) | 增加 DevTools 入口和独立界面状态；明确当前检查的 tab |
-| 控制链 | 有串行队列、generation、人工 lease、op_id 去重、取消确认。[session.js:381](/Users/wangy/Documents/DiscoverAgent/pogo/browser-runtime/src/session.js:381)、[native_browser.go:179](/Users/wangy/Documents/DiscoverAgent/pogo/web/native_browser.go:179) | 保留，调试写操作也必须遵守同一控制权 |
-| 任务授权与归属 | Go 层 BrowserGate 管理任务访问，UI API 校验会话 owner；worker 只认识服务级凭据。[browser.go:95](/Users/wangy/Documents/DiscoverAgent/pogo/web/browser.go:95)、[native_browser_api.go:50](/Users/wangy/Documents/DiscoverAgent/pogo/web/native_browser_api.go:50) | 新 CDP 入口必须接入这些约束 |
-| 网络观察 | 当前事件只维护在途请求以判断页面稳定，不保存完整请求/响应历史。[session.js:130](/Users/wangy/Documents/DiscoverAgent/pogo/browser-runtime/src/session.js:130) | 新增真实网络事件记录与按 ID 读取能力 |
-| 调试接口 | worker 路由无 CDP、Console、Debugger 或 DevTools 接口。[server.js:59](/Users/wangy/Documents/DiscoverAgent/pogo/browser-runtime/src/server.js:59) | 新增标准调试连接及 agent 适配层 |
-| 登录状态 | context 隔离 Cookie/存储；关闭、回收、重启后没有持久 profile 恢复契约。[运行时文档](/Users/wangy/Documents/DiscoverAgent/pogo/docs/native-browser-runtime.md:65) | 持久登录单独设计归属、恢复和清理，不能因接入 DevTools 就默认获得 |
+| Chromium worker | 一个共享 Chromium，各会话创建独立非持久 BrowserContext。[server.js:40](../browser-runtime/src/server.js:40) | 保留运行时；完整 CDP 场景需重新选择进程与会话隔离方式 |
+| 浏览器面板 | 展示服务器页面截图，转发鼠标键盘，支持人工接管；没有标准 DevTools 前端。[NativeBrowserPane.vue:177](../web/ui/src/components/NativeBrowserPane.vue:177) | 增加 DevTools 入口和独立界面状态；明确当前检查的 tab |
+| 控制链 | 有串行队列、generation、人工 lease、op_id 去重、取消确认。[session.js:381](../browser-runtime/src/session.js:381)、[native_browser.go:179](../web/native_browser.go:179) | 保留，调试写操作也必须遵守同一控制权 |
+| 任务授权与归属 | Go 层 BrowserGate 管理任务访问，UI API 校验会话 owner；worker 只认识服务级凭据。[browser.go:95](../web/browser.go:95)、[native_browser_api.go:50](../web/native_browser_api.go:50) | 新 CDP 入口必须接入这些约束 |
+| 网络观察 | 当前事件只维护在途请求以判断页面稳定，不保存完整请求/响应历史。[session.js:130](../browser-runtime/src/session.js:130) | 新增真实网络事件记录与按 ID 读取能力 |
+| 调试接口 | worker 路由无 CDP、Console、Debugger 或 DevTools 接口。[server.js:59](../browser-runtime/src/server.js:59) | 新增标准调试连接及 agent 适配层 |
+| 登录状态 | context 隔离 Cookie/存储；关闭、回收、重启后没有持久 profile 恢复契约。[运行时文档](../docs/native-browser-runtime.md:65) | 持久登录单独设计归属、恢复和清理，不能因接入 DevTools 就默认获得 |
 
-历史记录中曾有一次独立 Docker/模拟站点实验：使用完整 Chromium 的新 headless 模式，操作真正的 DevTools Network/Headers/Response，并确认业务请求只发生一次。**这只是此前的可行性记录，本轮未重跑；它没有集成到产品，也没有证明真实网站验收通过。** 当前源码仍然缺少上述调试入口。[历史实验记录](/Users/wangy/Documents/DiscoverAgent/.localagent/checks/browser-devtools-analysis-20261004/headed-full-headless-visual-review.json)
+历史记录中曾有一次独立 Docker/模拟站点实验：使用完整 Chromium 的新 headless 模式，操作真正的 DevTools Network/Headers/Response，并确认业务请求只发生一次。**这只是此前的可行性记录，本轮未重跑；它没有集成到产品，也没有证明真实网站验收通过。** 当前源码仍然缺少上述调试入口。历史实验记录
 
 **六、推荐架构与真正的工程难点**
 
@@ -147,17 +147,17 @@ flowchart TB
 | --- | --- | --- |
 | Playwright/Chromium、tab/frame、截图与输入 | 保留并扩展 | 通用浏览器底座已经存在 |
 | 接管、队列、generation、op_id、取消确认、旧观察失效 | 保留为统一控制机制 | 新接口不能重新引入重复提交、旧命令复活和错误目标操作 |
-| `snapshot/find` 文本与角色近似提取 | 保留为低成本阅读入口，增加标准 DOM/AX/CSS 下钻 | 当前提取不等于原生可访问性树或完整布局/样式信息。[session.js:557](/Users/wangy/Documents/DiscoverAgent/pogo/browser-runtime/src/session.js:557) |
-| `evidence.js` 表格、段落、标题等结构化抽取 | 改为可选“页面结构提取”适配器 | 跨站有用，但只覆盖指定 HTML 结构且受 frame/条目上限限制。[evidence.js:23](/Users/wangy/Documents/DiscoverAgent/pogo/browser-runtime/src/evidence.js:23)、[session.js:529](/Users/wangy/Documents/DiscoverAgent/pogo/browser-runtime/src/session.js:529) |
-| `quantities.js` 数值解析和计算 | 拆为可选计算辅助 | 单位白名单和 compare/sort/difference/sum 不是通用浏览器边界；保留可追溯计算价值。[quantities.js:43](/Users/wangy/Documents/DiscoverAgent/pogo/browser-runtime/src/quantities.js:43) |
-| `auth_status/api_read` | 保留兼容，逐步降低默认依赖 | 目前是启发式寻找部分存储凭据后，由 Node 新发受限 GET；不是被动读取浏览器 Network，也不是完整浏览器认证流程。[auth.js:156](/Users/wangy/Documents/DiscoverAgent/pogo/browser-runtime/src/auth.js:156)、[auth.js:259](/Users/wangy/Documents/DiscoverAgent/pogo/browser-runtime/src/auth.js:259) |
-| legacy iframe / `browserExec` / `browserDom` 执行链 | 新路径达标、确认无依赖后退役自动化用途 | 同源代理和页面配合协议限制了通用性；仍用于业务面板的桥接不能顺手删除。[browserDom.ts:1024](/Users/wangy/Documents/DiscoverAgent/pogo/web/ui/src/agent/browserDom.ts:1024)、[browser.go:183](/Users/wangy/Documents/DiscoverAgent/pogo/web/browser.go:183) |
-| 引用与 Sources 展示 | 保留共享组件，接入新的浏览器证据身份 | 来源系统同时服务文件、命令、浏览器和 MCP，不能随 browser-use 转向整体删除。[source.go:94](/Users/wangy/Documents/DiscoverAgent/pogo/agent/source.go:94) |
-| `browser-use/SKILL.md` | 随实际能力重写使用策略 | skill 负责何时观察/操作/下钻，不负责实现浏览器；工具能力由运行时实际提供。[当前 skill](/Users/wangy/Documents/DiscoverAgent/pogo/skills/builtin/browser-use/SKILL.md:123) |
+| `snapshot/find` 文本与角色近似提取 | 保留为低成本阅读入口，增加标准 DOM/AX/CSS 下钻 | 当前提取不等于原生可访问性树或完整布局/样式信息。[session.js:557](../browser-runtime/src/session.js:557) |
+| `evidence.js` 表格、段落、标题等结构化抽取 | 改为可选“页面结构提取”适配器 | 跨站有用，但只覆盖指定 HTML 结构且受 frame/条目上限限制。[evidence.js:23](../browser-runtime/src/evidence.js:23)、[session.js:529](../browser-runtime/src/session.js:529) |
+| `quantities.js` 数值解析和计算 | 拆为可选计算辅助 | 单位白名单和 compare/sort/difference/sum 不是通用浏览器边界；保留可追溯计算价值。[quantities.js:43](../browser-runtime/src/quantities.js:43) |
+| `auth_status/api_read` | 保留兼容，逐步降低默认依赖 | 目前是启发式寻找部分存储凭据后，由 Node 新发受限 GET；不是被动读取浏览器 Network，也不是完整浏览器认证流程。[auth.js:156](../browser-runtime/src/auth.js:156)、[auth.js:259](../browser-runtime/src/auth.js:259) |
+| legacy iframe / `browserExec` / `browserDom` 执行链 | 新路径达标、确认无依赖后退役自动化用途 | 同源代理和页面配合协议限制了通用性；仍用于业务面板的桥接不能顺手删除。[browserDom.ts:1024](../web/ui/src/agent/browserDom.ts:1024)、[browser.go:183](../web/browser.go:183) |
+| 引用与 Sources 展示 | 保留共享组件，接入新的浏览器证据身份 | 来源系统同时服务文件、命令、浏览器和 MCP，不能随 browser-use 转向整体删除。[source.go:94](../agent/source.go:94) |
+| `browser-use/SKILL.md` | 随实际能力重写使用策略 | skill 负责何时观察/操作/下钻，不负责实现浏览器；工具能力由运行时实际提供。[当前 skill](../skills/builtin/browser-use/SKILL.md:123) |
 
 网络相关的新主流程应当是：**在真实页面登录 → 观察页面实际发出的请求 → 按请求 ID 查看相关响应 → 必要时明确执行额外动作 → 用页面或服务结果验证。** 这样不要求预先知道网站 API 路径，也不把寻找或输出 token 当作完成任务的前提。
 
-已有人工 API grant 接口当前返回 410，迁移不需要把那套旧配置复活。[当前实现](/Users/wangy/Documents/DiscoverAgent/pogo/web/native_browser_auth.go:57)
+已有人工 API grant 接口当前返回 410，迁移不需要把那套旧配置复活。[当前实现](../web/native_browser_auth.go:57)
 
 **八、建议实施顺序与验收标准**
 
@@ -182,6 +182,6 @@ flowchart TB
 - 页面只显示部分数据、正文过大或未采集：结果诚实反映观察范围，引用能回到当时证据。
 - 未见网站与长任务：记录最终任务正确率、错误写入/重复提交、延迟、token、重试和人工介入；用页面或服务状态核查结果。
 
-当前 general-web 文档说明其是受控合成站点评测；evidence 套件也只是特定接口与来源/计算验证。保留这些回归价值，但不能直接据此宣称真实互联网通用能力已经达标。[general-web 说明](/Users/wangy/Documents/DiscoverAgent/pogo/browser-runtime/eval/general-web/README.md:3)、[evidence 说明](/Users/wangy/Documents/DiscoverAgent/pogo/browser-runtime/eval/evidence/README.md:31)
+当前 general-web 文档说明其是受控合成站点评测；evidence 套件也只是特定接口与来源/计算验证。保留这些回归价值，但不能直接据此宣称真实互联网通用能力已经达标。[general-web 说明](../browser-runtime/eval/general-web/README.md:3)、[evidence 说明](../browser-runtime/eval/evidence/README.md:31)
 
 **建议决策：继续强化现有内置浏览器，优先验证原版 DevTools 与标准 CDP 的同会话接入。** 保留页面视觉控制和已有控制底座；把结构抽取、计算与认证辅助改成可选层。以能力矩阵和真实任务决定何时可以称为“完整开发者工具”，再根据宿主功能需求决定是否引入桌面壳。

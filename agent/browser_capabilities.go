@@ -15,13 +15,18 @@ func (a *Agent) SetBrowserModelVision(seesImages bool) error {
 	if a.running {
 		return fmt.Errorf("cannot change browser image mode during an active run")
 	}
+	a.setBrowserModelVision(seesImages)
+	return nil
+}
+
+func (a *Agent) setBrowserModelVision(seesImages bool) {
 	tool, ok := a.registry.HostNativeTool("browser")
 	if !ok {
-		return nil
+		return
 	}
 	browser, ok := tool.(*tools.Browser)
 	if !ok {
-		return nil
+		return
 	}
 	mode := tools.BrowserImageNone
 	if seesImages {
@@ -35,5 +40,4 @@ func (a *Agent) SetBrowserModelVision(seesImages bool) error {
 		browser.ImageMode = mode
 		a.rebuildMCPView()
 	}
-	return nil
 }

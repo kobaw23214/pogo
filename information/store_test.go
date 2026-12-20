@@ -128,7 +128,7 @@ func TestInformationImmutableAssetIntegrityAndSafeMaterialization(t *testing.T) 
 	}
 	workspace := t.TempDir()
 	p, _, err := s.MaterializeAsset(asset.Asset, workspace)
-	if err != nil || !strings.HasPrefix(p, "uploads/information/") {
+	if err != nil || !strings.HasPrefix(p, ".pogo/uploads/information/") {
 		t.Fatal(err)
 	}
 	data, _ := os.ReadFile(filepath.Join(workspace, p))
@@ -267,7 +267,7 @@ func TestInformationConcurrentCASAndSymlinks(t *testing.T) {
 		t.Fatal("symlink wrote outside")
 	}
 	workspace := t.TempDir()
-	if err := os.Symlink(outside, filepath.Join(workspace, "uploads")); err != nil {
+	if err := os.Symlink(outside, filepath.Join(workspace, ".pogo")); err != nil {
 		t.Fatal(err)
 	}
 	clean := testStore(t)

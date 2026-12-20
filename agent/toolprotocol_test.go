@@ -91,7 +91,7 @@ func TestToolProtocolLoopHistoryAndReload(t *testing.T) {
 	client := llm.New(llm.Options{BaseURL: srv.URL, MaxRetries: -1,
 		Compatibility: llm.Compatibility{ToolCalls: "xml", AllowMCPAliases: true, PreserveReasoning: true}})
 	reg := tools.NewRegistry(protocolMCP(t, &executed))
-	a := New(Config{Client: client, Registry: reg, MaxTurns: 6})
+	a := newWithEvidence(Config{Client: client, Registry: reg, MaxTurns: 6})
 	disk := collectPersister(t, a, "overview")
 	if executed.Load() != 1 || !reflect.DeepEqual(disk, a.Messages()) {
 		t.Fatalf("executed=%d persisted history mismatch=%v", executed.Load(), !reflect.DeepEqual(disk, a.Messages()))
@@ -119,7 +119,7 @@ func TestToolProtocolLoopHistoryAndReload(t *testing.T) {
 	if callID == "" {
 		t.Fatal("no persisted tool call")
 	}
-	reloaded := New(Config{Client: client, Registry: reg})
+	reloaded := newWithEvidence(Config{Client: client, Registry: reg})
 	reloaded.SetMessages(loaded)
 	if end := endOf(t, drain(reloaded.Run(context.Background(), "continue"))); end.EndReason != EndCompleted || executed.Load() != 1 {
 		t.Fatalf("reload replayed tool: %+v, executed=%d", end, executed.Load())
@@ -162,7 +162,7 @@ func TestToolProtocolLoopFailuresAndNativePriority(t *testing.T) {
 				}
 				return Allow
 			}}
-			a := New(Config{Client: llm.New(llm.Options{BaseURL: srv.URL, MaxRetries: -1, Compatibility: tc.compat}),
+			a := newWithEvidence(Config{Client: llm.New(llm.Options{BaseURL: srv.URL, MaxRetries: -1, Compatibility: tc.compat}),
 				Registry: tools.NewRegistry(protocolMCP(t, &executed)), Gate: gate, MaxTurns: 6})
 			events := drain(a.Run(context.Background(), "overview"))
 			end := endOf(t, events)
@@ -199,7 +199,7 @@ func TestToolProtocolFullScreenshotDialects(t *testing.T) {
 				}
 				return Allow
 			}}
-			a := New(Config{Client: llm.New(llm.Options{BaseURL: srv.URL, MaxRetries: -1, Compatibility: llm.Compatibility{ToolCalls: "xml", AllowMCPAliases: true, AllowTextPreamble: true}}), Registry: tools.NewRegistry(protocolMCP(t, &executed)), Gate: gate, MaxTurns: 5})
+			a := newWithEvidence(Config{Client: llm.New(llm.Options{BaseURL: srv.URL, MaxRetries: -1, Compatibility: llm.Compatibility{ToolCalls: "xml", AllowMCPAliases: true, AllowTextPreamble: true}}), Registry: tools.NewRegistry(protocolMCP(t, &executed)), Gate: gate, MaxTurns: 5})
 			disk := collectPersister(t, a, "读取任务汇聚数据")
 			want := int32(1)
 			if deny {
@@ -224,7 +224,7 @@ func TestToolProtocolDoesNotActivateHiddenMCPTool(t *testing.T) {
 	reg := viewRegistry(t, synthCatalog(t, caller, 60))
 	text := `<tool_call>{"name":"op-010","arguments":{}}</tool_call>`
 	srv := protocolEndpoint(t, []protocolFrame{{text: text}, {text: text}}, nil)
-	a := New(Config{Client: llm.New(llm.Options{BaseURL: srv.URL, MaxRetries: -1,
+	a := newWithEvidence(Config{Client: llm.New(llm.Options{BaseURL: srv.URL, MaxRetries: -1,
 		Compatibility: llm.Compatibility{ToolCalls: "json", AllowMCPAliases: true}}), Registry: reg})
 	if !a.mcpDeferred {
 		t.Fatal("fixture must use deferred tools")
@@ -238,7 +238,7 @@ func TestToolProtocolDoesNotActivateHiddenMCPTool(t *testing.T) {
 func TestToolProtocolMultipleCallsPairAndKeepUniqueIDs(t *testing.T) {
 	var executed atomic.Int32
 	srv := protocolEndpoint(t, []protocolFrame{{text: protocolXML + "\n" + protocolXML}}, nil)
-	a := New(Config{Client: llm.New(llm.Options{BaseURL: srv.URL, MaxRetries: -1,
+	a := newWithEvidence(Config{Client: llm.New(llm.Options{BaseURL: srv.URL, MaxRetries: -1,
 		Compatibility: llm.Compatibility{ToolCalls: "xml", AllowMCPAliases: true}}),
 		Registry: tools.NewRegistry(protocolMCP(t, &executed))})
 	disk := collectPersister(t, a, "overview twice")

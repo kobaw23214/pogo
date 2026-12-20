@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"reflect"
 	"sort"
 	"strings"
@@ -24,16 +23,18 @@ type Edit struct {
 	// Journal, when non-nil, snapshots each file's pre-image on first change.
 	Journal            Journal
 	ProtectionManifest string
+	// handles: work beneath directory handles (file_ops.go). Set by New.
+	handles bool
 }
 
 type editOp struct {
-	OldText string `json:"oldText" required:"true" description:"Exact text to replace. Must be unique in the file."`
-	NewText string `json:"newText" required:"true" description:"Replacement text."`
+	OldText string `json:"oldText" required:"true" description:"Original text"`
+	NewText string `json:"newText" required:"true" description:"Replacement text"`
 }
 
 type editArgs struct {
-	Path  string   `json:"path" required:"true" description:"Path to the file to edit (relative or absolute)"`
-	Edits []editOp `json:"edits" required:"true" description:"One or more targeted replacements, each matched against the original file content."`
+	Path  string   `json:"path" required:"true" description:"File to edit"`
+	Edits []editOp `json:"edits" required:"true" description:"One or more replacements"`
 	// Models frequently emit the flat single-edit form regardless of the schema,
 	// so accept it instead of wasting a turn on a validation error.
 	OldText *string `json:"oldText,omitempty"`
@@ -43,9 +44,7 @@ type editArgs struct {
 func (*Edit) Name() string { return "edit" }
 
 func (*Edit) Description() string {
-	return "Edit a single file using exact text replacement. Every edits[].oldText must match exactly one " +
-		"non-overlapping region of the file on disk. Include enough surrounding context to make each match unique. " +
-		"If two changes touch the same or adjacent lines, merge them into one edit."
+	return "Replace exact text in one file. Match each oldText uniquely against the original, using surrounding context. Keep matches disjoint and combine adjacent changes." + literalPathNote
 }
 
 // ExecutionMode is Parallel; the per-path lock is what prevents two edits to one
@@ -55,13 +54,13 @@ func (*Edit) ExecutionMode() ExecutionMode { return Parallel }
 func (*Edit) InputSchema() map[string]any {
 	// path first, same load-bearing order as write's schema (see there).
 	return objectOrdered([]string{"path", "edits"}, orderedProps{
-		{"path", prop("string", "Path to the file to edit (relative or absolute)")},
+		{"path", prop("string", "File to edit")},
 		{"edits", map[string]any{
 			"type":        "array",
-			"description": "One or more targeted replacements, each matched against the original file content.",
+			"description": "One or more replacements",
 			"items": object([]string{"oldText", "newText"}, map[string]any{
-				"oldText": prop("string", "Exact text to replace. Must be unique in the file."),
-				"newText": prop("string", "Replacement text."),
+				"oldText": prop("string", "Original text"),
+				"newText": prop("string", "Replacement text"),
 			}),
 		}},
 	})
@@ -73,10 +72,10 @@ func (*Edit) Schema() map[string]any {
 	// array structure. The reflection generator handles simple structs, but the
 	// array of editOps needs manual construction.
 	return object([]string{"path", "edits"}, map[string]any{
-		"path": prop("string", "Path to the file to edit (relative or absolute)"),
+		"path": prop("string", "File to edit"),
 		"edits": map[string]any{
 			"type":        "array",
-			"description": "One or more targeted replacements, each matched against the original file content.",
+			"description": "One or more replacements",
 			"items":       GenerateSchema(reflect.TypeOf(editOp{})),
 		},
 	})
@@ -129,18 +128,29 @@ func (t *Edit) Execute(ctx context.Context, raw json.RawMessage) (Result, error)
 	if err != nil {
 		return Result{}, err
 	}
+	ops := fileOpsFor(t.handles, t.Cwd, roots, t.FileAccess)
+	defer ops.Close()
 	// Everything below is a read-modify-write cycle. Without this lock two edits
 	// to the same file in one batch would both read the original and the second
 	// write would silently discard the first.
-	return withFileLock(path, func() (Result, error) {
+	var texts [2][]byte
+	res, err := withFileLock(path, func() (Result, error) {
 		if err := checkManagedDocumentMutation(path, t.ProtectionManifest); err != nil {
 			return Result{}, err
 		}
-		return applyEdits(path, a, t.Journal, t.ProtectionManifest)
+		return applyEdits(ops, path, a, t.Journal, &texts, t.ProtectionManifest)
 	})
+	if err != nil {
+		return res, err
+	}
+	// Whether the file still parses, checked outside the lock (syntax_check.go).
+	res.Text += syntaxNote(ctx, path, texts[0], texts[1])
+	return res, nil
 }
 
-func applyEdits(path string, a editArgs, journal Journal, manifest ...string) (Result, error) {
+// applyEdits makes the replacements; texts, when given, receives the file as it
+// was and as it was left, for the checks that follow the write.
+func applyEdits(ops fileOps, path string, a editArgs, journal Journal, texts *[2][]byte, manifest ...string) (Result, error) {
 	protection := ""
 	if len(manifest) > 0 {
 		protection = manifest[0]
@@ -148,14 +158,14 @@ func applyEdits(path string, a editArgs, journal Journal, manifest ...string) (R
 	if err := checkManagedDocumentMutation(path, protection); err != nil {
 		return Result{}, err
 	}
-	info, err := os.Stat(path)
+	info, err := ops.Stat(path)
 	if err != nil {
 		return Result{}, err
 	}
 	if info.IsDir() {
 		return Result{}, fmt.Errorf("could not edit %s: path is a directory", a.Path)
 	}
-	data, err := os.ReadFile(path)
+	data, err := ops.ReadFile(path)
 	if err != nil {
 		return Result{}, err
 	}
@@ -222,8 +232,11 @@ func applyEdits(path string, a editArgs, journal Journal, manifest ...string) (R
 	if err := checkManagedDocumentMutation(path, protection); err != nil {
 		return Result{}, err
 	}
-	if err := os.WriteFile(path, []byte(bom+final), info.Mode().Perm()); err != nil {
+	if err := ops.WriteFile(path, []byte(bom+final), info.Mode().Perm()); err != nil {
 		return Result{}, err
+	}
+	if texts != nil {
+		texts[0], texts[1] = data, []byte(bom+final)
 	}
 
 	// Diff against the LF-normalised forms so line endings never show up as
@@ -234,6 +247,7 @@ func applyEdits(path string, a editArgs, journal Journal, manifest ...string) (R
 	return Result{
 		Text: fmt.Sprintf("Successfully replaced %d block(s) in %s", len(spans), a.Path),
 		Details: EditDetails{
+			BeforeBlob: contentBlob(data), AfterBlob: contentBlob([]byte(bom + final)),
 			Path:             a.Path,
 			Edits:            len(spans),
 			Diff:             display,

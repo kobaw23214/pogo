@@ -90,7 +90,7 @@ func TestMaterializationColdStartIndependentProcessesReuseOneCopy(t *testing.T) 
 		}
 		time.Sleep(time.Millisecond)
 	}
-	for _, p := range []string{filepath.Join(s.Root(), "materializations"), filepath.Join(w, "uploads")} {
+	for _, p := range []string{filepath.Join(s.Root(), "materializations"), filepath.Join(w, ".pogo/uploads")} {
 		if _, err = os.Stat(p); !os.IsNotExist(err) {
 			t.Fatal("materialization namespace was prewarmed", p, err)
 		}
@@ -115,7 +115,7 @@ func TestMaterializationColdStartIndependentProcessesReuseOneCopy(t *testing.T) 
 		first = p
 		reuseBytes(t, w, p, "original source")
 	}
-	entries, err := os.ReadDir(filepath.Join(w, "uploads", "information"))
+	entries, err := os.ReadDir(filepath.Join(w, ".pogo/uploads", "information"))
 	if err != nil || len(entries) != 1 || !entries[0].IsDir() {
 		t.Fatal("expected exactly one complete workspace copy", entries, err)
 	}

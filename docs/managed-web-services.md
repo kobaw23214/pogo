@@ -137,7 +137,10 @@ it does not grant the `web_service` or browser tool.
 Public answer sharing removes managed preview URLs from the question, answer,
 title and tool-history snapshot while retaining ordinary owner-authenticated
 Pogo links. Escaped URLs in tool JSON are also covered; large numeric IDs are
-not parsed through floating-point conversion during redaction. Private owner
+not parsed through floating-point conversion during redaction. In domain mode
+the capability is the host's first label, so a preview host is removed in any
+spelling: with or without its scheme, with escaped slashes, with a port, or
+cut short (2026-11-16). Private owner
 conversation history still retains its original open receipt. A later explicit
 URL revocation or expired lease can make that receipt unusable.
 

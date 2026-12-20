@@ -15,9 +15,9 @@ func configuredAliasRouter(t *testing.T) *routerFixture {
 	f := testRouter(t, nil, nil, func(options *RouterOptions) {
 		original, _ := url.Parse(options.PublicOrigin)
 		port := original.Port()
-		options.PublicOrigin = "http://192.168.100.241:" + port
+		options.PublicOrigin = "http://192.168.75.241:" + port
 		options.PreviewMode, options.PreviewDomain = "path", ""
-		options.MainHosts = []string{"192.168.100.241:" + port, "LOCALHOST:" + port, "127.0.0.1:" + port, "localhost:" + port}
+		options.MainHosts = []string{"192.168.75.241:" + port, "LOCALHOST:" + port, "127.0.0.1:" + port, "localhost:" + port}
 	}, false)
 	f.public = f.router.origin.String()
 	return f
@@ -39,7 +39,7 @@ func TestWebsiteParentOriginsComeOnlyFromConfiguredAuthorities(t *testing.T) {
 	record.LeaseID = "alias-compatible-lease"
 	grant := applyOpen(t, f, record)
 	port := f.router.port
-	want := []string{"http://127.0.0.1:" + port, "http://192.168.100.241:" + port, "http://localhost:" + port}
+	want := []string{"http://127.0.0.1:" + port, "http://192.168.75.241:" + port, "http://localhost:" + port}
 	sort.Strings(want)
 	if grant.CanonicalOrigin != f.public || !reflect.DeepEqual(grant.AllowedParentOrigins, want) {
 		t.Fatalf("unexpected configured parent origins: canonical=%s parents=%v", grant.CanonicalOrigin, grant.AllowedParentOrigins)

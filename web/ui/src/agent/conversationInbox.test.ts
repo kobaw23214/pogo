@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { createInboxDraftLedger, inboxDraftParts, inboxDraftSubmission, inboxMessageBlocks, mergeInboxItem, pendingInboxItems } from "./conversationInbox";
-import type { InboxItem, MessageInputPart } from "@/api/types";
+import { bubblesNotYetShown, createInboxDraftLedger, inboxDraftParts, inboxDraftSubmission, inboxMessageBlocks, mergeInboxItem, pendingInboxItems, queueOutsideConversation } from "./conversationInbox";
+import type { InboxItem, Message, MessageInputPart } from "@/api/types";
 
 const item = (overrides: Partial<InboxItem> = {}): InboxItem => ({ id: "inbox-a", text: "补充", mode: "queued", status: "queued", revision: 1, created_at: 100, updated_at: 100, ...overrides });
 describe("durable conversation inbox projection", () => {
@@ -81,6 +81,16 @@ describe("durable conversation inbox projection", () => {
     expect(new Set(elementIDs).size).toBe(2);
     expect(inboxMessageBlocks(queued)[3]).toMatchObject({ type: "file", file_path: "uploads/要求.png" });
   });
+
+  it("binds an edited attachment to the original inbox item without putting the ID on the clipboard", () => {
+    const file = { type: "file" as const, path: "uploads/proof.txt", attachment_id: "id-a", as_file: true };
+    const original = item({ parts: [file] });
+    const parts = inboxDraftParts(original);
+    parts.push({ type: "text", text: "updated" });
+    expect(inboxDraftSubmission(parts, original).parts).toEqual([file, { type: "text", text: "updated" }]);
+    expect(JSON.stringify(parts)).not.toContain("id-a");
+    expect(inboxDraftSubmission(parts).parts[0]).toEqual({ type: "file", path: file.path, as_file: true });
+  });
   it("keeps a file-only queued message editable and rejects unresolved files", () => {
     const queued = item({ text: "", parts: [{ type: "file", path: "uploads/a.xlsx" }], input_layout: "top" });
     expect(inboxDraftSubmission(inboxDraftParts(queued))).toEqual({ text: "", parts: queued.parts });
@@ -98,4 +108,29 @@ describe("durable conversation inbox projection", () => {
     expect(inboxDraftSubmission(draft).parts).toEqual(parts);
   });
 
+  // An idle conversation starts a sent message at once: the server queues it,
+  // marks it steering, and only then (a checkpoint later) says user_message.
+  // The list above the box showed it for that moment (about 90 ms on the
+  // trial) beside the question the conversation already showed, or about to.
+  it("leaves out what the conversation already shows, the page's own bubble included", () => {
+    const starting = item({ id: "inbox-new", status: "steering", revision: 2 });
+    const steered = item({ id: "inbox-steered", status: "steering", revision: 2 });
+    const waiting = item({ id: "inbox-waiting", created_at: 300 });
+    const items = [starting, steered, waiting];
+    const settled: Pick<Message, "id" | "inbox_id">[] = [{ id: "u1" }, { id: "u2", inbox_id: "inbox-steered" }];
+    const bubble: Pick<Message, "id" | "inbox_id">[] = [{ id: "inbox-new", inbox_id: "inbox-new" }];
+    expect(pendingInboxItems(queueOutsideConversation(items, settled, bubble))).toEqual([waiting]);
+    expect(queueOutsideConversation(items, settled.slice(0, 1))).toBe(items);
+    expect(queueOutsideConversation([], settled, bubble)).toEqual([]);
+  });
+  // A read-only view of a session (the assistant window's) draws what was
+  // sent from it until the session's own copy is there, and not after.
+  it("keeps a sent bubble only until the conversation shows the message", () => {
+    const bubble = { id: "inbox-a", role: "user" as const, content: [{ type: "text" as const, text: "补充" }], inbox_id: "inbox-a" };
+    const other = { ...bubble, id: "inbox-b", inbox_id: "inbox-b" };
+    const shown: Pick<Message, "id" | "inbox_id">[] = [{ id: "u1" }, { id: "u2", inbox_id: "inbox-a" }];
+    expect(bubblesNotYetShown([bubble, other], shown)).toEqual([other]);
+    expect(bubblesNotYetShown([bubble], shown.slice(0, 1))).toEqual([bubble]);
+    expect(bubblesNotYetShown([], shown)).toEqual([]);
+  });
 });

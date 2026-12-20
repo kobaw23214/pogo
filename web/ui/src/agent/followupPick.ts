@@ -13,6 +13,21 @@ export interface FollowupPick {
   chips: StarterCard[];
   source: "generated" | "rules";
   messageId: string;
+  /**
+   * The one chip the composer may offer as the person's next message, filled
+   * in with a key (useComposerKeys), or null for none; nextStepIndex is its
+   * place in chips, -1 for none.
+   *
+   * For the server's chips it is the one the server names (`next_step` on the
+   * `followups` event), never the page's own choice: a model wrote them after
+   * reading whatever the run read, and the server — which has the whole
+   * record — offers only one whose every address the person gave themselves
+   * (web/followups_next.go). No name, no offer; the row is shown either way,
+   * where a chip is read before it is clicked. The skills' own chips were
+   * written by whoever wrote the skill, and the first of those is offered.
+   */
+  nextStep: StarterCard | null;
+  nextStepIndex: number;
 }
 
 /**
@@ -25,7 +40,7 @@ export interface FollowupPick {
  * whose own rule covers the row as a whole: relevant or absent.
  */
 export function pickFollowups(
-  generated: { messageId: string | null; chips: StarterCard[] },
+  generated: { messageId: string | null; chips: StarterCard[]; nextStep?: number | null },
   items: TimelineItem[],
   groups: FollowupGroup[],
 ): FollowupPick | null {
@@ -39,8 +54,13 @@ export function pickFollowups(
   }
   if (!lastTurn) return null;
   if (generated.chips.length && generated.messageId === lastTurn.id) {
-    return { chips: generated.chips, source: "generated", messageId: lastTurn.id };
+    const named = generated.nextStep;
+    const index = typeof named === "number" && Number.isInteger(named) && named >= 0 && named < generated.chips.length ? named : -1;
+    return {
+      chips: generated.chips, source: "generated", messageId: lastTurn.id,
+      nextStep: index >= 0 ? generated.chips[index] : null, nextStepIndex: index,
+    };
   }
   const chips = matchFollowups(groups, followupHaystack(items));
-  return chips.length ? { chips, source: "rules", messageId: lastTurn.id } : null;
+  return chips.length ? { chips, source: "rules", messageId: lastTurn.id, nextStep: chips[0], nextStepIndex: 0 } : null;
 }

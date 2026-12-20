@@ -116,6 +116,13 @@ func (t *ShellStop) Execute(ctx context.Context, raw json.RawMessage) (Result, e
 	}
 	return shellObservation(map[string]any{"stop_requested": true, "task": record}), nil
 }
+
+// The three tools shell_task replaced: registered so an older conversation's
+// calls still run, never declared.
+func (*ShellTasks) Undeclared() bool  { return true }
+func (*ShellOutput) Undeclared() bool { return true }
+func (*ShellStop) Undeclared() bool   { return true }
+
 func shellObservation(value any) Result {
 	data, _ := json.Marshal(value)
 	return Result{Text: string(data), Details: value}
@@ -124,5 +131,5 @@ func shellJobTools(jobs *ShellJobRunner) []Tool {
 	if jobs == nil {
 		return nil
 	}
-	return []Tool{&ShellTasks{Jobs: jobs}, &ShellOutput{Jobs: jobs}, &ShellStop{Jobs: jobs}}
+	return []Tool{&ShellTask{Jobs: jobs}, &ShellTasks{Jobs: jobs}, &ShellOutput{Jobs: jobs}, &ShellStop{Jobs: jobs}}
 }

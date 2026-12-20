@@ -32,7 +32,7 @@ func TestStructuredCitationReadGetsOneSchemaPreservingRewrite(t *testing.T) {
 			original := wrap(`{"commits":10,"quote":"The project has 10 commits.","sources":[]}`)
 			corrected := wrap(`{"sources":["[1](#cite:S1)"],"quote":"The project has 10 commits.","commits":10}`)
 			c := &citationClient{fakeClient: fakeClient{responses: []llm.Response{toolCalls("read"), citationAnswer(original), citationAnswer(corrected)}}}
-			a := New(Config{Client: c, Registry: tools.NewRegistry(citationReadTool()), Citations: true})
+			a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(citationReadTool()), Citations: true})
 			events := citeRun(t, a, "Return the factual result as JSON with sources.")
 			reviews := citationRepairEvents(events)
 			if c.callCount() != 3 || len(c.schemas[2]) != 0 || len(reviews) != 1 || !reviews[0].Attempted || !reviews[0].Accepted || reviews[0].Reason != "" {
@@ -66,7 +66,7 @@ func TestStructuredCitationRepairRejectsMissingSourcesAndDataDrift(t *testing.T)
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			c := &citationClient{fakeClient: fakeClient{responses: []llm.Response{toolCalls("read"), citationAnswer(original), citationAnswer(test.answer)}}}
-			a := New(Config{Client: c, Registry: tools.NewRegistry(citationReadTool()), Citations: true})
+			a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(citationReadTool()), Citations: true})
 			events := citeRun(t, a, "Return the factual result as JSON with sources.")
 			reviews := citationRepairEvents(events)
 			if c.callCount() != 3 || len(reviews) != 1 || reviews[0].Accepted || reviews[0].Reason != test.reason || a.messages[len(a.messages)-1].Text() != original {
@@ -88,7 +88,7 @@ func TestStructuredCitationOnlyDeclaredSourceStringsAreCitations(t *testing.T) {
 	}
 	for _, answer := range []string{valid, `{"commits":10}`, `[{"commits":10}]`, `{"quote":"example [1](#cite:S999)","sources":null}`, `{"sources":[null]}`, `{"sources":[{"example":"[1](#cite:S999)"}]}`, `{"quote":"literal [1](#cite:S999) without a sources field"}`, "```go\nvar sources = []string{}\n```"} {
 		c := &fakeClient{responses: []llm.Response{toolCalls("read"), citationAnswer(answer)}}
-		a := New(Config{Client: c, Registry: tools.NewRegistry(citationReadTool()), Citations: true})
+		a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(citationReadTool()), Citations: true})
 		if events := citeRun(t, a, "Read the material."); c.callCount() != 2 || len(eventsOf(events, EventSteer)) != 0 {
 			t.Fatalf("valid answer or unrelated schema caused a repair: %q", answer)
 		}
@@ -100,7 +100,14 @@ func TestStructuredCitationOnlyDeclaredSourceStringsAreCitations(t *testing.T) {
 // the newly read view, never from a fabricated label in the test prompt.
 func nativeCitationCheckpoint(t *testing.T, text ...string) (*tools.Registry, []llm.Message, string) {
 	t.Helper()
-	registry, options := budgetRegistryForTest(t)
+	return nativeCitationCheckpointWith(t, nil, text...)
+}
+
+// nativeCitationCheckpointWith is nativeCitationCheckpoint with more tools in
+// the registry.
+func nativeCitationCheckpointWith(t *testing.T, extra []tools.Tool, text ...string) (*tools.Registry, []llm.Message, string) {
+	t.Helper()
+	registry, options := budgetRegistryForTest(t, extra...)
 	body := "observed row value=10\nsecond row value=20\n"
 	if len(text) > 0 {
 		body = text[0]
@@ -111,7 +118,7 @@ func nativeCitationCheckpoint(t *testing.T, text ...string) (*tools.Registry, []
 	if !sourceResultID(prepared.ResultID) {
 		t.Fatal("real observation was not retained")
 	}
-	first := New(Config{Client: &fakeClient{}, Registry: registry, Citations: true})
+	first := newWithEvidence(Config{Client: &fakeClient{}, Registry: registry, Citations: true})
 	original := first.sources.Next("browser", map[string]any{"url": "https://example.com/report", "title": "Observed report"}, "original-observation", body, nil)
 	first.sources.bindResult(prepared.ResultID, original)
 	checkpoint, err := first.compactSourceCheckpoint("An observation was saved for a later question.")
@@ -142,7 +149,7 @@ func TestStructuredCitationNativeDerivedReadsAfterCheckpointAreMaterial(t *testi
 			call.Message.Content[0].Input, _ = json.Marshal(args)
 			original, corrected := `{"value":10,"sources":[]}`, `{"value":10,"sources":["[1](#cite:S2)"]}`
 			c := &citationClient{fakeClient: fakeClient{responses: []llm.Response{call, citationAnswer(original), citationAnswer(corrected)}}}
-			a := New(Config{Client: c, Registry: registry, Citations: true})
+			a := newWithEvidence(Config{Client: c, Registry: registry, Citations: true})
 			a.SetMessages(history)
 			events := citeRun(t, a, "Inspect the saved observation and return JSON with sources.")
 			reviews := citationRepairEvents(events)
@@ -173,7 +180,7 @@ func TestStructuredCitationNativeDirectoriesAndOmissionsDoNotForceReview(t *test
 		call := toolCalls(tools.ToolResultReadName)
 		call.Message.Content[0].Input, _ = json.Marshal(args)
 		c := &fakeClient{responses: []llm.Response{call, citationAnswer(`{"status":"metadata only","sources":[]}`)}}
-		a := New(Config{Client: c, Registry: registry, Citations: true})
+		a := newWithEvidence(Config{Client: c, Registry: registry, Citations: true})
 		a.SetMessages(history)
 		if events := citeRun(t, a, "Inspect status."); c.callCount() != 2 || len(citationRepairEvents(events)) != 0 || len(eventsOf(events, EventSteer)) != 0 {
 			t.Fatalf("directory or empty-search metadata was treated as body evidence: %+v", args)
@@ -194,7 +201,7 @@ func TestStructuredCitationBudgetReceiptIsNotDeliveredMaterial(t *testing.T) {
 			}
 			call.Message.Content[0].Input, _ = json.Marshal(args)
 			c := &fakeClient{responses: []llm.Response{call, citationAnswer(`{"status":"page omitted","sources":[]}`)}}
-			a := New(Config{Client: c, Registry: registry, Citations: true, ToolOutputBudget: ToolOutputBudgetConfig{PerResultTokens: 128, BatchTokens: 128}})
+			a := newWithEvidence(Config{Client: c, Registry: registry, Citations: true, ToolOutputBudget: ToolOutputBudgetConfig{PerResultTokens: 128, BatchTokens: 128}})
 			a.SetMessages(history)
 			events := citeRun(t, a, "Inspect the saved page.")
 			omitted := false
@@ -212,7 +219,7 @@ func TestStructuredCitationBudgetReceiptIsNotDeliveredMaterial(t *testing.T) {
 
 func TestStructuredCitationDoesNotBorrowPriorRunMaterial(t *testing.T) {
 	c := &fakeClient{responses: []llm.Response{toolCalls("read"), citationAnswer(`{"commits":10,"sources":["[1](#cite:S1)"]}`), citationAnswer(`{"status":"new topic","sources":[]}`)}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(citationReadTool()), Citations: true})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(citationReadTool()), Citations: true})
 	citeRun(t, a, "Return JSON with sources.")
 	if events := citeRun(t, a, "Now discuss another topic."); c.callCount() != 3 || len(eventsOf(events, EventSteer)) != 0 {
 		t.Fatal("prior-run data forced citation repair in an unrelated JSON answer")
@@ -223,7 +230,7 @@ func TestStructuredCitationCannotSilentlyRewriteProvenanceOrExceedBudgets(t *tes
 	original := `{"value":10,"explanation":"No usable source labels were provided.","sources":[]}`
 	changed := `{"value":10,"explanation":"A usable source label was provided.","sources":["[1](#cite:S1)"]}`
 	c := &citationClient{fakeClient: fakeClient{responses: []llm.Response{toolCalls("read"), citationAnswer(original), citationAnswer(changed)}}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(citationReadTool()), Citations: true})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(citationReadTool()), Citations: true})
 	events := citeRun(t, a, "Return JSON with sources.")
 	reviews := citationRepairEvents(events)
 	if len(reviews) != 1 || reviews[0].Accepted || reviews[0].Reason != "structured_answer_changed" || a.messages[len(a.messages)-1].Text() != original {
@@ -240,7 +247,7 @@ func TestStructuredCitationCannotSilentlyRewriteProvenanceOrExceedBudgets(t *tes
 			} else if mode == "tokens" {
 				config.TokenBudget = 10
 			}
-			a := New(config)
+			a := newWithEvidence(config)
 			if events := citeRun(t, a, "Return JSON with sources."); c.callCount() != 2 || len(citationRepairEvents(events)) != 0 {
 				t.Fatal("structured correction exceeded request budget or citation opt-in")
 			}

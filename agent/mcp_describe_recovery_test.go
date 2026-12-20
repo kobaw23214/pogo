@@ -17,7 +17,7 @@ func TestMCPDescribeBadSelectorThenRecovery(t *testing.T) {
 		toolUseResp("detail", tools.MCPDescribeName, `{"tool":"op-010"}`),
 		toolUseResp("execute", "mcp_synthetic_op-010", `{"query":"count"}`),
 	}}
-	a := New(Config{Client: client, Registry: reg, MaxTurns: 6})
+	a := newWithEvidence(Config{Client: client, Registry: reg, MaxTurns: 6})
 	query := "Find the requested task count"
 	events := drain(a.Run(context.Background(), query))
 	if endOf(t, events).EndReason != EndCompleted || !caller.called("op-010") {

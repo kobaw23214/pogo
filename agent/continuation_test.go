@@ -32,7 +32,7 @@ func TestOutputContinuationIsOptInAndOneAttempt(t *testing.T) {
 	for _, attempts := range []int{-1, 0, 1, 9} {
 		t.Run(fmt.Sprintf("attempts=%d", attempts), func(t *testing.T) {
 			client := &fakeClient{responses: []llm.Response{truncatedOutput(), truncatedOutput(), final("must not be reached")}}
-			a := New(Config{Client: client, Registry: tools.NewRegistry(), Continuation: ContinuationConfig{MaxAttempts: attempts}})
+			a := newWithEvidence(Config{Client: client, Registry: tools.NewRegistry(), Continuation: ContinuationConfig{MaxAttempts: attempts}})
 			events := drain(a.Run(context.Background(), "write the script"))
 			calls, notices := 1, 0
 			if attempts > 0 {
@@ -49,7 +49,7 @@ func TestOutputContinuationKeepsHistoryAndUsage(t *testing.T) {
 	complete := final("script is complete")
 	complete.Usage = llm.Usage{Input: 20, Output: 5}
 	client := &fakeClient{responses: []llm.Response{truncatedOutput(), complete}}
-	a := New(Config{Client: client, Registry: tools.NewRegistry(), Continuation: ContinuationConfig{MaxAttempts: 1}})
+	a := newWithEvidence(Config{Client: client, Registry: tools.NewRegistry(), Continuation: ContinuationConfig{MaxAttempts: 1}})
 	events := drain(a.Run(context.Background(), "write the script"))
 	if endOf(t, events).EndReason != EndCompleted || client.callCount() != 2 || len(continuationNotices(events)) != 1 {
 		t.Fatalf("did not complete one bounded continuation: %+v", endOf(t, events))
@@ -76,7 +76,7 @@ func TestOutputContinuationKeepsHistoryAndUsage(t *testing.T) {
 func TestOutputContinuationDoesNotReplayCompletedTools(t *testing.T) {
 	write := &fakeTool{name: "write"}
 	client := &fakeClient{responses: []llm.Response{toolCalls("write"), truncatedOutput(), final("done")}}
-	a := New(Config{Client: client, Registry: tools.NewRegistry(write), Continuation: ContinuationConfig{MaxAttempts: 1}})
+	a := newWithEvidence(Config{Client: client, Registry: tools.NewRegistry(write), Continuation: ContinuationConfig{MaxAttempts: 1}})
 	events := drain(a.Run(context.Background(), "write once"))
 	if endOf(t, events).EndReason != EndCompleted || len(write.callArgs()) != 1 || client.callCount() != 3 {
 		t.Fatalf("completed tool replayed: calls=%v model=%d end=%s", write.callArgs(), client.callCount(), endOf(t, events).EndReason)
@@ -107,7 +107,7 @@ func TestOutputContinuationSettlesTruncatedCallsBeforeOneCompletion(t *testing.T
 				wantCalls, wantWrites, wantEnd = 2, 0, EndMaxTokens
 			}
 			client := &fakeClient{responses: responses}
-			a := New(Config{Client: client, Registry: tools.NewRegistry(write), Continuation: ContinuationConfig{MaxAttempts: 1}})
+			a := newWithEvidence(Config{Client: client, Registry: tools.NewRegistry(write), Continuation: ContinuationConfig{MaxAttempts: 1}})
 			events := drain(a.Run(context.Background(), "write once"))
 			if client.callCount() != wantCalls || len(write.callArgs()) != wantWrites || endOf(t, events).EndReason != wantEnd {
 				t.Fatalf("model=%d writes=%d end=%s", client.callCount(), len(write.callArgs()), endOf(t, events).EndReason)
@@ -172,7 +172,7 @@ func TestOutputContinuationHonorsRunLimitsAndCancellation(t *testing.T) {
 				want = EndAborted
 				client.onStream = func(int) { cancel() }
 			}
-			a = New(cfg)
+			a = newWithEvidence(cfg)
 			events := drain(a.Run(ctx, "write"))
 			if client.callCount() != 1 || len(continuationNotices(events)) != 0 || endOf(t, events).EndReason != want {
 				t.Fatalf("limit bypassed: model=%d notices=%d end=%s want=%s", client.callCount(), len(continuationNotices(events)), endOf(t, events).EndReason, want)
@@ -201,7 +201,7 @@ func TestOutputContinuationNeverRetriesTransportOrAPIError(t *testing.T) {
 		t.Run(err.Error(), func(t *testing.T) {
 			write := &fakeTool{name: "write"}
 			client := &continuationFailureClient{err: err}
-			a := New(Config{Client: client, Registry: tools.NewRegistry(write), Continuation: ContinuationConfig{MaxAttempts: 1}})
+			a := newWithEvidence(Config{Client: client, Registry: tools.NewRegistry(write), Continuation: ContinuationConfig{MaxAttempts: 1}})
 			events := drain(a.Run(context.Background(), "write"))
 			if client.calls != 1 || len(write.callArgs()) != 0 || len(continuationNotices(events)) != 0 || endOf(t, events).EndReason != EndTransportError {
 				t.Fatalf("unsafe replay: calls=%d tools=%v end=%s", client.calls, write.callArgs(), endOf(t, events).EndReason)
@@ -215,7 +215,7 @@ func TestOutputContinuationNeverRetriesTransportOrAPIError(t *testing.T) {
 
 func TestOutputContinuationAllowanceResetsOnlyForNewRun(t *testing.T) {
 	client := &fakeClient{responses: []llm.Response{truncatedOutput(), final("one"), truncatedOutput(), final("two")}}
-	a := New(Config{Client: client, Registry: tools.NewRegistry(), Continuation: ContinuationConfig{MaxAttempts: 1}})
+	a := newWithEvidence(Config{Client: client, Registry: tools.NewRegistry(), Continuation: ContinuationConfig{MaxAttempts: 1}})
 	for _, text := range []string{"one", "two"} {
 		events := drain(a.Run(context.Background(), text))
 		if len(continuationNotices(events)) != 1 || endOf(t, events).EndReason != EndCompleted {
@@ -231,9 +231,11 @@ func TestOutputContinuationDoesNotExtendOptionalCitationRepair(t *testing.T) {
 	repair := citationAnswer("项目有")
 	repair.StopReason = llm.StopMaxTokens
 	client := &citationClient{fakeClient: fakeClient{responses: []llm.Response{
-		toolCalls("read"), citationAnswer("项目有 10 个提交。"), repair, final("must not be reached"),
+		// A wrong label is what sends an answer back; one with no citations is
+		// noted and left as written (citecheck_test.go).
+		toolCalls("read"), citationAnswer("项目有 10 个提交。 [1](#cite:S9)"), repair, final("must not be reached"),
 	}}}
-	a := New(Config{Client: client, Registry: tools.NewRegistry(citationReadTool()), Citations: true,
+	a := newWithEvidence(Config{Client: client, Registry: tools.NewRegistry(citationReadTool()), Citations: true,
 		Continuation: ContinuationConfig{MaxAttempts: 1}})
 	events := citeRun(t, a, "总结项目")
 	if client.callCount() != 3 || len(continuationNotices(events)) != 0 || endOf(t, events).EndReason != EndCompleted {
@@ -243,7 +245,7 @@ func TestOutputContinuationDoesNotExtendOptionalCitationRepair(t *testing.T) {
 
 func TestOutputContinuationDoesNotExtendCompletedAnswer(t *testing.T) {
 	client := &fakeClient{responses: []llm.Response{final("done"), final("must not be reached")}}
-	a := New(Config{Client: client, Registry: tools.NewRegistry(), Continuation: ContinuationConfig{MaxAttempts: 1}})
+	a := newWithEvidence(Config{Client: client, Registry: tools.NewRegistry(), Continuation: ContinuationConfig{MaxAttempts: 1}})
 	events := drain(a.Run(context.Background(), "go"))
 	if client.callCount() != 1 || len(continuationNotices(events)) != 0 || endOf(t, events).EndReason != EndCompleted {
 		t.Fatalf("completed answer was resumed: calls=%d end=%s", client.callCount(), endOf(t, events).EndReason)

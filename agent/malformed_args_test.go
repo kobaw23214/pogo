@@ -40,7 +40,7 @@ func TestMalformedArgumentsCannotBypassHostFenceViaCustomValidator(t *testing.T)
 					Type: llm.BlockToolUse, ID: "invalid-call", Name: tool.Name(), Input: json.RawMessage(tc.input), InputInvalid: tc.invalid,
 				}}}, StopReason: llm.StopToolUse,
 			}}}
-			a := New(Config{Client: client, Registry: tools.NewRegistry(tool), Gate: gate})
+			a := newWithEvidence(Config{Client: client, Registry: tools.NewRegistry(tool), Gate: gate})
 			events := drain(a.Run(context.Background(), "try the invalid call"))
 			if tool.validated.Load() != 0 || len(tool.callArgs()) != 0 {
 				t.Fatal("custom validator or executor received an invalid call")

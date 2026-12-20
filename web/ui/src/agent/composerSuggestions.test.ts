@@ -19,6 +19,13 @@ describe("composer suggestions", () => {
     expect(options("/COM").map(item => item.value)).toEqual(["/compact "]);
     expect(options("/bro").map(item => item.value)).toEqual(["/skill:browser-use "]);
   });
+  it("marks a command that stays words, to be completed where it was typed (/btw)", () => {
+    const both = [...commands, { name: "/btw", label: "旁问", description: "问这场对话的事，不进对话记录", noChip: true }];
+    const items = composerSuggestions("/", both, [], entry);
+    expect(items.find(item => item.id === "command-btw")).toMatchObject({ kind: "command", value: "/btw ", shortcut: "/btw", noChip: true });
+    expect(items.find(item => item.id === "command-compact")).not.toHaveProperty("noChip");
+    expect(composerSuggestions("/b", both, [], entry).map(item => item.id)).toEqual(["command-btw"]);
+  });
   it("preserves skill invocation syntax and its second selection step", () => {
     expect(options("/").find(item => item.id === "skill-entry")?.value).toBe("/skill:");
     expect(options("/skill").map(item => item.value)).toEqual(["/skill:browser-use ", "/skill:docs "]);
@@ -31,14 +38,14 @@ describe("composer suggestions", () => {
   it("never invents a skill when the scoped list is empty", () => {
     expect(composerSuggestions("/skill:", commands, [], entry)).toEqual([]);
   });
-  it("finds the selected background Skill by Chinese entry names and inserts its canonical card", () => {
-    const scoped = [{ name: "background-tasks", aliases: ["后台任务", "哨兵"], description: "创建和管理后台任务", source: "embedded" }];
-    for (const query of ["/后台", "/哨兵", "/skill:后台任务", "/skill:哨", "/back"]) {
+  it("uses only aliases supplied by the session and preserves a custom skill's identity", () => {
+    const scoped = [{ name: "background-tasks", aliases: ["值班"], description: "我的值班笔记", source: "project" }];
+    for (const query of ["/值班", "/skill:值", "/back"]) {
       expect(composerSuggestions(query, commands, scoped, entry)).toEqual([
-        { id: "skill-background-tasks", kind: "skill", label: "background-tasks", description: "创建和管理后台任务", value: "/skill:background-tasks ", origin: "builtin" },
+        { id: "skill-background-tasks", kind: "skill", label: "background-tasks", description: "我的值班笔记", value: "/skill:background-tasks ", origin: "external" },
       ]);
     }
-    expect(composerSuggestions("/后台", commands, skills, entry)).toEqual([]);
+    expect(composerSuggestions("/后台", commands, scoped, entry)).toEqual([]);
   });
   it("wraps keyboard selection and recovers when a selected result disappears", () => {
     const items = options("/");
@@ -118,6 +125,14 @@ describe("MCP composer suggestions", () => {
     expect(get(`/mcp:${encodeURIComponent("内部/文档")}/find%20item`)).toEqual([result]);
     expect(() => get("/mcp:%E")).not.toThrow();
     expect(get("/mcp:%E")).toHaveLength(1);
+  });
+
+  // ui-details 23: a group with nothing in it is not listed.
+  it("does not offer the way to MCP methods when the conversation has none", () => {
+    const none = (line: string) => composerSuggestions(line, commands, skills, entry, [], mcpEntry);
+    expect(none("/").map(item => item.id)).toEqual(["command-compact", "skill-entry", "skill-browser-use", "skill-docs"]);
+    expect(none("/mcp")).toEqual([]);
+    expect(none("/m").some(item => item.kind === "mcp-entry")).toBe(false);
   });
 
   it.each(["read /mcp:", "/mcp:gitlab/list_issues task", "/mcp:gitlab/list_issues\n", "https://host/mcp:"])("leaves prose and completed invocations alone: %j", line => {

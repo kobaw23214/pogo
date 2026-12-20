@@ -56,8 +56,8 @@ const sidebarCollapsed = computed(() => {
     </aside>
     <aside v-else class="management-sidebar" aria-hidden="true">
       <div class="management-brand">
-        <Logo :size="30" />
-        <span><strong>pogo</strong><em>Agent Studio</em></span>
+        <Logo :size="24" />
+        <strong>pogo</strong>
       </div>
       <div v-for="i in 7" :key="i" class="management-nav">
         <span class="management-nav-icon" />
@@ -127,14 +127,14 @@ const sidebarCollapsed = computed(() => {
 .entry-rail-icon {
   width: 32px;
   height: 32px;
-  border-radius: 8px;
+  border-radius: var(--pg-radius-control);
   background: var(--el-fill-color-light);
 }
 .entry-new,
 .entry-search {
   height: 40px;
   margin: 0 4px 15px;
-  border-radius: 8px;
+  border-radius: var(--pg-radius-control);
   background: var(--el-fill-color-light);
 }
 .entry-search {
@@ -158,7 +158,7 @@ const sidebarCollapsed = computed(() => {
 .entry-back {
   width: 92px;
   height: 26px;
-  border-radius: 6px;
+  border-radius: var(--pg-radius-tag);
   background: var(--el-fill-color-light);
 }
 .entry-body {
@@ -171,7 +171,7 @@ const sidebarCollapsed = computed(() => {
   box-sizing: border-box;
   flex: none;
   width: calc(100% - 50px);
-  max-width: calc(var(--pg-measure) + 50px);
+  max-width: var(--pg-measure-wide);
   height: 104px;
   margin: 16px auto;
   padding: 14px 12px 10px;
@@ -182,49 +182,56 @@ const sidebarCollapsed = computed(() => {
 .entry-composer-content {
   height: 100%;
 }
+/* The same frame the Studio itself draws (ui-details 36) — a 208px rail, a
+   64px head, a 48px toolbar — so nothing moves when the page arrives. */
 .management-layout {
-  grid-template-columns: 224px minmax(0, 1fr);
+  grid-template-columns: 208px minmax(0, 1fr);
   background: var(--el-bg-color-page);
+}
+.management-layout .entry-main {
+  background: var(--el-bg-color);
 }
 .management-layout .entry-body {
   padding: 0;
 }
 .management-layout .entry-topbar {
-  align-items: flex-start;
-  flex-direction: column;
-  gap: 5px;
-  min-height: 81px;
-  padding: 18px 28px 14px;
+  align-items: center;
+  gap: 10px;
+  min-height: 64px;
+  padding: 0 24px;
+  border-bottom: 0;
   background: var(--el-bg-color);
 }
 .entry-topbar h1 {
   margin: 0;
-  font-size: 17px;
-  font-weight: 700;
-  line-height: 1.55;
-  letter-spacing: -0.01em;
+  font-size: var(--pg-font-title);
+  font-weight: 600;
+  line-height: var(--pg-line-title);
 }
 .entry-toolbar {
   display: flex;
   align-items: center;
-  gap: 18px;
-  height: 72px;
-  padding: 18px 28px;
+  gap: 12px;
+  height: 48px;
+  padding: 0 24px;
+  border-top: 1px solid var(--el-border-color-extra-light);
+  border-bottom: 1px solid var(--el-border-color-extra-light);
 }
 .entry-toolbar .entry-search {
-  flex: 0 1 320px;
-  height: 36px;
+  flex: 0 1 260px;
+  height: 32px;
   margin: 0;
 }
 .entry-filter {
   width: 180px;
-  height: 28px;
-  border-radius: 7px;
+  height: 32px;
+  border-radius: var(--pg-radius-control);
   background: var(--el-fill-color-light);
 }
 .management-layout .agent-catalog-skeleton {
-  grid-template-columns: repeat(auto-fill, minmax(max(300px, calc((100% - 28px) / 3)), 1fr));
-  padding-top: 0;
+  grid-template-columns: repeat(auto-fill, minmax(max(300px, calc((100% - 32px) / 3)), 1fr));
+  gap: 16px;
+  padding: 20px 24px 40px;
 }
 .information-layout .entry-body {
   margin: 12px;
@@ -233,44 +240,38 @@ const sidebarCollapsed = computed(() => {
   background: var(--el-bg-color);
 }
 .management-sidebar {
-  padding: 18px 12px;
+  padding: 12px;
   border-right: 1px solid var(--el-border-color-lighter);
 }
 .management-brand {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 2px 8px 25px;
-}
-.management-brand span {
-  display: flex;
-  flex-direction: column;
+  gap: 8px;
+  height: 40px;
+  margin-bottom: 4px;
+  padding: 0 8px;
 }
 .management-brand strong {
-  font-size: 16px;
-}
-.management-brand em {
-  color: var(--el-text-color-secondary);
-  font-size: 11px;
-  font-style: normal;
+  font-size: 1rem;
+  font-weight: 600;
 }
 .management-nav {
   display: flex;
   align-items: center;
   gap: 10px;
-  height: 42px;
-  padding: 0 10px;
+  height: 36px;
+  padding: 0 8px;
 }
 .management-nav-icon {
-  width: 17px;
-  height: 17px;
-  border-radius: 5px;
+  width: 16px;
+  height: 16px;
+  border-radius: var(--pg-radius-tag);
   background: var(--el-fill-color);
 }
 .management-nav-line {
   width: 52%;
   height: 11px;
-  border-radius: 6px;
+  border-radius: var(--pg-radius-tag);
   background: var(--el-fill-color-light);
 }
 .management-nav:nth-child(3n) .management-nav-line {
@@ -291,7 +292,7 @@ const sidebarCollapsed = computed(() => {
   color: var(--el-text-color-secondary);
 }
 .share-brand {
-  font-size: 14px;
+  font-size: 0.875rem;
   font-weight: 600;
 }
 .share-sheet {
@@ -301,7 +302,7 @@ const sidebarCollapsed = computed(() => {
   margin: 14px auto 0;
   padding: 26px 30px;
   border: 1px solid var(--el-border-color-lighter);
-  border-radius: 14px;
+  border-radius: var(--pg-radius-card);
   background: var(--el-bg-color);
 }
 @media (max-width: 860px) {
@@ -312,14 +313,13 @@ const sidebarCollapsed = computed(() => {
     display: none;
   }
   .management-layout .entry-topbar {
-    min-height: 73px;
-    padding: 13px 16px 11px;
+    padding: 0 16px;
   }
   .entry-toolbar {
     padding-inline: 16px;
   }
   .management-layout .agent-catalog-skeleton {
-    padding-inline: 16px;
+    padding: 16px 16px 32px;
   }
   .information-layout .entry-body {
     margin: 8px;

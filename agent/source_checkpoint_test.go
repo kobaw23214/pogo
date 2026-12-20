@@ -15,7 +15,7 @@ func sourceCheckpointAgentForTest(t *testing.T) (*Agent, *summariser, string) {
 	t.Helper()
 	registry, _ := budgetRegistryForTest(t)
 	client := &summariser{reply: "接收的观察已保存，后续再分析。", usage: llm.Usage{Input: 31, Output: 7}}
-	a := New(Config{Client: client, Registry: registry, Citations: true, ToolOutputBudget: ToolOutputBudgetConfig{PerResultTokens: 256, BatchTokens: 512}})
+	a := newWithEvidence(Config{Client: client, Registry: registry, Citations: true, ToolOutputBudget: ToolOutputBudgetConfig{PerResultTokens: 256, BatchTokens: 512}})
 	body := strings.Repeat("A recoverable observation line.\n", 3000)
 	details := tools.ReadDetails{Path: "observation.txt", FirstLine: 1, ShownLines: 3000}
 	source := a.sources.Next("read", details, "early-observation", body, nil)
@@ -40,7 +40,7 @@ func TestSourceCheckpointCapturesIDsFirstCreatedDuringSummarise(t *testing.T) {
 	if strings.Contains(a.Messages()[0].Text(), checkpoint.Bindings[0].ResultID) || strings.Contains(client.reply, checkpoint.Bindings[0].ResultID) {
 		t.Fatal("host ledger was added to the model's summary text")
 	}
-	resumed := New(Config{Client: client, Registry: a.registry, Citations: true})
+	resumed := newWithEvidence(Config{Client: client, Registry: a.registry, Citations: true})
 	resumed.SetMessages(a.Messages())
 	reader, _ := a.registry.Get(tools.ToolResultReadName)
 	args := json.RawMessage(`{"result_id":"` + checkpoint.Bindings[0].ResultID + `","view":"text","limit":100}`)

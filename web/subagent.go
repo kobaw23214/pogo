@@ -63,14 +63,14 @@ func CheckApprovalBudget(runTimeout, gateTimeout time.Duration, concurrency int)
 	if runTimeout <= 0 || gateTimeout <= 0 {
 		return nil // unbounded on one side; there is nothing to violate
 	}
-	reviewBudget := runTimeout / 2 // as set in newSession
-	if reviewBudget+time.Duration(concurrency)*gateTimeout <= runTimeout {
+	budget := reviewBudget(runTimeout) // as set in newSession
+	if budget+time.Duration(concurrency)*gateTimeout <= runTimeout {
 		return nil
 	}
 	return fmt.Errorf("these timeouts cannot all hold at once: approvals for one batch may take "+
-		"up to %s (half of the %s run timeout) and %d subagent(s) may each wait %s for "+
+		"up to %s (the approval budget under a %s run timeout) and %d subagent(s) may each wait %s for "+
 		"approval, for %s in total. Lower -gate-timeout below %s, or raise the run timeout",
-		reviewBudget, runTimeout, concurrency, gateTimeout,
-		reviewBudget+time.Duration(concurrency)*gateTimeout,
-		(runTimeout-reviewBudget)/time.Duration(concurrency))
+		budget, runTimeout, concurrency, gateTimeout,
+		budget+time.Duration(concurrency)*gateTimeout,
+		(runTimeout-budget)/time.Duration(concurrency))
 }

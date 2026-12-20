@@ -1,15 +1,17 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { ElMessage } from "element-plus";
 import { api } from "@/api/client";
 import type { ConfigMetadataProbeRequest, ConfigProbeResult } from "@/api/types";
-import { highlightLines } from "./highlight";
+import CurlCommand from "./settings/CurlCommand.vue";
 import { extractModelMetadata, modelMetadataRequest, type ModelMetadataPreset } from "./modelMetadata";
+import { isSavedSecret, secretVariable } from "./settings/savedSecret";
 
+// savedName is the name the provider is saved under: a saved secret reaches
+// this page as a stand-in, and the server puts the value back by that name.
 interface MetadataProvider {
-  name: string; baseUrl: string; keyEnv: string; keyValue: string;
-  resolvedKey?: string; headers: { k: string; v: string }[];
+  name: string; savedName?: string; baseUrl: string; keyEnv: string; keyValue: string;
+  headers: { k: string; v: string }[];
 }
 // Provider and model props are read-only inputs. Detection owns only ephemeral
 // query/results state and has no settings mutation or save events.
@@ -31,18 +33,23 @@ const curl = computed(() => {
   if (!request) return "";
   const provider = props.provider, parts = [`curl -X ${request.method} ${sq(request.url)}`];
   parts.push(`-H ${sq("Accept: application/json")}`);
-  const key = provider.keyValue.trim() || provider.resolvedKey || "";
+  // No secret is written into the command: the key's place names the variable
+  // it is read from, and so does a header saved as a secret.
   const hintedEnvironment = provider.keyEnv.trim() || (provider.name.trim().toUpperCase().replace(/[^A-Z0-9_]/g, "_") + "_API_KEY");
   const environment = /^[A-Za-z_][A-Za-z0-9_]*$/.test(hintedEnvironment) ? hintedEnvironment : "API_KEY";
-  parts.push(key ? `-H ${sq("Authorization: Bearer " + key)}` : `-H "Authorization: Bearer $${environment}"`);
+  parts.push(`-H "Authorization: Bearer $${environment}"`);
   if (request.body) parts.push(`-H ${sq("Content-Type: application/json")}`);
-  for (const header of provider.headers) if (header.k.trim()) parts.push(`-H ${sq(`${header.k.trim()}: ${header.v}`)}`);
+  for (const header of provider.headers) {
+    const name = header.k.trim();
+    if (!name) continue;
+    parts.push(isSavedSecret(header.v) ? `-H "${name.replace(/([$"\\])/g, "\\$1")}: $${secretVariable(name, "HEADER_VALUE")}"` : `-H ${sq(`${name}: ${header.v}`)}`);
+  }
   if (request.body) parts.push(`-d ${sq(JSON.stringify(request.body))}`);
   return parts.join(" \\\n  ");
 });
-const curlTokens = computed(() => highlightLines(curl.value, "shell"));
+const command = ref<InstanceType<typeof CurlCommand> | null>(null);
 const fingerprint = computed(() => JSON.stringify([props.provider.name, props.provider.baseUrl, props.provider.keyEnv,
-  props.provider.keyValue, props.provider.resolvedKey, props.provider.headers, queryModel.value, preset.value]));
+  props.provider.keyValue, props.provider.headers, queryModel.value, preset.value]));
 watch(fingerprint, () => { sequence++; controller?.abort(); busy.value = false; result.value = null; error.value = ""; }, { flush: "sync" });
 const detected = computed(() => result.value?.ok && !result.value.truncated && result.value.body
   ? extractModelMetadata(result.value.body, preset.value) : { rows: [], validJSON: false });
@@ -58,18 +65,14 @@ async function send() {
   controller?.abort(); controller = current; busy.value = true; result.value = null; error.value = "";
   const provider = props.provider, headers: Record<string, string> = {};
   for (const header of provider.headers) if (header.k.trim()) headers[header.k.trim()] = header.v;
-  const body: ConfigMetadataProbeRequest = { name: provider.name, base_url: provider.baseUrl.trim(), key_env: provider.keyEnv.trim(),
+  const body: ConfigMetadataProbeRequest = { name: provider.name, ...(provider.savedName ? { saved_as: provider.savedName } : {}), base_url: provider.baseUrl.trim(), key_env: provider.keyEnv.trim(),
     key: provider.keyValue.trim(), model: queryModel.value.trim(), headers, preset: preset.value };
   const valid = () => !disposed && ticket === sequence && fingerprint.value === identity && !current.signal.aborted;
   try { const response = await api.probeConfigMetadata(body, current.signal); if (valid()) result.value = response; }
   catch (value) { if (valid()) error.value = value instanceof Error ? value.message : String(value); }
   finally { if (!disposed && ticket === sequence) busy.value = false; }
 }
-async function copy() {
-  if (!curl.value) return;
-  try { await navigator.clipboard.writeText(curl.value); ElMessage.success(t("common.copied")); }
-  catch { ElMessage.error(t("settingsDialog.copyFailed")); }
-}
+function copy() { return command.value?.copy(); }
 onBeforeUnmount(() => { disposed = true; sequence++; controller?.abort(); });
 defineExpose({ send, copy, busy, canSend });
 </script>
@@ -83,7 +86,7 @@ defineExpose({ send, copy, busy, canSend });
     </div>
     <p class="metadata-hint">{{ t(`modelMetadata.hints.${preset}`) }}</p>
     <p v-if="query.error" class="metadata-error" role="alert">{{ query.error }}</p>
-    <pre v-else class="curl-pre" data-testid="metadata-curl"><code><span v-for="(line, i) in curlTokens" :key="i" class="row"><span class="txt"><span v-for="(token, j) in line" :key="j" :class="token.kind">{{ token.text }}</span></span></span></code></pre>
+    <CurlCommand v-else ref="command" :text="curl" data-testid="metadata-curl" />
     <p class="metadata-disclosure">{{ t('modelMetadata.notice') }}</p>
     <p v-if="busy" class="metadata-hint" role="status">{{ t('modelMetadata.loading') }}</p>
     <p v-if="error" class="metadata-error" role="alert">{{ error }}</p>
@@ -99,5 +102,5 @@ defineExpose({ send, copy, busy, canSend });
 </template>
 
 <style scoped>
-.metadata-fields{display:flex;align-items:flex-end;flex-wrap:wrap;gap:12px}.metadata-fields>label{display:flex;flex-direction:column;gap:6px;min-width:190px;flex:1;font-size:12px;color:var(--el-text-color-secondary)}.metadata-fields select,.metadata-fields input{box-sizing:border-box;min-height:35px;width:100%;border:1px solid var(--el-border-color);border-radius:7px;padding:7px 9px;background:var(--el-bg-color);color:var(--el-text-color-primary);font:inherit}.metadata-readonly{align-self:center;margin-left:auto;padding:4px 8px;border-radius:5px;background:var(--el-fill-color-light);font-size:11px;color:var(--el-text-color-secondary)}.metadata-hint,.metadata-disclosure{font-size:12px;line-height:1.7;color:var(--el-text-color-secondary);margin:10px 0}.metadata-disclosure{padding-left:10px;border-left:2px solid var(--el-color-primary-light-5)}.metadata-error{font-size:12px;line-height:1.7;color:var(--el-color-danger);overflow-wrap:anywhere}.metadata-result{margin-top:14px;border:1px solid var(--el-border-color);border-radius:8px;overflow:hidden}.metadata-result>header{display:flex;align-items:center;gap:12px;padding:10px 12px;background:var(--el-fill-color-lighter);font-size:12px}.metadata-result>header>strong{font-weight:500}.metadata-result>header>small{margin-left:auto;color:var(--el-text-color-secondary)}.metadata-result.failed>header{color:var(--el-color-danger)}.metadata-result>p{margin:10px 12px}.metadata-table-wrap{overflow-x:auto}.metadata-result table{width:100%;border-collapse:collapse;font-size:12px;text-align:left}.metadata-result th{font-weight:500;color:var(--el-text-color-secondary);background:var(--el-fill-color-extra-light)}.metadata-result th,.metadata-result td{padding:9px 12px;border-bottom:1px solid var(--el-border-color-lighter);vertical-align:top}.metadata-result td:first-child{overflow-wrap:anywhere;min-width:100px}.metadata-result td:nth-child(2),.metadata-result td:nth-child(3){font-variant-numeric:tabular-nums;white-space:nowrap}.metadata-result td:last-child>code{display:block;font-size:10px;overflow-wrap:anywhere;color:var(--el-text-color-secondary);margin-top:4px}.metadata-raw{padding:10px 12px;font-size:12px}.metadata-raw summary{cursor:pointer;color:var(--el-text-color-secondary)}.metadata-raw pre{margin:10px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;max-height:250px;overflow:auto;font:11px/1.7 var(--pg-mono,monospace)}
+.metadata-fields{display:flex;align-items:flex-end;flex-wrap:wrap;gap:12px}.metadata-fields>label{display:flex;flex-direction:column;gap:6px;min-width:190px;flex:1;font-size:0.75rem;color:var(--el-text-color-secondary)}.metadata-fields select,.metadata-fields input{box-sizing:border-box;min-height:35px;width:100%;border:1px solid var(--el-border-color);border-radius:var(--pg-radius-control);padding:7px 9px;background:var(--el-bg-color);color:var(--el-text-color-primary);font:inherit}.metadata-readonly{align-self:center;margin-left:auto;padding:4px 8px;border-radius:var(--pg-radius-tag);background:var(--el-fill-color-light);font-size:var(--pg-font-note);color:var(--el-text-color-secondary)}.metadata-hint,.metadata-disclosure{font-size:0.75rem;line-height:1.7;color:var(--el-text-color-secondary);margin:10px 0}.metadata-disclosure{padding-left:10px;border-left:2px solid var(--el-color-primary-light-5)}.metadata-error{font-size:0.75rem;line-height:1.7;color:var(--pg-danger-text);overflow-wrap:anywhere}.metadata-result{margin-top:14px;border:1px solid var(--el-border-color);border-radius:var(--pg-radius-control);overflow:hidden}.metadata-result>header{display:flex;align-items:center;gap:12px;padding:10px 12px;background:var(--el-fill-color-lighter);font-size:0.75rem}.metadata-result>header>strong{font-weight:500}.metadata-result>header>small{margin-left:auto;color:var(--el-text-color-secondary)}.metadata-result.failed>header{color:var(--pg-danger-text)}.metadata-result>p{margin:10px 12px}.metadata-table-wrap{overflow-x:auto}.metadata-result table{width:100%;border-collapse:collapse;font-size:0.75rem;text-align:left}.metadata-result th{font-weight:500;color:var(--el-text-color-secondary);background:var(--el-fill-color-extra-light)}.metadata-result th,.metadata-result td{padding:9px 12px;border-bottom:1px solid var(--el-border-color-lighter);vertical-align:top}.metadata-result td:first-child{overflow-wrap:anywhere;min-width:100px}.metadata-result td:nth-child(2),.metadata-result td:nth-child(3){font-variant-numeric:tabular-nums;white-space:nowrap}.metadata-result td:last-child>code{display:block;font-size:var(--pg-font-note);overflow-wrap:anywhere;color:var(--el-text-color-secondary);margin-top:4px}.metadata-raw{padding:10px 12px;font-size:0.75rem}.metadata-raw summary{cursor:pointer;color:var(--el-text-color-secondary)}.metadata-raw pre{margin:10px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;max-height:250px;overflow:auto;font:var(--pg-font-note)/1.7 var(--pg-mono,monospace)}
 </style>

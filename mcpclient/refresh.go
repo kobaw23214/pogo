@@ -19,24 +19,61 @@ const (
 	// CatalogRefreshTimeout bounds the entire pre-run check, including waiting
 	// behind another refresh. Different servers are checked concurrently.
 	CatalogRefreshTimeout = 3 * time.Second
+	// CatalogRefreshSoftWait is how long a run start waits for a server that
+	// already has a usable catalog. The check sits between a person pressing
+	// send and the first model request, so a slow server used to be paid for
+	// by every message: on the instance this was measured on, the check
+	// settled in 6 ms at the median and 29 ms at p90, but one run in twelve
+	// waited 0.3 to 6 seconds, all on the days its one remote server was slow.
+	// Past this wait the run starts on the catalog it has and the pull, still
+	// bounded by CatalogRefreshTimeout, lands for the next run.
+	CatalogRefreshSoftWait = 300 * time.Millisecond
 )
 
 // Refresh checks the current catalogs before a new run. It never calls a tool
 // or replays a call. A failing server retains its last valid catalog and records
 // the error in Status; the caller can still snapshot the other servers.
+//
+// A server that already has a usable catalog is waited for only as long as
+// CatalogRefreshSoftWait: the run then starts on that catalog while the pull
+// finishes behind it. A server with nothing usable yet (its first connect
+// attempt has not settled, or it reconnected and has not listed since) is
+// still waited for up to CatalogRefreshTimeout, because the alternative is a
+// run that starts without its tools.
 func (p *Pool) Refresh(ctx context.Context) error {
+	return p.refreshSelected(ctx, nil, true)
+}
+
+// RefreshForWorkflow settles the selected catalogs before a workflow seals
+// their fingerprints. Returning after the ordinary soft wait could let our
+// own pull immediately invalidate the seal. The TTL, per-connection gate and
+// hard deadline are shared with ordinary sessions. As in Catalogs, nil means
+// all servers and an empty selection means none.
+func (p *Pool) RefreshForWorkflow(ctx context.Context, only map[string]bool) error {
+	return p.refreshSelected(ctx, only, false)
+}
+
+func (p *Pool) refreshSelected(ctx context.Context, only map[string]bool, allowBackground bool) error {
+	// The checks may outlive this call, so the timeout is theirs to release
+	// rather than this function's.
 	ctx, cancel := context.WithTimeout(ctx, CatalogRefreshTimeout)
-	defer cancel()
 	p.mu.Lock()
 	conns := make([]*conn, 0, len(p.conns))
-	for _, c := range p.conns {
-		conns = append(conns, c)
+	for name, c := range p.conns {
+		if only == nil || only[name] {
+			conns = append(conns, c)
+		}
 	}
 	p.mu.Unlock()
 	var wg sync.WaitGroup
+	// Buffered for every sender, so a check that finishes after the early
+	// return below never blocks on a reader that has left.
 	errs := make(chan error, len(conns))
-	for _, c := range conns {
+	settled := make([]chan struct{}, len(conns))
+	for i, c := range conns {
+		settled[i] = make(chan struct{})
 		wg.Go(func() {
+			defer close(settled[i])
 			// Only the initial attempt is waited for. Reconnection remains the
 			// keeper's job, with its existing backoff and startup budget.
 			select {
@@ -50,13 +87,53 @@ func (p *Pool) Refresh(ctx context.Context) error {
 			}
 		})
 	}
-	wg.Wait()
-	close(errs)
+	all := make(chan struct{})
+	go func() {
+		wg.Wait()
+		cancel()
+		close(all)
+	}()
+	var softWait <-chan time.Time
+	if allowBackground {
+		soft := time.NewTimer(CatalogRefreshSoftWait)
+		defer soft.Stop()
+		softWait = soft.C
+	}
+	select {
+	case <-all:
+	case <-softWait:
+		for i, c := range conns {
+			if c.servesCatalog() {
+				continue
+			}
+			<-settled[i]
+		}
+	}
 	var failures []error
-	for err := range errs {
-		failures = append(failures, err)
+	for {
+		select {
+		case err := <-errs:
+			failures = append(failures, err)
+			continue
+		default:
+		}
+		break
 	}
 	return errors.Join(failures...)
+}
+
+// servesCatalog reports whether a run can start on what this connection has
+// already listed: a catalog pulled on the session that is connected now. A
+// catalog from a replaced session does not count, because its tools refuse to
+// dispatch (see callBound).
+func (c *conn) servesCatalog() bool {
+	cs := c.session.Load()
+	if cs == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.catalogSession == cs
 }
 
 func (c *conn) refreshCurrent(ctx context.Context) error {
@@ -97,7 +174,7 @@ func (c *conn) refresh(ctx context.Context, cs *mcp.ClientSession, ifStale bool)
 	if err != nil {
 		c.mu.Lock()
 		if c.session.Load() == cs {
-			c.lastErr = "tool list refresh failed: " + err.Error()
+			c.lastErr = "tool list refresh failed: " + c.redact(err.Error())
 			c.catalogStale = true
 		}
 		c.mu.Unlock()
@@ -224,5 +301,9 @@ func (c *conn) callBound(ctx context.Context, cs *mcp.ClientSession, binding *po
 	// this call, but must never redirect it or replay a possible side effect.
 	params := &mcp.CallToolParams{Name: name, Arguments: args}
 	injectTraceMeta(ctx, params)
+	// Open until it answers: a request for input made meanwhile finds it
+	// (elicit.go).
+	ctx, done := c.track(ctx, cs, name)
+	defer done()
 	return cs.CallTool(ctx, params)
 }

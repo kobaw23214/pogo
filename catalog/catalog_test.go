@@ -372,6 +372,46 @@ func TestListLimitClampedToMax(t *testing.T) {
 	}
 }
 
+// ActiveIDs is every active id of the scope, past List's cap, and nothing
+// else: not another scope's, not one still creating, not a tombstone.
+func TestActiveIDsIsEveryActiveSessionOfTheScope(t *testing.T) {
+	s := openStore(t)
+	ctx := context.Background()
+	want := map[string]bool{}
+	for i := 0; i < maxListLimit+50; i++ {
+		id := fmt.Sprintf("s%04d", i)
+		put(t, s, alice(), id, "t", int64(i))
+		want[id] = true
+	}
+	put(t, s, bob(), "b0001", "t", 1)
+	if err := s.Create(ctx, Session{ID: "creating", Scope: alice()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Tombstone(ctx, alice(), "s0000"); err != nil {
+		t.Fatal(err)
+	}
+	delete(want, "s0000")
+	ids, err := s.ActiveIDs(ctx, alice())
+	if err != nil {
+		t.Fatalf("active ids: %v", err)
+	}
+	got := map[string]bool{}
+	for _, id := range ids {
+		got[id] = true
+	}
+	if len(ids) != len(want) || len(got) != len(want) {
+		t.Fatalf("got %d ids (%d distinct), want %d", len(ids), len(got), len(want))
+	}
+	for id := range want {
+		if !got[id] {
+			t.Fatalf("missing %s", id)
+		}
+	}
+	if _, err := s.ActiveIDs(ctx, identity.Scope{}); err == nil {
+		t.Fatal("an invalid scope was answered")
+	}
+}
+
 func TestListTiebreakByID(t *testing.T) {
 	s := openStore(t)
 	ctx := context.Background()

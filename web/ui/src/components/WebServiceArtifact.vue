@@ -1,14 +1,17 @@
 <script setup lang="ts">
+import { vTip } from "@/components/base/tip";
 import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { Monitor } from "@element-plus/icons-vue";
+import { Monitor } from "@/components/icons/lineIcons";
 import WebServicePane from "./WebServicePane.vue";
 import { parseWebArtifact, validWebArtifactScope, type WebArtifactScope } from "@/agent/webArtifact";
 import { webArtifactNavigationKey } from "@/agent/webArtifactNavigation";
 import type { WebsiteBrowserRequest } from "@/agent/browserPreviewNavigation";
+import { webServicesPanelKey } from "./web-services/panelKey";
 
 const props = defineProps<{ source: string; scope: WebArtifactScope | null }>();
 const navigation = inject(webArtifactNavigationKey, null);
+const services = inject(webServicesPanelKey, null);
 const { t } = useI18n();
 const host = ref<HTMLElement | null>(null);
 const activated = ref(false);
@@ -33,7 +36,9 @@ async function openDock(name?: string) {
   const epoch = actionEpoch;
   actionIssue.value = "";
   try {
-    await navigation!.openDock({ sessionId: props.scope.sessionId, serviceId: spec.value.service_id, label: name || spec.value.title || t("webArtifact.title"), open: true });
+    // One that was kept is the account's now; what opens is the unit.
+    const unitId = services?.unitOfService(spec.value.service_id)?.id;
+    await navigation!.openDock({ sessionId: props.scope.sessionId, serviceId: spec.value.service_id, label: name || spec.value.title || t("webArtifact.title"), open: true, ...(unitId ? { unitId } : {}) });
   } catch (cause) {
     if (epoch === actionEpoch) actionIssue.value = cause instanceof Error ? cause.message : String(cause);
   }
@@ -66,7 +71,7 @@ onBeforeUnmount(() => { disposed = true; actionEpoch++; observer?.disconnect(); 
       @open-browser="openBrowser"
     >
       <template #actions="{ record }">
-        <button type="button" class="web-artifact-dock" :disabled="!navigation" :title="t('htmlArtifact.openDock')" :aria-label="t('htmlArtifact.openDock')" @click="openDock(record?.name)">
+        <button type="button" class="web-artifact-dock" :disabled="!navigation" v-tip="t('htmlArtifact.openDock')" :aria-label="t('htmlArtifact.openDock')" @click="openDock(record?.name)">
           <el-icon><Monitor /></el-icon><span>{{ t("htmlArtifact.openDock") }}</span>
         </button>
       </template>
@@ -81,11 +86,11 @@ onBeforeUnmount(() => { disposed = true; actionEpoch++; observer?.disconnect(); 
 </template>
 
 <style scoped>
-.web-artifact{display:flex;flex-direction:column;height:640px;overflow:hidden;border:1px solid var(--el-border-color-lighter);border-radius:12px;background:var(--el-bg-color)}
+.web-artifact{display:flex;flex-direction:column;height:640px;overflow:hidden;border:1px solid var(--el-border-color-lighter);border-radius:var(--pg-radius-card);background:var(--el-bg-color)}
 .web-artifact.unavailable{height:auto}.web-artifact-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:46px;padding:7px 13px;box-sizing:border-box;border-bottom:1px solid var(--el-border-color-extra-light)}
-.web-artifact-bar strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}.web-artifact-bar span{flex:0 0 auto;color:var(--el-text-color-secondary);font-size:11px}
-.web-artifact-placeholder{display:flex;align-items:center;justify-content:center;flex:1;background:var(--el-fill-color-lighter)}.web-artifact-placeholder button{padding:8px 14px;border:1px solid var(--el-border-color);border-radius:7px;background:var(--el-bg-color);color:var(--el-color-primary);cursor:pointer}
-.web-artifact-message{margin:0;padding:12px 14px;color:var(--el-color-warning);font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere}
-.web-artifact :deep(.website-pane){flex:1}.web-artifact-dock{display:inline-flex;align-items:center;justify-content:center;gap:5px;flex-shrink:0;height:28px;padding:4px 7px;border:0;border-radius:5px;background:transparent;color:var(--el-text-color-regular);font:inherit;cursor:pointer;box-sizing:border-box}.web-artifact-dock:hover{background:var(--el-fill-color-light)}.web-artifact-dock:disabled{opacity:.45;cursor:default}.web-artifact-dock span{font-size:11px;white-space:nowrap}
+.web-artifact-bar strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:0.8125rem}.web-artifact-bar span{flex:0 0 auto;color:var(--el-text-color-secondary);font-size:var(--pg-font-note)}
+.web-artifact-placeholder{display:flex;align-items:center;justify-content:center;flex:1;background:var(--el-fill-color-lighter)}.web-artifact-placeholder button{padding:8px 14px;border:1px solid var(--el-border-color);border-radius:var(--pg-radius-control);background:var(--el-bg-color);color:var(--pg-accent-text);cursor:pointer}
+.web-artifact-message{margin:0;padding:12px 14px;color:var(--pg-warning-text);font-size:0.75rem;white-space:pre-wrap;overflow-wrap:anywhere}
+.web-artifact :deep(.website-pane){flex:1}.web-artifact-dock{display:inline-flex;align-items:center;justify-content:center;gap:5px;flex-shrink:0;height:28px;padding:4px 7px;border:0;border-radius:var(--pg-radius-tag);background:transparent;color:var(--el-text-color-regular);font:inherit;cursor:pointer;box-sizing:border-box}.web-artifact-dock:hover{background:var(--el-fill-color-light)}.web-artifact-dock:disabled{opacity:.45;cursor:default}.web-artifact-dock span{font-size:var(--pg-font-note);white-space:nowrap}
 @media(max-width:700px){.web-artifact{height:540px}.web-artifact :deep(.website-toolbar){flex-wrap:wrap}.web-artifact-dock span{display:none}}
 </style>

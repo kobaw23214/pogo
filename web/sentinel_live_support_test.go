@@ -161,7 +161,7 @@ func newSentinelLiveHarness(t *testing.T, model string) *sentinelLiveHarness {
 		t.Fatal(err)
 	}
 	empty := []string{}
-	selected := []string{"bash", "write", "edit", "watch", "watch_test"}
+	selected := []string{"bash", "write", "edit"}
 	a, err := h.mgr.studio.put("", studioInput{
 		Name: "Isolated live sentinel", Model: model, Status: "ready",
 		Instructions: "Complete the user's request using the available tools. Report only verified outcomes. Do not delegate to other agents.",
@@ -170,6 +170,7 @@ func newSentinelLiveHarness(t *testing.T, model string) *sentinelLiveHarness {
 	if err != nil {
 		t.Fatal(err)
 	}
+	a = restoreTestSentinelGrants(t, h.mgr.studio, a)
 	h.creator, err = h.mgr.createStudioConversation(a, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -194,7 +195,7 @@ func (h *sentinelLiveHarness) runSession(t *testing.T, sess *Session, prompt str
 	defer cancel()
 	var active *activeRun
 	receipt := &scheduleRunReceipt{}
-	id, err := sess.startPreparedInput(prompt, nil, nil, "", "", mcpobserve.Metadata{}, "", ctx, nil, func(run *activeRun) {
+	id, err := sess.startPreparedInput(prompt, nil, nil, "", "", mcpobserve.Metadata{}, "", ctx, nil, nil, func(run *activeRun) {
 		active = run
 		run.observe = receipt.observe
 	})

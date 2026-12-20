@@ -2,6 +2,7 @@ import { gt } from "@/i18n";
 import type { CiteSource } from "@/api/types";
 import type { SourcePreview } from "./citePreview";
 import { browserFavicon } from "./browserFavicon";
+import { bashDispatchStatus } from "./shellTasks";
 
 // Citation helpers, pure and Vue-free for the same reason timeline.ts is: the
 // numbering an answer's chips show, the grouping those chips fold into, the
@@ -229,17 +230,26 @@ export function collectSources(calls: { result?: { source?: CiteSource; text?: s
     const s = c.result?.source;
     if (s && !byLabel.has(s.label)) {
       const result = c.result!;
-      const details = result.details as { exit_code?: unknown; favicon?: unknown; url?: unknown } | undefined;
+      const details = result.details as { command?: unknown; background?: unknown; status?: unknown; exit_code?: unknown; favicon?: unknown; url?: unknown } | undefined;
+      const dispatch = s.type === "command_exec" ? s.command_status ?? bashDispatchStatus(details) : undefined;
       // Only the original tool result may supply these bytes. The page URL
       // must belong to this stamp, never another active tab in a later state.
       const favicon = details?.url === s.locator ? browserFavicon(details?.favicon) : undefined;
       const recordedSource = { ...s };
       delete recordedSource.browser_status_only;
+      if (dispatch) {
+        delete recordedSource.exit_code;
+        delete recordedSource.error;
+        const legacyTitle = /^exit 0\s*[·|]\s*(.+)$/.exec(s.title)?.[1];
+        if (legacyTitle && typeof details?.command === "string" && details.command.trim().replace(/\s+/g, " ").startsWith(legacyTitle.replace(/…$/, ""))) {
+          recordedSource.title = legacyTitle;
+        }
+      }
       byLabel.set(s.label, {
         ...recordedSource,
-        ...(result.text !== undefined ? { content: result.text } : {}),
-        ...(typeof details?.exit_code === "number" && s.type === "command_exec" ? { exit_code: details.exit_code } : {}),
-        ...(result.is_error ? { error: true } : {}),
+        ...(dispatch ? { command_status: dispatch, content: s.excerpt } : result.text !== undefined ? { content: result.text } : {}),
+        ...(!dispatch && typeof details?.exit_code === "number" && s.type === "command_exec" ? { exit_code: details.exit_code } : {}),
+        ...(result.is_error && !dispatch ? { error: true } : {}),
         ...(favicon ? { favicon } : {}),
         // This remains presentation metadata. The registry and work log keep
         // the original result, and an explicit citation still displays it.

@@ -1,12 +1,16 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, ref, useId } from "vue";
 import { useI18n } from "vue-i18n";
-import { Icon } from "@iconify/vue";
 import AnsiText from "./AnsiText.vue";
-import { detectLanguage, highlightLines } from "./highlight";
-import { languageIcon, terminalIcon } from "./fileIcons";
+import BlockCopy from "./blocks/BlockCopy.vue";
+import BlockFrame from "./blocks/BlockFrame.vue";
+import BlockGlyph from "./blocks/BlockGlyph.vue";
+import { collapsedRows, showLineNumbers } from "./blocks/codeLayout";
+import { detectLanguage, highlightLines, type Token } from "./highlight";
 
-// A code viewer with syntax colouring, a collapse and a copy button.
+// A code viewer with syntax colouring, a collapse and a copy button, in the
+// frame every content block shares (ui-details 06): the language on the left
+// of a 36px header, copy on the right, the code at 13/20 with nothing over it.
 //
 // Every token is rendered as a text node, never through v-html, so nothing a
 // tool prints can inject markup — a coding agent displays file contents it did
@@ -17,6 +21,8 @@ const props = withDefaults(
     code: string;
     /** lang is a file extension or language name; unknown ones render plain. */
     lang?: string;
+    /** A preview can supply a language-specific tokenizer. Copy uses code directly. */
+    highlightSource?: (code: string) => Token[][];
     /** collapsedHeight in px; content taller than this starts folded. */
     collapsedHeight?: number;
     expandedHeight?: number;
@@ -31,6 +37,7 @@ const props = withDefaults(
     startLine?: number;
     /** Full-file previews scroll their own container when revealing a citation. */
     uncollapsed?: boolean;
+    plain?: boolean;
     preserveTrailingLine?: boolean;
     highlightStart?: number;
     highlightEnd?: number;
@@ -39,32 +46,51 @@ const props = withDefaults(
 );
 
 const { t } = useI18n();
+const bodyId = `code-${useId()}`;
 
 const expanded = ref(false);
-const copied = ref(false);
 
 const plain = computed(() => props.preserveTrailingLine ? props.code : props.code.replace(/\n$/, ""));
 const sourceLines = computed(() => plain.value.split("\n"));
 const language = computed(() => detectLanguage(props.lang));
-const lines = computed(() => highlightLines(plain.value, language.value));
+const lines = computed(() => {
+  if (props.highlightSource && !props.terminal) {
+    try {
+      return props.highlightSource(plain.value);
+    } catch { /* Keep the source readable if the optional tokenizer fails. */ }
+  }
+  return highlightLines(plain.value, language.value);
+});
 // In terminal mode the rows come from AnsiText, but escapes never change the
 // newline count, so the label can count lines without parsing them.
 const rowCount = computed(() => (props.terminal ? sourceLines.value.length : lines.value.length));
-const collapsible = computed(() => !props.uncollapsed && rowCount.value > 8);
-const maxHeight = computed(() => props.uncollapsed ? "none" : `${expanded.value ? props.expandedHeight : props.collapsedHeight}px`);
+// Folded, the block shows a whole number of lines and a row underneath that
+// says how many there are: nothing is laid over the code, not even a fade.
+const foldedRows = computed(() => collapsedRows(props.collapsedHeight));
+const collapsible = computed(() => !props.uncollapsed && rowCount.value > foldedRows.value + 2);
+const maxHeight = computed(() => {
+  if (props.uncollapsed || !collapsible.value) return props.uncollapsed ? "none" : `${props.expandedHeight}px`;
+  return expanded.value ? `${props.expandedHeight}px` : `${12 + foldedRows.value * 20}px`;
+});
 
 function highlighted(line: number): boolean {
   return props.highlightStart !== undefined && line >= props.highlightStart && line <= (props.highlightEnd ?? props.highlightStart);
 }
 
+// A short snippet is read at a glance and its line numbers are noise; a file
+// excerpt's numbers are where it sits in the file, and stay.
+const numbered = computed(() => showLineNumbers({
+  asked: props.lineNumbers || props.terminal,
+  rows: rowCount.value,
+  startLine: props.startLine,
+  highlighted: props.highlightStart !== undefined,
+}));
+const gutterDigits = computed(() => Math.max(2, String(props.startLine + rowCount.value - 1).length));
+
 const label = computed(() => {
   if (props.terminal) return t("codeBlock.output");
   return props.lang || t("codeBlock.text");
 });
-
-// The badge carries a file-type icon so the language reads as a tag rather than
-// as one more button next to copy/collapse.
-const badgeIcon = computed(() => (props.terminal ? terminalIcon : languageIcon(props.lang)));
 
 function lineClass(index: number): string[] {
   const classes = highlighted(props.startLine + index) ? ["cited-line"] : [];
@@ -76,147 +102,80 @@ function lineClass(index: number): string[] {
   else if (line.startsWith("+++") || line.startsWith("---")) classes.push("diff-meta");
   return classes;
 }
-
-async function copy() {
-  try {
-    await navigator.clipboard.writeText(props.code);
-    copied.value = true;
-    window.setTimeout(() => (copied.value = false), 1200);
-  } catch {
-    // Clipboard access can be denied; failing quietly is better than an alert.
-  }
-}
 </script>
 
 <template>
-  <div class="code-block" :class="{ terminal }">
-    <div class="bar">
-      <span class="lang"><Icon class="kind" :icon="badgeIcon" />{{ label }}</span>
-      <span class="count">{{ t("codeBlock.lineCount", { n: rowCount }) }}</span>
-      <button class="ghost" @click="copy">{{ copied ? t("common.copied") : t("common.copy") }}</button>
-      <button v-if="collapsible" class="ghost" @click="expanded = !expanded">
-        {{ expanded ? t("common.collapse") : t("common.expand") }}
-      </button>
-    </div>
-    <div class="body" :style="{ maxHeight }">
-      <AnsiText v-if="terminal" :text="plain" line-numbers />
+  <BlockFrame
+    class="code-block"
+    :class="{ terminal }"
+    :label="label"
+    :meta="collapsible ? t('codeBlock.lineCount', { n: rowCount }) : undefined"
+    :terminal="terminal"
+    :plain="props.plain"
+  >
+    <template #actions>
+      <slot name="actions" />
+      <BlockCopy :content="() => code" :label="t(terminal ? 'contentBlock.copyOutput' : 'contentBlock.copyCode')" />
+    </template>
+    <div :id="bodyId" class="body" :class="{ folded: collapsible && !expanded }" :style="{ maxHeight, '--ln-digits': gutterDigits }">
+      <AnsiText v-if="terminal" :text="plain" :line-numbers="numbered" />
       <pre v-else><code><span v-for="(line, i) in lines" :key="i" class="row"
         :data-source-line="startLine + i" :class="lineClass(i)"><span
-        v-if="lineNumbers" class="ln">{{ startLine + i }}</span><span class="txt"><span
+        v-if="numbered" class="ln">{{ startLine + i }}</span><span class="txt"><span
         v-for="(tok, j) in line" :key="j" :class="tok.kind">{{ tok.text }}</span></span></span></code></pre>
     </div>
-    <div v-if="collapsible && !expanded" class="fade" />
-  </div>
+    <button v-if="collapsible" type="button" class="more" :aria-expanded="expanded" :aria-controls="bodyId" @click="expanded = !expanded">
+      <BlockGlyph :name="expanded ? 'chevron-up' : 'chevron-down'" />
+      <span>{{ expanded ? t("contentBlock.collapse") : t("contentBlock.showAllLines", { n: rowCount }) }}</span>
+    </button>
+  </BlockFrame>
 </template>
 
 <style scoped lang="scss">
-.code-block {
-  position: relative;
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: 6px;
-  overflow: hidden;
-  background: var(--el-fill-color-lighter);
-
-  &.terminal {
-    background: var(--pg-term-bg);
-    border-color: var(--pg-term-line);
-
-    .body,
-    .lang,
-    .count {
-      color: var(--pg-term-fg);
-    }
-
-    /* The label pill and the collapsed fade are otherwise driven by the skin's
-       surface vars (--el-fill-color*), which on this dark block read as a pale
-       pill and a pale band washing out the last lines of output. Pull both onto
-       the terminal's own ramp — which is a skin token too, so a light skin's
-       output block still comes from its own family's dark palette. */
-    .lang {
-      background: var(--pg-term-fill);
-      border-color: var(--pg-term-line);
-    }
-
-    .fade {
-      background: linear-gradient(transparent, var(--pg-term-bg));
-    }
-  }
-}
-
-.bar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 4px 8px;
-  font-size: 11px;
-  color: var(--el-text-color-secondary);
-  border-bottom: 1px solid var(--el-border-color-lighter);
-}
-
-/* A tag, not a control: icon + name on a filled pill, so the eye separates it
-   from the copy/collapse buttons on the other end of the bar. */
-.lang {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 1px 7px 1px 5px;
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: 10px;
-  background: var(--el-fill-color);
-  color: var(--el-text-color-regular);
-  font-weight: 600;
-  line-height: 1.7;
-
-  .kind {
-    width: 13px;
-    height: 13px;
-    flex: 0 0 auto;
-  }
-}
-
-.count {
-  margin-right: auto;
-}
-
-.ghost {
-  border: 0;
-  background: transparent;
-  color: inherit;
-  cursor: pointer;
-  font-size: 11px;
-  padding: 2px 4px;
-  border-radius: 4px;
-
-  &:hover {
-    background: var(--el-fill-color);
-  }
-}
-
 .body {
+  min-width: 0;
   overflow: auto;
+
+  /* Folded: whole lines, cut cleanly; sideways scrolling still works. */
+  &.folded {
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
 
   pre {
     margin: 0;
-    padding: 8px 10px;
-    font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace;
+    padding: 12px 14px;
+    font: var(--pg-font-code) / var(--pg-line-code) var(--pg-mono);
     white-space: pre;
   }
 
   code {
     display: block;
+    /* As wide as the longest line, so a highlighted row's tint runs the full
+       scroll width instead of stopping at the frame's edge. */
+    width: max-content;
+    min-width: 100%;
+    font: inherit;
+  }
+
+  /* Command output keeps its own renderer (AnsiText); only the metrics are
+     brought to the code scale here. */
+  :deep(.ansi) {
+    padding: 12px 14px;
+    font: var(--pg-font-code) / var(--pg-line-code) var(--pg-mono);
   }
 }
 
 .row {
   display: flex;
-  min-height: 1.55em;
+  min-height: var(--pg-line-code);
 
   &.cited-line {
     background: color-mix(in srgb, var(--el-color-primary) 12%, transparent);
     box-shadow: -3px 0 var(--el-color-primary);
 
     .ln {
-      color: var(--el-color-primary);
+      color: var(--pg-accent-text);
       font-weight: 600;
     }
   }
@@ -224,21 +183,59 @@ async function copy() {
   &.diff-delete { background: color-mix(in srgb, var(--el-color-danger) 10%, transparent); }
   &.diff-hunk {
     background: color-mix(in srgb, var(--el-color-primary) 8%, transparent);
-    color: var(--el-color-primary);
+    color: var(--pg-accent-text);
   }
   &.diff-meta { color: var(--el-text-color-secondary); }
 }
 
+/* The gutter is as wide as the largest number needs, and no wider. */
 .ln {
-  flex: 0 0 3.2em;
-  text-align: right;
-  padding-right: 10px;
+  flex: none;
+  box-sizing: content-box;
+  width: calc(var(--ln-digits, 2) * 1ch);
+  padding-right: 14px;
   color: var(--el-text-color-placeholder);
+  text-align: right;
   user-select: none;
 }
 
 .txt {
   white-space: pre;
+}
+
+/* The row under a folded block: how much there is, and the way to see it. */
+.more {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  height: 32px;
+  padding: 0 14px;
+  border: 0;
+  border-top: 1px solid var(--pg-block-head-line);
+  background: transparent;
+  color: var(--pg-block-ink);
+  font: inherit;
+  font-size: var(--pg-font-aux);
+  line-height: var(--pg-line-aux);
+  cursor: pointer;
+  transition: background-color var(--pg-transition), color var(--pg-transition);
+
+  &:hover {
+    background: var(--pg-block-hover);
+    color: var(--pg-block-ink-strong);
+  }
+
+  /* The frame clips, so the ring is drawn inside it. */
+  &:focus-visible {
+    outline-offset: -2px;
+  }
+
+  .block-glyph {
+    font-size: 0.875rem;
+  }
 }
 
 // A restrained palette: the point is to find a string or a comment at a glance,
@@ -270,13 +267,9 @@ async function copy() {
   color: var(--pg-syn-func);
 }
 
-.fade {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 28px;
-  pointer-events: none;
-  background: linear-gradient(transparent, var(--el-fill-color-lighter));
+@media (max-width: 600px) {
+  .more {
+    height: 44px;
+  }
 }
 </style>

@@ -5,7 +5,7 @@ import "testing"
 func TestSentinelContextRequiresHostEventAndSurvivesRegistryRefresh(t *testing.T) {
 	selected := []string{BackgroundTaskName, WatchDecideName}
 	backend := &fakeWatchBackend{}
-	ordinary := New(Options{Cwd: t.TempDir(), Enabled: &selected, Watches: backend, BackgroundTasks: &fakeBackgroundTaskBackend{}})
+	ordinary := New(Options{Cwd: t.TempDir(), Enabled: &selected, Watches: backend})
 	if _, ok := ordinary.Get(WatchDecideName); ok {
 		t.Fatal("a saved selection activated a current-event tool")
 	}

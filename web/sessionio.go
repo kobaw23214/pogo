@@ -242,6 +242,9 @@ func stripImportedResultGrants(rec *session.Record) {
 	// Compaction checkpoints are local host provenance, not portable evidence or
 	// storage grants. An uploaded transcript must not restore that host ledger.
 	rec.Message.SourceState = nil
+	// Nor is "this message is a compaction's summary of a later part": that is
+	// the host's word, and it is never true of a message a transcript lists.
+	rec.Message.CompactionSpan = false
 	for i := range rec.Message.Content {
 		block := &rec.Message.Content[i]
 		block.ResultID = ""

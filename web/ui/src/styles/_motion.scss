@@ -1,0 +1,67 @@
+/* The three loops the app allows itself, and the one reduced-motion rule.
+   Durations and the curve are tokens (styles/_tokens.scss). */
+
+/* "In progress" is a breathing dot (components/base/PgBreathingDot.vue), 1.6s a
+   breath: animation: var(--pg-breathe). */
+@keyframes pg-breathe {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.4;
+    transform: scale(0.82);
+  }
+}
+
+/* A skeleton breathes while what it stands for loads: its blocks fade down and
+   back, a breath the length of the dot's, and nothing sweeps across them
+   (ui-details 31, 33). animation: var(--pg-skeleton). */
+@keyframes pg-skeleton {
+  0%,
+  100% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0.5;
+  }
+}
+
+/* A spinner belongs inside a button that is saving or uploading — a wait that
+   ends in a moment. Work that goes on is the breathing dot. */
+@keyframes pg-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Reduced motion, once, for the whole app (ui-details 33).
+
+   What goes: every slide, rise and scale, every loop, smooth scrolling.
+   What stays: a short fade, because something appearing with no transition at
+   all reads as a glitch rather than as calm.
+
+   So transitions are narrowed to the properties that do not move anything —
+   a component that fades and slides in now only fades — and the three
+   durations collapse to the fast one. Keyframe animations run to their last
+   frame at once: an entrance lands where it was going, and a loop stops on its
+   resting frame (the breathing dot is a still, solid dot). A component only
+   needs a rule of its own if its last frame is not its resting state. */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --pg-dur-mid: 120ms;
+    --pg-dur-slow: 120ms;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-property: opacity, color, background-color, border-color, outline-color, box-shadow, fill, stroke,
+      text-decoration-color, visibility !important;
+    scroll-behavior: auto !important;
+  }
+}

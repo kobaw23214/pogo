@@ -118,7 +118,7 @@ func TestSessionPerformanceBaseline(t *testing.T) {
 		},
 		Limitations: []string{
 			"Controlled local-storage baseline, not Docker-volume or production-load acceptance.",
-			"UI benchmark is coordinated to run separately. Other background applications are not controlled; an idle desktop-browser PoC page remains open and may receive optional physical input.",
+			"UI benchmark is coordinated to run separately. Other background applications are not controlled.",
 			"Synthetic content and warm caches do not represent all user transcripts, branch patterns, I/O contention or cold startup.",
 			"Historical seed is batched outside timing; measured append is a single assistant message, not an entire agent exchange or model request.",
 			"Component timings overlap conceptually and have different connection/setup boundaries; they must not be summed or subtracted as exact causal attribution.",
@@ -281,7 +281,7 @@ func perfStorageRunScale(t *testing.T, root string, rounds, samples, warmups int
 			case 5:
 				measure(func() error {
 					var queryErr error
-					ok := withIndex(dir, func(db *sql.DB) error { hits, queryErr = searchIndexed(db, dir, "PerfBodyAnchor", 20); return queryErr })
+					ok := withIndex(dir, func(db *sql.DB) error { hits, queryErr = searchIndexed(db, dir, "PerfBodyAnchor", nil, 20); return queryErr })
 					if !ok {
 						return fmt.Errorf("indexed search failed without fallback: %v", queryErr)
 					}

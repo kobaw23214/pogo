@@ -158,6 +158,7 @@ func TestSkillUploadReplaceConfirmAndResolve(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	service.Executor = webStubExecutor{}
 	h, _ := newStudioHarness(t, []llm.Response{textTurn("ok")}, func(c *Config) { c.SkillRuntime = service })
 
 	// The first version installs outright — an empty catalog has nothing to

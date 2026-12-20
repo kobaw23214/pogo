@@ -85,10 +85,6 @@ func (s *Server) nativeBrowserSession(w http.ResponseWriter, r *http.Request) (*
 	if !ok {
 		return nil, false
 	}
-	if !s.mgr.browserAllowed(sess.owner) {
-		writeBrowserDeviceNotBound(w, http.StatusForbidden)
-		return nil, false
-	}
 	if sess.nativeBrowser == nil {
 		writeErr(w, http.StatusServiceUnavailable, errors.New("native browser service is not configured"))
 		return nil, false
@@ -102,10 +98,6 @@ func (s *Server) handleBrowserState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	if !s.mgr.browserAllowed(sess.owner) {
-		writeJSON(w, http.StatusOK, map[string]string{"backend": "unavailable", "error": errBrowserDeviceNotBound.Error(), "code": "BROWSER_DEVICE_NOT_BOUND"})
-		return
-	}
 	if sess.nativeBrowser == nil {
 		writeJSON(w, http.StatusOK, map[string]string{"backend": "unavailable", "error": "Native browser service is not configured"})
 		return
@@ -121,10 +113,6 @@ func (s *Server) handleBrowserState(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeNativeBrowserError(w, err)
 		return
-	}
-	// This is a server authorization fact, never a worker-provided assertion.
-	if s.mgr.cfg.browserDesktopOwner != nil {
-		state["device_owner_bound"] = json.RawMessage("true")
 	}
 	sess.touch()
 	writeJSON(w, http.StatusOK, state)
@@ -159,6 +147,9 @@ func (s *Server) handleBrowserFrame(w http.ResponseWriter, r *http.Request) {
 	}
 	if frame.Version != "" {
 		w.Header().Set("X-Browser-Version", frame.Version)
+	}
+	if frame.PickVersion != "" {
+		w.Header().Set("X-Browser-Pick-Version", frame.PickVersion)
 	}
 	if frame.Overlay != "" {
 		w.Header().Set("X-Browser-Overlay", frame.Overlay)
@@ -399,7 +390,9 @@ func (s *Session) storeBrowserScreenshot(shot *tools.BrowserScreenshot) error {
 	if w, h, ok := imageDims(data, mime); !ok || w <= 0 || h <= 0 {
 		return errors.New("screenshot image is invalid")
 	}
-	meta, err := saveAttachment(s.cwd, "browser", "screenshot-"+randomID(12)+ext, mime, map[string]bool{".jpg": true, ".png": true}, 8<<20, bytes.NewReader(data))
+	files := s.filesAt(s.cwd)
+	meta, err := saveAttachment(files, s.cwd, "browser", "screenshot-"+randomID(12)+ext, mime, map[string]bool{".jpg": true, ".png": true}, 8<<20, bytes.NewReader(data))
+	files.Close()
 	if err != nil {
 		return err
 	}

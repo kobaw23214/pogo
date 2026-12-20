@@ -53,6 +53,47 @@ func TestShellSchedulerSharesLimitsAndFairness(t *testing.T) {
 	}
 }
 
+// A request that could run must not wait behind one that cannot. The fairness
+// test above only passed when its goroutine lost the race to the queue; when it
+// won, the third acquire queued behind it and nothing ever scheduled it.
+func TestShellSchedulerAdmitsARunnableRequestBehindABlockedOne(t *testing.T) {
+	s := NewShellScheduler(ShellSchedulerConfig{Global: 2, User: 1, Session: 1, Queue: 3})
+	first, err := s.acquire(context.Background(), "alice", "one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if release, err := s.acquire(context.Background(), "alice", "two"); err == nil {
+			release()
+		}
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		s.mu.Lock()
+		queued := len(s.queue)
+		s.mu.Unlock()
+		if queued == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the same user's second request never queued")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	third, err := s.acquire(ctx, "bob", "three")
+	if err != nil {
+		t.Fatalf("a runnable request waited behind a blocked one: %v", err)
+	}
+	third()
+	first()
+	<-done
+}
+
 func TestShellSchedulerQueueFullAndCancellation(t *testing.T) {
 	s := NewShellScheduler(ShellSchedulerConfig{Global: 1, User: 1, Session: 1, Queue: 1})
 	first, err := s.acquire(context.Background(), "alice", "one")
@@ -130,8 +171,29 @@ func TestBashQueuedTaskStartsOnce(t *testing.T) {
 	firstRunner, secondRunner := newRunner("one"), newRunner("two")
 	firstBash := &Bash{Cwd: cwd, Jobs: firstRunner}
 	secondBash := &Bash{Cwd: cwd, Jobs: secondRunner}
-	if _, err := firstBash.Execute(context.Background(), json.RawMessage(`{"command":"printf first >> first.txt; sleep 0.1","run_in_background":true}`)); err != nil {
+	firstResult, err := firstBash.Execute(context.Background(), json.RawMessage(`{"command":"printf first >> first.txt; sleep 0.1","run_in_background":true}`))
+	if err != nil {
 		t.Fatal(err)
+	}
+	// A background command asks for its slot on a goroutine of its own, after
+	// the call that submitted it has returned. Until the first one has it,
+	// the second can take it instead and run first: under load that happened
+	// (on Linux, where starting a command is slower, about one run in
+	// twenty), and the second finished before the first had written
+	// anything. The test is about a command that waits behind a running
+	// one, so the first has to be running before the second is submitted.
+	firstID := firstResult.Details.(BashDetails).TaskID
+	for held := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		record, err := firstRunner.Get(firstID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if record.Status == "running" {
+			break
+		}
+		if record.Status != "queued" || time.Now().After(held) {
+			t.Fatalf("the first command never got its slot: %+v", record)
+		}
 	}
 	result, err := secondBash.Execute(context.Background(), json.RawMessage(`{"command":"printf second >> second.txt","run_in_background":true}`))
 	if err != nil {
@@ -160,6 +222,61 @@ func TestBashQueuedTaskStartsOnce(t *testing.T) {
 		if err != nil || string(data) != name[:len(name)-4] {
 			t.Fatalf("%s = %q, %v", name, data, err)
 		}
+	}
+}
+
+func TestBashBackgroundReceiptWhileWaitingForSlot(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("managed shell task fixture requires a Unix shell")
+	}
+	for _, tc := range []struct{ name, args string }{
+		{"direct", `{"command":"printf executed","run_in_background":true}`},
+		{"yield", `{"command":"printf executed","yield_after":0.001}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scheduler := NewShellScheduler(ShellSchedulerConfig{Global: 1})
+			release, err := scheduler.acquire(context.Background(), "alice", "other-session")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release()
+			events := make(chan ShellJobRecord, 3)
+			publish := func(r ShellJobRecord) { events <- r }
+			runner, err := NewShellJobRunner(context.Background(), t.TempDir(),
+				ShellJobHooks{OnQueued: publish, OnStart: publish, OnComplete: publish}, ShellJobOptions{Scheduler: scheduler})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer runner.Close()
+			bash := &Bash{Cwd: t.TempDir(), Jobs: runner}
+			result, err := bash.Execute(context.Background(), json.RawMessage(tc.args))
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipt, ok := result.Details.(BashDetails)
+			if !ok || !receipt.Background || receipt.Status != "queued" || receipt.TaskID == "" {
+				t.Fatalf("missing queued background receipt: %+v", result)
+			}
+			queued := awaitRecord(t, events, "queued")
+			if queued.TaskID != receipt.TaskID || queued.Status != "queued" || runner.InFlight() != 1 {
+				t.Fatalf("queue state: %+v, in flight %d", queued, runner.InFlight())
+			}
+			out, err := runner.Output(receipt.TaskID, 0, 1024)
+			if err != nil || out.EOF || out.Output != "" {
+				t.Fatalf("output while queued: %+v, %v", out, err)
+			}
+			release()
+			for _, status := range []string{"running", "completed"} {
+				event := awaitRecord(t, events, status)
+				if event.TaskID != receipt.TaskID || event.Status != status {
+					t.Fatalf("want %s for %s, got %+v", status, receipt.TaskID, event)
+				}
+			}
+			out, err = runner.Output(receipt.TaskID, 0, 1024)
+			if err != nil || !out.EOF || out.Output != "executed" || runner.InFlight() != 0 {
+				t.Fatalf("finished output: %+v, %v", out, err)
+			}
+		})
 	}
 }
 

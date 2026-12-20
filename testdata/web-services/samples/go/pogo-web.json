@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "name": "sample-go",
+  "profile": "go-web",
+  "version": "1.26",
+  "build": [
+    { "toolchain": "go", "argv": ["go", "build", "-trimpath", "-o", "app", "."] }
+  ],
+  "test": [
+    { "toolchain": "go", "argv": ["go", "test", "-json", "./..."] }
+  ],
+  "artifact": { "include": ["app"], "entry": "app" },
+  "start": ["{{ARTIFACT}}"],
+  "health": "/health",
+  "start_timeout_seconds": 30,
+  "resources": { "cpus": 1, "memory_mib": 128, "pids": 64 },
+  "env": [
+    { "name": "APP_MODE", "value": "demo" },
+    { "name": "API_TOKEN", "secret": true }
+  ]
+}

@@ -71,8 +71,14 @@ func (s *ScheduleSummary) add(o ScheduleSummary) {
 	s.EstimatedWallMS += o.EstimatedWallMS
 }
 
-// nativeTools holds a zero-value instance of every tool the tools package
-// defines, keyed by name. Schedules are read from these instances, so a tool
+// The analyzer never executes a tool. A host can share just its declaration.
+type nativeSchedule interface {
+	Name() string
+	ExecutionMode() tools.ExecutionMode
+}
+
+// nativeTools holds the scheduling declarations of native tools,
+// keyed by name. Schedules are read from these instances, so a tool
 // changing its mind cannot leave the report quietly wrong, and a tool missing
 // from the set fails TestEveryNativeToolHasASchedule.
 //
@@ -80,24 +86,27 @@ func (s *ScheduleSummary) add(o ScheduleSummary) {
 // sessions have one, and the store is what makes the scheduler accept the
 // action and agent_id arguments at all. A terminal session has no store, and
 // its schema never offers those arguments either.
-var nativeTools = func() map[string]tools.Tool {
-	list := []tools.Tool{
+var nativeTools = func() map[string]nativeSchedule {
+	list := []nativeSchedule{
 		&tools.Read{}, &tools.Ls{}, &tools.Find{}, &tools.Grep{}, &tools.ToolResultRead{},
-		&tools.Write{}, &tools.Edit{}, &tools.Bash{},
-		&tools.ShellTasks{}, &tools.ShellOutput{}, &tools.ShellStop{},
-		&tools.Information{}, &tools.WebService{},
+		&tools.Write{}, &tools.Edit{}, &tools.Bash{}, &tools.ShellDescribe{}, &tools.ProjectGit{},
+		&tools.ShellTask{}, &tools.ShellTasks{}, &tools.ShellOutput{}, &tools.ShellStop{},
+		&tools.Information{}, &tools.WebService{}, &tools.MemorySearch{}, &tools.WorkspaceInfo{},
 		&tools.ShortcutQuery{}, &tools.ShortcutManage{}, &tools.ShortcutDelete{}, &tools.ShortcutMerge{},
 		&tools.ShortcutSearch{}, &tools.ShortcutRead{}, &tools.ShortcutCreate{}, &tools.ShortcutList{},
 		&tools.ShortcutFolderCreate{}, &tools.ShortcutUpdate{}, &tools.ShortcutFolderRename{}, &tools.ShortcutMove{},
 		&tools.SkillSearch{}, &tools.RuntimeSkillRead{}, &tools.SkillSave{},
-		&tools.BackgroundTask{}, &tools.Watch{}, &tools.WatchTest{}, &tools.WatchDecide{},
-		&tools.Browser{}, &tools.Office{}, &tools.ImageAnalyze{}, &tools.MCPDescribe{},
+		&tools.Watch{}, &tools.WatchTest{}, &tools.WatchDecide{},
+		&tools.Browser{}, &tools.Computer{}, &tools.Office{}, &tools.ImageAnalyze{}, &tools.MCPDescribe{},
+		tools.DSHPluginsSchedule{},
 		&tools.RequestUserInput{}, &tools.RequestUserInputAsync{},
-		&tools.Todo{}, &tools.SubagentTasks{},
+		&tools.Todo{}, &tools.SubagentTasks{}, &tools.WebFetch{}, &tools.WebSearch{},
 		&tools.Subagent{Store: &tools.SubagentStore{}},
 	}
-	list = append(list, tools.NewAgentWorkflowTools(inertAgentWorkflowBackend{})...)
-	byName := make(map[string]tools.Tool, len(list))
+	for _, t := range tools.NewAgentWorkflowTools(inertAgentWorkflowBackend{}) {
+		list = append(list, t)
+	}
+	byName := make(map[string]nativeSchedule, len(list))
 	for _, t := range list {
 		byName[t.Name()] = t
 	}
@@ -114,18 +123,21 @@ func (inertAgentWorkflowBackend) AgentWorkflowCall(context.Context, string, json
 
 // argReadOnly holds the argument-level read-only tests of tools the loop runs
 // alone whatever the arguments: the same predicates the approval policy relies
-// on to pass these calls unreviewed (web/policy.go, reviewsLocked). watch is
-// not here because its reads already overlap (Watch.ExecutionModeForArgs).
+// on to pass these calls unreviewed (web/policy.go, reviewsLocked). watch and
+// shell_task are not here because their reads already overlap
+// (ExecutionModeForArgs).
 var argReadOnly = map[string]func(json.RawMessage) bool{
-	tools.OfficeToolName:     tools.OfficeReadOnly,
-	tools.BackgroundTaskName: tools.BackgroundTaskReadOnly,
-	tools.ShortcutMergeName:  tools.ShortcutMergeReadOnly,
+	tools.OfficeToolName:    tools.OfficeReadOnly,
+	tools.ShortcutMergeName: tools.ShortcutMergeReadOnly,
 }
 
 // classify rebuilds agent.mayOverlap for one call from the tool's declarations
 // and the recorded arguments, and says whether a call scheduled alone declared
 // itself read-only.
 func classify(name string, input json.RawMessage) (mode callMode, readOnly bool) {
+	if name == tools.BackgroundTaskName {
+		return modeSequential, tools.BackgroundTaskReadOnly(input)
+	}
 	t, ok := nativeTools[name]
 	if !ok || (name == "subagent" && subagentContinue(input)) {
 		return modeUnknown, false

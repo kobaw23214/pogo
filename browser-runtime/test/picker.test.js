@@ -32,7 +32,9 @@ before(async () => {
   site = http.createServer((req, res) => {
     if (req.url === '/event') { events++; res.end('ok'); return; }
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    if (req.url === '/large') { res.end('<!doctype html><button>Large page</button><div hidden>' + '<span></span>'.repeat(20010) + '</div>'); return; }
+    // More shadow roots than the revision observers follow (4096): coverage
+    // is incomplete while ordinary frames stay available.
+    if (req.url === '/large') { res.end('<!doctype html><button>Large page</button><div id="roots"></div><script>const roots=document.querySelector("#roots");for(let i=0;i<4200;i++){const host=document.createElement("span");roots.append(host);host.attachShadow({mode:"open"}).innerHTML="<b></b>"}</script>'); return; }
     if (req.url === '/child') { res.end('<!doctype html><button style="position:absolute;left:10px;top:10px;width:180px;height:40px">Cross-origin child</button>'); return; }
     res.end(`<!doctype html><title>Picker fixture</title><style>
     button,input,textarea,[contenteditable]{position:absolute;left:20px;width:180px;height:40px;box-sizing:border-box}

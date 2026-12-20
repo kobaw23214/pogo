@@ -2,6 +2,7 @@ package webservice
 
 import (
 	"archive/tar"
+	"bytes"
 	"context"
 	"encoding/json"
 	"strings"
@@ -116,7 +117,7 @@ func TestNodeArchiveAllowsESMMetadataButRejectsDependencyInstallation(t *testing
 		{`{"dependencies":[]}`, false},
 		{`invalid-json`, false},
 	} {
-		err := validateNodeArchive(projectTar(t, "package.json", tc.manifest, tar.TypeReg))
+		err := checkSnapshot("node-web", bytes.NewReader(projectTar(t, "package.json", tc.manifest, tar.TypeReg)))
 		if (err == nil) != tc.valid {
 			t.Fatal(tc.manifest, err)
 		}

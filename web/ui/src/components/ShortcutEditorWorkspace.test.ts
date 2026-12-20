@@ -27,7 +27,7 @@ interface Controller {
   chooseNested(id: string): Promise<void>; insertSourceReference(id: string): Promise<void>; refreshSources(): void;
   saveDraft(): Promise<void>; importSourceDraft(): Promise<void>; confirmLeave(): Promise<boolean>; editorKeydown(event: KeyboardEvent): void;
   leaveConfirm: Ref<{ ask(value: unknown): Promise<boolean> } | null>;
-  sourceShell: Ref<{ contains(element: unknown): boolean } | null>; sourceToggle: Ref<{ focus(options: unknown): void } | null>;
+  sourceShell: Ref<{ contains(element: unknown): boolean } | null>; sourceToggle: Ref<{ querySelector(selector: string): { focus(options: unknown): void } | null } | null>;
   setSourcesOpen(open: boolean): void;
 }
 function mount(extra: Record<string, unknown> = {}) {
@@ -40,10 +40,10 @@ beforeEach(() => { host.source = null; vi.stubGlobal("window", { addEventListene
 afterEach(() => { for (const fn of host.cleanups.splice(0)) fn(); for (const scope of scopes.splice(0)) scope.stop(); vi.unstubAllGlobals(); });
 
 describe("Fullscreen shortcut reference workspace", () => {
-  it("returns focus from a collapsed source panel to its one edge toggle without changing the draft", () => {
+  it("returns focus from a closed source panel to the 插入 button that opened it, without changing the draft", () => {
     const { c } = mount(); const sourceField = {}, focus = vi.fn();
     vi.stubGlobal("document", { activeElement: sourceField });
-    c.sourceShell.value = { contains: element => element === sourceField }; c.sourceToggle.value = { focus };
+    c.sourceShell.value = { contains: element => element === sourceField }; c.sourceToggle.value = { querySelector: () => ({ focus }) };
     const before = JSON.stringify(c.draftParts.value);
     c.setSourcesOpen(false); expect(c.sourcesOpen.value).toBe(false); expect(focus).toHaveBeenCalledWith({ preventScroll: true });
     c.setSourcesOpen(true); expect(c.sourcesOpen.value).toBe(true); expect(focus).toHaveBeenCalledTimes(1);
@@ -142,6 +142,8 @@ describe("Fullscreen shortcut reference workspace", () => {
   it("requires an explicit discard for a dirty editor; first Escape only collapses sources", async () => {
     const { c } = mount(); const ask = vi.fn().mockResolvedValue(false); c.leaveConfirm.value = { ask };
     c.draftParts.value = [{ type: "text", text: "未保存草稿" }];
+    // The sources start closed (ui-details 47); opened from 插入, Esc closes them before anything else.
+    expect(c.sourcesOpen.value).toBe(false); c.setSourcesOpen(true);
     const event = { key: "Escape", preventDefault: vi.fn(), defaultPrevented: false } as unknown as KeyboardEvent;
     c.editorKeydown(event); expect(c.sourcesOpen.value).toBe(false); expect(ask).not.toHaveBeenCalled();
     expect(await c.confirmLeave()).toBe(false); expect(ask).toHaveBeenCalledTimes(1);

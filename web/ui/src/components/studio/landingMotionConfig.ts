@@ -1,40 +1,46 @@
-export type LandingMotionLayout = "full" | "compact" | "mobile";
-
 export const landingMotionPreferenceKey = "pogo:landing-motion:v1";
+export const landingMotionPreference = (value: string | null) => value !== "off";
 
-// Only a deliberate opt-out disables the experience; system preferences reduce
-// its intensity instead. Unknown/old values retain the default-on behavior.
-export function landingMotionPreference(value: string | null): boolean {
-  return value !== "off";
+export const chapters = ["overview", "capabilities", "workspace", "possibilities", "begin"] as const;
+export type Chapter = (typeof chapters)[number];
+
+export function chapterAt(offsets: readonly number[], top: number, viewport: number, max: number) {
+  if (max > 0 && top >= max - 2) return chapters[chapters.length - 1]!;
+  const marker = top + viewport * 0.36;
+  return chapters.reduce<Chapter>((id, chapter, i) => (offsets[i] <= marker ? chapter : id), "overview");
 }
 
-export function landingMotionLayout(width: number, height: number): LandingMotionLayout {
-  if (width <= 900) return "mobile";
-  return height >= 700 ? "full" : "compact";
+export function sceneProgress(scroll: number, start: number, distance: number): number {
+  if (!Number.isFinite(scroll) || !Number.isFinite(start) || !Number.isFinite(distance) || distance <= 0) return 0;
+  return Math.max(0, Math.min(1, (scroll - start) / distance));
 }
 
-export function landingMotionScale(layout: LandingMotionLayout, reduced = false): number {
-  const scale = layout === "mobile" ? 0.28 : layout === "compact" ? 0.55 : 1;
-  return reduced ? scale * 0.45 : scale;
+export function easeScene(progress: number) {
+  const t = sceneProgress(progress, 0, 1);
+  return t * t * (3 - 2 * t);
 }
 
-// Distances are relative to the artwork, not the document scroll distance.
-// Front planes move farther while the reading plane stays still.
-export const heroMotionLayers = [
-  { selector: ".plate-archive", depth: "far", y: 30, x: -5 },
-  { selector: ".art-iris", depth: "far", y: 38, x: -8 },
-  { selector: ".art-leaf", depth: "far", y: 42, x: 8 },
-  { selector: ".plate-blueprint", depth: "far", y: 34, x: -6 },
-  { selector: ".art-shell", depth: "middle", y: 76, x: 10 },
-  { selector: ".art-mountain", depth: "middle", y: 82, x: 9 },
-  { selector: ".art-wave", depth: "middle", y: 90, x: -4 },
-  { selector: ".plate-vellum", depth: "middle", y: 86, x: -8 },
-  { selector: ".art-neuron", depth: "near", y: 142, x: 10 },
-  { selector: ".plate-ticket", depth: "near", y: 156, x: -14 },
-  { selector: ".plate-tag", depth: "near", y: 164, x: 14 },
+// Enlarge relative to the original sheet. The compact spread leaves room
+// for the title on tablets. No aspect ratio can shrink a sheet on opening.
+export function spreadScale(width: number, height: number) {
+  const aspect = width / Math.max(1, height);
+  return 1.22 + Math.min(0.18, Math.abs(1 - aspect) * 0.24);
+}
+
+// Each print starts in the original collage. Its two destinations are centre
+// coordinates in the open stage, expressed as percentages for wide/tall layouts.
+export const cinemaPlanes = [
+  { id: "archive", kind: "archive", x: 17, y: 18, w: 25, r: -9, wide: [6, 19, -13], tall: [8, 14, -15], z: 1 },
+  { id: "iris", kind: "image", x: 28, y: 2, w: 27, r: 4, wide: [21, 19, -9], tall: [24, 13, -8], z: 2 },
+  { id: "leaf", kind: "image", x: 57, y: 8, w: 28, r: 9, wide: [79, 16, 11], tall: [72, 10, 10], z: 3 },
+  { id: "shell", kind: "image", x: 74, y: 24, w: 22, r: -6, wide: [90, 48, 7], tall: [92, 31, 13], z: 4 },
+  { id: "blueprint", kind: "blueprint", x: 7, y: 35, w: 27, r: 3, wide: [5, 46, -8], tall: [4, 30, -12], z: 5 },
+  { id: "mountain", kind: "image", x: 57, y: 29, w: 31, r: 5, wide: [79, 81, 8], tall: [73, 85, 9], z: 6 },
+  { id: "wave", kind: "image", x: 37, y: 17, w: 31, r: -4, wide: [50, 5, 4], tall: [47, 22, 3], z: 7 },
+  { id: "vellum", kind: "vellum", x: 29, y: 39, w: 28, r: -5, wide: [96, 81, -13], tall: [94, 74, 10], z: 8 },
+  { id: "neuron", kind: "image", x: 49, y: 35, w: 25, r: 7, wide: [22, 77, -8], tall: [21, 74, -10], z: 9 },
+  { id: "ticket", kind: "ticket", x: 16, y: 72, w: 28, r: -5, wide: [48, 80, -4], tall: [43, 85, -5], z: 10 },
+  { id: "tag", kind: "tag", x: 75, y: 71, w: 19, r: 10, wide: [3, 82, 11], tall: [3, 63, 14], z: 11 },
 ] as const;
 
-export function heroLayerTravel(distance: number, top: number, scale: number): number {
-  // Allow a small bleed at the top, keeping planes out of the navigation.
-  return Math.min(distance * scale, Math.max(16, top + 24));
-}
+export const atlasImages = cinemaPlanes.filter(plane => plane.kind === "image");

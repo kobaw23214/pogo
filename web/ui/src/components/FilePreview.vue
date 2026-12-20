@@ -1,15 +1,32 @@
 <script setup lang="ts">
+import { vTip } from "@/components/base/tip";
+import { workspaceChangesTick } from "./changesStore";
 import { knownHostReason } from "@/agent/hostStatusCopy";
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { ArrowLeft, Check, Close, CopyDocument, Download, EditPen, Monitor } from "@element-plus/icons-vue";
+import { Check, ChevronLeft, Close, Copy, Document, Download, Edit, Monitor, More, Undo, Warning } from "@/components/icons/lineIcons";
+import { PgButton, PgIconButton, PgMenu, PgSegmented, toast, type PgMenuEntry } from "@/components/base";
+import ChangeDiff from "./ChangeDiff.vue";
+import ReviewSubmitBar from "./review/ReviewSubmitBar.vue";
+import { parseUnifiedPatch } from "@/agent/displayDiff";
+import type { TurnChangeDiff } from "@/api/types";
+import type { FileChangeView } from "@/agent/roundChanges";
+import { revertFile } from "@/agent/fileRevert";
+import { formatMoment, formatRelativeTime, spaced } from "@/agent/timeText";
 import CodeBlock from "./CodeBlock.vue";
+import BlockCopy from "./blocks/BlockCopy.vue";
 import MarkdownView from "./MarkdownView.vue";
 import MermaidDiagram from "./MermaidDiagram.vue";
 import { api, authHeaders, fileDownloadURL, fileRawURL } from "@/api/client";
+import { displayPath as shownPath, formatSize, workspaceRelative } from "@/agent/fileRows";
 import type { FileContent, FileRender, WorkspaceHTMLPreview } from "@/api/types";
 import type { OfficeReferenceSnapshot } from "@/api/types";
-import { fileLineSelection, preservePreviewTrailingLine } from "./filePreviewLines";
+import { fileLineSelection, preservePreviewTrailingLine, previewLineCount } from "./filePreviewLines";
+import type { WebPreviewLanguage } from "./webHighlight";
+import { formatWorkspaceJson } from "./formatWorkspaceJson";
+import { editorFit } from "./code-editor/fit";
+import { diffDisplay } from "./code-editor/lineDiff";
+import { webUnitsApi } from "@/api/webUnits";
 import { workspaceFileCardKind } from "@/agent/markdownFileLinks";
 import { officeApi, officePathMounted } from "@/agent/officeTransport";
 import type { OfficeOpen, OfficeSession } from "@/agent/officeTransport";
@@ -17,8 +34,17 @@ import OfficeAccessPanel from "./OfficeAccessPanel.vue";
 import type { OfficeViewContext } from "@/agent/officeImmersion";
 import { isEditableOfficeFile, reserveOfficeFile, workspaceFilePath } from "@/agent/officeFiles";
 import { retryOfficeStartup } from "@/agent/officeStartup";
+import { roomReadOnly } from "@/agent/roomAccess";
 import { observeWorkspaceFileMutation, registerWorkspaceMutationGuard, workspaceMutationPending, workspacePathContains } from "./workspaceFileActions";
 const OfficeEditor = defineAsyncComponent(() => import("./OfficeEditor.vue"));
+
+// The code editor (CodeMirror) rides its own chunk, fetched the first time a
+// file is edited. If that chunk will not load, the plain text box takes over.
+const codeEditorFailed = ref(false);
+const CodeEditor = defineAsyncComponent({
+  loader: () => import("./code-editor/CodeEditor.vue"),
+  onError: (_error, _retry, fail) => { codeEditorFailed.value = true; fail(); },
+});
 
 // The spreadsheet viewer: @vue-office/excel renders a real grid — sheet bar,
 // cell selection, frozen headers — for legacy read-only spreadsheet formats. It
@@ -44,16 +70,28 @@ const props = defineProps<{
   lineStart?: number;
   lineEnd?: number;
   revealVersion?: number;
+  /** A round's change to this file, shown first (opened from that round's file card). */
+  change?: FileChangeView | null;
   revision?: number;
   sessionId?: string | null;
   officeSessionId?: string;
   immersive?: boolean;
   officeMode?: "view" | "edit";
+  /** The session's workspace folder: the path is shown from its name (ui-details 25). */
+  workspace?: string;
+  /** What that folder is called when its own name is an internal id: the Agent's name on its page (first-use list #20), "工作区" otherwise. */
+  rootName?: string;
+  /** The file in the version the working copy it is in was made from: the editor marks what changed against it (ui-details 57). */
+  copyBase?: { serviceId: string; version: number; path: string } | null;
+  /** Who else writes in this workspace — the Agent, by name — for the bar that says the file changed under a draft. */
+  otherWriter?: string;
 }>();
-const emit = defineEmits<{ back: []; focusOffice: [path: string]; openCopy: [path: string]; openCurrentBrowser: [request: { url: string; id: string; sessionId: string; path: string }]; openBrowser: [request: { url: string; id: string; sessionId: string }]; officeClosed: [id: string]; officeEditing: [context: OfficeViewContext | null]; officeOpened: [context: OfficeViewContext]; officeReference: [snapshot: OfficeReferenceSnapshot] }>();
-const { t, d } = useI18n();
+const emit = defineEmits<{ saved: []; back: []; openFolder: [path: string]; focusOffice: [path: string]; openCopy: [path: string]; openCurrentBrowser: [request: { url: string; id: string; sessionId: string; path: string }]; openBrowser: [request: { url: string; id: string; sessionId: string }]; officeClosed: [id: string]; officeEditing: [context: OfficeViewContext | null]; officeOpened: [context: OfficeViewContext]; officeReference: [snapshot: OfficeReferenceSnapshot] }>();
+const { t, locale } = useI18n();
 
 const content = ref<FileContent | null>(null);
+/** The path turned out to be a folder: said in words, with the way to see it. */
+const isFolder = ref(false);
 const failed = ref("");
 const mdPreview = ref(true);
 const copied = ref(false);
@@ -92,7 +130,14 @@ let sheetController: AbortController | null = null;
 const officeDuplicate = ref(false);
 const readOnlyOffice = ref(false);
 const officeClaim = ref<{ claim: OfficeOpen; instanceId: string } | null>(null);
-const displayPath = computed(() => officeBinding.value?.path || props.path);
+const displayPath = computed(() => shownPath(officeBinding.value?.path || props.path, props.workspace ?? "", props.rootName || t("files.workspaceRoot")));
+// The bar shows the path in two voices: the folders quietly, the file's own
+// name plainly ("workspace / docs" and "report.md").
+const pathParts = computed(() => {
+  const parts = displayPath.value.split("/").filter(Boolean);
+  const name = parts.pop() ?? displayPath.value;
+  return { folder: parts.join(" / "), name };
+});
 // Opening an editor is a one-time layout intent. Save receipts, polling and
 // later tab selections must never undo the user's choice to leave immersion.
 watch(officeEditing, active => {
@@ -137,6 +182,38 @@ const draft = ref("");
 const saving = ref(false);
 const savedOk = ref(false);
 const conflict = ref(false);
+/** A sentence with a name in it, spaced where the name's Latin letters or digits meet Chinese ("走查 S29-1 也改了"). */
+const named = (text: string) => locale.value.startsWith("zh")
+  ? text.replace(/([A-Za-z0-9])(?=\p{Script=Han})/gu, "$1 ").replace(/(\p{Script=Han})(?=[A-Za-z0-9])/gu, "$1 ")
+  : text;
+/** What is on disk now, where a draft found it changed: when, and what, for "看它改了什么". */
+const onDisk = ref<{ text?: string; mtime?: number } | null>(null);
+const theirsOpen = ref(false);
+const theirs = computed(() => theirsOpen.value && onDisk.value?.text !== undefined && content.value?.text !== undefined ? diffDisplay(content.value.text, onDisk.value.text, 2) : null);
+const conflictWords = computed(() => {
+  const at = onDisk.value?.mtime, when = at ? formatRelativeTime(at) : "";
+  if (props.otherWriter) return named(t(when ? "filePreview.conflictBy" : "filePreview.conflictByNow", { who: props.otherWriter, time: when }));
+  return t(when ? "filePreview.conflictAt" : "filePreview.conflictNow", { time: when });
+});
+function changedOnDisk(latest?: { text?: string; mtime_ms?: number }) {
+  conflict.value = true;
+  if (latest) onDisk.value = { text: latest.text, mtime: latest.mtime_ms };
+}
+/** The file's text in the version the copy was made from: "" for one it did not have, null where unknown. */
+const baseText = ref<string | null>(null);
+let baseRequest: AbortController | undefined;
+watch(() => [editing.value, props.copyBase?.serviceId, props.copyBase?.version, props.copyBase?.path] as const, async ([on, service, version, path]) => {
+  baseRequest?.abort(); baseText.value = null;
+  if (!on || !service || !version || !path) return;
+  const ctl = new AbortController(); baseRequest = ctl;
+  try {
+    const file = await webUnitsApi.file(service, version, path, ctl.signal);
+    if (!ctl.signal.aborted) baseText.value = file.binary || file.too_big ? null : file.content;
+  } catch (cause) {
+    if (!ctl.signal.aborted && Number((cause as { status?: number }).status) === 404) baseText.value = "";
+  }
+}, { immediate: true });
+onBeforeUnmount(() => baseRequest?.abort());
 const saveError = ref("");
 let loadVersion = 0;
 let refreshAfterEdit = false;
@@ -151,6 +228,29 @@ const isMd = computed(() => ext.value === "md" || ext.value === "markdown");
 const isMermaid = computed(() => ext.value === "mmd" || ext.value === "mermaid");
 const isHTML = computed(() => ext.value === "html" || ext.value === "htm");
 const hasPreview = computed(() => isMd.value || isMermaid.value);
+const webLanguage = computed<WebPreviewLanguage | undefined>(() => {
+  switch (ext.value) {
+    case "html":
+    case "htm":
+      return "html";
+    case "js":
+    case "mjs":
+    case "cjs":
+      return "js";
+    case "ts":
+    case "mts":
+    case "cts":
+      return "ts";
+    case "css":
+      return "css";
+    case "jsx":
+      return "jsx";
+    case "tsx":
+      return "tsx";
+    default:
+      return undefined;
+  }
+});
 
 function revokeHTMLPreview(value: WorkspaceHTMLPreview, owner: string) {
   // The capability route is independent of the host token. Revocation still
@@ -279,6 +379,15 @@ function markOfficeClosed() {
   const id = officeBinding.value?.id;
   if (id) officeClosedPrevious(id);
 }
+// Made a viewer while a document is open: the server has already taken the
+// editor away, so show the saved file rather than a canvas that cannot save.
+watch(roomReadOnly, readOnly => {
+  if (!readOnly || !officeEditing.value) return;
+  markOfficeClosed();
+  officeEditing.value = false; officeBinding.value = null; officeNotice.value = "";
+  releaseOfficeFile?.(); releaseOfficeFile = null;
+  void load();
+});
 function officeClosedPrevious(id: string) { closedOfficeSessions.add(id); emit("officeClosed", id); }
 function officeStatus(value: OfficeSession) {
   const binding = officeBinding.value;
@@ -328,7 +437,7 @@ async function officeSaved() {
     officeNotice.value = "";
   } catch { /* A preview metadata failure does not claim or undo the saved Office revision. */ }
 }
-defineExpose({ prepareClose, refreshPreview, activeOfficePath: () => officeEditing.value ? officeBinding.value?.path || null : null });
+defineExpose({ prepareClose, refreshPreview, hasPendingEdits: () => saving.value || (editing.value && draft.value !== content.value?.text), activeOfficePath: () => officeEditing.value ? officeBinding.value?.path || null : null });
 
 const kind = computed(() => {
   const c = content.value;
@@ -341,6 +450,20 @@ const kind = computed(() => {
   if (isSheet.value) return "sheet";
   if (isOffice.value) return "office";
   return "binary";
+});
+
+const webHighlighter = ref<typeof import("./webHighlight").highlightWebLines>();
+watch(() => !!webLanguage.value && kind.value === "text", async available => {
+  if (!available || webHighlighter.value) return;
+  try {
+    const { highlightWebLines } = await import("./webHighlight");
+    webHighlighter.value = highlightWebLines;
+  } catch { /* CodeBlock can still show the source with its built-in highlighter. */ }
+}, { immediate: true });
+const sourceHighlighter = computed(() => {
+  const language = webLanguage.value;
+  const highlight = webHighlighter.value;
+  return language && highlight ? (code: string) => highlight(code, language) : undefined;
 });
 
 const baseName = computed(() => props.path.split("/").pop() ?? props.path);
@@ -413,6 +536,7 @@ async function load(keepHTMLSource?: unknown) {
   // contents are fetched. Rendered Pages belong to the explicit browser tabs.
   if (keepHTMLSource !== true || !isHTML.value) content.value = null;
   failed.value = "";
+  isFolder.value = false;
   mediaError.value = "";
   mediaLoading.value = true;
   mediaDuration.value = 0;
@@ -422,7 +546,9 @@ async function load(keepHTMLSource?: unknown) {
   renderError.value = "";
   sheetBytes.value = null;
   officeDuplicate.value = false;
-  if (supportsOfficeEditing.value && !readOnlyOffice.value) {
+  // The Office canvas is an editor, and a room's viewer is refused one. They
+  // read the saved file through the plain preview below instead.
+  if (supportsOfficeEditing.value && !readOnlyOffice.value && !roomReadOnly.value) {
     officeEnabled.value = false;
     if (!conversationId) { failed.value = t("officeEditor.noSession"); return; }
     const controller = new AbortController(), startedAt = Date.now();
@@ -451,9 +577,14 @@ async function load(keepHTMLSource?: unknown) {
     if (!current()) return;
     content.value = result;
   } catch (e) {
-    if (current()) failed.value = (e as { status?: number } | null)?.status === 404
+    if (!current()) return;
+    const message = e instanceof Error ? e.message : String(e);
+    // A folder is refused by the server as "is a directory: use /api/files"
+    // (web/files.go): not a failure to show in red, but a folder to show in the tree.
+    isFolder.value = /^is a directory\b/.test(message);
+    failed.value = (e as { status?: number } | null)?.status === 404
       ? t("workspaceFiles.notFound")
-      : e instanceof Error ? e.message : String(e);
+      : isFolder.value ? t("filePreview.isDirectory") : message;
     return;
   }
   if (kind.value === "sheet") await loadSheet(path, current);
@@ -498,71 +629,220 @@ function sheetFailed(info: unknown) {
   const detail = info instanceof Event ? "" : info instanceof Error ? info.message : String(info ?? "");
   renderError.value = detail ? `${t("filePreview.renderFailed")}${detail}` : t("filePreview.renderFailed");
 }
+// A writer in the same working copy can save while this editor has a draft.
+let checkSequence = 0;
+async function checkDraftBase() {
+  const base = content.value, path = props.path, sid = props.sessionId, token = ++checkSequence;
+  if (!base || saving.value || !editing.value || pathInvalidated.value) return;
+  const current = () => token === checkSequence && editing.value && !saving.value && base === content.value && path === props.path && sid === props.sessionId;
+  try {
+    const latest = await api.fileContent(path);
+    if (current() && latest.text !== base.text) changedOnDisk(latest);
+  } catch (cause) {
+    if (current() && Number((cause as { status?: number }).status) === 404) {
+      pathInvalidated.value = true; saveError.value = t("filePreview.pathChanged");
+    }
+  }
+}
 // Each citation click reads the current file again, even in a kept-alive tab.
-// Defer same-file refreshes while a draft is open; finishing or discarding the
-// edit performs the pending read without replacing unsaved text.
-watch([() => props.path, () => props.sessionId, () => props.citation ? props.revealVersion : undefined, () => props.revision], ([path, conversationId], previous) => {
+// Defer same-file refreshes while a draft or save is pending.
+// A turn's changes taken back, or the conversation taken back with its files
+// (changesStore), change the file under an open preview: it reads it again,
+// and its footer says when it changed (first-use list #17).
+watch([() => props.path, () => props.sessionId, () => props.citation ? props.revealVersion : undefined, () => props.revision, () => workspaceChangesTick.value], ([path, conversationId], previous) => {
   if (path !== previous?.[0] || conversationId !== previous?.[1]) pathInvalidated.value = false;
   if (path !== previous?.[0] || conversationId !== previous?.[1]) { readOnlyOffice.value = false; officeClaim.value = null; }
-  if (editing.value && path === previous?.[0]) {
+  if ((editing.value || saving.value) && path === previous?.[0] && conversationId === previous?.[1]) {
     refreshAfterEdit = true;
+    void checkDraftBase();
     return;
   }
   if (officeEditing.value) { officeNotice.value = t("officeEditor.refreshKept"); return; }
   void load(isHTML.value && path === previous?.[0] && conversationId === previous?.[1]);
 }, { immediate: true });
-watch(editing, (active) => {
-  if (!active && refreshAfterEdit) void load();
+watch([editing, saving], ([active, pending]) => {
+  if (!active && !pending && refreshAfterEdit) void load();
 });
-
-function fmtSize(n?: number): string {
-  if (n === undefined) return "";
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  return `${(n / 1024 / 1024).toFixed(1)} MB`;
-}
-
-function fmtTime(ms?: number): string {
-  if (!ms) return "";
-  return d(new Date(ms), "short");
-}
 
 async function copyPath() {
   try {
-    await navigator.clipboard.writeText(displayPath.value);
+    // The path as a tool would write it: from the workspace's own folder.
+    await navigator.clipboard.writeText(workspaceRelative(officeBinding.value?.path || props.path, props.workspace ?? ""));
     copied.value = true;
     window.setTimeout(() => (copied.value = false), 1200);
+    return true;
   } catch {
-    // Clipboard access can be denied; failing quietly is better than an alert.
+    // Clipboard access can be denied; the Office panel's button fails quietly.
+    return false;
   }
 }
 
-const canEdit = computed(() => kind.value === "text" && content.value && !content.value.truncated && !pathInvalidated.value && !workspaceMutationPending(props.path));
+// ── the bar (ui-details 25) ──────────────────────────────────────────────────
+/** Rendered or as written: the switch in the bar, for files that have both. */
+const viewMode = computed<"preview" | "source">({
+  get: () => (mdPreview.value ? "preview" : "source"),
+  set: (mode) => { mdPreview.value = mode === "preview"; },
+});
+const viewModes = computed(() => [
+  { value: "preview" as const, label: t("filePreview.preview") },
+  { value: "source" as const, label: t("filePreview.source") },
+]);
+/** A round's change or the whole file (first-use list #18): the change first, each time it is opened from the card. */
+const changeMode = ref<"change" | "whole">("change");
+watch(() => props.change?.key, (key) => { if (key) changeMode.value = "change"; });
+const showingChange = computed(() => !!props.change && !editing.value && !officeEditing.value && changeMode.value === "change");
+const frozenDiff = ref<TurnChangeDiff | null>(null);
+const diffFailed = ref(false);
+const diffRetry = ref(0);
+watch(
+  [() => showingChange.value && props.change?.recorded, () => props.change?.round, () => props.change?.path, () => props.sessionId, diffRetry],
+  async ([recorded, round, path, sid], _, cleanup) => {
+    frozenDiff.value = null;
+    diffFailed.value = false;
+    if (!recorded || !round || !path || !sid) return;
+    const request = new AbortController();
+    cleanup(() => request.abort());
+    try {
+      const result = await api.turnChangeDiff(sid, round, path, request.signal);
+      if (!request.signal.aborted) frozenDiff.value = result;
+    } catch {
+      if (!request.signal.aborted) diffFailed.value = true;
+    }
+  }, { immediate: true },
+);
+const frozenLines = computed(() => parseUnifiedPatch(frozenDiff.value?.patch ?? ""));
+const changeModes = computed(() => [
+  { value: "change" as const, label: t("files.viewChange") },
+  { value: "whole" as const, label: t("files.viewWhole") },
+]);
+/** The round's lines take comments (parity list #5), on the file as the conversation names it. */
+const changeReview = computed(() => (props.change && props.sessionId ? { sessionId: props.sessionId, path: props.change.path, turnId: props.change.recorded ? props.change.round : undefined } : null));
+/** "还原这个文件" (parity list #5): the file back to before the round, once per opening of the round's change. */
+const revertedChange = ref<string | null>(null);
+const canRevert = computed(() => !!props.change?.recorded && !props.change.undone && !!props.sessionId && !roomReadOnly.value && revertedChange.value !== props.change.key);
+async function revertToRound() {
+  const change = props.change;
+  if (!change?.recorded || change.undone || !props.sessionId) return;
+  const done = await revertFile({
+    sessionId: props.sessionId,
+    userId: change.round,
+    path: change.path,
+    ask: change.ask,
+  }, t);
+  if (!done) return;
+  revertedChange.value = change.key;
+  // What is there now: the file as it was, read again (the workspace tick above).
+  changeMode.value = "whole";
+}
+/** Everything else that can be done with the file, behind one button. */
+const sourceVisible = computed(() => content.value && kind.value === "text" && !editing.value && !officeEditing.value && !showingChange.value && !(hasPreview.value && mdPreview.value));
+const documentSource = computed(() => !!props.backClose && !!sourceVisible.value);
+const htmlActions = computed(() => isHTML.value && sourceVisible.value);
+const documentLines = computed(() => documentSource.value && content.value ? previewLineCount(content.value) : undefined);
+const moreItems = computed<PgMenuEntry[]>(() => [
+  ...(htmlActions.value ? [{ key: "open-browser", label: t("filePreview.htmlOpenBrowser"), icon: Monitor, disabled: !props.sessionId || pathInvalidated.value || htmlBrowserLoading.value }] : []),
+  ...(documentSource.value && canFormatJson.value ? [{ key: "format-json", label: t("filePreview.formatJson"), disabled: saving.value }] : []),
+  ...(canEdit.value && !editing.value ? [{ key: "edit", label: t("files.edit"), icon: Edit }] : []),
+  { key: "copy", label: t("files.copyPath"), icon: Copy },
+  // The original bytes: a text preview is served decoded and possibly cut
+  // short, so this is the only way to the file itself.
+  ...((content.value || supportsOfficeEditing.value) ? [{ key: "download", label: t("files.download"), icon: Download }] : []),
+  // Taking the file back cannot itself be undone: apart, and in red.
+  ...(canRevert.value ? [{ separator: true as const }, { key: "revert", label: t("review.revertFile"), icon: Undo, danger: true }] : []),
+]);
+async function onMore(key: string) {
+  if (key === "open-browser") await openHTMLBrowser();
+  else if (key === "format-json") await formatJson();
+  else if (key === "revert") void revertToRound();
+  else if (key === "edit") startEdit();
+  else if (key === "copy") toast((await copyPath()) ? t("files.pathCopied") : t("files.copyFailed"), (copied.value ? undefined : { tone: "error" }));
+  else if (key === "download") {
+    const link = document.createElement("a");
+    link.href = fileDownloadURL(props.path);
+    link.download = baseName.value;
+    document.body.append(link);
+    link.click();
+    link.remove();
+  }
+}
+/** "今天 18:05 修改": when the file last changed, the way the tree says times. */
+const modifiedText = computed(() => {
+  const ms = content.value?.mtime_ms;
+  return ms ? spaced(t("files.modified", { time: formatRelativeTime(ms, Date.now(), locale.value, { year: "always" }) }), locale.value) : "";
+});
+
+const canEdit = computed(() => kind.value === "text" && content.value && !content.value.truncated && !pathInvalidated.value && !workspaceMutationPending(props.path) && !roomReadOnly.value);
+const canFormatJson = computed(() => ext.value === "json" && canEdit.value && !editing.value && !showingChange.value);
+
+// Which editor a draft opens in is settled by the file as read, not by the
+// growing draft: a file never switches editors under the caret.
+const fit = computed(() => content.value?.text === undefined ? null : editorFit(content.value.text, content.value.size));
+const useCodeEditor = computed(() => fit.value?.editor === "code" && !codeEditorFailed.value);
+const editorLineBreak = computed(() => fit.value?.editor === "code" ? fit.value.lineBreak : undefined);
+const plainEditorNote = computed(() => fit.value?.editor === "plain" ? t(`sourceEditor.${fit.value.reason}`) : codeEditorFailed.value ? t("sourceEditor.unavailable") : "");
+const editorLabel = computed(() => t("sourceEditor.label", { name: baseName.value }));
 
 function startEdit() {
-  if (!canEdit.value) return;
+  if (!canEdit.value || saving.value) return;
   draft.value = content.value?.text ?? "";
-  conflict.value = false;
+  conflict.value = false; onDisk.value = null; theirsOpen.value = false;
   saveError.value = "";
   editing.value = true;
 }
 
-async function save(force = false) {
+function save(force = false) {
+  return saveText(draft.value, force);
+}
+
+async function formatJson() {
+  const base = content.value;
+  if (!canFormatJson.value || saving.value || base?.text === undefined) return;
+  const source = base.text;
+
+  let formatted: string;
+  try {
+    // The preview can contain replacement characters if decoding lost bytes.
+    if (new TextEncoder().encode(source).length !== base.size) throw new SyntaxError();
+    formatted = formatWorkspaceJson(source);
+  } catch (error) {
+    toast(t(error instanceof RangeError ? "filePreview.formatJsonTooLarge" : "filePreview.invalidJson"), { tone: "error" });
+    return;
+  }
+  await saveText(formatted);
+}
+
+async function saveText(text: string, force = false) {
   if (pathInvalidated.value || workspaceMutationPending(props.path)) { saveError.value = t("filePreview.pathChanged"); return; }
+  const base = content.value;
+  if (!base || saving.value || roomReadOnly.value || conflict.value && !force) return;
+  const path = props.path, owner = props.sessionId, version = loadVersion;
+  const current = () => version === loadVersion && path === props.path && owner === props.sessionId;
+  const fromEditor = editing.value;
   saving.value = true;
   saveError.value = "";
   try {
-    const res = await api.saveFile(props.path, draft.value, content.value?.mtime_ms ?? 0, force);
+    const res = await api.saveFile(path, text, base.mtime_ms ?? 0, force);
+    if (!current()) return;
     clearHTMLRequests();
-    content.value = { ...content.value!, text: draft.value, size: res.size, mtime_ms: res.mtime_ms };
+    content.value = { ...base, text, size: res.size, mtime_ms: res.mtime_ms };
     editing.value = false;
-    conflict.value = false;
+    conflict.value = false; onDisk.value = null; theirsOpen.value = false;
     savedOk.value = true;
+    emit("saved");
     window.setTimeout(() => (savedOk.value = false), 1500);
-  } catch (e) {
-    const status = (e as { status?: number }).status;
-    if (status === 409) conflict.value = true;
-    else saveError.value = e instanceof Error ? e.message : String(e);
+  } catch (error) {
+    if (!current()) return;
+    const stale = (error as { status?: number } | null)?.status === 409;
+    const message = error instanceof Error ? error.message : String(error);
+    if (fromEditor) {
+      if (stale) {
+        changedOnDisk();
+        void api.fileContent(path).then(latest => { if (current() && conflict.value) onDisk.value = { text: latest.text, mtime: latest.mtime_ms }; }).catch(() => undefined);
+      } else saveError.value = message;
+    } else {
+      if (stale) refreshAfterEdit = true;
+      toast(stale ? t("filePreview.conflict") : message, { tone: "error" });
+    }
   } finally {
     saving.value = false;
   }
@@ -571,42 +851,37 @@ async function save(force = false) {
 // discard reloads from disk: the user picked the file's version over theirs.
 async function discard() {
   editing.value = false;
-  conflict.value = false;
+  conflict.value = false; onDisk.value = null; theirsOpen.value = false;
   await load();
 }
 </script>
 
 <template>
-  <div class="preview">
+  <div class="preview" :class="{ 'tab-document': backClose }">
+    <!-- The second row of the panel's head (ui-details 25), 40 high: back,
+         where the file is from the workspace's own name, how it is shown,
+         and the rest of what can be done with it behind one button. -->
     <div v-if="!officeEditing" class="bar">
-      <button v-if="!backClose" class="ghost back" @click="back">
-        <el-icon><ArrowLeft /></el-icon> {{ t("filePreview.back") }}
-      </button>
-      <button v-else class="ghost" :title="t('common.close')" :aria-label="t('common.close')" @click="back">
-        <el-icon><Close /></el-icon>
-      </button>
-      <span class="path" :title="displayPath">{{ displayPath }}</span>
-      <span v-if="fileTypeLabel" class="file-kind">{{ fileTypeLabel }}</span>
-      <span v-if="savedOk" class="saved">{{ t("filePreview.saved") }}</span>
-      <button v-if="canEdit && !editing && !officeEditing" class="ghost" :title="t('filePreview.edit')" @click="startEdit">
-        <el-icon><EditPen /></el-icon>
-      </button>
-      <button class="ghost" :title="t('filePreview.copyPath')" @click="copyPath">
-        <el-icon><Check v-if="copied" /><CopyDocument v-else /></el-icon>
-      </button>
-      <!-- The original bytes, for every file: text previews are served decoded
-           and possibly truncated, so the download link is the only way to get
-           the file itself; the attachment disposition is what makes serving
-           any binary safe. Rightmost in the bar. -->
-      <a
-        v-if="(content || supportsOfficeEditing) && !officeEditing"
-        class="ghost"
-        :href="fileDownloadURL(path)"
-        :download="baseName"
-        :title="t('filePreview.download')"
-      >
-        <el-icon><Download /></el-icon>
-      </a>
+      <PgIconButton v-if="!backClose" class="back" :size="28" :label="t('files.backToList')" @click="back"><ChevronLeft /></PgIconButton>
+      <span class="path" v-tip="displayPath" data-testid="file-path">
+        <span v-if="pathParts.folder" class="path-folder">{{ pathParts.folder }}</span>
+        <span v-if="pathParts.folder" class="path-sep" aria-hidden="true">/</span>
+        <span class="path-name">{{ pathParts.name }}</span>
+      </span>
+      <span v-if="savedOk" class="saved" role="status">{{ t("filePreview.saved") }}</span>
+      <PgSegmented v-if="change && !editing" v-model="changeMode" class="modes" size="sm" :options="changeModes" :label="t('files.viewChangeOrWhole')" data-testid="file-change-mode" />
+      <PgSegmented v-if="content && !editing && kind === 'text' && hasPreview && !showingChange" v-model="viewMode" class="modes" size="sm" :options="viewModes" :label="t('files.viewAs')" data-testid="file-view-mode" />
+      <PgButton v-if="htmlActions" class="html-preview-action" size="sm" data-testid="html-open-current-browser"
+        v-tip="t('filePreview.htmlOpenCurrentBrowser')" :aria-label="t('filePreview.htmlOpenCurrentBrowser')"
+        :loading="htmlCurrentBrowserLoading" :disabled="!sessionId || pathInvalidated" @click="openCurrentHTMLBrowser">
+        <template #icon><Monitor /></template>{{ t('filePreview.preview') }}
+      </PgButton>
+      <BlockCopy v-if="documentSource" :content="() => content?.text ?? ''" :label="t('contentBlock.copyCode')" />
+      <PgMenu :items="moreItems" :label="t('files.fileActions')" placement="bottom-end" @select="onMore">
+        <template #trigger="{ props: bind }">
+          <PgIconButton v-bind="bind" :size="28" :label="t('files.fileActions')" data-testid="file-more"><More /></PgIconButton>
+        </template>
+      </PgMenu>
     </div>
 
     <p v-if="officeEditing && officeNotice" class="note office-notice" role="status">{{ officeNotice }}</p>
@@ -614,17 +889,34 @@ async function discard() {
       <template #document-details>
         <code class="office-detail-path">{{ displayPath }}</code>
         <div class="office-detail-actions">
-          <button v-if="officeBinding.mode === 'view'" type="button" class="ghost" :disabled="officeModeChanging || !officeEditor" :aria-busy="officeModeChanging" @click="enableOfficeEdit"><el-icon><EditPen /></el-icon>{{ t('officeEditor.edit') }}</button>
-          <button type="button" class="ghost" :title="t('filePreview.copyPath')" @click="copyPath"><el-icon><Check v-if="copied" /><CopyDocument v-else /></el-icon>{{ t('filePreview.copyPath') }}</button>
-          <button type="button" class="ghost" :title="backClose ? t('common.close') : t('filePreview.back')" @click="back"><el-icon><Close v-if="backClose" /><ArrowLeft v-else /></el-icon>{{ backClose ? t('common.close') : t('filePreview.back') }}</button>
+          <button v-if="officeBinding.mode === 'view'" type="button" class="ghost" :disabled="officeModeChanging || !officeEditor" :aria-busy="officeModeChanging" @click="enableOfficeEdit"><el-icon><Edit /></el-icon>{{ t('officeEditor.edit') }}</button>
+          <button type="button" class="ghost" v-tip="t('filePreview.copyPath')" @click="copyPath"><el-icon><Check v-if="copied" /><Copy v-else /></el-icon>{{ t('filePreview.copyPath') }}</button>
+          <button type="button" class="ghost" v-tip="backClose ? t('common.close') : t('filePreview.back')" @click="back"><el-icon><Close v-if="backClose" /><ChevronLeft v-else /></el-icon>{{ backClose ? t('common.close') : t('filePreview.back') }}</button>
         </div>
       </template>
     </OfficeEditor>
 
     <OfficeAccessPanel v-if="readOnlyOffice && !officeEditing && sessionId" :path="path" :conversation-id="sessionId" @edit="editSavedOffice" @claimed="installOfficeClaim" @refresh="load" @open-copy="emit('openCopy', $event)" />
 
-    <div v-else-if="failed" class="note bad" role="alert">
+    <template v-else-if="showingChange && change">
+      <div class="body change-body" data-testid="file-change">
+        <template v-if="change.recorded">
+          <p v-if="diffFailed" class="note" role="alert">{{ t("turnResults.reviewLoadFailed") }} <PgButton size="sm" @click="diffRetry++">{{ t("files.retry") }}</PgButton></p>
+          <p v-else-if="!frozenDiff" class="note" role="status">{{ t("common.loading") }}</p>
+          <ChangeDiff v-else-if="frozenLines.length" :lines="frozenLines" :path="path" :label="t('files.diffOf', { name: baseName })" :review="changeReview" />
+          <p v-else-if="frozenDiff.binary" class="note">{{ t("projectGit.binary") }}</p>
+          <p v-else-if="!frozenDiff.truncated" class="note">{{ t("projectGit.noDiff") }}</p>
+          <p v-if="frozenDiff?.truncated" class="note">{{ t("projectGit.truncated") }}</p>
+        </template>
+        <template v-else>
+          <ChangeDiff v-for="(lines, index) in change.chunks" :key="index" :lines="lines" :path="path" :label="t('files.diffOf', { name: baseName })" :review="changeReview" />
+        </template>
+      </div>
+      <ReviewSubmitBar :session-id="sessionId" :turn-id="change.recorded ? change.round : undefined" />
+    </template>
+    <div v-else-if="failed" class="note" :class="{ bad: !isFolder }" :role="isFolder ? 'status' : 'alert'">
       {{ failed }}
+      <button v-if="isFolder" type="button" class="ghost" data-testid="preview-open-folder" @click="emit('openFolder', path)">{{ t('filePreview.openInTree') }}</button>
       <button v-if="supportsOfficeEditing" type="button" class="ghost" @click="officeDuplicate ? emit('focusOffice', path) : load()">{{ t(officeDuplicate ? 'officeEditor.openExisting' : 'officeEditor.retry') }}</button>
     </div>
     <div v-else-if="officeChecking" class="note office-checking" role="status" aria-live="polite"><span>{{ officeCheckLabel }}</span><small v-if="officeCheckAttempt > 1">{{ t('officeEditor.startup.retrying', { stage: t('officeEditor.startup.phases.checking'), attempt: officeCheckAttempt, max: 3 }) }}</small></div>
@@ -634,15 +926,31 @@ async function discard() {
          this preview read; a 409 offers override or discard, never a blind
          overwrite. -->
     <template v-if="editing && !officeEditing">
-      <div v-if="conflict" class="conflict">
-        {{ t("filePreview.conflict") }}
-        <button class="link danger" :disabled="saving" @click="save(true)">{{ t("filePreview.overwrite") }}</button>
-        <button class="link" @click="discard">{{ t("filePreview.discard") }}</button>
+      <!-- Somebody else saved the file while this draft was open (ui-details 57): nothing is written over
+           it without asking. What they changed can be looked at first. -->
+      <div v-if="conflict" class="conflict" role="alert" data-testid="file-conflict">
+        <p class="conflict-text">
+          <Warning class="conflict-icon" />
+          <span>{{ conflictWords }}</span>
+        </p>
+        <div class="conflict-acts">
+          <PgButton v-if="onDisk?.text !== undefined" size="sm" :aria-expanded="theirsOpen" data-testid="file-conflict-theirs" @click="theirsOpen = !theirsOpen">{{ t(theirsOpen ? "filePreview.hideTheirs" : otherWriter ? "filePreview.seeTheirs" : "filePreview.seeChange") }}</PgButton>
+          <PgButton size="sm" danger :disabled="saving" data-testid="file-conflict-mine" @click="save(true)">{{ t(otherWriter ? "filePreview.keepMine" : "filePreview.overwrite") }}</PgButton>
+          <PgButton size="sm" variant="text" data-testid="file-conflict-drop" @click="discard">{{ t("filePreview.dropMine") }}</PgButton>
+        </div>
+        <div v-if="theirs" class="conflict-diff">
+          <ChangeDiff v-if="theirs.length" :lines="theirs" :path="path" :label="t('files.diffOf', { name: baseName })" />
+          <p v-else class="conflict-same">{{ t("filePreview.sameOnDisk") }}</p>
+        </div>
       </div>
       <div v-if="saveError" class="note bad">{{ saveError }}</div>
-      <textarea v-model="draft" class="editor" spellcheck="false" />
+      <CodeEditor v-if="useCodeEditor" v-model="draft" :path="path" :label="editorLabel" :line-break="editorLineBreak" :base="baseText" @save="save(false)" />
+      <template v-else>
+        <p v-if="plainEditorNote" class="note editor-note" role="status">{{ plainEditorNote }}</p>
+        <textarea v-model="draft" class="editor" spellcheck="false" :aria-label="editorLabel" @keydown.meta.s.prevent="save(false)" @keydown.ctrl.s.prevent="save(false)" />
+      </template>
       <div class="editbar">
-        <button class="act primary" :disabled="saving" @click="save(false)">
+        <button class="act primary" :disabled="saving || conflict || pathInvalidated" @click="save(false)">
           {{ saving ? t("filePreview.saving") : t("common.save") }}
         </button>
         <button class="act" @click="discard">{{ t("common.cancel") }}</button>
@@ -650,24 +958,6 @@ async function discard() {
     </template>
 
     <template v-else-if="content && !officeEditing">
-      <div class="meta">
-        <span>{{ fmtSize(content.size) }}</span>
-        <span v-if="content.mtime_ms">{{ fmtTime(content.mtime_ms) }}</span>
-        <span v-if="content.truncated" class="warn">
-          {{ content.truncated_by === "lines" ? t("filePreview.truncatedLines") : t("filePreview.truncatedSize") }}
-        </span>
-        <span v-if="rendered?.truncated" class="warn">{{ t("filePreview.renderTruncated") }}</span>
-        <span class="spacer" />
-        <template v-if="kind === 'text' && hasPreview">
-          <button class="mode" :class="{ on: mdPreview }" @click="mdPreview = true">{{ t("filePreview.preview") }}</button>
-          <button class="mode" :class="{ on: !mdPreview }" @click="mdPreview = false">{{ t("filePreview.source") }}</button>
-        </template>
-      </div>
-
-      <div v-if="isHTML && kind === 'text'" class="html-toolbar">
-        <button type="button" class="ghost" data-testid="html-open-current-browser" :disabled="htmlCurrentBrowserLoading || !sessionId || pathInvalidated" @click="openCurrentHTMLBrowser"><el-icon><Monitor /></el-icon>{{ t(htmlCurrentBrowserLoading ? 'filePreview.htmlOpeningBrowser' : 'filePreview.htmlOpenCurrentBrowser') }}</button>
-        <button type="button" class="ghost" data-testid="html-open-browser" :disabled="htmlBrowserLoading || !sessionId || pathInvalidated" @click="openHTMLBrowser"><el-icon><Monitor /></el-icon>{{ t(htmlBrowserLoading ? 'filePreview.htmlOpeningBrowser' : 'filePreview.htmlOpenBrowser') }}</button>
-      </div>
       <div v-if="isHTML && htmlError" class="note bad html-error" role="alert">
         <span>{{ t('filePreview.renderFailed') }}{{ htmlError }}</span>
       </div>
@@ -684,7 +974,8 @@ async function discard() {
         </span>
       </div>
 
-      <div ref="body" class="body">
+      <!-- The round's change to the file, step by step, before the file itself. -->
+      <div ref="body" class="body" :class="{ 'document-source': documentSource }">
         <div v-if="kind === 'image'" class="image-wrap">
           <img :src="fileRawURL(path)" :alt="path" />
         </div>
@@ -726,8 +1017,14 @@ async function discard() {
           <div v-else-if="!rendered" class="note">{{ t("filePreview.rendering") }}</div>
           <MarkdownView v-else class="md" :source="rendered.text" />
         </template>
-        <div v-else-if="kind === 'binary'" class="note">
-          {{ t("filePreview.binaryNoPreview", { mime: content.mime ?? "" }) }}
+        <!-- A file this panel cannot show: say so, say what it is, and give
+             the one way to open it (ui-details 41). -->
+        <div v-else-if="kind === 'binary'" class="no-preview" data-testid="file-no-preview">
+          <span class="no-preview-sign" aria-hidden="true"><el-icon><Document /></el-icon></span>
+          <h3>{{ t("files.noPreviewTitle") }}</h3>
+          <p>{{ baseName }}<template v-if="content.size"> · {{ formatSize(content.size) }}</template></p>
+          <p>{{ t("files.noPreviewBody") }}</p>
+          <a class="no-preview-download" :href="fileDownloadURL(path)" :download="baseName">{{ t("files.download") }}</a>
         </div>
         <MarkdownView
           v-else-if="isMd && mdPreview"
@@ -743,15 +1040,45 @@ async function discard() {
           v-else-if="kind === 'text'"
           :code="content.text ?? ''"
           :lang="ext"
+          :highlight-source="sourceHighlighter"
           line-numbers
-          :uncollapsed="hasLineTarget"
+          :plain="documentSource"
+          :uncollapsed="hasLineTarget || documentSource"
           :preserve-trailing-line="preservePreviewTrailingLine(content)"
           :highlight-start="selectedRange?.lineStart"
           :highlight-end="selectedRange?.lineEnd"
           :collapsed-height="520"
           :expanded-height="100000"
-        />
+        >
+          <template v-if="canFormatJson" #actions>
+            <PgButton variant="text" size="sm" :loading="saving" data-testid="file-format-json" @click="formatJson">
+              {{ t(saving ? 'filePreview.saving' : 'filePreview.formatJson') }}
+            </PgButton>
+          </template>
+        </CodeBlock>
       </div>
+      <!-- One small line under the file (ui-details 25): how big it is and
+           when it last changed, and anything about how much of it is shown. -->
+      <footer class="meta" data-testid="file-meta">
+        <template v-if="documentLines !== undefined">
+          <span v-if="ext" class="source-language">{{ ext }}</span>
+          <span>{{ t('codeBlock.lineCount', { n: documentLines }) }}</span>
+          <span aria-hidden="true">·</span>
+        </template>
+        <span>{{ formatSize(content.size) }}</span>
+        <template v-if="content.mtime_ms">
+          <span aria-hidden="true">·</span>
+          <span v-tip="formatMoment(content.mtime_ms)">{{ modifiedText }}</span>
+        </template>
+        <template v-if="fileTypeLabel">
+          <span aria-hidden="true">·</span>
+          <span>{{ fileTypeLabel }}</span>
+        </template>
+        <span v-if="content.truncated" class="warn">
+          {{ content.truncated_by === "lines" ? t("filePreview.truncatedLines") : t("filePreview.truncatedSize") }}
+        </span>
+        <span v-if="rendered?.truncated" class="warn">{{ t("filePreview.renderTruncated") }}</span>
+      </footer>
     </template>
   </div>
 </template>
@@ -763,44 +1090,68 @@ async function discard() {
   height: 100%;
   min-height: 0;
 }
-.office-notice { margin: 0; font-size: 11px; }
-.office-checking { display: flex; flex-direction: column; gap: 6px; }.office-checking small { color: var(--el-text-color-secondary); font-size: 11px; }
-.office-detail-path { display: block; overflow-wrap: anywhere; font-size: 11px; color: var(--el-text-color-regular); }
+.office-notice { margin: 0; font-size: var(--pg-font-note); }
+.office-checking { display: flex; flex-direction: column; gap: 6px; }.office-checking small { color: var(--el-text-color-secondary); font-size: var(--pg-font-note); }
+.office-detail-path { display: block; overflow-wrap: anywhere; font-size: var(--pg-font-note); color: var(--el-text-color-regular); }
 .office-detail-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.html-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--el-border-color-lighter); font-size: 11px; color: var(--el-text-color-secondary); }
-.html-toolbar .ghost:disabled { cursor: default; opacity: .55; }
+.html-preview-action { flex: none; }
+.tab-document .bar { min-height: 40px; height: auto; padding: 4px 10px 4px 14px; gap: 5px; }
+.source-language { text-transform: uppercase; }
 .html-error { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0; }
 
+/* The second row of the panel's head (ui-details 25): 40 high, six between
+   its parts, the back button six from the edge. */
 .bar {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 6px;
-  padding: 6px 8px;
-  border-bottom: 1px solid var(--el-border-color-lighter);
+  height: 40px;
+  box-sizing: border-box;
+  padding: 0 8px 0 6px;
+  border-bottom: 1px solid var(--el-border-color-extra-light);
 }
+/* Its icon buttons are in the quiet ink until pointed at, as the row above's are. */
+.bar :deep(.pg-iconbtn:not(:hover, .is-active)) { color: var(--el-text-color-secondary); }
 
+/* Where the file is, from the workspace's own name. The folders give way
+   first when the row is narrow; the file's name is the last thing to be cut. */
 .path {
-  flex: 1;
+  display: flex;
+  flex: 1 1 auto;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--pg-font-aux);
+  line-height: var(--pg-line-aux);
+  white-space: nowrap;
+}
+.path-folder {
+  flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-family: ui-monospace, monospace;
-  font-size: 12px;
-  color: var(--el-text-color-regular);
-  direction: rtl; /* long paths clip on the left, keeping the file name visible */
-  text-align: left;
-}
-
-.file-kind {
-  flex: 0 0 auto;
-  padding: 2px 6px;
-  border-radius: 5px;
-  background: var(--el-fill-color-light);
   color: var(--el-text-color-secondary);
-  font-size: 10px;
-  white-space: nowrap;
+  text-overflow: ellipsis;
 }
+.path-sep {
+  flex: none;
+  color: var(--el-text-color-secondary);
+}
+.path-name {
+  flex: 0 1 auto;
+  min-width: 48px;
+  overflow: hidden;
+  color: var(--el-text-color-primary);
+  font-weight: 500;
+  text-overflow: ellipsis;
+}
+/* 预览 / 源码, the small kind: in a bar it sits on the lighter fill, and the
+   one not chosen is in the quiet ink (board 25, as the top bar's). */
+.modes {
+  flex: none;
+  background: var(--el-fill-color-light);
+}
+.modes :deep(.pg-seg__item:not(.is-on, :hover, :disabled)) { color: var(--el-text-color-secondary); }
 
 .ghost {
   display: inline-flex;
@@ -810,7 +1161,7 @@ async function discard() {
   background: transparent;
   padding: 4px;
   border-radius: 4px;
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--el-text-color-secondary);
   cursor: pointer;
   flex: 0 0 auto;
@@ -821,36 +1172,25 @@ async function discard() {
   }
 }
 
+/* One small line under the file: its size and when it last changed. 28 high;
+   a warning that does not fit wraps under it. */
 .meta {
   display: flex;
+  flex: none;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
-  padding: 6px 10px;
-  font-size: 11px;
+  gap: 0 6px;
+  min-height: 28px;
+  box-sizing: border-box;
+  padding: 4px 14px;
+  border-top: 1px solid var(--el-border-color-extra-light);
   color: var(--el-text-color-secondary);
-  border-bottom: 1px solid var(--el-border-color-lighter);
+  font-size: var(--pg-font-note);
+  line-height: var(--pg-line-note);
 
   .warn {
-    color: var(--el-color-warning);
-  }
-
-  .spacer {
-    flex: 1;
-  }
-}
-
-.mode {
-  border: 0;
-  background: transparent;
-  padding: 2px 6px;
-  border-radius: 4px;
-  font-size: 11px;
-  color: var(--el-text-color-secondary);
-  cursor: pointer;
-
-  &.on {
-    background: var(--el-fill-color);
-    color: var(--el-text-color-primary);
+    margin-left: 6px;
+    color: var(--pg-warning-text);
   }
 }
 
@@ -861,16 +1201,16 @@ async function discard() {
   padding: 7px 10px;
   border-bottom: 1px solid var(--el-border-color-lighter);
   color: var(--el-text-color-secondary);
-  font-size: 11px;
+  font-size: var(--pg-font-note);
   line-height: 1.6;
 }
 
 .citation-location {
-  color: var(--el-color-primary);
+  color: var(--pg-accent-text);
 }
 
 .citation-warning {
-  color: var(--el-color-warning);
+  color: var(--pg-warning-text);
 }
 
 .body {
@@ -879,20 +1219,80 @@ async function discard() {
   overflow: auto;
   padding: 8px;
 }
+.body.document-source {
+  padding: 0;
+  background: var(--el-bg-color);
+  :deep(.code-block > .body) { overflow: visible; }
+  :deep(.code-block) { overflow: visible; }
+}
+
+/* A round's change: each step's difference in a frame, eight apart, as the changes tab draws them. */
+.change-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+
+  :deep(.change-diff) {
+    flex: none;
+    overflow: hidden;
+    border: 1px solid var(--el-border-color-lighter);
+    border-radius: var(--pg-radius-control);
+  }
+}
+
+/* Said in the panel itself, sixteen in — not on a card (board 41). */
+.no-preview {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  /* Sixteen from the panel's edges: the body around it has eight of its own. */
+  padding: 8px;
+  color: var(--el-text-color-regular);
+  font-size: var(--pg-font-aux);
+  line-height: var(--pg-line-aux);
+
+  h3 { margin: 10px 0 4px; color: var(--el-text-color-primary); font-size: var(--pg-font-ui); font-weight: 600; line-height: var(--pg-line-ui); }
+  p { margin: 0; overflow-wrap: anywhere; }
+}
+.no-preview-sign {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--pg-radius-control);
+  background: var(--el-fill-color-light);
+  font-size: 1rem;
+}
+.no-preview-download {
+  display: inline-flex;
+  align-items: center;
+  height: 32px;
+  margin-top: 12px;
+  padding: 0 12px;
+  border: 1px solid var(--el-border-color);
+  border-radius: var(--pg-radius-control);
+  background: var(--el-bg-color);
+  color: var(--el-text-color-primary);
+  font-size: var(--pg-font-ui);
+  text-decoration: none;
+
+  &:hover { border-color: var(--el-border-color-hover); background: var(--el-fill-color-lighter); }
+}
 
 .note {
   padding: 16px 12px;
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--el-text-color-secondary);
 
   &.bad {
-    color: var(--el-color-danger);
+    color: var(--pg-danger-text);
   }
 }
 
 .saved {
-  font-size: 11px;
-  color: var(--el-color-success);
+  font-size: var(--pg-font-note);
+  color: var(--pg-success-text);
   flex: 0 0 auto;
 }
 
@@ -902,11 +1302,24 @@ async function discard() {
   border: 0;
   resize: none;
   padding: 10px 12px;
-  font: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace;
+  font: 0.75rem/1.6 ui-monospace, SFMono-Regular, Menlo, monospace;
   color: var(--el-text-color-primary);
   background: var(--el-bg-color);
-  outline: none;
   tab-size: 4;
+}
+
+/* The app's ring, pulled inside: the box fills the panel, which clips. */
+.editor:focus-visible {
+  outline-offset: -2px;
+}
+
+.editor-note {
+  flex: none;
+  margin: 8px 10px;
+  padding: 6px 10px;
+  border-radius: var(--pg-radius-control);
+  background: var(--el-fill-color-light);
+  color: var(--el-text-color-regular);
 }
 
 .editbar {
@@ -920,15 +1333,15 @@ async function discard() {
   border: 1px solid var(--el-border-color);
   background: var(--el-bg-color);
   padding: 4px 14px;
-  border-radius: 6px;
-  font-size: 12px;
+  border-radius: var(--pg-radius-tag);
+  font-size: 0.75rem;
   color: var(--el-text-color-regular);
   cursor: pointer;
 
   &.primary {
-    background: #000;
-    border-color: #000;
-    color: #fff;
+    background: var(--pg-solid);
+    border-color: var(--pg-solid);
+    color: var(--pg-on-solid);
   }
 
   &:disabled {
@@ -938,28 +1351,51 @@ async function discard() {
 }
 
 .conflict {
+  flex: none;
+  margin: 8px 10px;
+  padding: 8px 10px;
+  border-radius: var(--pg-radius-control);
+  background: var(--el-color-warning-light-9);
+  color: var(--pg-warning-text);
+  font-size: var(--pg-font-note);
+  line-height: var(--pg-line-note);
+}
+
+.conflict-text {
   display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 10px;
-  font-size: 12px;
-  color: var(--el-color-warning);
-  background: color-mix(in srgb, var(--el-color-warning) 8%, transparent);
-  border-bottom: 1px solid var(--el-border-color-lighter);
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
 
-  .link {
-    border: 0;
-    background: transparent;
-    cursor: pointer;
-    font-size: 12px;
-    text-decoration: underline;
-    color: var(--el-text-color-primary);
-    padding: 0 2px;
+.conflict-icon {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin-top: 2px;
+}
 
-    &.danger {
-      color: var(--el-color-danger);
-    }
-  }
+.conflict-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.conflict-diff {
+  margin-top: 8px;
+  max-height: 16em;
+  overflow: auto;
+  background: var(--el-bg-color);
+  border-radius: var(--pg-radius-tag);
+  color: var(--el-text-color-primary);
+}
+
+.conflict-same {
+  margin: 0;
+  padding: 6px 8px;
+  color: var(--el-text-color-secondary);
 }
 
 .image-wrap {
@@ -968,7 +1404,7 @@ async function discard() {
 
   img {
     max-width: 100%;
-    border-radius: 6px;
+    border-radius: var(--pg-radius-tag);
   }
 }
 
@@ -983,7 +1419,7 @@ async function discard() {
 .pdf-frame {
   flex: 1 1 0;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--pg-radius-tag);
   min-width: 0;
   min-height: 0;
 }
@@ -996,7 +1432,7 @@ async function discard() {
   min-height: 120px;
 }
 .media-wrap audio { width: 100%; }
-.media-wrap video { width: 100%; max-height: 70vh; border-radius: 8px; background: var(--el-color-black); }
+.media-wrap video { width: 100%; max-height: 70vh; border-radius: var(--pg-radius-control); background: var(--el-color-black); }
 .media-fallback {
   display: flex;
   align-items: center;
@@ -1004,14 +1440,14 @@ async function discard() {
   gap: 6px 12px;
   padding: 8px 2px 0;
   color: var(--el-text-color-secondary);
-  font-size: 11px;
+  font-size: var(--pg-font-note);
 }
-.media-fallback a, .media-error a { color: var(--el-color-primary); text-decoration: none; }
+.media-fallback a, .media-error a { color: var(--pg-accent-text); text-decoration: none; }
 .media-fallback a:hover, .media-error a:hover { text-decoration: underline; }
-.media-meta, .media-loading { margin: 0; padding: 6px 0; color: var(--el-text-color-secondary); font-size: 11px; }
-.media-error { margin: 8px 0; color: var(--el-color-warning); font-size: 12px; }
+.media-meta, .media-loading { margin: 0; padding: 6px 0; color: var(--el-text-color-secondary); font-size: var(--pg-font-note); }
+.media-error { margin: 8px 0; color: var(--pg-warning-text); font-size: 0.75rem; }
 .media-error a { margin-left: 6px; }
-.media-error button { margin: 0 6px; padding: 0; border: 0; background: transparent; color: var(--el-color-primary); cursor: pointer; font: inherit; }
+.media-error button { margin: 0 6px; padding: 0; border: 0; background: transparent; color: var(--pg-accent-text); cursor: pointer; font: inherit; }
 .media-error button:hover { text-decoration: underline; }
 
 /* The spreadsheet component sizes itself to its container, so the chain from
@@ -1028,22 +1464,75 @@ async function discard() {
   min-height: 0;
 }
 
-/* Mirrors TurnCard's markdown rules, tables included — the UA stylesheet draws
-   no table borders, so a GFM table would read as aligned text without them. */
+/* A document read in the panel (ui-details 25): 15/26 in the page's ink, 24
+   under the bar and 28 in from the sides (the body around it has eight of its
+   own). Its title is 20/30 with twelve under it; a list's lines are four
+   apart, each behind a quiet "·" at the title's edge, its words eight on. The
+   rest follows an answer's rules (AnswerText), a size smaller; tables have
+   their borders — the UA stylesheet draws none, and a GFM table would read as
+   aligned text without them. */
 .md {
-  font-size: 13px;
-  line-height: 1.7;
+  padding: 16px 20px;
+  color: var(--el-text-color-primary);
+  font-size: 0.9375rem;
+  line-height: 1.625rem;
+
+  :deep(.markdown-content > :first-child) { margin-top: 0; }
+  :deep(.markdown-content > :last-child) { margin-bottom: 0; }
+
+  :deep(:is(h1, h2, h3, h4, h5, h6)) {
+    margin: 24px 0 12px;
+    font-size: 0.9375rem;
+    font-weight: 600;
+    line-height: 1.625rem;
+  }
+  /* Sized by the level that was written: the tag, or the class MarkdownView
+     keeps it in when it shifts the levels (headingBase). */
+  :deep(:is(h1, h2)) { font-size: 1.25rem; line-height: 1.875rem; }
+  :deep(h3) { font-size: 1.0625rem; line-height: 1.625rem; }
+  :deep(:is(.md-h1, .md-h2)) { font-size: 1.25rem; line-height: 1.875rem; }
+  :deep(.md-h3) { font-size: 1.0625rem; line-height: 1.625rem; }
+  :deep(:is(.md-h4, .md-h5, .md-h6)) { font-size: 0.9375rem; line-height: 1.625rem; }
+  :deep(:is(h1, h2, h3, h4, h5, h6) + *) { margin-top: 0; }
+  :deep(:is(strong, b)) { font-weight: 600; }
 
   :deep(p) {
-    margin: 0.4em 0;
+    margin: 12px 0;
   }
+
+  :deep(ul),
+  :deep(ol) {
+    margin: 12px 0;
+    padding-left: 0;
+  }
+  :deep(ul) { list-style: none; }
+  :deep(ul > li:not(.task-list-item)) {
+    position: relative;
+    padding-left: 12px;
+  }
+  :deep(ul > li:not(.task-list-item)::before) {
+    content: "·";
+    position: absolute;
+    left: 0;
+    color: var(--el-text-color-secondary);
+  }
+  :deep(ol) { padding-left: 20px; }
+  :deep(ol > li) { padding-left: 8px; }
+  :deep(li::marker) {
+    color: var(--el-text-color-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+  :deep(li) { margin: 4px 0; }
+  :deep(li > p),
+  :deep(li > ul),
+  :deep(li > ol) { margin: 4px 0; }
 
   :deep(pre) {
     background: var(--el-fill-color-light);
     padding: 8px 10px;
-    border-radius: 6px;
+    border-radius: var(--pg-radius-tag);
     overflow-x: auto;
-    font: 12px/1.55 ui-monospace, monospace;
+    font: 0.75rem/1.55 ui-monospace, monospace;
   }
 
   :deep(code) {
@@ -1051,16 +1540,10 @@ async function discard() {
     font-size: 0.92em;
   }
 
-  :deep(ul),
-  :deep(ol) {
-    padding-left: 1.4em;
-    margin: 0.4em 0;
-  }
-
   :deep(table) {
     border-collapse: collapse;
     margin: 0.5em 0;
-    font-size: 13px;
+    font-size: 0.8125rem;
     display: block;
     width: max-content;
     max-width: 100%;

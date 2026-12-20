@@ -33,11 +33,21 @@ func Display(oldContent, newContent string, context int) (string, int) {
 	if context <= 0 {
 		context = DefaultContext
 	}
-	oldLines := splitLines(oldContent)
-	newLines := splitLines(newContent)
+	// Compare the same terminated lines as Stat and Unified. In particular,
+	// appending to an unterminated last line also replaces that line.
+	oldLines := patchLines(oldContent)
+	newLines := patchLines(newContent)
 	chunks := Lines(oldLines, newLines)
 
 	width := len(strconv.Itoa(max(len(oldLines), len(newLines))))
+	out, firstChanged := renderChunks(chunks, context, width)
+	return strings.Join(out, "\n"), firstChanged
+}
+
+// renderChunks is Display's rendering of an edit script: one row per changed
+// line, unchanged runs folded to context lines on each side, numbers width
+// wide. It also says the first changed line's number in the new text.
+func renderChunks(chunks []Chunk, context, width int) ([]string, int) {
 	num := func(n int) string { return fmt.Sprintf("%*d", width, n) }
 
 	var (
@@ -54,7 +64,7 @@ func Display(oldContent, newContent string, context int) (string, int) {
 				firstChanged = newNum
 			}
 			for _, line := range c.Lines {
-				out = append(out, "+"+num(newNum)+" "+line)
+				out = append(out, "+"+num(newNum)+" "+strings.TrimSuffix(line, "\n"))
 				newNum++
 			}
 			previousWasChange = true
@@ -64,7 +74,7 @@ func Display(oldContent, newContent string, context int) (string, int) {
 				firstChanged = newNum
 			}
 			for _, line := range c.Lines {
-				out = append(out, "-"+num(oldNum)+" "+line)
+				out = append(out, "-"+num(oldNum)+" "+strings.TrimSuffix(line, "\n"))
 				oldNum++
 			}
 			previousWasChange = true
@@ -73,7 +83,7 @@ func Display(oldContent, newContent string, context int) (string, int) {
 			nextIsChange := i+1 < len(chunks) && chunks[i+1].Kind != Equal
 			emit := func(from, to int) {
 				for j := from; j < to; j++ {
-					out = append(out, " "+num(oldNum)+" "+c.Lines[j])
+					out = append(out, " "+num(oldNum)+" "+strings.TrimSuffix(c.Lines[j], "\n"))
 					oldNum++
 					newNum++
 				}
@@ -121,7 +131,17 @@ func Display(oldContent, newContent string, context int) (string, int) {
 			previousWasChange = false
 		}
 	}
-	return strings.Join(out, "\n"), firstChanged
+	return out, firstChanged
+}
+
+// Retain terminators for Git patches and line totals: adding only a final
+// newline replaces the last line in Git, even when its visible text is equal.
+func patchLines(s string) []string {
+	lines := strings.SplitAfter(s, "\n")
+	if lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	return lines
 }
 
 // Unified renders a standard unified patch, the kind `git apply` accepts.
@@ -130,8 +150,8 @@ func Unified(path, oldContent, newContent string, context int) string {
 	if context <= 0 {
 		context = DefaultContext
 	}
-	oldLines := splitLines(oldContent)
-	newLines := splitLines(newContent)
+	oldLines := patchLines(oldContent)
+	newLines := patchLines(newContent)
 
 	// Flatten to per-line ops so hunk boundaries are easy to find.
 	type op struct {
@@ -210,7 +230,9 @@ func Unified(path, oldContent, newContent string, context int) string {
 		fmt.Fprintf(&b, "@@ -%d,%d +%d,%d @@\n", hunkOldStart, oldCount, hunkNewStart, newCount)
 		for _, l := range body {
 			b.WriteString(l)
-			b.WriteByte('\n')
+			if !strings.HasSuffix(l, "\n") {
+				b.WriteString("\n\\ No newline at end of file\n")
+			}
 		}
 
 		// Advance the counters past the emitted hunk.
@@ -232,7 +254,17 @@ func Unified(path, oldContent, newContent string, context int) string {
 
 // Stat counts added and removed lines, for the "+3 -1" badge in the UI.
 func Stat(oldContent, newContent string) (added, removed int) {
-	for _, c := range Lines(splitLines(oldContent), splitLines(newContent)) {
+	return lineStat(patchLines(oldContent), patchLines(newContent))
+}
+
+// FragmentStat counts changed lines in replacement snippets. Their boundaries
+// can fall inside a file, so a missing final newline does not identify its EOF.
+func FragmentStat(oldText, newText string) (added, removed int) {
+	return lineStat(splitLines(oldText), splitLines(newText))
+}
+
+func lineStat(oldLines, newLines []string) (added, removed int) {
+	for _, c := range Lines(oldLines, newLines) {
 		switch c.Kind {
 		case Insert:
 			added += len(c.Lines)

@@ -77,6 +77,61 @@ type awActivityTestClient struct {
 	release <-chan struct{}
 }
 
+func TestWorkflowRateLimitActivityTracksTheCurrentWaitOnly(t *testing.T) {
+	h := NewHub()
+	h.Publish(Event{Type: EvRunStart, RunID: "one"})
+	finish := h.beginWorkflowRateLimitWait("one", 60*time.Second+900*time.Millisecond)
+	if wait, ok := h.agentWorkflowActivity("one"); !ok || wait.node.Phase != "rate_limited" || wait.node.RetryInSeconds != 61 {
+		t.Fatalf("first snapshot during wait = %+v", wait)
+	}
+	h.Publish(Event{Type: EvRunStart, RunID: "two"})
+	next := h.beginWorkflowRateLimitWait("two", 8*time.Second)
+	finish()
+	h.beginWorkflowRateLimitWait("one", time.Minute)()
+	if wait, _ := h.agentWorkflowActivity("two"); wait.node.RetryInSeconds != 8 {
+		t.Fatalf("previous attempt cleared current wait: %+v", wait)
+	}
+	next()
+	next()
+	if resumed, _ := h.agentWorkflowActivity("two"); resumed.node.Phase != "model" || resumed.node.RetryInSeconds != 0 {
+		t.Fatalf("released wait retained: %+v", resumed)
+	}
+	h.beginWorkflowRateLimitWait("two", time.Nanosecond)
+	// The wait ends a nanosecond from now, and the clock moves in steps of tens of them: let it pass before asking.
+	time.Sleep(time.Millisecond)
+	if expired, _ := h.agentWorkflowActivity("two"); expired.node.Phase == "rate_limited" {
+		t.Fatalf("expired wait retained: %+v", expired)
+	}
+}
+
+func TestWorkflowRepeatRateLimitActivityIsScopedToRunningItems(t *testing.T) {
+	h, _, _, run, _ := awActivityHarness(t)
+	owner := identity.LocalScope("alice")
+	run.OwnerID = sessionResultOwnerKey(&owner)
+	left, right := run.Steps[1], run.Steps[2]
+	leftHub, rightHub := h.session(left.SessionID).Hub(), h.session(right.SessionID).Hub()
+	leftHub.beginWorkflowRateLimitWait(left.ActiveRunID, 70*time.Second)
+	endRight := rightHub.beginWorkflowRateLimitWait(right.ActiveRunID, 32*time.Second)
+	items := []af.RepeatItem{
+		{Index: 0, Status: af.Running, SessionID: left.SessionID, ActiveRunID: left.ActiveRunID},
+		{Index: 1, Status: af.Running, SessionID: right.SessionID, ActiveRunID: right.ActiveRunID},
+		{Index: 2, Status: af.Completed, SessionID: left.SessionID, ActiveRunID: left.ActiveRunID},
+		{Index: 3, Status: af.Running, SessionID: left.SessionID, ActiveRunID: right.ActiveRunID},
+	}
+	project := func() awNodeActivity {
+		node := awNodeActivity{}
+		h.psrv.projectWorkflowRepeatWaits(run, items, &node)
+		return node
+	}
+	if node := project(); node.Phase != "rate_limited" || node.RetryInSeconds != 32 || len(node.RateLimitedItems) != 2 || node.RateLimitedItems[1].ActiveRunID != right.ActiveRunID {
+		t.Fatal("wrong repeat countdowns", node)
+	}
+	endRight()
+	if node := project(); node.RetryInSeconds != 70 || len(node.RateLimitedItems) != 1 || node.RateLimitedItems[0].Index != 0 {
+		t.Fatal("resumed item still waiting", node)
+	}
+}
+
 type awActivitySequenceClient struct {
 	calls   int
 	release <-chan struct{}

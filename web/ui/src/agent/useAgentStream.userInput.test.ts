@@ -11,6 +11,22 @@ const request: PendingUserInput = {
 describe("user input stream lifecycle", () => {
   const streams: ReturnType<typeof useAgentStream>[] = [];
   afterEach(() => { for (const stream of streams.splice(0)) stream.disconnect(); vi.clearAllTimers(); });
+  it("keeps DSH confirmation answers out of chat and task history even on a malformed async resolution", () => {
+    vi.useFakeTimers();
+    const stream = useAgentStream();
+    streams.push(stream);
+    const pending: PendingUserInput = { ...request, questions: [], source: { kind: "dsh", server: "plugin", mode: "form", message: "Review change" } };
+    const result = { call_id: pending.call_id, text: "ok" };
+    const original = { seq: 1, messages: [], results: { [pending.call_id]: result }, live: { ...emptyLive(), pending_user_inputs: [pending] }, run: { active: true }, policy: { mode: "standard" as const }, usage: { input: 0, output: 0 }, context_tokens: 0 };
+    const resolution = { type: "user_input_resolved" as const, seq: 2, ts: 2, user_input_resolution: { request_id: pending.request_id, call_id: pending.call_id, async: true, status: "answered" as const, answers: { key: ["never-persist"] } } };
+    stream.apply({ type: "snapshot", seq: 1, ts: 1, snapshot: original });
+    stream.apply(resolution);
+    expect(stream.live.value.pending_user_inputs).toEqual([]);
+    expect(stream.results.value[pending.call_id]).toEqual(result);
+    const mirror = reduceTaskSessionEvent(original, resolution);
+    expect(mirror?.live.pending_user_inputs).toEqual([]);
+    expect(JSON.stringify(mirror)).not.toContain("never-persist");
+  });
   it("deduplicates requests, resolves only the matching ID and clears at run end", () => {
     vi.useFakeTimers();
     const stream = useAgentStream();

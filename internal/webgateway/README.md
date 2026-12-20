@@ -32,6 +32,11 @@ upstream dial deadline. Long-lived connections remain charged to the total
 budget. Close cancels pending dials, closes probing/queued/active connections,
 and joins all entry workers. Temporary Accept errors retry with capped backoff.
 
+A listener passed to New may first be wrapped by WebsitePool.Guard, which closes
+connections from the managed website pool as they are accepted. It has to be the
+innermost wrapper: a refused peer is then never classified, starts no TLS
+handshake and is not charged to any of the limits above.
+
 Local checks:
 
 ~~~sh

@@ -1,0 +1,5 @@
+{
+  "extends": "../tsconfig.json",
+  "include": ["../src/**/*.ts", "../src/**/*.vue", "./base-components.ts", "./BaseComponents.vue"],
+  "compilerOptions": { "noEmit": true, "types": ["vite/client", "node"] }
+}

@@ -2,7 +2,7 @@ package tools
 
 import "fmt"
 
-var optionalNativeNames = []string{WebServiceName, ShortcutManageName, ShortcutDeleteName, ShortcutMergeName, SkillSaveName, WatchName, WatchTestName, WatchDecideName, BackgroundTaskName, AgentWorkflowReadName, AgentWorkflowEditName, AgentWorkflowEnableName, AgentWorkflowRunName, "write", "edit", "bash", ShellTasksName, ShellOutputName, ShellStopName, "browser"}
+var optionalNativeNames = []string{ComputerName, WebServiceName, ShortcutManageName, ShortcutDeleteName, ShortcutMergeName, SkillSaveName, WatchDecideName, AgentWorkflowReadName, AgentWorkflowEditName, AgentWorkflowEnableName, AgentWorkflowRunName, "write", "edit", "bash", ShellDescribeName, ProjectGitName, ShellTaskName, ShellTasksName, ShellOutputName, ShellStopName, "browser"}
 
 // HostNativeTool also finds a temporarily withheld host capability so model
 // metadata can stay current without registering it or granting its execution.
@@ -16,29 +16,34 @@ func (r *Registry) HostNativeTool(name string) (Tool, bool) {
 // nativeToolInstances keeps host-issued instances, including capabilities that
 // were initially withheld. Merely constructing these tools performs no action.
 func nativeToolInstances(o Options, writeRoots []string, spill string, r *Registry) map[string]Tool {
-	available := map[string]Tool{}
+	available := map[string]Tool{WebFetchName: &WebFetch{commands: o.runsCommands()}}
+	if o.WebSearch != nil {
+		available[WebSearchName] = &WebSearch{Config: o.WebSearch, Fetch: BuiltinSelected(o.Enabled, WebFetchName)}
+	}
 	for _, tool := range NewAgentWorkflowTools(o.AgentWorkflows) {
 		if !o.ReadOnly || tool.(ReadOnlyCapable).IsReadOnly() {
 			available[tool.Name()] = tool
 		}
 	}
 	if !o.ReadOnly {
+		if o.ProjectGit != nil && !o.Scope.Refuses() {
+			available[ProjectGitName] = &ProjectGit{Backend: o.ProjectGit}
+		}
 		if o.WebServices != nil {
 			available[WebServiceName] = &WebService{Backend: o.WebServices}
 		}
-		if o.BackgroundTasks != nil {
-			available[BackgroundTaskName] = &BackgroundTask{Backend: o.BackgroundTasks}
-		}
 		if o.Watches != nil {
-			for _, tool := range NewWatchTools(o.Watches) {
-				available[tool.Name()] = tool
-			}
+			available[WatchDecideName] = &WatchDecide{Backend: o.Watches}
 		}
 		available["write"] = &Write{Cwd: o.Cwd, Roots: writeRoots, FileAccess: o.FileAccess, Journal: o.Journal, ProtectionManifest: o.CommandProtectionManifest}
 		available["edit"] = &Edit{Cwd: o.Cwd, Roots: writeRoots, FileAccess: o.FileAccess, Journal: o.Journal, ProtectionManifest: o.CommandProtectionManifest}
-		available["bash"] = &Bash{Cwd: o.Cwd, Guard: o.Guard, SpillDir: spill, Scope: o.Scope, ProtectionManifest: o.CommandProtectionManifest, Jobs: o.ShellJobs}
-		for _, tool := range shellJobTools(o.ShellJobs) {
-			available[tool.Name()] = tool
+		// A later selection may restore Bash only where the host permits it.
+		if !o.Scope.Refuses() {
+			available["bash"] = &Bash{Cwd: o.Cwd, Guard: o.Guard, SpillDir: spill, Scope: o.Scope, ProtectionManifest: o.CommandProtectionManifest, Jobs: o.ShellJobs, Slots: o.CommandSlots}
+			available[ShellDescribeName] = &ShellDescribe{Scope: o.Scope}
+			for _, tool := range shellJobTools(o.ShellJobs) {
+				available[tool.Name()] = tool
+			}
 		}
 		if shortcutBackendAvailable(o.Shortcuts) {
 			available[ShortcutCreateName] = &ShortcutCreate{Backend: o.Shortcuts}
@@ -54,6 +59,9 @@ func nativeToolInstances(o Options, writeRoots []string, spill string, r *Regist
 		if skillAuthorBackendAvailable(o.SkillAuthor) {
 			available[SkillSaveName] = &SkillSave{Backend: o.SkillAuthor}
 		}
+	}
+	if o.Computer && !o.ReadOnly {
+		available[ComputerName] = &Computer{}
 	}
 	if o.Browser != nil {
 		mode := o.BrowserImageMode
@@ -88,6 +96,14 @@ func nativeToolInstances(o Options, writeRoots []string, spill string, r *Regist
 // coordination and MCP tools keep their objects; no selected name can invent a
 // capability for which this registry has no host-issued implementation.
 func (r *Registry) WithNativeSelection(enabled *[]string, childBrowser BrowserLink) (*Registry, func(), error) {
+	return r.WithNativeSelections(enabled, enabled, childBrowser)
+}
+
+// WithNativeSelections is WithNativeSelection with a separate selection for
+// the subagent's children, for a host that lets the conversation do what its
+// children may not (a group conversation's shell runs inside a boundary its
+// child processes do not carry).
+func (r *Registry) WithNativeSelections(enabled, childEnabled *[]string, childBrowser BrowserLink) (*Registry, func(), error) {
 	if r.nativeTools == nil {
 		return nil, nil, fmt.Errorf("native tool updates unavailable for this conversation")
 	}
@@ -138,12 +154,12 @@ func (r *Registry) WithNativeSelection(enabled *[]string, childBrowser BrowserLi
 	all := append(append(append([]Tool(nil), base[:start]...), insert...), base[start:]...)
 	next := NewRegistry(all...)
 	next.mcpStart, next.readOnly, next.spillDir = start+len(insert), r.readOnly, r.spillDir
-	next.results, next.scopedOutputRoot, next.nativeTools = r.results, r.scopedOutputRoot, r.nativeTools
+	next.results, next.scopedOutputRoot, next.nativeTools, next.commandScope = r.results, r.scopedOutputRoot, r.nativeTools, r.commandScope
 	next.sentinelEvent = r.sentinelEvent
 	next.resultDelivery = CloneResultDeliveryPolicy(r.resultDelivery)
 	apply := func() {
 		if child != nil {
-			child.Enabled = cloneNativeSelection(enabled)
+			child.Enabled = cloneNativeSelection(childEnabled)
 			child.Browser = nil
 			if opts.keeps("browser") {
 				child.Browser = childBrowser

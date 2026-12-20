@@ -36,18 +36,25 @@ function isHTTPURL(value: string): boolean {
 }
 
 /**
- * walk returns a sanitized copy, or null once the budget is blown — the caller
- * treats that as a refusal, because at that size the block is hostile or
- * useless either way.
+ * What walk returns once a budget is spent. Not null: null is a value an
+ * option holds as often as any other — a gap in a line, an axis bound left to
+ * ECharts — and no value JSON can carry is this.
  */
-function walk(value: unknown, depth: number, budget: { count: number }): unknown | null {
-  if (++budget.count > MAX_NODES || depth > MAX_DEPTH) return null;
+const OVER_BUDGET = Symbol("over budget");
+
+/**
+ * walk returns a sanitized copy, or OVER_BUDGET once a budget is spent — the
+ * caller treats that as a refusal, because at that size the block is hostile
+ * or useless either way.
+ */
+function walk(value: unknown, depth: number, budget: { count: number }): unknown {
+  if (++budget.count > MAX_NODES || depth > MAX_DEPTH) return OVER_BUDGET;
 
   if (Array.isArray(value)) {
     const out = new Array(value.length);
     for (const [i, item] of value.entries()) {
       const safe = walk(item, depth + 1, budget);
-      if (safe === null) return null;
+      if (safe === OVER_BUDGET) return OVER_BUDGET;
       out[i] = safe;
     }
     return out;
@@ -56,16 +63,16 @@ function walk(value: unknown, depth: number, budget: { count: number }): unknown
     const out: Record<string, unknown> = {};
     for (const [key, item] of Object.entries(value)) {
       const safe = cleanEntry(key, item, depth, budget);
-      if (safe === null) return null;
+      if (safe === OVER_BUDGET) return OVER_BUDGET;
       out[key] = safe;
     }
     return out;
   }
-  if (typeof value === "string" && value.length > MAX_STRING_LENGTH) return null;
+  if (typeof value === "string" && value.length > MAX_STRING_LENGTH) return OVER_BUDGET;
   return value;
 }
 
-function cleanEntry(key: string, value: unknown, depth: number, budget: { count: number }): unknown | null {
+function cleanEntry(key: string, value: unknown, depth: number, budget: { count: number }): unknown {
   if (DROP_KEYS.has(key) || DROP_REGEXP_KEYS.has(key)) return undefined;
 
   if (URL_KEYS.has(key)) {
@@ -98,6 +105,6 @@ export function sanitizeEChartsOption(source: string): SanitizeResult {
     return { ok: false, reason: "shape" };
   }
   const safe = walk(parsed, 0, { count: 0 });
-  if (safe === null || typeof safe !== "object") return { ok: false, reason: "budget" };
+  if (safe === OVER_BUDGET || typeof safe !== "object" || safe === null) return { ok: false, reason: "budget" };
   return { ok: true, option: safe as Record<string, unknown> };
 }

@@ -52,6 +52,25 @@ func LocalScope(username string) Scope {
 	}
 }
 
+// RoomProject marks the scope of a group conversation. Local accounts use
+// "default"; a room's scope differs only here and in its subject, so the
+// catalog stores rooms in the same columns and no account can collide with one
+// (the subject derives from a different issuer).
+const RoomProject = "room"
+
+// RoomScope is the ownership scope of a group conversation: the conversation,
+// its workspace, memory, journal and checkpoints belong to the room, not to
+// any member. Members reach it through the room's membership list.
+func RoomScope(roomID string) Scope {
+	return Scope{
+		AppID: "pogo", TenantID: "local",
+		SubjectID: DeriveSubject("pogo", "room", "local", roomID), ProjectID: RoomProject,
+	}
+}
+
+// IsRoom reports whether the scope belongs to a group conversation.
+func (s Scope) IsRoom() bool { return s.ProjectID == RoomProject }
+
 // subjectID derives the internal subject identity: sha256 over app, issuer,
 // tenant and upstream subject, each length-prefixed. Hashing keeps same-named
 // users under different derivations distinct; the prefixes make the preimage

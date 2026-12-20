@@ -16,21 +16,51 @@ import MarkdownView from "./MarkdownView.vue";
 import AnswerText from "./AnswerText.vue";
 import ShortcutContent from "./ShortcutContent.vue";
 import ShortcutDetails from "./ShortcutDetails.vue";
+import { loadMath } from "./markdownMath";
 async function render(component: object, props: Record<string, unknown>) { return renderToString(createSSRApp({ render: () => h(component, props) })); }
 
 describe("Markdown shortcut display", () => {
   it("renders actual headings, formatting, lists and tables through the shared safe Markdown renderer", async () => {
     const source = "## 数据说明\n\n**重点**与`字段`\n\n- 第一项\n- 第二项\n\n| 名称 | 值 |\n| --- | --- |\n| 数据库 | example |";
     const html = await render(ShortcutContent, { content: source, language: "markdown" });
-    expect(html).toContain('<h2 id="数据说明">数据说明'); expect(html).toContain('class="heading-anchor"'); expect(html).toContain("<strong>重点</strong>");
+    expect(html).toMatch(/<h2 id="数据说明"[^>]*>数据说明/); expect(html).toContain('class="heading-anchor"'); expect(html).toContain("<strong>重点</strong>");
     expect(html).toContain("<code>字段</code>"); expect(html).toContain("<ul>"); expect(html).toContain("<table>");
     expect(html).not.toContain('data-language="markdown"');
     expect(source).toContain("## 数据说明");
   });
-  it("keeps text and other source formats as literal code without converting stored text", async () => {
-    for (const language of ["text", "yml", "bash", "properties"]) {
+  it("keeps code languages literal without converting stored text", async () => {
+    for (const language of ["sql", "yml", "bash", "properties"]) {
       const html = await render(ShortcutContent, { content: "# 保留原文\nkey=value", language });
       expect(html).toContain(`data-language="${language}"`); expect(html).toContain("# 保留原文"); expect(html).not.toContain("<h1>");
+    }
+  });
+  it.each([undefined, "", "text", "markdown"])("uses passive answer Markdown and math for prose language %s, with or without parts", async language => {
+    await loadMath();
+    const content = "**说明**\n下一行\n\n$$\\mathrm{Attention}(Q,K,V) = \\frac{QK^T}{\\sqrt{d_k}}V$$\n\n行内 $x^2$";
+    for (const structured of [false, true]) {
+      const parts: MessageInputPart[] | undefined = structured ? [{ type: "text", text: content }] : undefined;
+      const before = JSON.stringify(parts);
+      const html = await render(ShortcutContent, { content, language, parts });
+      expect(html).toContain('class="katex"'); expect(html).not.toContain("$$");
+      expect(html).toContain("<strong>说明</strong><br>"); expect(html).toContain("下一行");
+      expect(html).toContain("answer shortcut-markdown"); expect(html).not.toContain('data-language="text"');
+      expect(JSON.stringify(parts)).toBe(before);
+    }
+  });
+  it("renders formulas in the reference card details, including a nested default-language card", async () => {
+    await loadMath();
+    const content = "$$x^2$$";
+    for (const structured of [false, true]) {
+      const html = await render(ShortcutDetails, { title: "引用资料", content, ...(structured ? { parts: [{ type: "text", text: content }, { type: "shortcut", shortcut_id: "child", title: "内层", text: "$$y^2$$" }] } : {}) });
+      expect(html).toContain('class="katex"'); expect(html).not.toContain("$$");
+      if (structured) { expect(html).toContain('data-reference-kind="shortcut"'); expect(html.match(/class="katex"/g)).toHaveLength(2); }
+    }
+  });
+  it("keeps SQL formulas literal in details and structured text", async () => {
+    const content = "SELECT $$x^2$$, '$y$';";
+    for (const structured of [false, true]) {
+      const html = await render(ShortcutDetails, { title: "SQL", content, language: "sql", ...(structured ? { parts: [{ type: "text", text: content }] } : {}) });
+      expect(html).toContain('data-language="sql"'); expect(html).toContain("$$x^2$$"); expect(html).not.toContain('class="katex"');
     }
   });
   it("uses the same Markdown rule in card/information details and preserves ordered nested reference contents", async () => {
@@ -43,7 +73,7 @@ describe("Markdown shortcut display", () => {
     ];
     const before = JSON.stringify(parts), raw = inputPartsText(parts);
     const html = await render(ShortcutDetails, { title: "有序资料", content: raw, language: "markdown", parts });
-    const markers = ['<h2 id="前文">前文', "资料.csv", '<h2 id="后文">后文', "office", '<h3 id="嵌套标题">嵌套标题'];
+    const markers = ['<h2 id="前文" class="md-h2">前文', "资料.csv", '<h2 id="后文" class="md-h2">后文', "office", '<h3 id="嵌套标题" class="md-h3">嵌套标题'];
     let previous = -1; for (const marker of markers) { const index = html.indexOf(marker); expect(index).toBeGreaterThan(previous); previous = index; }
     expect(html).toContain('data-parse-skill="false"'); expect(html).toContain("<strong>内容</strong>");
     expect(JSON.stringify(parts)).toBe(before); expect(inputPartsText(parts)).toBe(raw);
@@ -90,7 +120,8 @@ describe("HTML Artifact Markdown segments", () => {
     const html = await render(MarkdownView, { source });
     expect(html).toContain('class="html-artifact'); expect(html).toContain("Demo"); expect(html).toContain("htmlArtifact.unavailable");
     const streaming = await render(MarkdownView, { source, streaming: true });
-    expect(streaming).not.toContain('class="html-artifact'); expect(streaming).toContain('data-language="json"');
+    // While the answer is written it holds its place in a frame (ui-details 14).
+    expect(streaming).not.toContain('class="html-artifact'); expect(streaming).toContain("contentBlock.generating");
   });
   it("keeps passive metadata and ordinary HTML fences as inert source code", async () => {
     const passive = await render(MarkdownView, { source, passive: true });
@@ -109,7 +140,7 @@ describe("Managed website Markdown segments", () => {
     expect(html).toContain('data-testid="web-artifact"'); expect(html).toContain("webArtifact.unavailable");
     expect(html).not.toContain("iframe");
     const streaming = await render(MarkdownView, { source, streaming: true });
-    expect(streaming).not.toContain('data-testid="web-artifact"'); expect(streaming).toContain('data-language="json"');
+    expect(streaming).not.toContain('data-testid="web-artifact"'); expect(streaming).toContain("contentBlock.generating");
   });
   it("leaves shared/passive website metadata as inert code", async () => {
     const passive = await render(MarkdownView, { source, passive: true });

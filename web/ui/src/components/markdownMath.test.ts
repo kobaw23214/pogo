@@ -1,6 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import MarkdownIt from "markdown-it";
-import { installMarkdownMath, renderMath } from "./markdownMath";
+import { inlineMathAt, installMarkdownMath, loadMath, renderMath } from "./markdownMath";
+
+// KaTeX is fetched on first use; these tests are about what it renders once
+// it is in. markdownMath.lazy.test.ts covers the moment before.
+beforeAll(() => loadMath());
 
 function engine() {
   const md = new MarkdownIt({ html: false });
@@ -34,5 +38,28 @@ describe("Markdown math", () => {
     expect(html).toContain("<code>$x$</code>");
     expect(html).toContain("katex");
     expect(html).toContain("$5.00 和 $10.00");
+  });
+  it("recognizes parenthesized, bracketed and inline display delimiters through the shared matcher", () => {
+    const source = String.raw`\(a^2\) 与 \[b^2\] 和 $$c^2$$`;
+    const tokens = engine().parseInline(source, {})[0].children!;
+    expect(tokens.filter(token => token.type === "math_inline").map(token => token.content)).toEqual(["a^2", "b^2", "c^2"]);
+    expect(engine().render(source).match(/class="katex"/g)).toHaveLength(3);
+    expect(inlineMathAt("$5 和 $6", 0)).toBeNull();
+    expect(inlineMathAt("$ x $", 0)).toBeNull();
+    expect(inlineMathAt("$x\ny$", 0)).toBeNull();
+    expect(inlineMathAt(String.raw`$x\$y$`, 0)?.source).toBe(String.raw`x\$y`);
+    expect(inlineMathAt("$x$", 0, 2)).toBeNull();
+  });
+  it("renders bracketed display math and keeps escaped delimiters and code literal", () => {
+    const html = engine().render("\\[\nx^2\n\\]\n\n`\\(code\\)` and \\\\(escaped\\)");
+    expect(html).toContain("katex-display");
+    expect(html).toContain("<code>\\(code\\)</code>");
+    expect(html.match(/class="katex"/g)).toHaveLength(1);
+  });
+  it.each(["$$x$$ and $$y$$", String.raw`\[x\] and \[y\]`])("keeps consecutive display delimiters as separate formulas: %s", source => {
+    const html = engine().render(source);
+    expect(html.match(/class="katex"/g)).toHaveLength(2);
+    expect(html).not.toContain("math-inline-error"); expect(html).not.toContain("math-block-error");
+    expect(html).toContain(" and ");
   });
 });

@@ -188,7 +188,7 @@ func savedSearchHistoryForTest(t *testing.T, result tools.Result, args json.RawM
 
 func TestSavedResultSourceRealSearchRetainsOriginAsLocalView(t *testing.T) {
 	registry, result, args, text := savedSearchResultForTest(t)
-	a := New(Config{Client: &fakeClient{}, Registry: registry, Citations: true})
+	a := newWithEvidence(Config{Client: &fakeClient{}, Registry: registry, Citations: true})
 	read := result.Details.(tools.ToolResultReadDetails)
 	original := a.sources.Next("mcp_logs_get_logs", tools.MCPDetails{Server: "logs", Tool: "get_logs"}, "original", text, nil)
 	original.Time = 1234
@@ -241,7 +241,7 @@ func TestSavedResultSourceRealSearchResumeRetainsParentAndRewind(t *testing.T) {
 	store.bindResult(read.ResultID, original)
 	local := store.Next(tools.ToolResultReadName, read, "saved-search", result.Text, args)
 	history := savedSearchHistoryForTest(t, result, args, local)
-	resumed := New(Config{Client: &fakeClient{}, Registry: registry, Citations: true})
+	resumed := newWithEvidence(Config{Client: &fakeClient{}, Registry: registry, Citations: true})
 	resumed.SetMessages(history)
 	binding, found := resumed.sources.resultOrigin(read.ResultID)
 	if !found || binding.ambiguous || binding.source == nil || !sameResultSource(binding.source, original) || binding.source.Time != 1234 || binding.source.CallID != "original" {
@@ -376,7 +376,7 @@ func TestSavedResultSourceObserveKeepsAmbiguity(t *testing.T) {
 
 func TestSavedResultSourceNativeRecoveryCountsMaterialWithoutNewTimestamp(t *testing.T) {
 	registry, _ := budgetRegistryForTest(t)
-	a := New(Config{Client: &fakeClient{}, Registry: registry, Citations: true})
+	a := newWithEvidence(Config{Client: &fakeClient{}, Registry: registry, Citations: true})
 	id := savedResultIDForTest("2")
 	original := savedPageSourceForTest(a.sources, "original", "https://example.com/report")
 	a.sources.bindResult(id, original)

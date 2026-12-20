@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -28,15 +29,38 @@ type sentinelToolBackend struct {
 	ownerKey, agentID, workspace string
 }
 
+func (m *Manager) boundBackgroundMaxTurns(requested int) int {
+	turns := 32
+	if host := m.effectiveMaxTurns(); host > 0 {
+		turns = min(turns, host)
+	}
+	if requested > 0 {
+		turns = min(turns, requested)
+	}
+	return turns
+}
+
 func (m *Manager) sentinelBackend(s *Session) tools.WatchBackend {
 	if s.studioID == "" || m.sentinels == nil {
 		return nil
 	}
 	return &sentinelToolBackend{m: m, s: s, ownerKey: sessionResultOwnerKey(s.owner), agentID: s.studioID, workspace: s.cwd}
 }
-func sentinelToolsSelected(selection *[]string) bool {
-	return tools.BuiltinSelected(selection, tools.WatchName) || tools.BuiltinSelected(selection, tools.BackgroundTaskName)
+
+// A managed historical binding granted only background_task, and only while
+// its trusted built-in Skill was selected. Keep that limit for existing
+// collectors after the guide has disappeared from the conversation catalog.
+func (m *Manager) legacySentinelPermission(a studioAgent, name string) bool {
+	if slices.Contains(a.SkillToolBindings, "background-tasks") {
+		return name == tools.BackgroundTaskName && tools.BuiltinSelected(a.Tools, name) && m.includedRetiredBackgroundSkill(a)
+	}
+	return tools.BuiltinSelected(a.Tools, name)
 }
+
+func (m *Manager) legacySentinelEnabled(a studioAgent) bool {
+	return m.legacySentinelPermission(a, tools.WatchName) || m.legacySentinelPermission(a, tools.BackgroundTaskName)
+}
+
 func (b *sentinelToolBackend) access(ctx context.Context, capability ...string) error {
 	name := tools.WatchName
 	if len(capability) > 0 {
@@ -52,9 +76,9 @@ func (b *sentinelToolBackend) access(ctx context.Context, capability ...string) 
 		return errors.New("哨兵会话绑定已失效")
 	}
 	a, ok := b.m.studio.get(b.agentID)
-	selected := ok && b.m.studioNativeSelected(a, name)
+	selected := ok && b.m.legacySentinelPermission(a, name)
 	if name == tools.WatchName {
-		selected = ok && sentinelToolsSelected(b.m.studioNativeSelection(a))
+		selected = ok && b.m.legacySentinelEnabled(a)
 	}
 	if !ok || a.Status != "ready" || !selected {
 		return errors.New("Agent 或哨兵工具已不可用")
@@ -443,17 +467,7 @@ var (
 )
 
 func (b *sentinelToolBackend) Test(ctx context.Context, raw json.RawMessage) (any, error) {
-	return b.checkScriptFor(ctx, raw, tools.WatchTestName)
-}
-
-// The capability comes from a trusted native entry point, never tool JSON.
-// Both entries share one bounded runner, while revoking watch_test still
-// revokes the legacy entry independently of background_task.
-func (b *sentinelToolBackend) checkScriptFor(ctx context.Context, raw json.RawMessage, capability string) (any, error) {
-	if capability != tools.WatchTestName && capability != tools.BackgroundTaskName {
-		return nil, errors.New("unsupported sentinel script-check capability")
-	}
-	if err := b.access(ctx, capability); err != nil {
+	if err := b.access(ctx, tools.WatchTestName); err != nil {
 		return nil, err
 	}
 	if err := (&tools.WatchTest{}).ValidateArgs(raw); err != nil {

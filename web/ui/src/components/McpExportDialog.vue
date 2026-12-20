@@ -10,6 +10,7 @@
 // GET /api/mcp, never the half-edited form), and the preview text is the one
 // and only artifact — copy and download serialize exactly what is shown.
 
+import { PgButton } from "@/components/base";
 import { computed, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { ElMessage } from "element-plus";
@@ -157,8 +158,8 @@ function downloadExport() {
       <div class="hint-row">
         <p class="hint" />
         <div class="hint-actions">
-          <button class="mini" @click="toggleAll(true)">{{ t("settingsDialog.mcpExpAll") }}</button>
-          <button class="mini" @click="toggleAll(false)">{{ t("settingsDialog.mcpExpNone") }}</button>
+          <PgButton size="sm" @click="toggleAll(true)">{{ t("settingsDialog.mcpExpAll") }}</PgButton>
+          <PgButton size="sm" @click="toggleAll(false)">{{ t("settingsDialog.mcpExpNone") }}</PgButton>
         </div>
       </div>
     </template>
@@ -272,39 +273,21 @@ function downloadExport() {
   /* Local copies of the settings dialog's shared primitives — its rules are
      scoped under .settings-dialog, which this teleported dialog is not. */
   .hint {
-    font-size: 11.5px;
+    font-size: var(--pg-font-note);
     color: var(--el-text-color-secondary);
     margin: 0;
     line-height: 1.5;
   }
 
   .note {
-    font-size: 12px;
+    font-size: 0.75rem;
     color: var(--el-text-color-secondary);
 
     &.bad {
-      color: var(--el-color-danger);
+      color: var(--pg-danger-text);
     }
   }
 
-  .mini {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    border: 1px dashed var(--el-border-color);
-    background: transparent;
-    padding: 3px 10px;
-    border-radius: 6px;
-    font: inherit;
-    font-size: 11.5px;
-    color: var(--el-text-color-secondary);
-    cursor: pointer;
-
-    &:hover {
-      color: var(--el-color-primary);
-      border-color: var(--el-color-primary);
-    }
-  }
 
   .hint-row {
     display: flex;
@@ -337,17 +320,17 @@ function downloadExport() {
     }
 
     span {
-      font-size: 11px;
+      font-size: var(--pg-font-note);
       color: var(--el-text-color-secondary);
     }
 
     input {
       border: 1px solid var(--el-border-color-lighter);
-      border-radius: 6px;
+      border-radius: var(--pg-radius-tag);
       background: var(--el-fill-color-blank);
       color: var(--el-text-color-primary);
       font: inherit;
-      font-size: 12px;
+      font-size: 0.75rem;
       padding: 4px 8px;
       outline: none;
       min-width: 0;
@@ -362,7 +345,7 @@ function downloadExport() {
     max-height: 180px;
     overflow: auto;
     border: 1px solid var(--el-border-color);
-    border-radius: 6px;
+    border-radius: var(--pg-radius-tag);
     padding: 4px 10px;
     margin: 6px 0;
   }
@@ -379,13 +362,13 @@ function downloadExport() {
   .mcp-export-pick-sum {
     margin-left: 8px;
     opacity: 0.65;
-    font-size: 12px;
+    font-size: 0.75rem;
   }
 
   .mcp-export-off {
     margin-left: 6px;
-    font-size: 11px;
-    color: var(--el-color-warning);
+    font-size: var(--pg-font-note);
+    color: var(--pg-warning-text);
     border: 1px solid var(--el-color-warning);
     border-radius: 4px;
     padding: 0 4px;
@@ -415,7 +398,7 @@ function downloadExport() {
 
     .lbl {
       display: block;
-      font-size: 12px;
+      font-size: 0.75rem;
       opacity: 0.7;
       margin-bottom: 4px;
     }
@@ -430,12 +413,12 @@ function downloadExport() {
 
   .mcp-export-var-name {
     font-family: var(--el-font-family-monospace, monospace);
-    color: var(--el-color-primary);
+    color: var(--pg-accent-text);
     white-space: nowrap;
   }
 
   .mcp-export-var-why {
-    font-size: 12px;
+    font-size: 0.75rem;
     opacity: 0.75;
   }
 
@@ -444,7 +427,7 @@ function downloadExport() {
 
     .lbl {
       display: block;
-      font-size: 12px;
+      font-size: 0.75rem;
       opacity: 0.7;
       margin-bottom: 4px;
     }
@@ -455,9 +438,9 @@ function downloadExport() {
     overflow: auto;
     background: var(--el-fill-color-light);
     border: 1px solid var(--el-border-color);
-    border-radius: 6px;
+    border-radius: var(--pg-radius-tag);
     padding: 10px;
-    font-size: 12px;
+    font-size: 0.75rem;
     line-height: 1.5;
     white-space: pre;
     margin: 0;

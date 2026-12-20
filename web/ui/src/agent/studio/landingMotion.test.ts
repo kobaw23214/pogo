@@ -1,55 +1,104 @@
+import { createLandingScenes } from "../../components/studio/landingScenes";
 import { describe, expect, it } from "vitest";
-import { heroLayerTravel, heroMotionLayers, landingMotionLayout, landingMotionScale, landingMotionPreference } from "../../components/studio/landingMotionConfig";
+import {
+  cinemaPlanes,
+  easeScene,
+  landingMotionPreference,
+  landingMotionPreferenceKey,
+} from "../../components/studio/landingMotionConfig";
 
 describe("landing motion preference", () => {
-  it("starts enabled on a first visit or with an unknown saved value", () => {
-    expect(landingMotionPreference(null)).toBe(true);
-    expect(landingMotionPreference("legacy")).toBe(true);
-  });
-
-  it("retains an explicit opt-out across visits", () => {
+  it("keeps the existing opt-out and defaults to motion for new visitors", () => {
+    expect(landingMotionPreferenceKey).toBe("pogo:landing-motion:v1");
     expect(landingMotionPreference("off")).toBe(false);
-    expect(landingMotionPreference("on")).toBe(true);
-  });
-
-  it("keeps parallax present but gentler with reduced motion", () => {
-    for (const layout of ["full", "compact", "mobile"] as const) {
-      expect(landingMotionScale(layout, true)).toBeGreaterThan(0);
-      expect(landingMotionScale(layout, true)).toBeLessThan(landingMotionScale(layout));
-    }
+    for (const saved of [null, "on", "legacy"]) expect(landingMotionPreference(saved)).toBe(true);
   });
 });
 
-describe("landing motion viewport constraints", () => {
-  it("keeps narrow layouts unpinned regardless of height", () => {
-    expect(landingMotionLayout(320, 900)).toBe("mobile");
-    expect(landingMotionLayout(900, 1200)).toBe("mobile");
+function scene(width: number, height: number) {
+  const nodes = new Map<string, HTMLElement>();
+  function find(selector: string) {
+    if (!nodes.has(selector)) {
+      nodes.set(selector, {
+        style: {},
+        offsetLeft: 0,
+        offsetTop: 0,
+        offsetWidth: 100,
+        offsetHeight: 100,
+        getBoundingClientRect: () => ({ left: 0 }),
+      } as unknown as HTMLElement);
+    }
+    return nodes.get(selector)!;
+  }
+  Object.assign(find(".opening-stage"), {
+    offsetWidth: width,
+    offsetHeight: height,
+    parentElement: { offsetHeight: height + 650 },
+  });
+  for (const id of [".anatomy-front", ".demo-window", ".example-group", ".bp5"]) {
+    Object.assign(find(id), { offsetTop: 2500 });
+  }
+  // The mobile board is centred using CSS translate. offsetLeft alone
+  // would shift every paper by 200px and crop the right side of the spread.
+  Object.assign(find(".opening-art"), { offsetLeft: -200 });
+  const root = { querySelector: find, clientHeight: height + 76 } as unknown as HTMLElement;
+  const handler = createLandingScenes(root)!;
+  handler.measure(height, 4600);
+  return { ...handler, find };
+}
+
+describe("landing chapter animation", () => {
+  it.each([
+    [1440, 824],
+    [375, 640],
+    [820, 1024],
+    [2560, 1004],
+  ])("unfolds all eleven layers at %i x %i and reverses to the original collage", (width, height) => {
+    const s = scene(width, height);
+    s.paint(0);
+    const positions = () => cinemaPlanes.map((plane) => s.find(".atlas-" + plane.id).style.transform);
+    const closed = positions();
+    expect(s.find(".opening-copy").style.opacity).toBe("1");
+    s.paint(650);
+    expect(s.find(".opening-copy").style.visibility).toBe("hidden");
+    expect(s.find(".atlas-center").style.opacity).toBe("1");
+    const open = positions();
+    for (const [i, plane] of cinemaPlanes.entries()) {
+      expect(open[i]).not.toBe(closed[i]);
+      const zoom = (pose: string) => Number(pose.match(/scale\(([^)]+)\)/)![1]);
+      expect(zoom(closed[i])).toBe(1);
+      expect(zoom(open[i])).toBeGreaterThan(1.2);
+      expect(zoom(open[i])).toBeLessThanOrEqual(1.4);
+      const [x, y] = width <= height ? plane.tall : plane.wide;
+      const [dx, dy] = open[i]
+        .match(/translate\(([^,]+),([^)]+)/)!
+        .slice(1)
+        .map(parseFloat);
+      expect(dx + 50).toBeCloseTo((width * x) / 100);
+      expect(dy + 50).toBeCloseTo((height * y) / 100);
+    }
+    s.paint(0);
+    expect(positions()).toEqual(closed);
+    expect(s.find(".opening-copy").style.visibility).toBe("");
   });
 
-  it("releases sticky scenes on short desktop screens", () => {
-    expect(landingMotionLayout(1440, 699)).toBe("compact");
-    expect(landingMotionLayout(1280, 720)).toBe("full");
+  it("seeks the collage, workspace, examples and end papers without waiting for timers", () => {
+    const s = scene(1280, 800);
+    for (const id of [".anatomy-front", ".demo-window", ".example-group", ".bp5"]) {
+      const style = s.find(id).style;
+      s.paint(0);
+      expect(style.translate).not.toBe("");
+      s.paint(2500);
+      expect(style.translate).toBe("");
+      s.paint(1950);
+      expect(style.translate).not.toBe("");
+    }
+    s.reset();
+    expect(s.find(".opening-copy").style.opacity).toBe("1");
+    expect(s.find(".demo-window").style.translate).toBe("");
   });
 
-  it("reduces travel on phones and short screens", () => {
-    expect(landingMotionScale("mobile")).toBeLessThan(landingMotionScale("compact"));
-    expect(landingMotionScale("compact")).toBeLessThan(landingMotionScale("full"));
-  });
-
-  it("keeps near planes perceptibly faster than distant planes", () => {
-    const far = heroMotionLayers.filter(layer => layer.depth === "far").map(layer => layer.y);
-    const near = heroMotionLayers.filter(layer => layer.depth === "near").map(layer => layer.y);
-    expect(Math.min(...near)).toBeGreaterThan(Math.max(...far) * 2);
-    expect(new Set(heroMotionLayers.map(layer => layer.selector)).size).toBe(11);
-  });
-
-  it("limits upward movement when a plane is already near the header", () => {
-    expect(heroLayerTravel(150, 10, 1)).toBeLessThanOrEqual(34);
-    expect(heroLayerTravel(150, 200, 1)).toBe(150);
-  });
-
-  it("applies the mobile factor before checking the image boundary", () => {
-    expect(heroLayerTravel(150, 200, 0.28)).toBeCloseTo(42);
-    expect(heroLayerTravel(150, 0, 0.28)).toBe(24);
+  it("eases only inside each paper's staggered time range", () => {
+    expect([-1, 0, 0.5, 1, 2].map(easeScene)).toEqual([0, 0, 0.5, 1, 1]);
   });
 });

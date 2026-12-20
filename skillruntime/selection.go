@@ -2,7 +2,6 @@ package skillruntime
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"github.com/yosukeno/pogo/skillruntime/core"
 	"sort"
@@ -21,6 +20,17 @@ type SelectionIssue struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
 }
+
+type selectionError struct {
+	code, message string
+}
+
+func (e *selectionError) Error() string { return e.message }
+
+func invalidSelection(format string, args ...any) error {
+	return &selectionError{"SELECTION_INVALID", fmt.Sprintf(format, args...)}
+}
+
 type ToolEntry struct {
 	ID            string              `json:"id"`
 	Package       core.PackageRef     `json:"package"`
@@ -102,7 +112,7 @@ func (s *Service) SelectionCatalog() SelectionCatalog {
 		p, err := s.catalogPackage(installed.Ref)
 		if err != nil {
 			entry.State = "unavailable"
-			entry.Issues = append(entry.Issues, SelectionIssue{"INTEGRITY_FAILED", "Skill 内容校验失败，请重新安装"})
+			entry.Issues = append(entry.Issues, SelectionIssue{"INTEGRITY_FAILED", "技能内容校验失败，请重新安装"})
 		} else {
 			entry.SkillID, entry.Description = p.Manifest.Skill.ID, p.Manifest.Skill.Description
 			entry.Required = p.Manifest.RequiresCapabilities
@@ -139,7 +149,7 @@ func normalizeSelectionIDs(ids []string) ([]string, error) {
 	out := []string{}
 	for _, id := range ids {
 		if len(id) > 200 || strings.TrimSpace(id) != id || id == "" {
-			return nil, errors.New("无效的 Skill ID")
+			return nil, invalidSelection("无效的技能 ID")
 		}
 		if !seen[id] {
 			seen[id] = true
@@ -172,10 +182,17 @@ func (s *Service) PlanSelection(input Selection) (SelectionPlan, error) {
 	for _, id := range input.SkillIDs {
 		sk, ok := byID[id]
 		if !ok || sk.State == "revoked" || sk.State == "unavailable" {
-			return out, fmt.Errorf("Skill 已停用或不可用：%s", id)
+			out.Issues = append(out.Issues, sk.Issues...)
+			code := "SELECTION_INVALID"
+			if sk.State == "revoked" {
+				code = "REVOKED"
+			} else if sk.State == "unavailable" {
+				code = "INTEGRITY_FAILED"
+			}
+			return out, &selectionError{code, fmt.Sprintf("技能已停用或不可用：%s", id)}
 		}
 		if seenPackages[sk.Package.ID] {
-			return out, fmt.Errorf("Skill %s 只能选择一个版本", sk.Name)
+			return out, invalidSelection("技能 %s 只能选择一个版本", sk.Name)
 		}
 		seenPackages[sk.Package.ID] = true
 		for _, issue := range sk.Issues {
@@ -200,14 +217,14 @@ func (s *Service) PlanSelection(input Selection) (SelectionPlan, error) {
 		neededSlots := map[string]bool{}
 		for _, provider := range p.Manifest.Providers {
 			if seenCapabilities[provider.Implements.ID] {
-				return out, fmt.Errorf("所选 Skill 重复提供能力 %s，请只保留一个提供该能力的 Skill", provider.Implements.ID)
+				return out, invalidSelection("所选技能重复提供能力 %s，请只保留一个提供该能力的技能", provider.Implements.ID)
 			}
 			seenCapabilities[provider.Implements.ID] = true
 			if provider.Driver != core.DriverProcessJSON || provider.Requests == nil || p.Contracts[provider.Implements.ID].Effects.MutatesExternalState {
-				return out, errors.New("所选工具不支持当前隔离执行环境")
+				return out, invalidSelection("所选工具不支持当前隔离执行环境")
 			}
 			if provider.Requests.Network != "none" {
-				return out, errors.New("所选工具要求未获授权的网络访问")
+				return out, invalidSelection("所选工具要求未获授权的网络访问")
 			}
 			profile, err := s.selectionProfile(provider.Requests.Limits)
 			if err != nil {
@@ -237,7 +254,7 @@ func (s *Service) PlanSelection(input Selection) (SelectionPlan, error) {
 			case core.SlotKindArtifacts:
 				ref = "artifacts:session-private"
 			default:
-				return out, errors.New("数据必须随 Skill 打包；不支持外部数据资源槽")
+				return out, invalidSelection("数据必须随技能打包；不支持外部数据资源槽")
 			}
 			out.Resources = append(out.Resources, SelectionResource{PackageID: sk.Package.ID, SlotID: slot.ID, Kind: slot.Kind, Description: slot.Description, ResourceRef: ref})
 			b.Resources = append(b.Resources, core.ResourceAssignment{PackageID: sk.Package.ID, SlotID: slot.ID, ResourceRef: ref})

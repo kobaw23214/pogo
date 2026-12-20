@@ -16,8 +16,9 @@ import {
   matchSkillFile,
   matchSkillRead,
   parseTaskNotification,
+  taskNotificationEnvelopes,
   readBodies,
-  subagentLiveness,
+  subagentSessions,
   subagentLiveStrip,
   subagentRows,
   subagentSteps,
@@ -388,81 +389,51 @@ describe("liveTodos", () => {
   });
 });
 
-describe("superseded task lists", () => {
-  const todoCall = (id: string) => ({ type: "tool_use" as const, id, name: "todo" as const, input: {} });
-  const todoResult = (id: string, over: Partial<ToolResult> = {}): ToolResult =>
-    result(id, { name: "todo", details: { todos: [{ task: "a", status: "pending" }] }, ...over });
-  const todoCalls = (items: ReturnType<typeof buildTimeline>): TimelineCall[] =>
-    items.flatMap((i) => (i.kind === "turn" ? i.calls.filter((c) => c.name === "todo") : []));
+describe("the list a task-list write replaced", () => {
+  const call = (id: string) => ({ type: "tool_use" as const, id, name: "todo" as const, input: {} });
+  const list = (id: string, ...todos: [string, "pending" | "in_progress" | "completed" | "blocked"][]): ToolResult =>
+    result(id, { name: "todo", details: { todos: todos.map(([task, status]) => ({ task, status })) } });
+  // Each todo call's previous list, as "task:status" pairs; null where it has none.
+  const previous = (items: TimelineItem[]) => items.flatMap((item) => item.kind === "turn"
+    ? item.calls.filter((c) => c.name === "todo").map((c) => c.previousTodos?.map((x) => `${x.task}:${x.status}`).join(",") ?? null) : []);
 
-  it("leaves only the newest settled write current", () => {
-    const calls = todoCalls(
-      buildTimeline(
-        [assistant("m1", [todoCall("c1")]), assistant("m2", [todoCall("c2")]), assistant("m3", [todoCall("c3")])],
-        { c1: todoResult("c1"), c2: todoResult("c2"), c3: todoResult("c3") },
-        emptyLive(),
-      ),
+  it("gives each write the list before it, across turns and within one", () => {
+    const items = buildTimeline(
+      [user("u1", "go"), assistant("a1", [call("c1")]), assistant("a2", [call("c2"), call("c3")])],
+      { c1: list("c1", ["a", "in_progress"], ["b", "pending"]), c2: list("c2", ["a", "completed"], ["b", "in_progress"]), c3: list("c3", ["a", "completed"], ["b", "blocked"]) },
+      emptyLive(),
     );
-    expect(calls.map((c) => c.superseded)).toEqual([true, true, undefined]);
+    expect(previous(items)).toEqual([null, "a:in_progress,b:pending", "a:completed,b:in_progress"]);
   });
 
-  it("marks earlier writes in the same turn too", () => {
-    // Two writes in one assistant message is a model mistake rather than a
-    // pattern, but the pass must not depend on turn boundaries to notice it.
-    const calls = todoCalls(
-      buildTimeline(
-        [assistant("m1", [todoCall("c1"), todoCall("c2")])],
-        { c1: todoResult("c1"), c2: todoResult("c2") },
-        emptyLive(),
-      ),
+  it("keeps comparing across steering, and starts over at a new question or after a clear", () => {
+    const items = buildTimeline(
+      [user("u1", "go"), assistant("a1", [call("c1")]), { ...user("s", "also this"), steering: true }, assistant("a2", [call("c2")]),
+        user("u2", "next"), assistant("a3", [call("c3")]), assistant("a4", [call("c4")]), assistant("a5", [call("c5")])],
+      { c1: list("c1", ["a", "pending"]), c2: list("c2", ["a", "completed"]), c3: list("c3", ["x", "pending"]), c4: result("c4", { name: "todo", details: { todos: null } }), c5: list("c5", ["y", "pending"]) },
+      emptyLive(),
     );
-    expect(calls.map((c) => c.superseded)).toEqual([true, undefined]);
+    expect(previous(items)).toEqual([null, "a:pending", null, "x:pending", null]);
   });
 
-  it("does not let a rejected write demote the list before it", () => {
-    // A refused call changed nothing — a list with two items in_progress never
-    // became the state — so the good list before it is still the plan.
-    const calls = todoCalls(
-      buildTimeline(
-        [assistant("m1", [todoCall("c1")]), assistant("m2", [todoCall("c2")])],
-        { c1: todoResult("c1"), c2: todoResult("c2", { is_error: true, text: "at most one" }) },
-        emptyLive(),
-      ),
+  it("skips a write that changed nothing: one rejected, or one that never finished", () => {
+    const live: Live = { ...emptyLive(), active: true, pending_tools: [{ call_id: "c4", name: "todo", args: {}, started_at: 0 }] };
+    const items = buildTimeline(
+      [user("u1", "go"), assistant("a1", [call("c1")]), assistant("a2", [call("c2")]), assistant("a3", [call("c3")]), assistant("a4", [call("c4")])],
+      { c1: list("c1", ["a", "in_progress"]), c2: { ...list("c2", ["a", "in_progress"], ["b", "in_progress"]), is_error: true, text: "at most one" }, c3: list("c3", ["a", "completed"]) },
+      live,
     );
-    expect(calls.map((c) => c.superseded)).toEqual([undefined, undefined]);
+    expect(previous(items)).toEqual([null, null, "a:in_progress", null]);
   });
 
-  it("does not let a still-running write demote the list before it", () => {
-    // Otherwise the plan would blank out for as long as the call is in flight —
-    // which is exactly while someone is watching it.
-    const live: Live = {
-      ...emptyLive(),
-      active: true,
-      pending_tools: [{ call_id: "c2", name: "todo", args: {}, started_at: 0 }],
-    };
-    const calls = todoCalls(
-      buildTimeline(
-        [assistant("m1", [todoCall("c1")]), assistant("m2", [todoCall("c2")])],
-        { c1: todoResult("c1") },
-        live,
-      ),
+  it("skips a write orphaned by a dead process, and keeps comparing with the list before it", () => {
+    const items = buildTimeline(
+      [user("u1", "go"), assistant("a1", [call("c1")]), assistant("a2", [call("c2")]), assistant("a3", [call("c3")])],
+      { c1: list("c1", ["a", "in_progress"]), c3: list("c3", ["a", "completed"]) },
+      emptyLive(),
     );
-    expect(calls[1].running).toBe(true);
-    expect(calls.map((c) => c.superseded)).toEqual([undefined, undefined]);
-  });
-
-  it("does not let an orphaned write demote the list before it", () => {
-    // The process died mid-call, so nothing was written. Same reasoning as a
-    // rejection: no result means no new state.
-    const calls = todoCalls(
-      buildTimeline(
-        [assistant("m1", [todoCall("c1")]), assistant("m2", [todoCall("c2")])],
-        { c1: todoResult("c1") },
-        emptyLive(),
-      ),
-    );
-    expect(calls[1].orphaned).toBe(true);
-    expect(calls.map((c) => c.superseded)).toEqual([undefined, undefined]);
+    expect(items.flatMap((item) => item.kind === "turn" ? item.calls.map((c) => c.orphaned) : [])).toEqual([false, true, false]);
+    expect(previous(items)).toEqual([null, null, "a:in_progress"]);
   });
 
   it("recognises a cleared list as a write", () => {
@@ -507,7 +478,7 @@ describe("task-owned todo history", () => {
     expect(projectTaskTodos(items).byUser.has("u2")).toBe(false);
   });
 
-  it("keeps each question's latest settled plan and supersedes only within that task", () => {
+  it("keeps each question's latest settled plan and compares writes only within that task", () => {
     const items = buildTimeline([...before, assistant("a2", [call("c2")]), user("u2", "next"), assistant("a3", [call("c3")])], {
       c1: list("c1", "old first"), c2: list("c2", "final first", "completed"), c3: list("c3", "second", "blocked"),
     }, emptyLive());
@@ -515,7 +486,7 @@ describe("task-owned todo history", () => {
     expect([...plans.byUser.values()].map(plan => [plan.userId, plan.callId, plan.todos[0]?.task])).toEqual([
       ["u1", "c2", "final first"], ["u2", "c3", "second"],
     ]);
-    expect(items.flatMap(item => item.kind === "turn" ? item.calls.map(tool => tool.superseded) : [])).toEqual([true, undefined, undefined]);
+    expect(items.flatMap(item => item.kind === "turn" ? item.calls.map(tool => tool.previousTodos?.[0]?.task) : [])).toEqual([undefined, "old first", undefined]);
     expect(plans.current?.todos).toEqual([{ task: "second", status: "blocked" }]);
   });
 
@@ -578,7 +549,7 @@ describe("task-owned todo history", () => {
     const items = buildTimeline(saved.messages, saved.results, emptyLive());
     expect(liveTodos(items)).toBeUndefined();
     expect(projectTaskTodos(items).byUser.get("u1")).toEqual({ userId: "u1", callId: "c2", todos: [] });
-    expect(items.flatMap(item => item.kind === "turn" ? item.calls.map(tool => tool.superseded) : [])).toEqual([true, undefined]);
+    expect(items.flatMap(item => item.kind === "turn" ? item.calls.map(tool => tool.previousTodos?.[0]?.task) : [])).toEqual([undefined, "old"]);
     expect(saved.results.c2.details.todos).toBeNull();
   });
 
@@ -1389,7 +1360,7 @@ describe("transcriptAction", () => {
     const messages = [
       assistant("m1", [{ type: "tool_use", id: "c1", name: "bash", input: { command: "ls" } }]),
     ] as Message[];
-    expect(transcriptAction(messages, { c1: result("c1") })).toBe("思考中…");
+    expect(transcriptAction(messages, { c1: result("c1") })).toBe("思考中");
   });
 
   it("reads as thinking when the tail is a harness nudge", () => {
@@ -1399,11 +1370,11 @@ describe("transcriptAction", () => {
       ]),
       user("u2", "[pogo] Turn checkpoint: keep working."),
     ] as Message[];
-    expect(transcriptAction(messages, { c1: result("c1") })).toBe("思考中…");
+    expect(transcriptAction(messages, { c1: result("c1") })).toBe("思考中");
   });
 
   it("an empty transcript reads as thinking, not as an error", () => {
-    expect(transcriptAction([], {})).toBe("思考中…");
+    expect(transcriptAction([], {})).toBe("思考中");
   });
 });
 
@@ -1422,7 +1393,7 @@ describe("childSessionId", () => {
   });
 });
 
-describe("subagentLiveness", () => {
+describe("subagentSessions", () => {
   const subTurn = (call: Partial<TimelineCall>): TimelineItem => ({
     kind: "turn",
     id: "t1",
@@ -1439,10 +1410,10 @@ describe("subagentLiveness", () => {
     const items = [
       subTurn({
         running: true,
-        liveFrames: [{ type: "session", session: "/s/subagents/a1.jsonl" }, { type: "turn_start", turn: 1 }],
+        liveFrames: [{ type: "session", session: "/s/subagents/a1.jsonl", agent_id: "retained" }, { type: "turn_start", turn: 1 }],
       }),
     ];
-    expect(subagentLiveness(items)).toEqual({ a1: true });
+    expect(subagentSessions(items)).toMatchObject({ a1: { running: true, agentId: "retained", frames: [{ type: "session" }, { turn: 1 }] } });
   });
 
   it("reads the settled id off the details once the frames are gone", () => {
@@ -1451,7 +1422,7 @@ describe("subagentLiveness", () => {
         result: result("c1", { details: { id: "s", mode: "explore", session: "/s/subagents/b2.jsonl" } }),
       }),
     ];
-    expect(subagentLiveness(items)).toEqual({ b2: false });
+    expect(subagentSessions(items)).toMatchObject({ b2: { running: false } });
   });
 
   it("lets a background task's status speak for it", () => {
@@ -1467,11 +1438,11 @@ describe("subagentLiveness", () => {
         },
       }),
     ];
-    expect(subagentLiveness(items)).toEqual({ c3: true });
+    expect(subagentSessions(items)).toMatchObject({ c3: { running: true } });
   });
 
   it("ignores calls that never produced a session id", () => {
-    expect(subagentLiveness([subTurn({ running: true })])).toEqual({});
+    expect(subagentSessions([subTurn({ running: true })])).toEqual({});
   });
 });
 
@@ -1505,5 +1476,51 @@ describe("subagentLiveTail", () => {
   it("is empty for a frame set without delta kinds", () => {
     const out = subagentLiveTail([f("session"), f("run_end")]);
     expect(out).toEqual({});
+  });
+});
+
+describe("what a group conversation hands the Agent with a request", () => {
+  it("keeps room chat and shared images out of the member's own message", () => {
+    const [item] = buildTimeline([{
+      id: "u1", role: "user", ts: 1,
+      author: { id: "u_a", name: "alice" },
+      content: [
+        { type: "image", image_ref: "uploads/mine.png" },
+        { type: "image", image_ref: "uploads/shot.png", input_room_events: true },
+        { type: "text", text: '<room_events count="2" omitted="1">\n<msg from="bob">hi</msg>\n</room_events>\n', input_room_events: true },
+        { type: "text", text: "@周报助手 看看" },
+      ],
+    }], {}, emptyLive());
+    expect(item).toMatchObject({ kind: "user", text: "@周报助手 看看", images: ["uploads/mine.png"], roomContext: { count: 2, omitted: 1, images: 1 } });
+  });
+
+  it("leaves an ordinary message as it was", () => {
+    const [item] = buildTimeline([{ id: "u1", role: "user", content: [{ type: "image", image_ref: "uploads/a.png" }, { type: "text", text: "看图" }] }], {}, emptyLive());
+    expect(item).toMatchObject({ kind: "user", text: "看图", images: ["uploads/a.png"] });
+    expect(item).not.toHaveProperty("roomContext");
+  });
+});
+
+describe("work item notices to the assistant", () => {
+  const work = (id: string, status: string, title: string, summary: string) => [
+    "<task-notification>",
+    "[SYSTEM NOTIFICATION - NOT USER INPUT] A work item's run completed. Tell the user in one or two sentences what was done.",
+    `Work item: ${id}`, `Title: ${JSON.stringify(title)}`, `Status: ${status}`, "Run ended: completed",
+    "The summary is the last answer in the item's conversation.", `Summary: ${JSON.stringify(summary)}`,
+    "</task-notification>",
+  ].join("\n");
+
+  it("reads the item, how its run ended, its title and its last answer — never the words meant for the model", () => {
+    const notice = parseTaskNotification(work("w3", "done", "写周报", "写好了 notes/weekly.md"));
+    expect(notice).toEqual({ id: "w3", kind: "work", workStatus: "done", brief: "写周报", failed: false, result: "写好了 notes/weekly.md" });
+    expect(JSON.stringify(notice)).not.toContain("SYSTEM NOTIFICATION");
+    expect(parseTaskNotification(work("w4", "blocked", "部署", "超时"))).toMatchObject({ workStatus: "blocked", failed: true });
+    expect(parseTaskNotification(work("w5", "needs_user", "选格式", "需要你决定：Markdown 还是纯文本？"))).toMatchObject({ workStatus: "needs_user", failed: false });
+  });
+
+  it("splits a message holding several notices, and keeps a message without whole envelopes as one", () => {
+    const both = `${work("w1", "done", "周报", "好了")}\n${work("w2", "done", "月报", "也好了")}`;
+    expect(taskNotificationEnvelopes(both).map(text => parseTaskNotification(text)?.id)).toEqual(["w1", "w2"]);
+    expect(taskNotificationEnvelopes("<task-notification>\nbroken")).toEqual(["<task-notification>\nbroken"]);
   });
 });

@@ -1,0 +1,4 @@
+import{Kn as e,Pn as t,Vn as n,Yn as r,bt as i,hn as a}from"./runtime-dom.esm-bundler-ICtaVcG5.js";import"./vue.runtime.esm-bundler-D2mDWyDF.js";import{r as o}from"./webServiceErrors-DEAMmJw1.js";import{m as s}from"./webUnits-xw9sd6Qr.js";t(),i();function c(t){let i=r([]),c=e(!1),l=e(!1),u=e(``),d=0,f;async function p(){let e=++d,n=new AbortController;f?.abort(),f=n,l.value=!0;try{let r=await s.versions(t().id,n.signal);if(e!==d)return;i.value=[...r.versions??[]].sort((e,t)=>t.number-e.number),c.value=!0,u.value=``}catch(t){e===d&&!n.signal.aborted&&(u.value=o(t))}finally{e===d&&(l.value=!1)}}return a(()=>{let{id:e,latest:n,version:r,activation:i,unit:a}=t();return[e,n,r,i?.version??0,i?.state??``,a?.updated_at??``].join(`
+`)},(e,t)=>{t!==void 0&&e.split(`
+`)[0]!==t.split(`
+`)[0]&&(i.value=[],c.value=!1),p()},{immediate:!0}),n(()=>{d++,f?.abort()}),{versions:i,loaded:c,loading:l,error:u,load:p}}export{c as t};

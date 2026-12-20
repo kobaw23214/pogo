@@ -19,7 +19,7 @@ type mcpBoundaryClient struct {
 }
 
 func TestAgentMCPCommitFailureAndBusyDoNotMutateRegistry(t *testing.T) {
-	a := New(Config{Client: &mcpBoundaryClient{}, Registry: tools.New(tools.Options{Cwd: t.TempDir()}), SystemPrompt: "system"})
+	a := newWithEvidence(Config{Client: &mcpBoundaryClient{}, Registry: tools.New(tools.Options{Cwd: t.TempDir()}), SystemPrompt: "system"})
 	tool, err := tools.NewMCPTool("fixture", &mcp.Tool{Name: "new", InputSchema: map[string]any{"type": "object"}}, 0, func(context.Context, string, json.RawMessage) (*mcp.CallToolResult, error) {
 		return &mcp.CallToolResult{}, nil
 	})
@@ -62,7 +62,7 @@ func (c *mcpBoundaryClient) Stream(ctx context.Context, _ string, _ []llm.Messag
 
 func TestAgentMCPRefreshOverheadAndRunGuard(t *testing.T) {
 	client := &mcpBoundaryClient{entered: make(chan struct{}), release: make(chan struct{})}
-	a := New(Config{Client: client, Registry: tools.New(tools.Options{Cwd: t.TempDir(), Todo: true}), SystemPrompt: "system", ContextEdit: ContextEditConfig{Trigger: 10000}})
+	a := newWithEvidence(Config{Client: client, Registry: tools.New(tools.Options{Cwd: t.TempDir(), Todo: true}), SystemPrompt: "system", ContextEdit: ContextEditConfig{Trigger: 10000}})
 	a.SetMessages([]llm.Message{llm.UserText("previous conversation")})
 	a.SetUsage(llm.Usage{Input: 17}, llm.Usage{})
 	a.lastInput, a.measuredThrough = 100, len(a.messages)

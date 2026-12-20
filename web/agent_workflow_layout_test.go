@@ -46,6 +46,7 @@ func TestAgentWorkflowLayoutHTTPIsolationAndLiveRevocation(t *testing.T) {
 		t.Fatal("layout did not start independently", layout)
 	}
 	body := af.LayoutSave{RequestID: "layout-change", ExpectedDefinitionRevision: d.Revision, Positions: map[string]af.Position{"review": {X: 300, Y: 150}, af.LayoutInputNode: {X: 20, Y: 150}}}
+	body.EdgePorts = map[string]af.EdgePorts{"__input::review": {Source: "bottom", Target: "top"}}
 	layout = awTestValue[af.Layout](t, awLayoutCall(t, h, aliceToken, http.MethodPut, a.ID, d.ID, body, 200), "layout")
 	if layout.LayoutRevision != 1 {
 		t.Fatal(layout)
@@ -69,7 +70,7 @@ func TestAgentWorkflowLayoutHTTPIsolationAndLiveRevocation(t *testing.T) {
 	body.ExpectedLayoutRevision = 1
 	awLayoutCall(t, h, aliceToken, http.MethodPut, a.ID, d.ID, body, 403)
 	retained := awTestValue[af.Layout](t, awLayoutCall(t, h, aliceToken, http.MethodGet, a.ID, d.ID, nil, 200), "layout")
-	if retained.LayoutRevision != 1 {
+	if retained.LayoutRevision != 1 || retained.EdgePorts["__input::review"] != body.EdgePorts["__input::review"] {
 		t.Fatal("revocation changed existing layout")
 	}
 	unchanged := awTestValue[af.Definition](t, awTestCall(t, h, aliceToken, a.ID, "read", map[string]any{"action": "get", "workflow_id": d.ID}, 200), "workflow")

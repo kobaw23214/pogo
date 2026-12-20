@@ -59,7 +59,8 @@ func probeNoCall(context.Context, string, json.RawMessage) (*mcp.CallToolResult,
 //
 // Failures are the payload, not the error return: the probe exists to answer
 // "why doesn't this connect", so ok:false carrying the reason is a successful
-// diagnostic. The startup budget is the entry's own StartupTimeout — probing
+// diagnostic. The reason goes to a browser, so the entry's credentials are
+// taken out of it first (redact.go). The startup budget is the entry's own StartupTimeout — probing
 // must not be more patient than the real connection would be.
 func Probe(ctx context.Context, name string, cfg *ServerConfig, logger *slog.Logger) *ProbeResult {
 	c := newConn(ctx, name, cfg, logger)
@@ -67,14 +68,14 @@ func Probe(ctx context.Context, name string, cfg *ServerConfig, logger *slog.Log
 
 	transport, err := c.buildTransport()
 	if err != nil {
-		return &ProbeResult{Error: err.Error()}
+		return &ProbeResult{Error: c.redact(err.Error())}
 	}
 	client := mcp.NewClient(&mcp.Implementation{Name: "pogo"}, nil)
 	sctx, cancel := context.WithTimeout(c.ctx, cfg.StartupTimeout())
 	defer cancel()
 	cs, err := client.Connect(sctx, transport, nil)
 	if err != nil {
-		return &ProbeResult{Error: err.Error()}
+		return &ProbeResult{Error: c.redact(err.Error())}
 	}
 	defer func() { _ = cs.Close() }()
 
@@ -87,7 +88,7 @@ func Probe(ctx context.Context, name string, cfg *ServerConfig, logger *slog.Log
 		}
 		res, err := cs.ListTools(sctx, params)
 		if err != nil {
-			return &ProbeResult{Error: err.Error()}
+			return &ProbeResult{Error: c.redact(err.Error())}
 		}
 		for _, t := range res.Tools {
 			if !cfg.Allows(t.Name) {

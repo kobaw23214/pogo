@@ -9,14 +9,24 @@ const emit = defineEmits<{ suggest: [string] }>();
 
 const { t } = useI18n();
 
-// The trailing '/' the tool writes is the only type information in the text, so
-// the renderer reads it back rather than asking the server for a second shape.
-const entries = computed(() =>
-  props.result.text
-    .split("\n")
-    .filter((line) => line !== "" && !line.startsWith("["))
-    .map((name) => ({ name, dir: name.endsWith("/") })),
-);
+// Both ls and a directory read can append a multi-line workspace note.
+// Split at the paragraph boundary so its paths never become directory entries.
+const workspaceMarker = "\n\n[工作区概览]";
+const listing = computed(() => {
+  const text = props.result.text;
+  const start = text.indexOf(workspaceMarker);
+  // Brackets are valid in filenames. Drop only the host's preamble and
+  // limit note, leaving the original item lines (including [name].txt).
+  const lines = (start < 0 ? text : text.slice(0, start)).split("\n\n", 1)[0].split("\n");
+  if (lines[0]?.startsWith("[cite:")) lines.shift();
+  if (props.details.directory && lines[0]?.startsWith("[A directory, not a file")) {
+    lines.shift();
+    if (lines[0]?.startsWith("[offset and limit count lines")) lines.shift();
+  }
+  const entries = lines.filter(Boolean)
+    .map((name) => ({ name, dir: name.endsWith("/") }));
+  return { entries, overview: start < 0 ? "" : text.slice(start + workspaceMarker.length).trim() };
+});
 </script>
 
 <template>
@@ -28,8 +38,12 @@ const entries = computed(() =>
       <span v-else-if="details.truncated" class="warn">{{ t("lsResult.truncated") }}</span>
     </div>
     <ul class="grid">
-      <li v-for="e in entries" :key="e.name" :class="{ dir: e.dir }">{{ e.name }}</li>
+      <li v-for="e in listing.entries" :key="e.name" :class="{ dir: e.dir }">{{ e.name }}</li>
     </ul>
+    <div v-if="listing.overview" class="workspace-overview">
+      <strong>{{ t("toolCall.names.workspace_info") }}</strong>
+      <div>{{ listing.overview }}</div>
+    </div>
     <button
       v-if="details.entry_limited"
       class="more"
@@ -44,13 +58,13 @@ const entries = computed(() =>
 .meta {
   display: flex;
   gap: 10px;
-  font-size: 11px;
+  font-size: var(--pg-font-note);
   color: var(--el-text-color-secondary);
   margin-bottom: 4px;
 }
 
 .warn {
-  color: var(--el-color-warning);
+  color: var(--pg-warning-text);
 }
 
 .grid {
@@ -64,7 +78,7 @@ const entries = computed(() =>
   columns: 3 160px;
   column-gap: 16px;
   font-family: ui-monospace, monospace;
-  font-size: 12px;
+  font-size: 0.75rem;
   line-height: 1.55;
 }
 
@@ -82,13 +96,22 @@ const entries = computed(() =>
   font-weight: 600;
 }
 
+.workspace-overview {
+  margin-top: 8px;
+  font-size: var(--pg-font-note);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  color: var(--el-text-color-secondary);
+}
+
 .more {
   margin-top: 6px;
   border: 1px solid var(--el-border-color);
   background: transparent;
-  color: var(--el-color-primary);
+  color: var(--pg-accent-text);
   border-radius: 4px;
-  font-size: 11px;
+  font-size: var(--pg-font-note);
   padding: 3px 8px;
   cursor: pointer;
 }

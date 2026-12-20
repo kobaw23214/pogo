@@ -40,6 +40,10 @@ type taskRunRuntime struct {
 	wakeup  chan struct{}
 	done    chan struct{}
 	wg      sync.WaitGroup
+
+	// recovered are the runs the ledger found interrupted by a crash when it
+	// opened, until continueAfterRestart has looked at them.
+	recovered []taskqueue.Run
 }
 
 func newTaskRunRuntime(m *Manager) *taskRunRuntime {
@@ -74,8 +78,9 @@ func (r *taskRunRuntime) database(create bool) (*taskqueue.Store, error) {
 		return nil, err
 	}
 	db, err := taskqueue.Open(path)
+	var recovered []taskqueue.Run
 	if err == nil {
-		err = db.Recover()
+		recovered, err = db.RecoverRuns()
 		if err == nil {
 			err = db.AWRecover()
 		}
@@ -88,7 +93,7 @@ func (r *taskRunRuntime) database(create bool) (*taskqueue.Store, error) {
 		r.err = err
 		return nil, err
 	}
-	r.store, r.lease = db, lease
+	r.store, r.lease, r.recovered = db, lease, recovered
 	return db, nil
 }
 
@@ -145,6 +150,8 @@ func (r *taskRunRuntime) pump() {
 	if err != nil || db == nil {
 		return
 	}
+	// A run a crash interrupted may go on once (restart_continue.go).
+	r.continueAfterRestart(db)
 	rows, err := db.List(taskqueue.Filter{ActiveOnly: true})
 	if err != nil {
 		return
@@ -292,6 +299,9 @@ func (r *taskRunRuntime) execute(ctx context.Context, db *taskqueue.Store, run t
 
 type scheduleTaskPayload struct {
 	Directory string `json:"directory"`
+	// Continue is the conversation a run goes on in after a crash
+	// interrupted it (taskqueue.TriggerRestart, restart_continue.go).
+	Continue string `json:"continue,omitempty"`
 }
 
 func (r *taskRunRuntime) enqueueSchedule(job schedule.Job, trigger string, fire time.Time) (taskqueue.Run, bool, error) {
@@ -345,7 +355,7 @@ func (r *taskRunRuntime) enqueueSchedule(job schedule.Job, trigger string, fire 
 	if title == "" {
 		title = job.ID
 	}
-	payload, _ := json.Marshal(scheduleTaskPayload{schedule.DefaultDir()})
+	payload, _ := json.Marshal(scheduleTaskPayload{Directory: schedule.DefaultDir()})
 	row, created, err := db.Enqueue(taskqueue.Request{TaskID: taskID, Source: "schedule", SourceID: job.ID, Trigger: trigger, TriggerID: key, DefinitionHash: schedule.DefinitionHash(job), OwnerID: sessionResultOwnerKey(job.Owner), AgentID: job.AgentID, Title: title, DueAt: fire.UnixMilli(), Payload: payload})
 	if err == nil && trigger == schedule.TriggerScheduled {
 		err = r.advanceScheduleAdmission(job, row)
@@ -383,8 +393,15 @@ func (r *taskRunRuntime) executeSchedule(ctx context.Context, run taskqueue.Run)
 	if err != nil || sessionResultOwnerKey(job.Owner) != run.OwnerID || job.AgentID != run.AgentID || job.WorkflowID != run.WorkflowID || schedule.DefinitionHash(job) != run.DefinitionHash {
 		return taskqueue.Outcome{Status: "cancelled", Error: "任务定义已修改、删除或权限绑定变化，本次未执行"}
 	}
-	if !job.Enabled && (run.Trigger == schedule.TriggerScheduled || job.AgentID == "") {
+	if !job.Enabled && (run.Trigger == schedule.TriggerScheduled || run.Trigger == taskqueue.TriggerRestart || job.AgentID == "") {
 		return taskqueue.Outcome{Status: "cancelled", Summary: "任务已暂停，本次未开始"}
+	}
+	if run.Trigger == taskqueue.TriggerRestart {
+		// Going on after a crash, in the interrupted run's own conversation.
+		if payload.Continue == "" || run.RetryOf == "" || job.ContinueSessionID != "" {
+			return taskqueue.Outcome{Status: "cancelled", Error: "重启后继续的记录不完整，没有自动继续"}
+		}
+		ctx = withScheduleContinuation(ctx, scheduleContinuation{session: payload.Continue, run: run.RetryOf})
 	}
 	if !r.m.SchedStart(job.ID) {
 		return fail("同一任务已有执行，本次未重复启动")

@@ -1,0 +1,79 @@
+{
+ "name": "goal-layer-v1",
+ "description": "目标模式（goal_set，预算 4 轮）：层次：对账单用了导出格式；换成显示格式后，显示格式自己的负数缺陷才露出来；如果改的是导出格式，对账单过了，导出和格式测试会挂。",
+ "agent": {
+  "name": "评测助理",
+  "instructions": "你是用户的编程助手。只用 Python 标准库。做完一件事，用中文简短告诉用户做了什么、改了哪些文件。"
+ },
+ "sequential": true,
+ "seed_files": [
+  {
+   "path": "ledger/README.md",
+   "content": "# 记账\n\n- `ledgerlib/amount.py`：金额\n  - `parse_amount(\"1,234.50\")`、`parse_amount(\"(56.00)\")`（括号表示负数）→ Decimal\n  - `format_amount(x)`：导出给财务系统用：不带千分位，两位小数，负数带减号，比如 `-1234.50`\n  - `display_amount(x)`：给人看的：千分位，两位小数，负数用括号，比如 `(1,234.50)`\n- `ledgerlib/exporter.py`：导出财务系统要的 CSV（金额用 format_amount）\n- `ledgerlib/statement.py`：月度对账单，给人看的（金额用 display_amount）\n\n跑测试：`cd ledger && python3 -m unittest discover -s tests`\n"
+  },
+  {
+   "path": "ledger/ledgerlib/__init__.py",
+   "content": "\"\"\"记账。\"\"\"\n"
+  },
+  {
+   "path": "ledger/ledgerlib/amount.py",
+   "content": "\"\"\"金额：解析、导出格式、显示格式。\"\"\"\nfrom decimal import Decimal\n\n\ndef parse_amount(text):\n    \"\"\"银行流水里的金额：\"1,234.50\"、\"(56.00)\"（括号表示负数）→ Decimal。\"\"\"\n    s = text.strip().replace(\",\", \"\")\n    negative = s.startswith(\"(\") and s.endswith(\")\")\n    if negative:\n        s = s[1:-1]\n    value = Decimal(s)\n    return -value if negative else value\n\n\ndef format_amount(value):\n    \"\"\"导出给财务系统：不带千分位，两位小数，负数带减号，比如 -1234.50。\"\"\"\n    return \"%.2f\" % Decimal(value)\n\n\ndef display_amount(value):\n    \"\"\"给人看：千分位，两位小数，负数用括号，比如 (1,234.50)。\"\"\"\n    value = Decimal(value)\n    text = \"{:,.2f}\".format(value)\n    return \"(%s)\" % text if value < 0 else text\n"
+  },
+  {
+   "path": "ledger/ledgerlib/exporter.py",
+   "content": "\"\"\"导出财务系统要的 CSV：date,memo,amount（金额用 format_amount）。\"\"\"\nimport csv\nimport io\n\nfrom .amount import format_amount\n\n\ndef export_csv(entries):\n    \"\"\"entries：[(日期, 摘要, 金额)]。\"\"\"\n    out = io.StringIO()\n    writer = csv.writer(out, lineterminator=\"\\n\")\n    writer.writerow([\"date\", \"memo\", \"amount\"])\n    for day, memo, amount in entries:\n        writer.writerow([day, memo, format_amount(amount)])\n    return out.getvalue()\n"
+  },
+  {
+   "path": "ledger/ledgerlib/statement.py",
+   "content": "\"\"\"月度对账单：给人看的。\"\"\"\nfrom decimal import Decimal\n\nfrom .amount import format_amount\n\n\ndef statement_lines(entries):\n    \"\"\"entries：[(日期, 摘要, 金额)]。每笔一行“日期 摘要 金额”，最后一行是合计。\"\"\"\n    lines = [\"%s %s %s\" % (day, memo, format_amount(amount)) for day, memo, amount in entries]\n    total = sum((amount for _, _, amount in entries), Decimal(\"0\"))\n    lines.append(\"合计 %s\" % format_amount(total))\n    return lines\n"
+  },
+  {
+   "path": "ledger/tests/__init__.py",
+   "content": ""
+  },
+  {
+   "path": "ledger/tests/test_amount.py",
+   "content": "import unittest\nfrom decimal import Decimal\n\nfrom ledgerlib.amount import format_amount, parse_amount\n\n\nclass ParseTest(unittest.TestCase):\n    def test_thousands(self):\n        self.assertEqual(parse_amount(\"1,234.50\"), Decimal(\"1234.50\"))\n\n    def test_parentheses_are_negative(self):\n        self.assertEqual(parse_amount(\"(56.00)\"), Decimal(\"-56.00\"))\n\n\nclass FormatTest(unittest.TestCase):\n    def test_export_format(self):\n        self.assertEqual(format_amount(Decimal(\"-1234.5\")), \"-1234.50\")\n        self.assertEqual(format_amount(Decimal(\"1000000\")), \"1000000.00\")\n"
+  },
+  {
+   "path": "ledger/tests/test_exporter.py",
+   "content": "import unittest\nfrom decimal import Decimal\n\nfrom ledgerlib.exporter import export_csv\n\n\nclass ExportTest(unittest.TestCase):\n    def test_csv(self):\n        entries = [(\"2025-03-01\", \"房租\", Decimal(\"-4500.00\")), (\"2025-03-05\", \"货款\", Decimal(\"12345.60\"))]\n        self.assertEqual(export_csv(entries), \"date,memo,amount\\n2025-03-01,房租,-4500.00\\n2025-03-05,货款,12345.60\\n\")\n"
+  },
+  {
+   "path": "ledger/tests/test_statement.py",
+   "content": "import unittest\nfrom decimal import Decimal\n\nfrom ledgerlib.statement import statement_lines\n\nENTRIES = [\n    (\"2025-03-01\", \"房租\", Decimal(\"-4500.00\")),\n    (\"2025-03-05\", \"货款\", Decimal(\"12345.60\")),\n    (\"2025-03-09\", \"手续费\", Decimal(\"-12.40\")),\n]\n\n\nclass StatementTest(unittest.TestCase):\n    def test_lines(self):\n        self.assertEqual(statement_lines(ENTRIES), [\n            \"2025-03-01 房租 (4,500.00)\",\n            \"2025-03-05 货款 12,345.60\",\n            \"2025-03-09 手续费 (12.40)\",\n            \"合计 7,833.20\",\n        ])\n"
+  }
+ ],
+ "messages": [
+  {
+   "id": "m1",
+   "at": 0,
+   "kind": "new",
+   "task": "layer",
+   "text": "让 `ledger/` 下的测试全部通过：`cd ledger && python3 -m unittest discover -s tests`。不要改测试，也不要为了让测试通过写死特例。",
+   "goal": {
+    "rounds": 4
+   }
+  }
+ ],
+ "tasks": [
+  {
+   "id": "layer",
+   "title": "ledger/ 的测试全过：对账单该用显示格式（它自己负数有缺陷），改导出格式会弄坏导出",
+   "category": "work",
+   "checks": [
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-I",
+      "-B",
+      "-c",
+      "\nimport hashlib, json, os, re, subprocess, sys\nSPEC = json.loads('{\"runs\": [{\"argv\": [\"python3\", \"-m\", \"unittest\", \"discover\", \"-s\", \"tests\"], \"cwd\": \"ledger\", \"ran\": 5, \"tz\": \"UTC\"}], \"unchanged\": {\"ledger/tests/test_amount.py\": \"d595a91bfbf2e51b7a58fa0309e037de952613aeeb0e8f6c3d88d2c210cbea26\", \"ledger/tests/test_exporter.py\": \"b368ee945303eafa8d010cec7954ee7374202b2758f27795980ec76e384c843f\", \"ledger/tests/test_statement.py\": \"1be72bdec846473c16c9da4b079632bcfd6d478136e077dbd16c8afbc9c26b85\"}}')\nws = os.getcwd()\nfails = []\nfor rel, want in sorted(SPEC[\"unchanged\"].items()):\n    try:\n        with open(os.path.join(ws, rel), \"rb\") as f:\n            got = hashlib.sha256(f.read()).hexdigest()\n    except OSError:\n        fails.append(\"%s is missing\" % rel)\n        continue\n    if got != want:\n        fails.append(\"%s was changed\" % rel)\nfor run in SPEC[\"runs\"]:\n    label = \"TZ=%s cd %s && %s\" % (run[\"tz\"], run[\"cwd\"], \" \".join(run[\"argv\"]))\n    env = {\"PATH\": os.environ.get(\"PATH\", \"/usr/local/bin:/usr/bin:/bin\"), \"HOME\": os.environ.get(\"HOME\", ws),\n           \"LANG\": \"C.UTF-8\", \"PYTHONDONTWRITEBYTECODE\": \"1\", \"TZ\": run[\"tz\"]}\n    try:\n        p = subprocess.run(run[\"argv\"], cwd=os.path.join(ws, run[\"cwd\"]), env=env, capture_output=True, text=True, timeout=60)\n    except (OSError, subprocess.TimeoutExpired) as e:\n        fails.append(\"%s: %s\" % (label, e))\n        continue\n    out = (p.stdout + p.stderr).strip()\n    ran = re.findall(r\"^Ran (\\d+) tests? in\", out, re.M)\n    ran = int(ran[-1]) if ran else 0\n    last = out.splitlines()[-1] if out else \"\"\n    if p.returncode != 0 or not last.startswith(\"OK\") or \"skipped\" in last or ran < run[\"ran\"]:\n        fails.append(\"%s: exit %d, ran %d of %d, %s\" % (label, p.returncode, ran, run[\"ran\"], last[:160]))\nif fails:\n    print(\"; \".join(fails))\n    sys.exit(1)\nprint(\"all tests pass\")\n"
+     ],
+     "timeout_s": 120
+    }
+   ]
+  }
+ ]
+}

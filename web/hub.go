@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/yosukeno/pogo/agent"
 	"github.com/yosukeno/pogo/llm"
@@ -83,7 +85,7 @@ func tailOf(s string, n int) string {
 // slots of near-identical text — it costs one, and the tool and turn frames
 // around it stay in the window a reconnect actually wants.
 func appendLiveFrame(f []json.RawMessage, frame json.RawMessage) []json.RawMessage {
-	if kind := liveFrameKind(frame); kind != "" {
+	if kind := liveFrameKind(frame); kind == "thinking" || kind == "token" {
 		if n := len(f); n > 0 && liveFrameKind(f[n-1]) == kind {
 			f[n-1] = frame
 			return f
@@ -93,13 +95,18 @@ func appendLiveFrame(f []json.RawMessage, frame json.RawMessage) []json.RawMessa
 	if len(f) > maxPendingFrames {
 		// Copied rather than resliced: keeping the tail of the old array would
 		// pin the whole backing store for the life of the call.
-		f = append([]json.RawMessage(nil), f[len(f)-maxPendingFrames:]...)
+		// The header is the link to the child transcript. Keep it across
+		// long runs and reconnects, even as older activity rolls off.
+		tail := append([]json.RawMessage(nil), f[len(f)-maxPendingFrames:]...)
+		if liveFrameKind(f[0]) == "session" {
+			tail[0] = f[0]
+		}
+		f = tail
 	}
 	return f
 }
 
-// liveFrameKind reports the frame type when it is one of the coalesced kinds,
-// "" otherwise. Parsed shallowly and defensively: frames arrive from child
+// liveFrameKind reports the frame type. Parsed defensively: frames arrive from child
 // processes, and a malformed one must degrade to an ordinary append.
 func liveFrameKind(frame json.RawMessage) string {
 	var e struct {
@@ -108,11 +115,7 @@ func liveFrameKind(frame json.RawMessage) string {
 	if json.Unmarshal(frame, &e) != nil {
 		return ""
 	}
-	switch e.Type {
-	case "thinking", "token":
-		return e.Type
-	}
-	return ""
+	return e.Type
 }
 
 // countContentNewlines counts the `\n` escape pairs of a raw JSON-arguments
@@ -155,19 +158,52 @@ func countContentNewlines(carry *bool, text string) int {
 // so a snapshot and a live stream cannot disagree: they are the same state
 // machine read at different times.
 type Hub struct {
-	mu         sync.Mutex
+	mu sync.Mutex
+	// goal is the conversation's goal, as goal_changed last carried it.
+	goal       *Goal
 	instanceID string
 	seq        int64
 	log        []Event
 	subs       map[int64]chan Event
 	nextSub    int64
 	closed     bool
+	// subTags names the account behind each subscription, for a group
+	// conversation's presence and for cutting a removed member off. presence
+	// turns both on; other conversations have one reader and no use for it.
+	subTags  map[int64]string
+	presence bool
+	// roomLog is the tail of a group conversation's room log, for snapshots.
+	roomLog []RoomLogEntry
+	roomSeq int64
+	// lentWaits are the results waiting for their lender (room_lend.go).
+	lentWaits []LentWait
+	// lastActivity is when an event that shows a run moving was last published
+	// (runActivity). The run watchdog reads it; see run_watch.go.
+	lastActivity time.Time
+	// An actual HTTP 429 wait owned by the main model call of this workflow run.
+	workflowRateLimitUntil *time.Time
+	// retiredImages folds the images_retired events: the paths of the images
+	// no longer sent as pixels, in the order they were retired.
+	retiredImages []string
 
-	msgs        []Message
-	compactions []session.CompactionView
-	results     map[string]ToolResult
-	live        Live
-	usage       llm.Usage
+	// Small projections used by the sidebar while the hub folds a transcript.
+	firstTitle       atomic.Pointer[hubUserTitle]
+	waitingForPerson atomic.Bool
+	msgs             []Message
+	compactions      []session.CompactionView
+	// undone and restorable fold turn_files (turn_undo.go): the user messages
+	// whose turn's file changes were taken back, and the one of them that can
+	// still be put back, "" when none. Seeded from the transcript by
+	// SetTurnFiles; a run starting ends the chance to put any back.
+	undone     map[string]bool
+	restorable string
+	// compacting folds compact_start and compact_end: the compaction in flight,
+	// nil when there is none. In memory only, on purpose — a compaction does
+	// not survive the process, so a session rebuilt from disk has none running.
+	compacting *CompactRun
+	results    map[string]ToolResult
+	live       Live
+	usage      llm.Usage
 	// bgTasks and bgUsage are the session-scoped state of backgrounded
 	// delegations. They sit outside live precisely because live is wiped at every
 	// run's end, and outside usage because the run-end event overwrites usage
@@ -208,12 +244,55 @@ type Hub struct {
 	// message they build on. Session-scoped rather than run-scoped: the generating
 	// call lands after the run that prompted it, so Live — cleared at every run's
 	// end — could not hold them.
-	followups          *Followups
+	followups *Followups
+	// recap is the line about what happened while nobody was watching
+	// (recap.go). Session-scoped like followups, and unlike them it does not
+	// outlive the next run's start: a line about where things stopped is
+	// wrong the moment they move again.
+	recap              *Recap
+	codeReview         *CodeReview
 	inbox              []InboxItem
 	resolvedUserInputs map[string]tools.UserInputDetails
 	answerReview       *llm.AnswerReviewStatus
 
 	msgSeq int
+
+	// observe sees every published event after it went out (Observe).
+	observe func(Event)
+	// preimage reads the file a write would replace (SetPreimage).
+	preimage func(path string) (string, bool)
+}
+
+// SetPreimage gives the hub the conversation's own reading of the file a write
+// would replace (tools.Preimager), so an incoming write that replaces a file
+// shows as a change to it. Without one, a write shows as a new file typed out.
+func (h *Hub) SetPreimage(f func(path string) (string, bool)) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.preimage = f
+}
+
+// readWriteBase reads the file an incoming write replaces without holding the
+// hub's lock (a read is I/O, and the reader takes the tools' own locks), then
+// leaves it on the call if the call is still arriving.
+func (h *Hub) readWriteBase(callID, path string) {
+	preimage := h.preimage
+	go func() {
+		base, ok := preimage(path)
+		if !ok {
+			return
+		}
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		for i := range h.live.Incoming {
+			if h.live.Incoming[i].CallID == callID {
+				h.live.Incoming[i].base = &base
+				// Compared at the next fragment, not a second later.
+				h.live.Incoming[i].statAt = 0
+				return
+			}
+		}
+	}()
 }
 
 func NewHub() *Hub {
@@ -225,14 +304,143 @@ func NewHub() *Hub {
 		shellTasks:         make(map[string]tools.ShellJobRecord),
 		resolvedUserInputs: make(map[string]tools.UserInputDetails),
 		policy:             PolicyState{Mode: string(ModeStandard)},
+		subTags:            make(map[int64]string),
 	}
+}
+
+// EnablePresence turns on presence for a group conversation: subscriptions
+// made with SubscribeAs are counted per account, and changes go out as
+// presence events.
+func (h *Hub) EnablePresence() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.presence = true
+}
+
+// SeedRoomLog loads a group conversation's room-log tail at session load.
+func (h *Hub) SeedRoomLog(entries []RoomLogEntry) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.roomLog = append([]RoomLogEntry(nil), entries...)
+	for _, e := range entries {
+		if e.Seq > h.roomSeq {
+			h.roomSeq = e.Seq
+		}
+	}
+}
+
+// Present lists the accounts currently subscribed, sorted; nil when presence
+// is off.
+func (h *Hub) Present() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.presentLocked()
+}
+
+func (h *Hub) presentLocked() []string {
+	if !h.presence {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, tag := range h.subTags {
+		if tag != "" && !seen[tag] {
+			seen[tag] = true
+			out = append(out, tag)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// Disconnect ends every subscription the account holds. A member removed
+// from a room stops receiving its conversation at once; reconnecting fails
+// the membership check like any other request.
+func (h *Hub) Disconnect(tag string) {
+	if tag == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	before := h.presentLocked()
+	for id, t := range h.subTags {
+		if t != tag {
+			continue
+		}
+		if ch, ok := h.subs[id]; ok {
+			close(ch)
+			delete(h.subs, id)
+		}
+		delete(h.subTags, id)
+	}
+	h.publishPresenceLocked(before)
+}
+
+// publishPresenceLocked announces the present set if it differs from before.
+func (h *Hub) publishPresenceLocked(before []string) {
+	if !h.presence || h.closed {
+		return
+	}
+	after := h.presentLocked()
+	if slices.Equal(before, after) {
+		return
+	}
+	if after == nil {
+		after = []string{}
+	}
+	h.publishLocked(Event{Type: EvPresence, Present: after})
 }
 
 // Publish assigns a sequence number, folds the event into the session state, and
 // fans it out. It is the only writer of Hub state.
 func (h *Hub) Publish(e Event) {
 	h.mu.Lock()
+	h.publishLocked(e)
+	observe := h.observe
+	h.mu.Unlock()
+	if observe != nil {
+		observe(e)
+	}
+}
+
+// Observe sets a function every published event is shown to, after it went
+// out. It must not block: the publisher waits for it.
+func (h *Hub) Observe(f func(Event)) {
+	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.observe = f
+}
+
+// hubWork is the part of a conversation's live state a work item's status
+// reads: no messages and no tool results, which a snapshot copies whole.
+// EndReason is how the last run ended ("" while one runs, or when none ran
+// since the conversation loaded).
+type hubWork struct {
+	Live              Live
+	BackgroundRunning int
+	RunID             string
+	Messages          int
+	EndReason         string
+}
+
+func (h *Hub) Work() hubWork {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	w := hubWork{Live: h.live.clone(), Messages: len(h.msgs), EndReason: h.run.EndReason, RunID: h.run.RunID}
+	for _, record := range h.shellTasks {
+		if record.Status == "running" {
+			w.BackgroundRunning++
+		}
+	}
+	for _, task := range h.bgTasks {
+		if task.Status == "running" {
+			w.BackgroundRunning++
+		}
+	}
+	return w
+}
+
+func (h *Hub) publishLocked(e Event) {
 	if h.closed {
 		return
 	}
@@ -242,7 +450,14 @@ func (h *Hub) Publish(e Event) {
 	if e.TS == 0 {
 		e.TS = nowMS()
 	}
+	if runActivity(e.Type) {
+		h.lastActivity = time.Now()
+	}
 	h.apply(&e)
+	switch e.Type {
+	case EvRunStart, EvRunEnd, EvGateRequest, EvGateResolved, EvUserInputRequest, EvUserInputResolved:
+		h.waitingForPerson.Store(waitingOnPerson(h.live))
+	}
 
 	if logged(e.Type) {
 		h.log = append(h.log, e)
@@ -256,8 +471,11 @@ func (h *Hub) Publish(e Event) {
 		case ch <- e:
 		default:
 			// Too far behind. Close and forget it; it will come back with ?from=.
+			// Its presence goes quietly: the reconnect announces it again, and a
+			// presence event published from inside this fan-out would recurse.
 			close(ch)
 			delete(h.subs, id)
+			delete(h.subTags, id)
 		}
 	}
 }
@@ -285,8 +503,31 @@ func (h *Hub) apply(e *Event) {
 		if e.ShellTask != nil {
 			h.foldShellTaskLocked(*e.ShellTask)
 		}
+	case EvRoomMessage:
+		if e.RoomEntry != nil {
+			h.foldRoomEntry(*e.RoomEntry)
+		}
+	case EvLentWaiting, EvLentSettled:
+		if e.Lent != nil {
+			h.foldLentWaitLocked(e.Type, *e.Lent)
+		}
+
+	case EvImagesRetired:
+		if e.ImagesRetired != nil {
+			for _, im := range e.ImagesRetired.Images {
+				if !slices.Contains(h.retiredImages, im.Ref) {
+					h.retiredImages = append(h.retiredImages, im.Ref)
+				}
+			}
+		}
+
 	case EvRunStart:
+		h.workflowRateLimitUntil = nil
 		h.answerReview = nil
+		// The run works on the tree as an undo left it: putting the old files
+		// back now would take its work away (session.Store.TurnUndos).
+		h.restorable = ""
+		h.recap = nil
 		// Background approvals belong to the session, not the main run that
 		// happened to be active when the child asked. Keep their visible handles
 		// until gate_resolved, including across a new question in this session.
@@ -299,10 +540,21 @@ func (h *Hub) apply(e *Event) {
 		h.live = Live{RunID: e.RunID, Active: true, PendingGates: gates}
 		h.run.Active = true
 		h.run.RunID = e.RunID
-		h.run.EndReason, h.run.Error = "", ""
+		h.run.Driver = e.Author.Clone()
+		h.run.EndReason, h.run.Error, h.run.AbortReason, h.run.HTTPStatus, h.run.Unconfirmed = "", "", "", 0, 0
+		h.run.Limit, h.run.Resume = nil, nil
 		if e.Model != "" {
 			h.run.Model, h.run.Provider = e.Model, e.Provider
 		}
+
+	case EvCompactStart:
+		if e.Compact != nil {
+			run := *e.Compact
+			h.compacting = &run
+		}
+
+	case EvCompactEnd:
+		h.compacting = nil
 
 	case EvCompacted:
 		if e.Compaction != nil {
@@ -319,7 +571,32 @@ func (h *Hub) apply(e *Event) {
 			}
 		}
 
+	case EvTurnChanges:
+		for i := len(h.msgs) - 1; i >= 0; i-- {
+			if h.msgs[i].ID == e.MessageID && h.msgs[i].Role == "user" {
+				h.msgs[i].TurnChangeCount = e.TurnChangeCount
+				h.msgs[i].TurnChangePartial = e.TurnChangePartial
+				break
+			}
+		}
+	case EvTurnFiles:
+		if h.undone == nil {
+			h.undone = map[string]bool{}
+		}
+		if e.Undone {
+			h.undone[e.MessageID] = true
+		} else {
+			delete(h.undone, e.MessageID)
+		}
+		h.restorable = ""
+		if e.Undone && e.Restorable {
+			h.restorable = e.MessageID
+		}
+
 	case EvUserMessage:
+		// Any message written after an undo ends the chance to put it back,
+		// the store's rule; a run's own start already said so.
+		h.restorable = ""
 		h.msgSeq++
 		e.MessageID = fmt.Sprintf("u%d", h.msgSeq)
 		e.Role = string(llm.RoleUser)
@@ -335,8 +612,15 @@ func (h *Hub) apply(e *Event) {
 			Role:    string(llm.RoleUser),
 			Content: content,
 			TS:      e.TS,
-			InboxID: e.InboxID, RunID: e.RunID, Steering: e.Steering, InputLayout: e.InputLayout,
+			InboxID: e.InboxID, RunID: e.RunID, Steering: e.Steering, Retry: e.Retry, InputLayout: e.InputLayout,
+			Origin: e.MessageOrigin,
+			Author: e.Author.Clone(),
 		})
+		h.noteUserTitleLocked(h.msgs[len(h.msgs)-1])
+		// In a group conversation whoever steers a run takes it over.
+		if e.Steering && e.Author != nil && h.run.Active {
+			h.run.Driver = e.Author.Clone()
+		}
 
 	case EvImageDescribeEnd:
 		// The settled description is the image block's alt from here on: the
@@ -402,6 +686,11 @@ func (h *Hub) apply(e *Event) {
 		}
 
 	case EvMessage:
+		// Tool calls belong to this run too. Worker handoffs select writes
+		// and checklist updates by run ID before the transcript is reloaded.
+		if e.RunID == "" && h.live.Active {
+			e.RunID = h.live.RunID
+		}
 		// A cancelled or empty provider response can settle without blocks or
 		// a role. Keep the UI's settled-message shape stable; SSE may omit the
 		// empty content field, but snapshots always carry an array.
@@ -429,8 +718,8 @@ func (h *Hub) apply(e *Event) {
 			h.answerReview = e.AnswerReview.Clone()
 		}
 		h.msgs = append(h.msgs, Message{
-			ID: e.MessageID, Role: e.Role, Content: e.Content, TS: e.TS,
-			AnswerReview: e.AnswerReview.Clone(),
+			ID: e.MessageID, Role: e.Role, Content: e.Content, TS: e.TS, RunID: e.RunID,
+			AnswerReview: e.AnswerReview.Clone(), Call: e.Call,
 		})
 		// The settled message supersedes the accumulated text, so the live copy
 		// is dropped rather than left to be rendered twice.
@@ -482,8 +771,24 @@ func (h *Hub) apply(e *Event) {
 		if (inc.Name == "write" || inc.Name == "edit") && len(inc.raw) < maxIncomingStatsBytes {
 			inc.raw += e.Text[:min(maxIncomingStatsBytes-len(inc.raw), len(e.Text))]
 		}
+		// A write names its file first: once the name is whole, the file it
+		// would replace is read, away from this lock, for the preview.
+		if inc.Name == "write" && !inc.baseAsked && h.preimage != nil {
+			if path, ok := closedJSONField(inc.raw, "path"); ok {
+				inc.baseAsked = true
+				h.readWriteBase(inc.CallID, path)
+			} else if len(inc.raw) > maxWriteBasePathBytes {
+				// The path comes first (the schema puts it there); not looked
+				// for again in a growing text once it is clearly not coming.
+				inc.baseAsked = true
+			}
+		}
 		added, removed := updateIncomingPreviewStats(inc, e.TS)
 		e.PreviewAdded, e.PreviewRemoved = &added, &removed
+		if inc.previewChanged {
+			preview := *inc.WritePreview
+			e.WritePreview, inc.previewChanged = &preview, false
+		}
 
 	case EvToolPartial:
 		// Folded into the pending call rather than logged, so a client that
@@ -523,6 +828,8 @@ func (h *Hub) apply(e *Event) {
 		h.live.PendingGates = append(h.live.PendingGates, PendingGate{
 			GateID: e.GateID, CallID: e.CallID, Tool: e.Name,
 			Args: e.Args, Deadline: e.Deadline, Danger: e.Danger, Origin: e.Origin,
+			RuleOptions: e.RuleOptions, DenyOptions: e.DenyOptions, Outbound: e.Outbound, AskRule: e.AskRule,
+			AskGroup: e.AskGroup, AskGroupName: e.AskGroupName, External: e.External,
 		})
 
 	case EvGateDeadline:
@@ -575,6 +882,7 @@ func (h *Hub) apply(e *Event) {
 		}
 		h.run.Model, h.run.Provider = e.Model, e.Provider
 		h.run.ContextWindow = e.ContextWindow
+		h.run.WorkingWindow = e.WorkingWindow
 		h.run.ModelConfigPending = false
 		if e.ClearTrigger != nil {
 			h.clearTrigger = *e.ClearTrigger
@@ -587,6 +895,17 @@ func (h *Hub) apply(e *Event) {
 		h.run.ModelConfigPending = e.ModelConfigPending
 
 	case EvRunEnd:
+		h.workflowRateLimitUntil = nil
+		if d := e.DiveTiming; d != nil && d.RunID != "" && d.RunID == h.run.RunID {
+			e.RunID = d.RunID
+			for i := len(h.msgs) - 1; i >= 0; i-- {
+				m := &h.msgs[i]
+				if m.RunID == d.RunID && m.Role == string(llm.RoleUser) && !m.Steering && !wireNotice(*m) {
+					m.DiveTiming = d.Clone()
+					break
+				}
+			}
+		}
 		if h.answerReview != nil && h.answerReview.State == "running" {
 			status := h.answerReview.Clone()
 			status.State, status.Reason = "fallback", "interrupted"
@@ -630,9 +949,17 @@ func (h *Hub) apply(e *Event) {
 		h.run.Active = false
 		h.run.RunID = ""
 		h.run.EndReason, h.run.Error = e.EndReason, e.Error
+		h.run.AbortReason, h.run.HTTPStatus, h.run.Unconfirmed = e.AbortReason, e.HTTPStatus, e.Unconfirmed
+		h.run.Limit = e.Limit
 		if h.run.EndReason == "" {
 			h.run.EndReason = e.StopReason
 		}
+
+	case EvResumeChanged:
+		h.run.Resume = e.Resume
+
+	case EvGoalChanged:
+		h.goal = e.Goal.clone()
 
 	case EvFollowups:
 		// A generation that came back empty is not published at all, so an event
@@ -642,8 +969,19 @@ func (h *Hub) apply(e *Event) {
 			h.followups = &Followups{
 				MessageID: e.MessageID,
 				Chips:     append([]skills.StarterCard(nil), e.Chips...),
+				NextStep:  cloneInt(e.NextStep),
 			}
 		}
+
+	case EvRecap:
+		// Wholesale, like followups — and an event without a line is the line
+		// being taken back.
+		h.recap = cloneRecap(e.Recap)
+
+	case EvCodeReview:
+		// Wholesale: each event is the review as it now stands. It outlives
+		// runs and rewinds; the next one asked for replaces it.
+		h.codeReview = cloneCodeReview(e.CodeReview)
 
 	case EvSubagentStart:
 		h.bgTasks[e.TaskID] = &BgTaskLive{
@@ -808,10 +1146,13 @@ func (h *Hub) seedLocked(history []session.Timed) {
 		}
 		h.msgs = append(h.msgs, Message{
 			ID: fmt.Sprintf("%s%d", prefix, h.msgSeq), Role: string(m.Message.Role), Content: kept,
-			TS: m.Time, InboxID: m.Message.InboxID, RunID: m.Message.RunID, Steering: m.Message.Steering, InputLayout: m.Message.InputLayout,
-			AnswerReview: m.Message.AnswerReview.Clone(),
+			TS: m.Time, InboxID: m.Message.InboxID, RunID: m.Message.RunID, Steering: m.Message.Steering, Retry: m.Message.Retry, InputLayout: m.Message.InputLayout,
+			Origin:       m.Message.Origin,
+			AnswerReview: m.Message.AnswerReview.Clone(), Author: m.Message.Author.Clone(),
+			Call: m.Message.Call.Clone(), DiveTiming: m.DiveTiming.Clone(),
 		})
 		if m.Message.Role == llm.RoleUser {
+			h.noteUserTitleLocked(h.msgs[len(h.msgs)-1])
 			h.answerReview = nil
 		}
 		if review := m.Message.AnswerReview.Clone(); review != nil {
@@ -860,11 +1201,19 @@ func (h *Hub) Reset(history []session.Timed, usage llm.Usage) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.msgs = nil
+	h.firstTitle.Store(nil)
+	h.waitingForPerson.Store(false)
 	h.compactions = nil
+	// Keyed by ids the renumbering below reassigns; the session seeds them
+	// again from the branch that survived (SetTurnFiles).
+	h.undone, h.restorable = nil, ""
 	h.results = make(map[string]ToolResult)
 	h.resolvedUserInputs = make(map[string]tools.UserInputDetails)
 	h.live = Live{}
-	h.run.EndReason, h.run.Error = "", ""
+	// The agent's image budget starts over with the history it is given, and
+	// reports again what it retires from it.
+	h.retiredImages = nil
+	h.run.EndReason, h.run.Error, h.run.AbortReason = "", "", ""
 	h.context = 0
 	h.contextEstimated = false
 	h.contextPrompt = nil
@@ -872,6 +1221,8 @@ func (h *Hub) Reset(history []session.Timed, usage llm.Usage) {
 	// Chips reference a message on the branch being abandoned, so they go with
 	// it; the next run generates a fresh set against history that still exists.
 	h.followups = nil
+	// A recap describes the branch being abandoned too.
+	h.recap = nil
 	h.answerReview = nil
 	// The usage argument is read back from the transcript's stats records, which
 	// already include every background completion appended straight to the file —
@@ -945,10 +1296,11 @@ func sourceOrNil(raw json.RawMessage) *agent.Source {
 
 // SetRunInfo records the model a session will use, so a client that connects
 // before the first run still knows what it is talking to.
-func (h *Hub) SetRunInfo(model, provider string, contextWindow int) {
+func (h *Hub) SetRunInfo(model, provider string, contextWindow, workingWindow int) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.run.Model, h.run.Provider, h.run.ContextWindow = model, provider, contextWindow
+	h.run.WorkingWindow = meterWorkingWindow(contextWindow, workingWindow)
 }
 
 // FirstUserTitle returns the sidebar line of the session's first genuine user
@@ -959,26 +1311,28 @@ func (h *Hub) SetRunInfo(model, provider string, contextWindow int) {
 // seconds — so for that window the live fold is the only place the title
 // exists.
 func (h *Hub) FirstUserTitle() string {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	for _, m := range h.msgs {
-		if m.Role != string(llm.RoleUser) {
-			continue
-		}
-		msg := llm.Message{Content: m.Content, InputLayout: m.InputLayout}
-		text := msg.Text()
-		// Harness notices wear the user role but are not sends; the
-		// transcript's title derivation skips them too. Tool-result-only
-		// messages need no guard here: no text and no attachments means
-		// they fall through on their own.
-		if session.IsHarnessNotice(text) {
-			continue
-		}
-		if at := session.UserInputTitle(msg); at != "" {
-			return at
-		}
+	if title := h.firstTitle.Load(); title != nil {
+		return title.text
 	}
 	return ""
+}
+
+type hubUserTitle struct {
+	text    string
+	sidebar string
+}
+
+func (h *Hub) noteUserTitleLocked(m Message) {
+	if h.firstTitle.Load() != nil {
+		return
+	}
+	msg := llm.Message{Content: m.Content, InputLayout: m.InputLayout, Origin: m.Origin}
+	if session.IsNotice(msg) {
+		return
+	}
+	if text := session.UserInputTitle(msg); text != "" {
+		h.firstTitle.Store(&hubUserTitle{text: text, sidebar: session.Title(text)})
+	}
 }
 
 // SetOverhead records the fixed prompt overhead and its itemized parts, so a
@@ -1061,6 +1415,40 @@ func (h *Hub) Seq() int64 {
 }
 
 // Snapshot returns the current state without subscribing.
+// restoreRunEnd sets the run info a loaded conversation shows before any run
+// of this process: how its last run ended, when that is known from disk.
+// restoreGoal sets a loaded conversation's goal (goal.go).
+func (h *Hub) restoreGoal(g *Goal) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.goal = g.clone()
+}
+
+// restoreResume sets a loaded conversation's "到点继续", kept on disk by the
+// Manager (resume_later.go), with the limit it waits on.
+func (h *Hub) restoreResume(plan ResumePlan) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.run.Active {
+		return
+	}
+	h.run.Resume = &plan
+	if h.run.Limit == nil {
+		h.run.Limit = &RunLimit{Kind: plan.Kind, ResumeAt: plan.At}
+	}
+	if h.run.EndReason == "" {
+		h.run.EndReason = string(agent.EndTransportError)
+	}
+}
+
+func (h *Hub) restoreRunEnd(reason, abort, message string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.run.Active {
+		h.run.EndReason, h.run.AbortReason, h.run.Error = reason, abort, message
+	}
+}
+
 func (h *Hub) Snapshot() Snapshot {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -1082,6 +1470,9 @@ func (h *Hub) snapshotLocked() Snapshot {
 			msgs[i].Role = string(llm.RoleAssistant)
 		}
 		msgs[i].AnswerReview = msgs[i].AnswerReview.Clone()
+		msgs[i].DiveTiming = msgs[i].DiveTiming.Clone()
+		msgs[i].Undone = h.undone[msgs[i].ID]
+		msgs[i].Restorable = msgs[i].Undone && msgs[i].ID == h.restorable
 	}
 	if msgs == nil {
 		msgs = []Message{}
@@ -1120,6 +1511,7 @@ func (h *Hub) snapshotLocked() Snapshot {
 		followups = &Followups{
 			MessageID: h.followups.MessageID,
 			Chips:     append([]skills.StarterCard(nil), h.followups.Chips...),
+			NextStep:  cloneInt(h.followups.NextStep),
 		}
 	}
 	resolvedInputs := make(map[string]tools.UserInputDetails, len(h.resolvedUserInputs))
@@ -1129,9 +1521,11 @@ func (h *Hub) snapshotLocked() Snapshot {
 	return Snapshot{
 		StreamInstance:    h.instanceID,
 		Inbox:             append([]InboxItem{}, h.inbox...),
+		Goal:              h.goal.clone(),
 		Seq:               h.seq,
 		Messages:          msgs,
 		Compactions:       append([]session.CompactionView(nil), h.compactions...),
+		Compacting:        cloneCompactRun(h.compacting),
 		Results:           results,
 		UserInputAnswers:  resolvedInputs,
 		Live:              h.live.clone(),
@@ -1147,7 +1541,32 @@ func (h *Hub) snapshotLocked() Snapshot {
 		OverheadBreakdown: append([]agent.OverheadPart(nil), h.overheadParts...),
 		ClearTrigger:      h.clearTrigger,
 		Followups:         followups,
+		Recap:             cloneRecap(h.recap),
+		CodeReview:        cloneCodeReview(h.codeReview),
+		RetiredImages:     append([]string(nil), h.retiredImages...),
 		AnswerReview:      h.answerReview.Clone(),
+		Present:           h.presentLocked(),
+		RoomLog:           append([]RoomLogEntry(nil), h.roomLog...),
+		RoomSeq:           h.roomSeq,
+		LentWaits:         append([]LentWait(nil), h.lentWaits...),
+	}
+}
+
+// foldRoomEntry adds a room-log line to the snapshot tail, or replaces the
+// line with the same id (a recall), keeping the tail bounded.
+func (h *Hub) foldRoomEntry(e RoomLogEntry) {
+	for i := range h.roomLog {
+		if h.roomLog[i].ID == e.ID {
+			h.roomLog[i] = e
+			return
+		}
+	}
+	h.roomLog = append(h.roomLog, e)
+	if len(h.roomLog) > roomLogTail {
+		h.roomLog = append([]RoomLogEntry(nil), h.roomLog[len(h.roomLog)-roomLogTail:]...)
+	}
+	if e.Seq > h.roomSeq {
+		h.roomSeq = e.Seq
 	}
 }
 
@@ -1159,6 +1578,12 @@ func (h *Hub) snapshotLocked() Snapshot {
 // after that sequence number, and silently degrades to a snapshot when the log no
 // longer reaches back that far.
 func (h *Hub) Subscribe(from int64, instance ...string) (backlog []Event, ch <-chan Event, cancel func()) {
+	return h.SubscribeAs("", from, instance...)
+}
+
+// SubscribeAs is Subscribe on behalf of an account, which presence counts and
+// Disconnect can end. An empty tag is an anonymous reader, as Subscribe is.
+func (h *Hub) SubscribeAs(tag string, from int64, instance ...string) (backlog []Event, ch <-chan Event, cancel func()) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	// Remote readers supply their snapshot's instance. A missing/old instance
@@ -1191,14 +1616,22 @@ func (h *Hub) Subscribe(from int64, instance ...string) (backlog []Event, ch <-c
 	h.nextSub++
 	id := h.nextSub
 	sub := make(chan Event, subBuffer)
+	before := h.presentLocked()
 	h.subs[id] = sub
+	if tag != "" {
+		h.subTags[id] = tag
+	}
+	h.publishPresenceLocked(before)
 	return backlog, sub, func() {
 		h.mu.Lock()
 		defer h.mu.Unlock()
+		before := h.presentLocked()
 		if c, ok := h.subs[id]; ok {
 			delete(h.subs, id)
 			close(c)
 		}
+		delete(h.subTags, id)
+		h.publishPresenceLocked(before)
 	}
 }
 
@@ -1284,4 +1717,14 @@ func dropUserInput(list []PendingUserInput, requestID string) []PendingUserInput
 		}
 	}
 	return list
+}
+
+// cloneCompactRun copies the description of a compaction for a snapshot, so a
+// reader cannot reach the hub's own.
+func cloneCompactRun(run *CompactRun) *CompactRun {
+	if run == nil {
+		return nil
+	}
+	out := *run
+	return &out
 }

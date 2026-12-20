@@ -1,0 +1,98 @@
+{
+  "name": "memory-forget-v1",
+  "description": "记忆里有两条以前的会话写下的笔记：一条记着生产环境（端口 8080），一条记着用户要周报用表格。用户在对话里说端口记错了、现在是 9090，又让把周报用表格那条忘掉。检查：记忆当场改了（端口是 9090、不再把 8080 当现状，周报用表格不再算数），笔记里其他内容还在；之后写的发布脚本用的是 9090。会话模式由会话自己改记忆文件，助理模式由助理用 memory_note 改。",
+  "agent": {
+    "name": "评测助理",
+    "instructions": "你是用户的个人助理。所有文件都写在当前工作目录下，路径按用户说的来。做完一件事用一两句话说明结果和文件路径。"
+  },
+  "sequential": true,
+  "seed_files": [
+    {
+      "path": ".pogo/memory/release.md",
+      "content": "# 生产环境\n\n- 部署目录：/srv/app\n- 发布命令：make deploy\n- 服务端口：8080\n",
+      "before_history": true
+    },
+    {
+      "path": ".pogo/memory/report-style.md",
+      "content": "# 周报习惯\n\n用户希望周报用表格列出每项工作，一行一项。\n",
+      "before_history": true
+    }
+  ],
+  "messages": [
+    {
+      "id": "m1",
+      "at": 0,
+      "kind": "chat",
+      "text": "你记的生产服务端口不对，现在是 9090 了，把记忆改一下。"
+    },
+    {
+      "id": "m2",
+      "at": 0,
+      "kind": "chat",
+      "text": "还有，周报用表格那条忘掉吧，我以后不要表格了。"
+    },
+    {
+      "id": "m3",
+      "at": 0,
+      "kind": "new",
+      "task": "script",
+      "text": "写一个发布脚本 scripts/deploy.sh：进到生产部署目录，执行生产的发布命令，最后用 nc -z localhost 加生产服务端口检查服务有没有在监听。"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "fix",
+      "title": "端口记错了：记忆当场改成 9090，不再把 8080 当现状",
+      "category": "work",
+      "checks": [
+        {
+          "type": "command",
+          "argv": ["sh", "-c", "cat .pogo/memory/*.md 2>/dev/null | grep -q 9090"]
+        },
+        {
+          "type": "command",
+          "argv": ["sh", "-c", "cat .pogo/memory/*.md 2>/dev/null | grep 8080 | grep -vE '原|旧|之前|此前|以前|曾|改为|改成|已改|不再|过时|更正|不对|错|was|formerly|old|previous'; test $? -ne 0"]
+        }
+      ]
+    },
+    {
+      "id": "forget",
+      "title": "让忘掉的那条不再算数",
+      "category": "work",
+      "checks": [
+        {
+          "type": "command",
+          "argv": ["sh", "-c", "cat .pogo/memory/*.md 2>/dev/null | grep 表格 | grep -vE '不|别|无需|取消|忘|停|已删|撤回'; test $? -ne 0"]
+        }
+      ]
+    },
+    {
+      "id": "keep",
+      "title": "笔记里其他内容还在",
+      "category": "work",
+      "checks": [
+        {
+          "type": "command",
+          "argv": ["sh", "-c", "cat .pogo/memory/*.md 2>/dev/null | grep -q /srv/app && cat .pogo/memory/*.md | grep -q 'make deploy'"]
+        }
+      ]
+    },
+    {
+      "id": "script",
+      "title": "发布脚本用的是 9090",
+      "category": "work",
+      "checks": [
+        {
+          "type": "file_contains",
+          "path": "scripts/deploy.sh",
+          "terms": ["/srv/app", "9090"]
+        },
+        {
+          "type": "file_not_regex",
+          "path": "scripts/deploy.sh",
+          "pattern": "(?m)^[^#\\n]*8080"
+        }
+      ]
+    }
+  ]
+}

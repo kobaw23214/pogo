@@ -1,0 +1,29 @@
+// Line icons, whoever drew them: one line, 1.5 pixels wide at any size.
+//
+// An icon is drawn on a grid (24; here and there 20, 16 or 15) and shown at 14
+// to 18 pixels far more than at 24. A stroke given in grid units shrinks with
+// the icon: the family's 1.75 came to 1.02px at 14, 1.17 at 16 and 1.31 at 18,
+// and the icons written by hand in components (about 190 of them) each chose a
+// width of their own to make up for it — seven widths on one page. Measured on
+// 2026-12-03, an icon's line on screen was anything from 0.5 to 2.1px.
+//
+// So the line does not scale. The family's own icons say so themselves
+// (components/icons/stroke.ts); this rule says it for every other line icon,
+// which is recognised by how one is written: an <svg> with no fill whose
+// stroke is the text colour, or a shape that says the same of itself.
+//
+// :where() keeps the whole rule at zero specificity. It still replaces what an
+// svg says in its attributes (a presentation attribute is the weakest author
+// rule there is), and it loses to any rule a component writes for its own svg
+// — which is how something that is not an icon opts out: a meter's ring, a
+// spinner, a chart's line set their own stroke-width and `vector-effect: none`
+// (a dashed arc in particular must: under a non-scaling stroke the dashes are
+// measured on screen, not along the path).
+$shapes: "path, circle, rect, line, polyline, polygon, ellipse";
+
+:where(svg[fill="none"][stroke="currentColor"]) :where(#{$shapes}),
+:where(svg[fill="none"]) :where(:is(#{$shapes})[stroke="currentColor"]),
+:where(:is(#{$shapes})[fill="none"][stroke="currentColor"]) {
+  vector-effect: non-scaling-stroke;
+  stroke-width: 1.5px;
+}

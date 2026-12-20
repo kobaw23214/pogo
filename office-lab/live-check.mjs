@@ -11,7 +11,7 @@ const data = path.resolve(process.env.OFFICE_LAB_DATA || path.join(root, '../../
 const output = path.join(data, process.env.OFFICE_LAB_CHECK_NAME || 'live');
 const runtime = JSON.parse(await fs.readFile(path.join(data, 'private/runtime.json'), 'utf8'));
 const fixture = JSON.parse(await fs.readFile(path.join(data, 'fixtures/manifest.json'), 'utf8'));
-const playwright = await import(process.env.OFFICE_LAB_PLAYWRIGHT || '/Users/wangy/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright/index.mjs');
+const playwright = await import(process.env.OFFICE_LAB_PLAYWRIGHT || 'playwright');
 await fs.mkdir(output, { recursive: true });
 const report = { syntheticOnly: true, suite: 'real-onlyoffice-community-browser-and-cli', checks: [], keyboard: 'trusted Chromium input; physical IME responsiveness is not measured', completed: false };
 const check = (name, okay, detail) => { report.checks.push({ name, passed: !!okay, ...(detail ? { detail } : {}) }); if (!okay) throw new Error(name); };

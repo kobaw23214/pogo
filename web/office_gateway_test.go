@@ -323,8 +323,26 @@ func TestOfficeGatewayAccountChangeLogoutAndExpiry(t *testing.T) {
 	if response := officeGatewayTestRequest(s, cookie, "GET", "/web-apps/apps/api/documents/api.js"); response.Code != 401 {
 		t.Fatal("logout did not revoke editor capabilities")
 	}
-	if len(response.Result().Cookies()) != 4 {
-		t.Fatal("logout did not expire both editor cookies and its revocation companion")
+	// Logout expires each credential at the same path used to issue it.
+	origin := "https://pogo.example"
+	type cookieScope struct{ name, path string }
+	want := map[cookieScope]bool{
+		{officeGatewayCookieName(officeGatewayCookie, origin), officeGatewayPrefix + "/"}: true,
+		{officeGatewayCookieName(officeGatewayCookie, origin), "/api/office/"}:            true,
+		{officeGatewayCookieName(officeGatewayLogoutCookie, origin), "/api/logout"}:       true,
+		{sessionCookie, "/"}:                           true,
+		{panelGrantCookie, panelGrantPath}:             true,
+		{workspacePreviewCookie, workspacePreviewPath}: true,
+	}
+	for _, cleared := range response.Result().Cookies() {
+		key := cookieScope{cleared.Name, cleared.Path}
+		if !want[key] || cleared.MaxAge >= 0 || cleared.Value != "" {
+			t.Fatalf("unexpected logout cookie or expiry: %s at %s", cleared.Name, cleared.Path)
+		}
+		delete(want, key)
+	}
+	if len(want) != 0 {
+		t.Fatalf("cookies not expired on logout: %v", want)
 	}
 	request = httptest.NewRequest("POST", "https://pogo.example/api/office/sessions", nil)
 	request.Header.Set("Authorization", "Bearer "+s.opts.Token)

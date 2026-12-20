@@ -1,11 +1,13 @@
 <script setup lang="ts">
+import { vTip } from "@/components/base/tip";
+import { MOTION_STAGE_EASE } from "@/agent/motionTokens";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { api } from "@/api/client";
 import { nativeConfirmedClick, nativeContentRect, nativeDisplayPoint, nativeDisplayRect, nativeDocumentStamp, nativeDocumentUnavailable, nativeElementPick, nativeFrameMatches, nativeLeaseRejected, nativeNavigationURL, nativeNewTabPage, nativePageLoading, nativeReadFailure, nativeViewportPoint, nativeViewedTab, ownsNativeControl, type NativeBrowserInput, type NativeBrowserRect, type NativeBrowserState, type NativeBrowserTarget } from "@/agent/nativeBrowser";
 import { browserControlMemory, clearBrowserLease, installBrowserLease, observeBrowserControl, targetMatches } from "@/agent/browserSheets";
 import { browserPickerTransport } from "@/agent/browserPickerTransport";
-import { createBrowserPicker, pickPreviewMatches, type BrowserPickPreview, type BrowserPickerFrame } from "@/agent/browserPicker";
+import { createBrowserPicker, pickPreviewMatches, type BrowserPickPreview, type BrowserPickPreviewFrame, type BrowserPickerFrame } from "@/agent/browserPicker";
 import type { ElementPick } from "@/agent/elementPicker";
 import { browserCaptureMatches, browserCaptureResolution, desktopBrowserViewport } from "@/agent/browserViewport";
 import { browserLiveURL, createBrowserLive, liveDisplayAuthority, liveFrameMatches, type BrowserCodecPreference, type BrowserLiveAuthority, type BrowserLiveEvent, type BrowserLiveFrame } from "@/agent/browserLive";
@@ -25,6 +27,7 @@ import type { BrowserPerformance } from "@/agent/browserPerformance";
 import { registerBrowserWarmView } from "@/agent/browserWarmViews";
 import { acceptsImmersivePaneLayout, browserLayoutSize, IMMERSIVE_LAYOUT_EVENT, notifyImmersivePresented, type ImmersiveLayoutDetail } from "@/agent/immersiveViewportMotion";
 import { AGENT_MARK_HOLD_MS, AGENT_PENDING_MARK_MS, browserAgentOverlayGeometry, browserAgentOverlayMatches, type BrowserAgentOverlay } from "@/agent/browserAgentOverlay";
+import { Back, Forward, Pick, Refresh } from "@/components/icons/lineIcons";
 
 const props = defineProps<{
   sessionId: string;
@@ -144,6 +147,9 @@ const faviconCommitting = ref(false);
 let pickRecoveryFlight: { epoch: number; controller: AbortController } | undefined;
 let pickRecoveryAttempts = 0;
 let pickPointer: { x: number; y: number } | undefined;
+// A certified screenshot being swapped in: resolved when the <img> has loaded it.
+let pickAdoption: { url: string; loaded: (shown: boolean) => void } | undefined;
+let pickChangingNotice = false;
 const pickCommitting = ref(false);
 const bookmarksManager = ref<InstanceType<typeof BrowserBookmarks>>();
 const pendingBookmark = ref<{ url: string; fromURL: string; fromDocument: string; fromGeneration: number | undefined; sessionId: string; target: NativeBrowserTarget } | null>(null);
@@ -279,7 +285,11 @@ function acceptLiveOverlay(marks: BrowserAgentOverlay | null) {
 const displayRipple = computed(() => overlay.value && ripplePoint.value && liveOverlay.value ? nativeDisplayPoint(ripplePoint.value, canvasSize.value, liveOverlay.value.viewport) : null);
 
 function frameLoaded(event: Event) {
-  if (props.closing || (event.target as HTMLImageElement).src !== frameURL.value || !visible.value || frameIssue.value || !nativeFrameMatches(frameIdentity.value, state.value, state.value)) return;
+  const src = (event.target as HTMLImageElement).src;
+  // A certified screenshot already carries its outline; asking again for the
+  // same point would only certify yet another capture of a changing page.
+  if (pickAdoption && src === pickAdoption.url) { pickAdoption.loaded(src === frameURL.value); pickAdoption = undefined; return; }
+  if (props.closing || src !== frameURL.value || !visible.value || frameIssue.value || !nativeFrameMatches(frameIdentity.value, state.value, state.value)) return;
   frameReady.value = true;
   if (picking.value && pickPointer) queuePick(pickPointer.x, pickPointer.y);
 }
@@ -420,7 +430,7 @@ function commitPixelBridge(detail: ImmersiveLayoutDetail, viewport: { width: num
   page.style.transformOrigin = "0 0"; page.dataset.pixelPageBridge = "true";
   try {
     pixelPageAnimation = page.animate([{ transform: pageTransform }, { transform: "none" }],
-      { duration: detail.duration, easing: "cubic-bezier(.22, 1, .36, 1)", fill: "both" });
+      { duration: detail.duration, easing: MOTION_STAGE_EASE, fill: "both" });
   } catch { /* The frame bridge can still preserve the source pixels. */ }
   const target = browserPresentedPixelRect({ x: 0, y: 0, ...layout }, layout, viewport);
   if (!target) { clearPixelBridge(); return; }
@@ -432,7 +442,7 @@ function commitPixelBridge(detail: ImmersiveLayoutDetail, viewport: { width: num
   pixelBridge.value = { ...bridge, target, phase: "moving" };
   pixelBridgeFrames = [{ transform }, { transform: "none" }];
   try {
-    pixelBridgeAnimation = canvas.animate(pixelBridgeFrames, { duration: detail.duration, easing: "cubic-bezier(.22, 1, .36, 1)", fill: "both" });
+    pixelBridgeAnimation = canvas.animate(pixelBridgeFrames, { duration: detail.duration, easing: MOTION_STAGE_EASE, fill: "both" });
   } catch { /* The retained pixels remain usable without compositor animation. */ }
 }
 function alignPresentedPixelBridge(video: HTMLVideoElement) {
@@ -443,7 +453,7 @@ function alignPresentedPixelBridge(video: HTMLVideoElement) {
   const source = pixelBridgeAnimation;
   if (!source || source.playState === "finished" || !layoutTransition.value) return;
   try {
-    pixelVideoAnimation = video.animate(pixelBridgeFrames, { duration: bridge.duration, easing: "cubic-bezier(.22, 1, .36, 1)", fill: "both" });
+    pixelVideoAnimation = video.animate(pixelBridgeFrames, { duration: bridge.duration, easing: MOTION_STAGE_EASE, fill: "both" });
     if (source.startTime !== null) pixelVideoAnimation.startTime = source.startTime;
     else if (source.currentTime !== null) pixelVideoAnimation.currentTime = source.currentTime;
   } catch { /* A later normal contain frame uses the same final target box. */ }
@@ -486,7 +496,10 @@ function applyState(next: NativeBrowserState) {
     initialFramePending.value = true;
   }
   if (next.page_load_error || next.frame_identity !== previous.frame_identity || nativeViewedTab(next) !== nativeViewedTab(previous) || next.url !== previous.url) navigationPending.value = false;
-  if (nativeViewedTab(next) !== nativeViewedTab(previous) || next.generation !== previous.generation || next.frame_identity !== previous.frame_identity || (picking.value && next.document_version !== previous.document_version) || next.control_epoch !== previous.control_epoch || next.viewport.width !== previous.viewport.width || next.viewport.height !== previous.viewport.height || (picking.value && frameVersion.value && next.version && next.version !== frameVersion.value)) {
+  // While selecting, a newer page revision alone does not discard the shown
+  // screenshot: the worker checks every preview against the screenshot it
+  // names and returns a newly certified one when the point has changed.
+  if (nativeViewedTab(next) !== nativeViewedTab(previous) || next.generation !== previous.generation || next.frame_identity !== previous.frame_identity || (picking.value && next.document_version !== previous.document_version) || next.control_epoch !== previous.control_epoch || next.viewport.width !== previous.viewport.width || next.viewport.height !== previous.viewport.height) {
     invalidatePick(true);
     clearOverlay();
     frameReady.value = false;
@@ -1096,7 +1109,9 @@ async function refresh(initial?: NativeBrowserState) {
       const previous = frameURL.value;
       frameReady.value = false; clearOverlay();
       frameURL.value = url; frameViewport.value = frame.overlay?.viewport ?? next.viewport;
-      frameVersion.value = frame.version; frameIdentity.value = frame.identity;
+      // Selection binds to the screenshot's picker name: a page that keeps
+      // changing is still selectable through point-certified screenshots.
+      frameVersion.value = frame.pick_version || frame.version; frameIdentity.value = frame.identity;
       initialFramePending.value = false;
       if (previous) URL.revokeObjectURL(previous);
     }
@@ -1306,11 +1321,44 @@ function pickerFrame(): BrowserPickerFrame | null {
   if (!picking.value || !canPick.value || !frameVersion.value) return null;
   return { context_ref: props.target.context_ref, tab_id: props.target.tab_id, version: frameVersion.value, viewport: { ...frameViewport.value }, pixels: frameURL.value };
 }
+// Show a screenshot the worker certified at a previewed point (same document,
+// same viewport). Its outline goes back to the picker only after the <img>
+// has loaded these pixels, so it is never drawn over the previous screenshot.
+async function adoptPickFrame(frame: BrowserPickPreviewFrame): Promise<BrowserPickerFrame | null> {
+  if (props.closing || disposed || !picking.value || !frameURL.value || frame.identity !== frameIdentity.value) return null;
+  const epoch = readEpoch;
+  let url = "";
+  try {
+    const binary = atob(frame.jpeg), bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
+    if (bytes.length < 3 || bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes[2] !== 0xff) return null;
+    url = URL.createObjectURL(new Blob([bytes], { type: "image/jpeg" }));
+    const image = new Image(); image.src = url; await image.decode();
+  } catch { if (url) URL.revokeObjectURL(url); return null; }
+  if (props.closing || disposed || !picking.value || epoch !== readEpoch || frame.identity !== frameIdentity.value || !frameURL.value) { URL.revokeObjectURL(url); return null; }
+  pickAdoption?.loaded(false);
+  const shown = new Promise<boolean>(resolve => {
+    const timeout = setTimeout(() => { if (pickAdoption?.url === url) pickAdoption = undefined; resolve(false); }, 1500);
+    pickAdoption = { url, loaded: value => { clearTimeout(timeout); resolve(value); } };
+  });
+  const previous = frameURL.value;
+  frameURL.value = url; frameVersion.value = frame.version; frameIssue.value = "";
+  URL.revokeObjectURL(previous);
+  if (!(await shown) || props.closing || disposed || !picking.value || frameURL.value !== url) return null;
+  return pickerFrame();
+}
 const picker = createBrowserPicker({
   frame: pickerFrame,
   preview: request => browserPickerTransport(signal => api.browserPickPreview(props.sessionId, request, signal), "preview"),
   commit: request => browserPickerTransport(signal => api.browserPick(props.sessionId, request, signal), "commit"),
-  previewed(preview) { if (!props.closing && !disposed) picked.value = preview; },
+  adopt: adoptPickFrame,
+  previewed(preview) {
+    if (props.closing || disposed) return;
+    picked.value = preview;
+    // The picker asks again while the pointer rests on a changing element;
+    // once that point has a box, its "changing" notice is out of date.
+    if (preview?.element && pickChangingNotice) { pickChangingNotice = false; pickError.value = ""; }
+  },
   committed(result) {
     if (props.closing || disposed || !picking.value) return;
     const frame = pickerFrame(), identity = frameIdentity.value;
@@ -1341,6 +1389,10 @@ const picker = createBrowserPicker({
     if (failure.code === "PICK_OBSERVATION_PENDING") {
       pickError.value = t("nativeBrowser.pickPending"); pickRecoveryAttempts = 0; schedulePickRecovery(0); return;
     }
+    // Neither needs a new frame: the newest screenshot and its outline are
+    // already shown, or the element at the point is itself still changing.
+    if (failure.code === "PICK_REVIEW") { pickError.value = t("nativeBrowser.pickReview"); return; }
+    if (failure.code === "PICK_TARGET_CHANGING") { pickError.value = t("nativeBrowser.pickChanging"); pickChangingNotice = true; return; }
     pickError.value = failure.code === "PICK_EMPTY" ? t("nativeBrowser.pickEmpty") : failure.status === 409 ? t("nativeBrowser.pickStale") : t("nativeBrowser.pickFailed", { message: cause instanceof Error ? cause.message : String(cause) });
     if (failure.status === 409) void refresh();
   },
@@ -1687,28 +1739,27 @@ onBeforeUnmount(() => {
 <template>
   <section class="native-browser" :inert="closing" :data-closing="closing || undefined" :data-browser-runtime="browserRuntime" :data-live-presentation="livePresentation" :data-codec-preference="codecPreference" :data-codec-switch="codecSwitch" :aria-label="t('nativeBrowser.title')">
     <div class="native-toolbar" role="toolbar" :aria-label="t('nativeBrowser.navigation')">
-      <button class="chrome-icon" type="button" data-testid="browser-back" :disabled="!canGoBack" :title="t('nativeBrowser.back')" :aria-label="t('nativeBrowser.back')" @click="goBack">
-        <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 10H4m5-5-5 5 5 5" /></svg>
+      <button class="chrome-icon" type="button" data-testid="browser-back" :disabled="!canGoBack" v-tip="t('nativeBrowser.back')" :aria-label="t('nativeBrowser.back')" @click="goBack">
+        <Back width="18" height="18" />
       </button>
-      <button class="chrome-icon" type="button" :disabled="closing || busy" :title="t(error ? 'nativeBrowser.reconnect' : 'nativeBrowser.refresh')" :aria-label="t(error ? 'nativeBrowser.reconnect' : 'nativeBrowser.refresh')" @click="refreshView">
-        <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 6.5a6.5 6.5 0 1 0 .3 6M16 2.5v4.5h-4.5" /></svg>
-      </button>
-      <button ref="pickerButton" class="chrome-icon picker-toggle" :class="{ selected: picking }" type="button" :disabled="!picking && !canPick" :aria-label="t('nativeBrowser.pick')" :aria-pressed="picking" :title="t(picking ? 'nativeBrowser.pickCancel' : canPick ? 'nativeBrowser.pickHint' : 'nativeBrowser.pickUnavailable')" @click="togglePicking">
-        <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 12V4.5a1.5 1.5 0 0 1 3 0V11m0-2.5a1.5 1.5 0 0 1 3 0V12m0-2.5a1.5 1.5 0 0 1 3 0V13m0-2.5a1.5 1.5 0 0 1 3 0V16c0 3.5-2 5.5-5.5 5.5h-1C11 21.5 9.5 20 8 18l-3.5-4.5a1.6 1.6 0 0 1 2.3-2.2L8 12Z" /></svg>
-        <span class="picker-label">{{ t('nativeBrowser.pickShort') }}</span>
+      <button class="chrome-icon" type="button" :disabled="closing || busy" v-tip="t(error ? 'nativeBrowser.reconnect' : 'nativeBrowser.refresh')" :aria-label="t(error ? 'nativeBrowser.reconnect' : 'nativeBrowser.refresh')" @click="refreshView">
+        <Refresh width="18" height="18" />
       </button>
       <div class="native-location" :class="{ editing: editingAddress && canNavigate }">
-        <span class="connection-dot" :class="{ online: connected, offline: !closing && !!error, human: owned, loading: !closing && pageLoading }" role="img" :aria-label="connectionLabel" :title="pageLoading ? t('nativeBrowser.pageLoading') : connectionLabel" />
-        <input v-model="address" :aria-label="t('nativeBrowser.url')" :title="address || t('nativeBrowser.url')" :placeholder="t('nativeBrowser.url')" :readonly="!canNavigate" spellcheck="false" autocomplete="off" @focus="focusAddress" @input="editAddress" @blur="editingAddress = false" @keydown="addressKey" @compositionstart="addressComposing = true" @compositionend="addressComposing = false" />
-        <button v-if="canNavigate && addressChanged" class="location-go" type="button" :title="t('nativeBrowser.go')" :aria-label="t('nativeBrowser.go')" @pointerdown.prevent @click="navigate()">
-          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 10h12m-5-5 5 5-5 5" /></svg>
+        <span class="connection-dot" :class="{ online: connected, offline: !closing && !!error, human: owned, loading: !closing && pageLoading }" role="img" :aria-label="connectionLabel" v-tip="pageLoading ? t('nativeBrowser.pageLoading') : connectionLabel" />
+        <input v-model="address" :aria-label="t('nativeBrowser.url')" v-tip="address || t('nativeBrowser.url')" :placeholder="t('nativeBrowser.url')" :readonly="!canNavigate" spellcheck="false" autocomplete="off" @focus="focusAddress" @input="editAddress" @blur="editingAddress = false" @keydown="addressKey" @compositionstart="addressComposing = true" @compositionend="addressComposing = false" />
+        <button v-if="canNavigate && addressChanged" class="location-go" type="button" v-tip="t('nativeBrowser.go')" :aria-label="t('nativeBrowser.go')" @pointerdown.prevent @click="navigate()">
+          <Forward width="16" height="16" />
         </button>
       </div>
       <BrowserDownloads :items="state.downloads || []" :active="visible && !closing" :rejected="state.downloads_rejected_count" :rejection="state.downloads_last_rejection" :max-file-bytes="state.downloads_max_file_bytes" @open-file="emit('openFile', $event)" />
       <BrowserControlButton v-if="owned" mode="return" :disabled="closing || busy" :aria-label="t('nativeBrowser.giveBack')" :title="t('nativeBrowser.controlHint')" @click="returnControl">{{ t('nativeBrowser.giveBackShort') }}</BrowserControlButton>
       <BrowserControlButton v-else mode="takeover" :disabled="closing || busy || !connected" :aria-label="t(busy ? 'nativeBrowser.takingControl' : state.control === 'human' ? 'nativeBrowser.reclaim' : 'nativeBrowser.takeover')" :title="state.control === 'human' ? t('nativeBrowser.reclaimHint') : t('nativeBrowser.controlHint')" @click="takeControl(state.control === 'human')">{{ t(busy ? 'nativeBrowser.takingShort' : state.control === 'human' ? 'nativeBrowser.reclaimShort' : 'nativeBrowser.takeoverShort') }}</BrowserControlButton>
+      <button ref="pickerButton" class="chrome-icon picker-toggle" :class="{ selected: picking }" type="button" :disabled="!picking && !canPick" :aria-label="t('nativeBrowser.pick')" :aria-pressed="picking" v-tip="t(picking ? 'nativeBrowser.pickCancel' : canPick ? 'nativeBrowser.pickHint' : 'nativeBrowser.pickUnavailable')" @click="togglePicking">
+        <Pick width="18" height="18" />
+      </button>
       <details ref="browserMenuEl" class="native-menu" @pointerdown.prevent @keyup="pageKeyUp">
-        <summary class="chrome-icon" :aria-label="t('nativeBrowser.menu')" :title="t('nativeBrowser.menu')">•••</summary>
+        <summary class="chrome-icon" :aria-label="t('nativeBrowser.menu')" v-tip="t('nativeBrowser.menu')">•••</summary>
         <div class="native-menu-options">
           <template v-if="browserRuntime !== 'wayland'">
           <span class="native-menu-heading">{{ t('nativeBrowser.browserMode') }}</span>
@@ -1734,12 +1785,12 @@ onBeforeUnmount(() => {
       <!-- Transient feedback must not resize the canvas or its remote viewport. -->
       <div v-if="!closing" class="canvas-feedback">
         <div v-if="error || actionError || displayError || frameIssue || showActivity || resetNotice !== null || state.page_load_error || slowLoading" class="native-statusbar" aria-live="polite">
-          <span v-if="state.page_load_error" class="native-load-error" role="alert" :title="state.page_load_error">{{ t('nativeBrowser.pageLoadFailed') }}</span>
+          <span v-if="state.page_load_error" class="native-load-error" role="alert" v-tip="state.page_load_error">{{ t('nativeBrowser.pageLoadFailed') }}</span>
           <span v-else-if="slowLoading && pageLoading" class="native-loading-status" role="status">{{ t('nativeBrowser.loadingSlow') }}</span>
           <div v-if="error" class="native-error" role="alert">{{ t('nativeBrowser.connectionFailed') }} <button data-testid="browser-recover" @click="recoverIdentity()">{{ t('nativeBrowser.reconnect') }}</button><details><summary>{{ t('nativeBrowser.connectionDetails') }}</summary>{{ error }}</details></div>
-          <div v-if="frameIssue" class="native-frame-status" :class="{ unavailable: frameIssue === 'unavailable' }" :title="frameIssue === 'changing' ? t('nativeBrowser.frameUpdating') : frameIssue === 'view-only' ? t('nativeBrowser.frameViewOnly') : t('nativeBrowser.frameUnavailable', { message: frameError })" role="status">{{ frameIssue === 'changing' ? t('nativeBrowser.frameUpdatingShort') : frameIssue === 'view-only' ? t('nativeBrowser.frameViewOnlyShort') : t('nativeBrowser.frameUnavailableShort') }}</div>
+          <div v-if="frameIssue" class="native-frame-status" :class="{ unavailable: frameIssue === 'unavailable' }" v-tip="frameIssue === 'changing' ? t('nativeBrowser.frameUpdating') : frameIssue === 'view-only' ? t('nativeBrowser.frameViewOnly') : t('nativeBrowser.frameUnavailable', { message: frameError })" role="status">{{ frameIssue === 'changing' ? t('nativeBrowser.frameUpdatingShort') : frameIssue === 'view-only' ? t('nativeBrowser.frameViewOnlyShort') : t('nativeBrowser.frameUnavailableShort') }}</div>
           <div v-if="actionError || displayError" class="native-error" role="alert">{{ t('nativeBrowser.actionFailed', { message: actionError || displayError }) }}</div>
-          <div v-if="showActivity" class="native-activity" :title="activityText" :class="state.dialog ? 'waiting' : activity?.phase" role="status"><span class="activity-dot" aria-hidden="true" /><span>{{ activityText }}</span></div>
+          <div v-if="showActivity" class="native-activity" v-tip="activityText" :class="state.dialog ? 'waiting' : activity?.phase" role="status"><span class="activity-dot" aria-hidden="true" /><span>{{ activityText }}</span></div>
           <div v-if="resetNotice !== null" class="native-reset" role="status">{{ t('nativeBrowser.reset') }} {{ resetNotice }}</div>
         </div>
         <div v-if="picking" class="native-pick-status" :class="{ failed: !!pickError }" :role="pickError ? 'alert' : 'status'" aria-live="polite">{{ pickError || t(pickPending ? 'nativeBrowser.pickPending' : !canPick ? 'nativeBrowser.pickUnavailable' : pickCommitting ? 'nativeBrowser.pickConfirming' : pickLoading ? 'nativeBrowser.pickLoading' : picked?.element?.fallback ? 'nativeBrowser.pickFallback' : 'nativeBrowser.pickHint') }}</div>
@@ -1800,68 +1851,66 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.native-browser { display:flex; flex-direction:column; gap:8px; min-width:0; min-height:0; flex:1; padding:8px; overflow:auto; background:var(--el-bg-color); color:var(--el-text-color-primary); }
+.native-browser { container:browser-pane / inline-size; display:flex; flex-direction:column; min-width:0; min-height:0; flex:1; overflow:hidden; background:var(--el-bg-color); color:var(--el-text-color-primary); }
 .native-text,.native-dialog-actions { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
-button,input,textarea { font:inherit; color:inherit; background:var(--el-bg-color); border:1px solid var(--el-border-color); border-radius:5px; padding:6px 8px; min-width:0; }
-button { cursor:pointer; font-size:12px; }
+button,input,textarea { font:inherit; color:inherit; background:var(--el-bg-color); border:1px solid var(--el-border-color); border-radius:var(--pg-radius-tag); padding:6px 8px; min-width:0; }
+button { cursor:pointer; font-size:0.75rem; }
 button:disabled,input:disabled { opacity:.5; cursor:default; }
-button:not(:disabled):hover { border-color:var(--el-color-primary); color:var(--el-color-primary); }
+button:not(:disabled):hover { border-color:var(--el-color-primary); color:var(--pg-accent-text); }
 button:focus-visible { outline:2px solid var(--el-color-primary); outline-offset:2px; }
-.native-toolbar { display:flex; align-items:center; gap:6px; height:34px; flex:0 0 34px; min-width:0; }
+.native-toolbar { display:flex; align-items:center; gap:6px; min-height:50px; flex:0 0 auto; min-width:0; box-sizing:border-box; padding:8px 12px; border-bottom:1px solid var(--el-border-color-lighter); }
 .native-menu { position:relative; flex-shrink:0; z-index:6; }
-.native-menu summary { cursor:pointer; list-style:none; font-size:13px; letter-spacing:1px; border-radius:5px; }
+.native-menu summary { cursor:pointer; list-style:none; font-size:0.8125rem; letter-spacing:1px; border-radius:var(--pg-radius-tag); }
 .native-menu summary::-webkit-details-marker { display:none; }
-.native-menu-options { position:absolute; top:36px; right:0; padding:5px; min-width:130px; background:var(--el-bg-color-overlay); border:1px solid var(--el-border-color); border-radius:6px; box-shadow:0 4px 16px rgb(0 0 0 / 15%); }
+.native-menu-options { position:absolute; top:36px; right:0; padding:5px; min-width:130px; background:var(--el-bg-color-overlay); border:1px solid var(--el-border-color); border-radius:var(--pg-radius-tag); box-shadow:0 4px 16px rgb(0 0 0 / 15%); }
 .native-menu-options { width:230px; }
 .native-menu-options button { display:flex; justify-content:space-between; gap:12px; width:100%; white-space:nowrap; border:0; text-align:left; }
-.native-menu-heading { display:block; padding:5px 8px; font-size:11px; color:var(--el-text-color-secondary); }
-.native-menu-options p { margin:6px 8px; font-size:11px; line-height:1.5; color:var(--el-text-color-secondary); }
-.native-performance { position:absolute; top:10px; right:10px; z-index:5; width:min(330px, calc(100% - 20px)); max-height:calc(100% - 20px); overflow:auto; box-sizing:border-box; padding:12px; border:1px solid var(--el-border-color); border-radius:8px; background:var(--el-bg-color-overlay); box-shadow:0 4px 18px rgb(0 0 0 / 18%); font-size:11px; }
-.native-performance header { display:flex; align-items:center; justify-content:space-between; font-size:12px; }
-.native-performance header button { border:0; padding:0 4px; font-size:18px; }
+.native-menu-heading { display:block; padding:5px 8px; font-size:var(--pg-font-note); color:var(--el-text-color-secondary); }
+.native-menu-options p { margin:6px 8px; font-size:var(--pg-font-note); line-height:1.5; color:var(--el-text-color-secondary); }
+.native-performance { position:absolute; top:10px; right:10px; z-index:5; width:min(330px, calc(100% - 20px)); max-height:calc(100% - 20px); overflow:auto; box-sizing:border-box; padding:12px; border:1px solid var(--el-border-color); border-radius:var(--pg-radius-control); background:var(--el-bg-color-overlay); box-shadow:0 4px 18px rgb(0 0 0 / 18%); font-size:var(--pg-font-note); }
+.native-performance header { display:flex; align-items:center; justify-content:space-between; font-size:0.75rem; }
+.native-performance header button { border:0; padding:0 4px; font-size:1.125rem; }
 .native-performance dl { display:grid; grid-template-columns:1fr auto; gap:7px 12px; margin:12px 0; }
 .native-performance dt { color:var(--el-text-color-secondary); }.native-performance dd { margin:0; font-variant-numeric:tabular-nums; text-align:right; }
 .native-performance p { color:var(--el-text-color-secondary); line-height:1.5; margin:0; }
-.chrome-icon { width:32px; height:32px; padding:0; display:flex; align-items:center; justify-content:center; flex-shrink:0; border-color:transparent; background:transparent; color:var(--el-text-color-regular); }
+.chrome-icon { width:32px; height:32px; padding:0; display:flex; align-items:center; justify-content:center; flex-shrink:0; border-color:transparent; border-radius:var(--pg-radius-control); background:transparent; color:var(--el-text-color-secondary); }
 .chrome-icon:not(:disabled):hover { background:var(--el-fill-color); border-color:transparent; }
-.picker-toggle.selected { color:var(--el-color-primary); background:var(--el-color-primary-light-9); border-color:var(--el-color-primary-light-5); }
-.picker-toggle { width:auto; padding:0 7px; gap:5px; }
-.picker-label { white-space:nowrap; font-size:12px; }
-.native-location { display:flex; align-items:center; gap:7px; flex:1; min-width:0; height:34px; padding:0 9px; border:1px solid var(--el-border-color-lighter); border-radius:7px; background:var(--el-fill-color-light); box-sizing:border-box; }
-.native-location:focus-within { border-color:var(--el-color-primary); }
-.native-location input { flex:1; width:0; min-width:0; padding:6px 0; border:0; outline:none; background:transparent; font-size:12px; line-height:20px; text-overflow:ellipsis; }
+.picker-toggle.selected { color:var(--pg-accent-text); background:var(--el-color-primary-light-9); border-color:var(--el-color-primary-light-5); }
+.native-location { display:flex; align-items:center; gap:8px; flex:1; min-width:0; height:34px; padding:0 12px; border:1px solid var(--el-border-color-lighter); border-radius:var(--pg-radius-full); background:var(--el-fill-color-light); box-sizing:border-box; }
+.native-location:focus-within { border-color:var(--el-border-color-hover);box-shadow:var(--pg-ring); }
+.native-location input { flex:1; width:0; min-width:0; padding:6px 0; border:0; outline:none; background:transparent; font-size:0.8125rem; line-height:1.25rem; text-align:center; text-overflow:ellipsis; }
+.native-location:focus-within input { text-align:left; }
 .native-location input:read-only { color:var(--el-text-color-regular); cursor:text; opacity:1; }
 .connection-dot { width:6px; height:6px; flex-shrink:0; border-radius:50%; background:var(--el-text-color-placeholder); }
 .connection-dot.online { background:var(--el-color-success); }.connection-dot.human { background:var(--el-color-primary); }.connection-dot.offline { background:var(--el-color-danger); }
-.location-go { display:flex; align-items:center; justify-content:center; flex-shrink:0; width:24px; height:26px; padding:0; border:0; background:transparent; color:var(--el-color-primary); }
+.location-go { display:flex; align-items:center; justify-content:center; flex-shrink:0; width:24px; height:26px; padding:0; border:0; background:transparent; color:var(--pg-accent-text); }
 .native-page.new-tab { display:block; overflow:auto; }
 .native-tabs { display:flex; gap:4px; overflow:auto; flex-shrink:0; scrollbar-width:thin; }
 .native-tabs button { flex-shrink:0; max-width:200px; padding:4px 8px; text-overflow:ellipsis; overflow:hidden; white-space:nowrap; background:var(--el-fill-color-light); border-color:transparent; }
-.native-tabs .selected { border-color:var(--el-color-primary); color:var(--el-color-primary); }
+.native-tabs .selected { border-color:var(--el-color-primary); color:var(--pg-accent-text); }
 .canvas-feedback { position:absolute; top:10px; left:10px; right:10px; z-index:3; display:flex; align-items:flex-start; flex-direction:column; gap:6px; pointer-events:none; }
-.native-activity { display:flex; align-items:center; gap:7px; max-width:100%; box-sizing:border-box; padding:6px 9px; border:1px solid var(--el-border-color-lighter); border-radius:6px; background:var(--el-bg-color-overlay); box-shadow:0 1px 5px rgb(0 0 0 / 10%); font-size:11px; line-height:1.4; color:var(--el-text-color-regular); }
+.native-activity { display:flex; align-items:center; gap:7px; max-width:100%; box-sizing:border-box; padding:6px 9px; border:1px solid var(--el-border-color-lighter); border-radius:var(--pg-radius-tag); background:var(--el-bg-color-overlay); box-shadow:0 1px 5px rgb(0 0 0 / 10%); font-size:var(--pg-font-note); line-height:1.4; color:var(--el-text-color-regular); }
 .activity-dot { width:6px; height:6px; flex-shrink:0; border-radius:50%; background:var(--el-text-color-placeholder); }
 .native-activity.started .activity-dot { background:var(--el-color-primary); }
-.native-activity.failed { color:var(--el-color-danger); }.native-activity.failed .activity-dot { background:currentColor; }
+.native-activity.failed { color:var(--pg-danger-text); }.native-activity.failed .activity-dot { background:currentColor; }
 .native-activity.waiting .activity-dot { background:var(--el-color-warning); }
-.native-pick-status { max-width:100%; padding:6px 9px; box-sizing:border-box; border:1px solid var(--el-color-primary-light-5); border-radius:6px; background:var(--el-bg-color-overlay); color:var(--el-color-primary); font-size:11px; line-height:1.5; box-shadow:0 1px 5px rgb(0 0 0 / 10%); overflow-wrap:anywhere; }
-.native-pick-status.failed { color:var(--el-color-danger); border-color:var(--el-color-danger-light-5); }
-.native-input-capture { position:absolute; width:1px; height:20px; padding:0; border:0; border-radius:0; opacity:.01; pointer-events:none; resize:none; overflow:hidden; font-size:16px; caret-color:transparent; z-index:1; }
-.native-hint { margin:0; font-size:11px; line-height:1.5; color:var(--el-text-color-secondary); }
-.native-error,.native-reset { padding:7px 9px; max-width:100%; box-sizing:border-box; border:1px solid var(--el-color-danger-light-7); border-radius:6px; background:var(--el-color-danger-light-9); color:var(--el-color-danger); font-size:12px; line-height:1.5; overflow-wrap:anywhere; box-shadow:0 1px 5px rgb(0 0 0 / 10%); }
-.native-frame-status,.native-load-error,.native-loading-status { padding:7px 9px; max-width:100%; box-sizing:border-box; border:1px solid var(--el-border-color); border-radius:6px; background:var(--el-bg-color-overlay); color:var(--el-text-color-regular); font-size:12px; line-height:1.5; overflow-wrap:anywhere; }
-.native-frame-status.unavailable { border-color:var(--el-color-warning-light-7); color:var(--el-color-warning); }
-.native-reset { border-color:var(--el-color-warning-light-7); background:var(--el-color-warning-light-9); color:var(--el-color-warning); }
+.native-pick-status { max-width:100%; padding:6px 9px; box-sizing:border-box; border:1px solid var(--el-color-primary-light-5); border-radius:var(--pg-radius-tag); background:var(--el-bg-color-overlay); color:var(--pg-accent-text); font-size:var(--pg-font-note); line-height:1.5; box-shadow:0 1px 5px rgb(0 0 0 / 10%); overflow-wrap:anywhere; }
+.native-pick-status.failed { color:var(--pg-danger-text); border-color:var(--el-color-danger-light-5); }
+.native-input-capture { position:absolute; width:1px; height:20px; padding:0; border:0; border-radius:0; opacity:.01; pointer-events:none; resize:none; overflow:hidden; font-size:1rem; caret-color:transparent; z-index:1; }
+.native-hint { margin:0; font-size:var(--pg-font-note); line-height:1.5; color:var(--el-text-color-secondary); }
+.native-error,.native-reset { padding:7px 9px; max-width:100%; box-sizing:border-box; border:1px solid var(--el-color-danger-light-7); border-radius:var(--pg-radius-tag); background:var(--el-color-danger-light-9); color:var(--pg-danger-text); font-size:0.75rem; line-height:1.5; overflow-wrap:anywhere; box-shadow:0 1px 5px rgb(0 0 0 / 10%); }
+.native-frame-status,.native-load-error,.native-loading-status { padding:7px 9px; max-width:100%; box-sizing:border-box; border:1px solid var(--el-border-color); border-radius:var(--pg-radius-tag); background:var(--el-bg-color-overlay); color:var(--el-text-color-regular); font-size:0.75rem; line-height:1.5; overflow-wrap:anywhere; }
+.native-frame-status.unavailable { border-color:var(--el-color-warning-light-7); color:var(--pg-warning-text); }
+.native-reset { border-color:var(--el-color-warning-light-7); background:var(--el-color-warning-light-9); color:var(--pg-warning-text); }
 .native-statusbar { display:flex; flex-direction:column; align-items:flex-start; gap:6px; min-width:0; max-width:100%; }
 .native-activity>span:last-child { min-width:0; overflow-wrap:anywhere; }
-.native-load-error { color:var(--el-color-danger); }
-.connection-dot.loading,.tab-spinner { box-sizing:border-box; width:12px; height:12px; border:1.5px solid var(--el-border-color); border-top-color:var(--el-color-primary); border-radius:50%; background:transparent; animation:browser-spin .8s linear infinite; }
+.native-load-error { color:var(--pg-danger-text); }
+.connection-dot.loading,.tab-spinner { box-sizing:border-box; width:12px; height:12px; border:1.5px solid var(--el-border-color); border-top-color:var(--el-color-primary); border-radius:50%; background:transparent; animation:var(--pg-spin); }
 .tab-spinner { display:inline-block; vertical-align:-2px; margin-right:5px; }
-@keyframes browser-spin { to { transform:rotate(360deg); } }
 .native-dialog-layer { position:absolute; inset:0; z-index:4; display:flex; align-items:center; justify-content:center; padding:12px; box-sizing:border-box; pointer-events:none; }
-.native-dialog { width:min(480px, 100%); max-height:100%; box-sizing:border-box; overflow:auto; padding:12px; border:1px solid var(--el-color-warning); border-radius:6px; background:var(--el-bg-color-overlay); box-shadow:0 4px 18px rgb(0 0 0 / 18%); font-size:13px; overflow-wrap:anywhere; pointer-events:auto; }
+.native-dialog { width:min(480px, 100%); max-height:100%; box-sizing:border-box; overflow:auto; padding:12px; border:1px solid var(--el-color-warning); border-radius:var(--pg-radius-tag); background:var(--el-bg-color-overlay); box-shadow:0 4px 18px rgb(0 0 0 / 18%); font-size:0.8125rem; overflow-wrap:anywhere; pointer-events:auto; }
 .native-dialog p { white-space:pre-wrap; }.native-dialog-actions { margin-top:8px; }
-.native-page { flex:1; min-height:220px; background:var(--el-bg-color); display:flex; align-items:center; justify-content:center; position:relative; outline:none; overflow:hidden; border-radius:7px; }
+.native-page { flex:1; min-width:0; min-height:0; background:var(--el-bg-color); display:flex; align-items:center; justify-content:center; position:relative; outline:none; overflow:hidden; }
 .native-page:focus { box-shadow:inset 0 0 0 2px var(--el-color-primary); }
 .native-page img,.native-page video,.native-held-frame { display:block; width:100%; height:100%; object-fit:contain; position:absolute; inset:0; user-select:none; cursor:default; touch-action:none; }
 .native-held-frame { pointer-events:none; }
@@ -1874,20 +1923,32 @@ button:focus-visible { outline:2px solid var(--el-color-primary); outline-offset
 .target-mark { border:1px solid rgb(76 139 245 / 75%); color:#fff; background:rgb(76 139 245 / 7%); box-shadow:0 0 0 2px rgb(255 255 255 / 35%); }
 .focus-mark { border:2px solid #15966b; box-shadow:0 0 0 2px rgb(255 255 255 / 75%); color:#fff; }
 .focus-mark:not(.editable) { border-style:dashed; }
-.mark-label { position:absolute; left:-2px; bottom:calc(100% + 3px); padding:2px 5px; border-radius:3px; font:500 10px/1.3 system-ui; white-space:nowrap; background:#f1b44c; }
+.mark-label { position:absolute; left:-2px; bottom:calc(100% + 3px); padding:2px 5px; border-radius:3px; font:500 var(--pg-font-note)/1.3 system-ui; white-space:nowrap; background:#f1b44c; }
 .focus-mark .mark-label { background:#168461; }.mark-label.inside { top:3px; bottom:auto; left:3px; }
 .target-mark .mark-label { color:#fff; background:#2974e8; }
 .pointer-mark { position:absolute; left:0; top:0; color:#2974e8; width:20px; height:24px; will-change:transform; }
 .pointer-mark svg { display:block; filter:drop-shadow(0 1px 2px rgb(0 0 0 / 45%)); }
 .pointer-mark path { fill:currentColor; stroke:#fff; stroke-width:1.4px; stroke-linejoin:round; }
-.pointer-label { position:absolute; left:16px; top:16px; background:currentColor; border-radius:4px; padding:2px 5px; font:500 10px/1.3 system-ui; white-space:nowrap; }
+.pointer-label { position:absolute; left:16px; top:16px; background:currentColor; border-radius:4px; padding:2px 5px; font:500 var(--pg-font-note)/1.3 system-ui; white-space:nowrap; }
 .pointer-label { color:#fff; background:#2974e8; box-shadow:0 1px 5px rgb(0 0 0 / 20%); }
 .pointer-mark.near-right .pointer-label { left:auto; right:15px; }.pointer-mark.near-bottom .pointer-label { top:-21px; }
 .click-feedback { position:absolute; left:0; top:0; color:#2974e8; width:1px; height:1px; }
 .click-wave { position:absolute; left:0; top:0; width:24px; height:24px; margin:-12px; box-sizing:border-box; border:2px solid currentColor; background:rgb(41 116 232 / 14%); border-radius:50%; animation:click-wave .42s ease-out forwards; }
-.native-footer { display:flex; align-items:flex-start; gap:12px; }.native-footer>.native-hint { flex:1; }
+.native-footer { display:flex; align-items:flex-start; gap:12px; padding:8px 12px; }.native-footer>.native-hint { flex:1; }
 @keyframes click-wave { from { transform:scale(.25); opacity:1; } to { transform:scale(2); opacity:0; } }
 @keyframes activity-pulse { 50% { opacity:.35; } }
-@media (max-width:600px) { .native-browser { gap:6px; padding:6px; }.native-toolbar { gap:4px; }.native-location { gap:6px; padding:0 7px; }.native-footer { flex-wrap:wrap; }.native-text textarea { min-width:90px; }.target-mark .mark-label { display:none; } }
+@container browser-pane (max-width:600px) {
+  .native-toolbar { gap:3px; padding:7px 8px; }
+  .native-location { gap:6px; padding:0 9px; }
+  .native-toolbar :deep(.browser-control) { width:32px; padding:0; gap:0; }
+  .native-toolbar :deep(.browser-control > span) { display:none; }
+  .native-footer { flex-wrap:wrap; }
+  .native-text textarea { min-width:90px; }
+  .target-mark .mark-label { display:none; }
+}
+@container browser-pane (max-width:340px) {
+  .native-toolbar { flex-wrap:wrap; }
+  .native-location { order:-1; flex-basis:100%; }
+}
 @media (prefers-reduced-motion:reduce) { .click-wave { animation:none; opacity:.55; }.connection-dot.loading,.tab-spinner { animation:none; border-right-color:var(--el-color-primary); } }
 </style>

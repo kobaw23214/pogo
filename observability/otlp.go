@@ -470,8 +470,16 @@ type otlpAttribute struct {
 	Key   string    `json:"key"`
 	Value otlpValue `json:"value"`
 }
+
+// otlpValue is one of OTLP's AnyValue kinds; exactly one field is set. A
+// 64-bit integer is a decimal string, as protobuf's JSON mapping has it.
 type otlpValue struct {
-	String string `json:"stringValue"`
+	String string     `json:"stringValue,omitempty"`
+	Int    string     `json:"intValue,omitempty"`
+	Array  *otlpArray `json:"arrayValue,omitempty"`
+}
+type otlpArray struct {
+	Values []otlpValue `json:"values"`
 }
 type otlpStatus struct {
 	Code int `json:"code"`

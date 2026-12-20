@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yosukeno/pogo/agent"
 	"github.com/yosukeno/pogo/config"
 	"github.com/yosukeno/pogo/llm"
 )
@@ -86,7 +87,9 @@ func TestModelConfigSaveRefreshesExistingSessionsWithoutChangingChoicesOrHistory
 	buildsBefore := len(clients)
 	clientsMu.Unlock()
 	models := []map[string]any{
-		{"id": "k3", "provider": "kimi", "context_window": 512000, "max_tokens": 7777, "vision": true},
+		// k3's configured 400K budget must reach the meter alongside its 512K
+		// model limit. manual-choice uses its full unconfigured 256K window.
+		{"id": "k3", "provider": "kimi", "context_window": 512000, "working_window": 400000, "max_tokens": 7777, "vision": true},
 		{"id": "manual-choice", "provider": "kimi", "context_window": 256000, "max_tokens": 8888},
 	}
 	if warnings := saveModelConfigFixture(t, h, models); len(warnings) != 0 {
@@ -103,6 +106,9 @@ func TestModelConfigSaveRefreshesExistingSessionsWithoutChangingChoicesOrHistory
 			t.Fatalf("session retained stale model configuration: %+v", cfg)
 		}
 		after := tc.s.Hub().Snapshot()
+		if want := agent.WorkingWindow(cfg.ContextWindow, cfg.WorkingWindow); after.Run.WorkingWindow != want {
+			t.Fatalf("snapshot working window=%d, want %d", after.Run.WorkingWindow, want)
+		}
 		if after.Run.Model != tc.model || after.Run.ContextWindow != tc.window || after.Run.ModelConfigPending || after.ClearTrigger == before[tc.s.ID].ClearTrigger || tc.s.agent.CompactThreshold() <= int64(before[tc.s.ID].Run.ContextWindow) {
 			t.Fatalf("runtime, meter or thresholds did not synchronize: before=%+v after=%+v compact=%d", before[tc.s.ID].Run, after.Run, tc.s.agent.CompactThreshold())
 		}
@@ -120,7 +126,7 @@ func TestModelConfigSaveRefreshesExistingSessionsWithoutChangingChoicesOrHistory
 				continue
 			}
 			commits++
-			if event.ContextWindow != tc.window || event.ClearTrigger == nil || *event.ClearTrigger != after.ClearTrigger || event.OverheadTokens == nil || *event.OverheadTokens != after.OverheadTokens {
+			if event.ContextWindow != tc.window || event.WorkingWindow != after.Run.WorkingWindow || event.ClearTrigger == nil || *event.ClearTrigger != after.ClearTrigger || event.OverheadTokens == nil || *event.OverheadTokens != after.OverheadTokens {
 				t.Fatalf("connected client received stale meter thresholds: event=%+v snapshot=%+v", event, after)
 			}
 		}
@@ -199,7 +205,12 @@ func TestModelConfigSaveDuringRunDefersUntilFinish(t *testing.T) {
 	}
 }
 
-func TestModelConfigSameModelSyncClearsUnknownWindowAndDefersCompaction(t *testing.T) {
+// A saved configuration that no longer declares a window used to switch both
+// reductions off. It now leaves them measured against the working window alone,
+// so what this pins is that the thresholds are the ones the saved entry implies
+// (a 64,000 working window: clearing at half, compaction at the window less the
+// reserve floor) and not the ones left over from the 200K entry before it.
+func TestModelConfigSameModelSyncUsesTheWorkingWindowForAnUnknownWindowAndDefersCompaction(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
 	defer once.Do(func() { close(release) })
@@ -227,7 +238,8 @@ func TestModelConfigSameModelSyncClearsUnknownWindowAndDefersCompaction(t *testi
 	case <-time.After(5 * time.Second):
 		t.Fatal("manual compaction did not begin")
 	}
-	config.SetCatalogForTest([]config.Model{{ID: "k3", Provider: "kimi", ContextWindow: 0}})
+	const wantClear, wantCompact = 32_000, 64_000 - agent.CompactReserveFloor
+	config.SetCatalogForTest([]config.Model{{ID: "k3", Provider: "kimi", ContextWindow: 0, WorkingWindow: 64_000}})
 	result, err := s.SyncStudioModelPolicy()
 	if err != nil || !result.Deferred || result.Changed || s.Model().ContextWindow != 200000 || !s.Hub().Snapshot().Run.ModelConfigPending {
 		t.Fatalf("compacting same-model sync=%+v error=%v", result, err)
@@ -241,8 +253,9 @@ func TestModelConfigSameModelSyncClearsUnknownWindowAndDefersCompaction(t *testi
 	case <-time.After(5 * time.Second):
 		t.Fatal("manual compaction did not finish")
 	}
-	if after := s.Hub().Snapshot(); after.Run.ContextWindow != 0 || after.Run.ModelConfigPending || after.ClearTrigger != 0 || s.agent.CompactThreshold() != 0 {
-		t.Fatalf("unknown saved context window retained stale limits: run=%+v clear=%d compact=%d", after.Run, after.ClearTrigger, s.agent.CompactThreshold())
+	if after := s.Hub().Snapshot(); after.Run.ContextWindow != 0 || after.Run.WorkingWindow != 0 || after.Run.ModelConfigPending || after.ClearTrigger != wantClear || s.agent.CompactThreshold() != wantCompact {
+		t.Fatalf("unknown saved context window: run=%+v clear=%d compact=%d, want clear=%d compact=%d from the working window",
+			after.Run, after.ClearTrigger, s.agent.CompactThreshold(), wantClear, wantCompact)
 	}
 	for {
 		select {
@@ -250,8 +263,8 @@ func TestModelConfigSameModelSyncClearsUnknownWindowAndDefersCompaction(t *testi
 			if event.Type != EvModelChanged {
 				continue
 			}
-			if event.ContextWindow != 0 || event.ClearTrigger == nil || *event.ClearTrigger != 0 || event.OverheadTokens == nil {
-				t.Fatalf("unknown window must explicitly clear connected meter threshold: %+v", event)
+			if event.ContextWindow != 0 || event.WorkingWindow != 0 || event.ClearTrigger == nil || *event.ClearTrigger != wantClear || event.OverheadTokens == nil {
+				t.Fatalf("unknown window must publish the working window's trigger to the connected meter: %+v", event)
 			}
 			return
 		case <-time.After(time.Second):

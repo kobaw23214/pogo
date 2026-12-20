@@ -1,5 +1,6 @@
 import { nextTick } from "vue";
 import type { FloatingRect } from "./immersiveLayout";
+import { MOTION_FLOAT_IN_MS, MOTION_FLOAT_OUT_MS, MOTION_STAGE_EASE } from "./motionTokens";
 import "./floatingChatMotion.css";
 
 export type FloatingChatMotionPhase = "minimizing" | "restoring";
@@ -67,14 +68,15 @@ export function createFloatingChatMotion(
       const plan = floatingChatMotionPlan(rect(chat), restore?.getClientRects().length ? rect(restore) : null);
       const minimizing = direction === "minimizing", end: Pose = { transform: minimizing ? plan.transform : "none", opacity: minimizing ? 0 : 1 };
       const start = current ?? { transform: minimizing ? "none" : plan.transform, opacity: minimizing ? 1 : 0 };
-      const duration = current ? Math.max(80, (minimizing ? 220 : 260) * Math.abs(end.opacity - start.opacity)) : minimizing ? 220 : 260;
+      const whole = minimizing ? MOTION_FLOAT_OUT_MS : MOTION_FLOAT_IN_MS;
+      const duration = current ? Math.max(80, whole * Math.abs(end.opacity - start.opacity)) : whole;
       const childFade = Math.min(100, duration * .45);
       const geometryDuration = duration * .7;
       const origin = chat.style.transformOrigin;
       chat.style.transformOrigin = "100% 100%";
       cleanup = () => { chat.style.transformOrigin = origin; };
       try {
-        const ease = "cubic-bezier(.22, 1, .36, 1)";
+        const ease = MOTION_STAGE_EASE;
         // A near anchor collects only an empty outline. Hold full geometry
         // until text has vanished; on restore, reach full geometry first.
         // Segment easing keeps that hold at its real duration.

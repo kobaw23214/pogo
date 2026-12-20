@@ -240,3 +240,91 @@ func TestDocsXLSXEmbeddedCacheExecute(t *testing.T) {
 		t.Fatalf("invalid range was not a failing tool result: %v %+v", err, bad)
 	}
 }
+
+// docs.read runs, for each action, exactly what the tool of that name ran:
+// the same argv for the same arguments, and the same renderer.
+func TestDocsReadRunsWhatTheToolItReplacedRan(t *testing.T) {
+	dir, err := filepath.Abs(filepath.Join("..", "skills", "builtin", "docs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, _, diags := LoadSynthTools([]SynthSource{{Skill: "docs", Dir: dir}})
+	if len(diags) != 0 {
+		t.Fatalf("docs manifest: %+v", diags)
+	}
+	byName := map[string]*SynthTool{}
+	for _, tool := range loaded {
+		byName[tool.(*SynthTool).info.Name] = tool.(*SynthTool)
+	}
+	read := byName["docs.read"]
+	if read == nil || len(read.actions) != 7 {
+		t.Fatalf("docs.read: %+v", read)
+	}
+	raw := func(args map[string]any) map[string]json.RawMessage {
+		out := map[string]json.RawMessage{}
+		for k, v := range args {
+			b, _ := json.Marshal(v)
+			out[k] = b
+		}
+		return out
+	}
+	for action, args := range map[string]map[string]any{
+		"pdf-info":   {"file": "a.pdf"},
+		"pdf-text":   {"file": "a.pdf", "first_page": 2, "last_page": 3},
+		"pdf-links":  {"file": "a.pdf"},
+		"docx-info":  {"file": "a.docx"},
+		"docx-text":  {"file": "a.docx", "first_block": 1, "last_block": 9},
+		"xlsx-info":  {"file": "a.xlsx"},
+		"xlsx-sheet": {"file": "a.xlsx", "sheet": "表一", "first_row": 2, "last_row": 50, "first_column": 1, "last_column": 4},
+	} {
+		old := byName["docs."+action]
+		want, err := old.buildArgv(raw(args))
+		if err != nil {
+			t.Fatal(err)
+		}
+		withAction := raw(args)
+		withAction["action"] = json.RawMessage(`"` + action + `"`)
+		chosen, rest, err := read.selectAction(withAction)
+		if err != nil {
+			t.Fatalf("%s: %v", action, err)
+		}
+		got, err := buildArgvFrom(chosen.exec, rest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got, want) || chosen.renderer != old.info.Renderer {
+			t.Errorf("%s: argv %v renderer %s, the old tool ran %v with %s", action, got, chosen.renderer, want, old.info.Renderer)
+		}
+		if err := ValidateArgs(read, mustJSON(t, withAction)); err != nil {
+			t.Errorf("%s: the declared schema refuses a call the old tool took: %v", action, err)
+		}
+	}
+
+	for name, args := range map[string]string{
+		"no action":                `{"file":"a.pdf"}`,
+		"an unknown action":        `{"action":"pdf-ocr","file":"a.pdf"}`,
+		"a field the action lacks": `{"action":"pdf-info","file":"a.pdf","sheet":"x"}`,
+		"a required field missing": `{"action":"xlsx-sheet","file":"a.xlsx"}`,
+	} {
+		fields, err := objectFields(json.RawMessage(args))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := read.selectAction(fields); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if _, err := read.Execute(context.Background(), json.RawMessage(`{"action":"pdf-info","file":"a.pdf","last_row":3}`)); err == nil ||
+		!strings.Contains(err.Error(), `field "last_row" is not used by action "pdf-info"`) {
+		t.Errorf("a field the action does not take: %v", err)
+	}
+}
+
+func mustJSON(t *testing.T, fields map[string]json.RawMessage) json.RawMessage {
+	t.Helper()
+	b, err := json.Marshal(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}

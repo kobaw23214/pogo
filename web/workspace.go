@@ -8,7 +8,6 @@ import (
 	"errors"
 	"io/fs"
 	"net/http"
-	"os"
 	"strings"
 
 	"github.com/yosukeno/pogo/diff"
@@ -47,6 +46,9 @@ type wsView struct {
 
 // view builds the caller's workspace view.
 func (s *Server) view(r *http.Request) wsView {
+	if root, ok := s.roomRequestRoot(r); ok {
+		return wsView{root: root, journal: s.mgr.JournalFor(root)}
+	}
 	if scope, ok := s.ownerScope(r); ok {
 		root := s.mgr.UserRoot(scope)
 		return wsView{root: root, journal: s.mgr.JournalFor(root)}
@@ -55,8 +57,25 @@ func (s *Server) view(r *http.Request) wsView {
 }
 
 // requestRoot is view's root for handlers that only need the directory (the
-// files panel's path resolution).
+// files panel's path resolution). A request that addresses a group
+// conversation (its {sid}, or ?room= on the workspace routes) from a member
+// resolves against the room's root instead of the caller's own.
+// requestFiles is the way to the files under requestRoot(r) for the file
+// panel's own reads and writes (tools.FilesIn): beneath a handle on that
+// root, held to it where it is an account's or a
+// room's, so that a directory swapped for a link after the panel resolved a
+// path leads nowhere outside; by path with POGO_FILE_HANDLES=0. Close it
+// when done.
+func (s *Server) requestFiles(r *http.Request, root string) *tools.Files {
+	_, room := s.roomRequestRoot(r)
+	_, account := s.ownerScope(r)
+	return tools.FilesIn(root, root, room || account)
+}
+
 func (s *Server) requestRoot(r *http.Request) string {
+	if root, ok := s.roomRequestRoot(r); ok {
+		return root
+	}
 	if scope, ok := s.ownerScope(r); ok {
 		return s.mgr.UserRoot(scope)
 	}
@@ -85,7 +104,9 @@ func (v wsView) changeOf(e tools.JournalEntry) (workspaceChange, bool) {
 	if err != nil {
 		return out, false // journaled paths are in-root by construction
 	}
-	current, readErr := os.ReadFile(abs)
+	files := tools.FilesIn(v.root, v.root, false)
+	current, readErr := files.ReadFile(abs)
+	files.Close()
 	switch {
 	case errors.Is(readErr, fs.ErrNotExist):
 		if e.Created {
@@ -146,8 +167,13 @@ func (s *Server) handleWorkspaceDiff(w http.ResponseWriter, r *http.Request) {
 	}
 
 	base, _ := v.journal.Base(rel)
-	abs, _ := tools.Resolve(v.root, rel)
-	current, _ := os.ReadFile(abs) // missing reads as empty: a deleted file
+	abs, resolveErr := tools.Resolve(v.root, rel)
+	var current []byte // missing reads as empty: a deleted file
+	if resolveErr == nil {
+		files := tools.FilesIn(v.root, v.root, false)
+		current, _ = files.ReadFile(abs)
+		files.Close()
+	}
 	if len(base)+len(current) > maxDiffSides {
 		resp["too_big"] = true
 		writeJSON(w, http.StatusOK, resp)

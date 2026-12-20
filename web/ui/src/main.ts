@@ -1,6 +1,7 @@
 import { createApp } from "vue";
-import ElementPlus from "element-plus";
-import "element-plus/dist/index.css";
+// The Element Plus components the app uses, with their styles. First, so that
+// everything below can override them.
+import { installElementPlus } from "./elementPlus";
 // Element's dark variables, scoped to html.dark by the framework, so a light skin
 // never sees them. Imported even though src/theme sets the same variables inline:
 // this file also carries the couple of dozen tokens no skin declares (the mask
@@ -16,8 +17,11 @@ import "@vue-flow/controls/dist/style.css";
 import "@vue-flow/minimap/dist/style.css";
 import "./styles.scss";
 import App from "./App.vue";
-import { i18n } from "./i18n";
+import { i18n, localeReady } from "./i18n";
 import { initTheme } from "./theme";
+import { installAnnouncer } from "./a11y/announce";
+import { installRegionKeys } from "./a11y/regions";
+import { installAppSupport } from "./agent/appInstall";
 
 // The skin is written onto <html> before the app mounts, so the first frame is
 // already in the right colours — applying it from a component's onMounted would
@@ -25,9 +29,6 @@ import { initTheme } from "./theme";
 // flash in a dark room.
 initTheme();
 
-// Element Plus is imported whole rather than on demand: this binary is served
-// from localhost, so a smaller bundle is worth less than fewer moving parts. Its
-// CSS variables are also what the components style against.
 import { isStaleChunkError, reloadOnceForStaleChunk, clearStaleChunkGuard } from "./staleChunk";
 
 // The xterm chunk loads lazily from the shell panel and reports through the
@@ -36,8 +37,21 @@ window.addEventListener("error", (e) => {
   if (isStaleChunkError(e.message)) reloadOnceForStaleChunk();
 });
 
-createApp(App).use(i18n).use(ElementPlus).mount("#app");
+// Only the language about to be shown is fetched, and it is a chunk of its
+// own. Mounting has to wait for it: a frame rendered before its strings are in
+// would show message keys. index.html preloads that chunk, so the wait is
+// normally over by the time this module runs.
+void localeReady.then(() => {
+  createApp(App).use(i18n).use(installElementPlus).mount("#app");
+  // Keyboard and screen reader (ui-details 45, 46): F6 between the page's
+  // areas, and the one pair of live regions, there before anything is said.
+  installRegionKeys();
+  installAnnouncer();
+  // On a home screen (parity list #2): the service worker, the browser's
+  // install offer, and the skin's page colour in the address bar.
+  installAppSupport();
 
-// The app booted with fresh chunks: a later stale-tab reload is legitimate
-// again, so the loop guard only ever covers one page life.
-clearStaleChunkGuard();
+  // The app booted with fresh chunks: a later stale-tab reload is legitimate
+  // again, so the loop guard only ever covers one page life.
+  clearStaleChunkGuard();
+});

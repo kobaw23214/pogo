@@ -359,7 +359,7 @@ func (s *Server) serveHTMLPreviewEvents(w http.ResponseWriter, r *http.Request, 
 				return
 			}
 			// run_end is published before Session.finish clears its active
-			// slot. Wait for that final persistence and every background child
+			// slot. Wait for the remaining end hooks and every background child
 			// rather than replacing a page during a partially written tool run.
 			if htmlPreviewSessionBusy(sess) {
 				hasCandidate = false

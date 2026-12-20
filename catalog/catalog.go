@@ -27,6 +27,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/yosukeno/pogo/identity"
@@ -124,7 +125,17 @@ CREATE INDEX sessions_scope_state ON sessions (
 `
 
 // Store is an opened catalog database.
-type Store struct{ db *sql.DB }
+type Store struct {
+	db *sql.DB
+	// reads counts the lookups run since the store was opened (Reads).
+	reads atomic.Int64
+}
+
+// Reads is how many lookups (Get, OwnerOf, List, ActiveIDs) the store has run
+// since it was opened. It exists so a test can pin what a request costs: a
+// page that asks once for all of a caller's conversations reads once, however
+// many conversations there are.
+func (s *Store) Reads() int64 { return s.reads.Load() }
 
 // Open opens the catalog at path, creating it if absent. The parent
 // directory is created 0700 and the database file 0600 (POSIX semantics;
@@ -368,6 +379,7 @@ func (s *Store) Get(ctx context.Context, scope identity.Scope, id string) (Sessi
 		return Session{}, errInvalidScope()
 	}
 	var rec Session
+	s.reads.Add(1)
 	err := s.db.QueryRowContext(ctx, `
 		SELECT id, app_id, tenant_id, subject_id, project_id, title, state, created_at, updated_at
 		FROM sessions
@@ -395,6 +407,7 @@ func (s *Store) Get(ctx context.Context, scope identity.Scope, id string) (Sessi
 // that needs "usable" re-checks state itself.
 func (s *Store) OwnerOf(ctx context.Context, id string) (Session, error) {
 	var rec Session
+	s.reads.Add(1)
 	err := s.db.QueryRowContext(ctx, `
 		SELECT id, app_id, tenant_id, subject_id, project_id, title, state, created_at, updated_at
 		FROM sessions
@@ -424,6 +437,7 @@ func (s *Store) List(ctx context.Context, scope identity.Scope, query string, li
 	} else if limit > maxListLimit {
 		limit = maxListLimit
 	}
+	s.reads.Add(1)
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, app_id, tenant_id, subject_id, project_id, title, state, created_at, updated_at
 		FROM sessions
@@ -452,6 +466,37 @@ func (s *Store) List(ctx context.Context, scope identity.Scope, query string, li
 	return out, nil
 }
 
+// ActiveIDs returns every active session id of scope, without List's cap:
+// the ownership answer for a search over all of an owner's conversations,
+// where the newest 200 would leave the older ones unfindable. Ids only, in
+// one query on the scope index, so even a long history costs one read.
+func (s *Store) ActiveIDs(ctx context.Context, scope identity.Scope) ([]string, error) {
+	if !scope.Valid() {
+		return nil, errInvalidScope()
+	}
+	s.reads.Add(1)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id FROM sessions
+		WHERE app_id = ? AND tenant_id = ? AND subject_id = ? AND project_id = ? AND state = ?`,
+		scope.AppID, scope.TenantID, scope.SubjectID, scope.ProjectID, stateActive)
+	if err != nil {
+		return nil, fmt.Errorf("catalog: active ids: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("catalog: active ids: %w", err)
+		}
+		out = append(out, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("catalog: active ids: %w", err)
+	}
+	return out, nil
+}
+
 // Rename retitles an active session. Anything else — missing, creating,
 // tombstoned, or another scope's — is ErrNotFound, and the row is untouched.
 func (s *Store) Rename(ctx context.Context, scope identity.Scope, id, title string) error {
@@ -475,13 +520,14 @@ func (s *Store) Rename(ctx context.Context, scope identity.Scope, id, title stri
 // Tombstone marks a session deleted without deleting the row: the ID stays
 // taken, so ownership can be ended but never reassigned. Active and creating
 // sessions can be tombstoned; tombstoning again is idempotent for the same
-// owner; another scope's row is not found and not touched.
+// owner; another scope's row is not found and not touched. The title goes:
+// it is what the conversation was called, and the conversation is gone.
 func (s *Store) Tombstone(ctx context.Context, scope identity.Scope, id string) error {
 	if !scope.Valid() {
 		return errInvalidScope()
 	}
 	res, err := s.db.ExecContext(ctx, `
-		UPDATE sessions SET state = ?, updated_at = ?
+		UPDATE sessions SET state = ?, updated_at = ?, title = ''
 		WHERE app_id = ? AND tenant_id = ? AND subject_id = ? AND project_id = ? AND id = ? AND state IN (?, ?)`,
 		stateDeleted, time.Now().UnixMilli(),
 		scope.AppID, scope.TenantID, scope.SubjectID, scope.ProjectID, id, stateActive, stateCreating)
@@ -492,7 +538,17 @@ func (s *Store) Tombstone(ctx context.Context, scope identity.Scope, id string) 
 		return nil
 	}
 	// No transition happened: either idempotent re-tombstone or invisible.
-	return s.requireState(ctx, scope, id, stateDeleted)
+	if err := s.requireState(ctx, scope, id, stateDeleted); err != nil {
+		return err
+	}
+	// A tombstone an older version made may still carry the title.
+	if _, err := s.db.ExecContext(ctx, `
+		UPDATE sessions SET title = ''
+		WHERE app_id = ? AND tenant_id = ? AND subject_id = ? AND project_id = ? AND id = ? AND state = ? AND title <> ''`,
+		scope.AppID, scope.TenantID, scope.SubjectID, scope.ProjectID, id, stateDeleted); err != nil {
+		return fmt.Errorf("catalog: tombstone %s: %w", id, err)
+	}
+	return nil
 }
 
 // requireState re-reads a row an update skipped and maps the outcome: state

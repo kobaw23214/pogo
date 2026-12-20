@@ -1,0 +1,33 @@
+/* Fingers (ui-details 13). Under 600 wide, whatever can be pressed takes the
+   press on at least 44 × 44. The base controls keep the size they are drawn
+   at — a 28 icon button is still 28, so no toolbar changes shape — and only
+   the part that takes the press grows around them. Anything else small
+   enough to need it carries .pg-tap. */
+@media (max-width: 600px) {
+  .pg-iconbtn,
+  .pg-btn,
+  .pg-seg__item,
+  .pg-tap {
+    position: relative;
+  }
+
+  /* It grows to 44 and no further: half the control less 22 on each side, a
+     percentage of an inset being of the control itself. A 28 square takes 8
+     all round; a wide control, or one a phone already draws at 44, takes
+     nothing at the sides, so neighbours do not reach into each other and
+     nothing at a list's edge pokes out of it and lets it scroll sideways (66:
+     the versions' 更多 did by 4px). */
+  .pg-iconbtn::after,
+  .pg-btn::after,
+  .pg-seg__item::after,
+  .pg-tap::after {
+    content: "";
+    position: absolute;
+    inset: min(0px, calc(50% - 22px));
+  }
+
+  /* Segments touch: none of one may lie over the next. */
+  .pg-seg__item::after {
+    inset: min(0px, calc(50% - 22px)) 0;
+  }
+}

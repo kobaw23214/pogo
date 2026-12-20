@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import { vTip } from "@/components/base/tip";
 import { computed, nextTick, onMounted, ref } from "vue";
-import { Icon } from "@iconify/vue";
-import { ArrowLeft, HomeFilled, Search } from "@element-plus/icons-vue";
+import { Icon } from "@iconify/vue/offline";
+import { ChevronLeft, Home, Search } from "@/components/icons/lineIcons";
 import { useI18n } from "vue-i18n";
 import { api } from "@/api/client";
 import type { FileEntry } from "@/api/types";
@@ -123,8 +124,8 @@ async function commitCreate() {
   into(name);
 }
 
-// Same compact convention as the file tree: today keeps the time only, this
-// year drops the year.
+// Today keeps the time only; any other day carries its year, this year's too,
+// as the file tree's dates do (2026-12-05).
 function fmtTime(ms: number): string {
   if (!ms) return "";
   const d = new Date(ms);
@@ -132,8 +133,7 @@ function fmtTime(ms: number): string {
   const p = (n: number) => String(n).padStart(2, "0");
   const hm = `${p(d.getHours())}:${p(d.getMinutes())}`;
   if (d.toDateString() === now.toDateString()) return hm;
-  if (d.getFullYear() === now.getFullYear()) return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${hm}`;
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${hm}`;
 }
 </script>
 
@@ -150,18 +150,18 @@ function fmtTime(ms: number): string {
     </template>
 
     <div class="crumbs">
-      <button class="up" :disabled="!current" :title="t('workspacePicker.up')" @click="up">
-        <el-icon><ArrowLeft /></el-icon>
+      <button class="up" :disabled="!current" v-tip="t('workspacePicker.up')" @click="up">
+        <el-icon><ChevronLeft /></el-icon>
       </button>
       <button class="crumb" :class="{ on: !current }" @click="go('')">
-        <el-icon class="home"><HomeFilled /></el-icon>
+        <el-icon class="home"><Home /></el-icon>
         {{ t("workspacePicker.root") }}
       </button>
       <template v-for="(seg, i) in segments" :key="i">
         <span class="sep">/</span>
         <button class="crumb" :class="{ on: i === segments.length - 1 }" @click="jump(i)">{{ seg }}</button>
       </template>
-      <button class="newdir" :title="t('workspacePicker.newFolderTip')" @click="startCreate">
+      <button class="newdir" v-tip="t('workspacePicker.newFolderTip')" @click="startCreate">
         <Icon class="ndicon" :icon="folderPlusIcon" />
         {{ t("workspacePicker.newFolder") }}
       </button>
@@ -209,7 +209,7 @@ function fmtTime(ms: number): string {
 
     <template #footer>
       <div class="foot">
-        <div class="picked" :title="cwd + (current ? '/' + current : '')">
+        <div class="picked" v-tip="cwd + (current ? '/' + current : '')">
           <span class="plabel">{{ t("workspacePicker.workspaceLabel") }}</span>
           <span class="pvalue">{{ current ? `/${current}` : t("workspacePicker.root") }}</span>
         </div>
@@ -235,14 +235,14 @@ function fmtTime(ms: number): string {
   }
 
   .title {
-    font-size: 15px;
+    font-size: 0.9375rem;
     font-weight: 600;
     color: var(--el-text-color-primary);
   }
 
   .sub {
     margin-top: 2px;
-    font-size: 12px;
+    font-size: 0.75rem;
     color: var(--el-text-color-secondary);
   }
 }
@@ -263,7 +263,7 @@ function fmtTime(ms: number): string {
     height: 24px;
     margin-right: 4px;
     border: 1px solid var(--el-border-color);
-    border-radius: 5px;
+    border-radius: var(--pg-radius-tag);
     background: var(--el-bg-color);
     color: var(--el-text-color-regular);
     cursor: pointer;
@@ -286,7 +286,7 @@ function fmtTime(ms: number): string {
     background: transparent;
     padding: 2px 5px;
     border-radius: 4px;
-    font-size: 12px;
+    font-size: 0.75rem;
     color: var(--el-text-color-secondary);
     cursor: pointer;
     max-width: 140px;
@@ -295,7 +295,7 @@ function fmtTime(ms: number): string {
     white-space: nowrap;
 
     .home {
-      font-size: 12px;
+      font-size: 0.75rem;
     }
 
     &:hover {
@@ -310,7 +310,7 @@ function fmtTime(ms: number): string {
 
   .sep {
     color: var(--el-text-color-placeholder);
-    font-size: 12px;
+    font-size: 0.75rem;
   }
 
   .newdir {
@@ -322,8 +322,8 @@ function fmtTime(ms: number): string {
     border: 1px solid var(--el-border-color);
     background: var(--el-bg-color);
     padding: 3px 8px;
-    border-radius: 5px;
-    font-size: 12px;
+    border-radius: var(--pg-radius-tag);
+    font-size: 0.75rem;
     color: var(--el-text-color-regular);
     cursor: pointer;
 
@@ -344,7 +344,7 @@ function fmtTime(ms: number): string {
   gap: 6px;
   padding: 0 10px;
   border: 1px solid var(--el-border-color);
-  border-radius: 6px;
+  border-radius: var(--pg-radius-tag);
   margin-bottom: 8px;
 
   &:focus-within {
@@ -353,7 +353,7 @@ function fmtTime(ms: number): string {
 
   .ficon {
     color: var(--el-text-color-secondary);
-    font-size: 13px;
+    font-size: 0.8125rem;
   }
 
   .finput {
@@ -362,7 +362,7 @@ function fmtTime(ms: number): string {
     border: 0;
     outline: none;
     padding: 7px 0;
-    font-size: 13px;
+    font-size: 0.8125rem;
     background: transparent;
     color: var(--el-text-color-primary);
   }
@@ -372,7 +372,7 @@ function fmtTime(ms: number): string {
   height: 208px;
   overflow: auto;
   border: 1px solid var(--el-border-color-lighter);
-  border-radius: 6px;
+  border-radius: var(--pg-radius-tag);
   padding: 4px;
 }
 
@@ -384,7 +384,7 @@ function fmtTime(ms: number): string {
   border: 0;
   background: transparent;
   padding: 6px 8px;
-  border-radius: 5px;
+  border-radius: var(--pg-radius-tag);
   cursor: pointer;
   text-align: left;
 
@@ -412,13 +412,13 @@ function fmtTime(ms: number): string {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: 13px;
+    font-size: 0.8125rem;
     color: var(--el-text-color-regular);
   }
 
   .dtime {
     flex: 0 0 auto;
-    font-size: 11px;
+    font-size: var(--pg-font-note);
     color: var(--el-text-color-secondary);
     font-variant-numeric: tabular-nums;
   }
@@ -431,15 +431,15 @@ function fmtTime(ms: number): string {
   border-radius: 4px;
   outline: none;
   padding: 2px 6px;
-  font-size: 13px;
+  font-size: 0.8125rem;
   background: var(--el-bg-color);
   color: var(--el-text-color-primary);
 }
 
 .create-err {
   padding: 2px 8px 6px 31px;
-  font-size: 11px;
-  color: var(--el-color-danger);
+  font-size: var(--pg-font-note);
+  color: var(--pg-danger-text);
 }
 
 .hint {
@@ -448,12 +448,12 @@ function fmtTime(ms: number): string {
   border: 0;
   background: transparent;
   padding: 18px 12px;
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--el-text-color-secondary);
   text-align: center;
 
   &.err {
-    color: var(--el-color-danger);
+    color: var(--pg-danger-text);
     cursor: pointer;
   }
 }
@@ -473,7 +473,7 @@ function fmtTime(ms: number): string {
 
     .plabel {
       flex: 0 0 auto;
-      font-size: 11px;
+      font-size: var(--pg-font-note);
       color: var(--el-text-color-secondary);
     }
 
@@ -482,7 +482,7 @@ function fmtTime(ms: number): string {
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
-      font-size: 12px;
+      font-size: 0.75rem;
       font-family: ui-monospace, monospace;
       color: var(--el-text-color-primary);
     }
@@ -497,10 +497,10 @@ function fmtTime(ms: number): string {
   .btn {
     padding: 6px 14px;
     border: 1px solid var(--el-border-color);
-    border-radius: 6px;
+    border-radius: var(--pg-radius-tag);
     background: var(--el-bg-color);
     color: var(--el-text-color-regular);
-    font-size: 13px;
+    font-size: 0.8125rem;
     cursor: pointer;
 
     &:hover {
@@ -526,7 +526,7 @@ function fmtTime(ms: number): string {
 // golden-rectangle neighbourhood) — wide and low, the shape file pickers
 // have settled on since the macOS open panel.
 .ws-dialog {
-  border-radius: 10px;
+  border-radius: var(--pg-radius-card);
 
   .el-dialog__header {
     padding: 16px 20px 12px;

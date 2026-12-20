@@ -39,27 +39,27 @@ const size = computed(() => {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 11px;
+  font-size: var(--pg-font-note);
   color: var(--el-text-color-secondary);
   margin-bottom: 6px;
 }
 
-.added { color: var(--el-color-success); }
-.removed { color: var(--el-color-danger); }
+.added { color: var(--pg-success-text); }
+.removed { color: var(--pg-danger-text); }
 
 .tag {
   padding: 1px 6px;
   border-radius: 3px;
-  font-size: 10px;
+  font-size: var(--pg-font-note);
 
   &.new {
     background: color-mix(in srgb, var(--el-color-success) 15%, transparent);
-    color: var(--el-color-success);
+    color: var(--pg-success-text);
   }
 
   &.over {
     background: color-mix(in srgb, var(--el-color-warning) 15%, transparent);
-    color: var(--el-color-warning);
+    color: var(--pg-warning-text);
   }
 }
 </style>

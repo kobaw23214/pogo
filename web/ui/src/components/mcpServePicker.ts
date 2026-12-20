@@ -1,4 +1,4 @@
-// The serve sheet's grouped check tree (the UI lives in SettingsDialog.vue):
+// The serve sheet's grouped check tree (the UI lives in settings/McpServePage.vue):
 // the pure projections between include_tools patterns and the picker's check
 // state, Vue-free so the semantics are testable — see mcpServePicker.test.ts.
 // The catalog is GET /api/mcp's serve_catalog (api/types.ts's MCPServeCatalog).

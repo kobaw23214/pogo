@@ -44,8 +44,12 @@ func TestOfficeSkillUpgradeKeepsOldAgentSelectionAndInvocation(t *testing.T) {
 	if len(histories) != 1 || !strings.Contains(histories[0][0].Text(), `<skill name="office"`) || !strings.Contains(histories[0][0].Text(), "检查当前文档") {
 		t.Fatalf("old shortcut did not load upgraded Office instructions: %+v", histories)
 	}
-	if !slices.Contains(capture.toolSchemas()[0], tools.OfficeToolName) || !slices.Contains(capture.toolSchemas()[0], "docs_xlsx-sheet") {
+	if !slices.Contains(capture.toolSchemas()[0], tools.OfficeToolName) || !slices.Contains(capture.toolSchemas()[0], "docs_read") {
 		t.Fatalf("Office or existing file tools lost: %v", capture.toolSchemas())
+	}
+	// The seven parse tools docs_read replaced run when called, but are not declared.
+	if slices.Contains(capture.toolSchemas()[0], "docs_xlsx-sheet") {
+		t.Fatalf("a replaced parse tool is still declared: %v", capture.toolSchemas())
 	}
 	response := h.do("GET", "/api/skills?session_id="+sid, "")
 	defer response.Body.Close()

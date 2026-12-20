@@ -731,6 +731,43 @@ func TestProviderTimeoutKeepsLegacyDefaultAndRejectsNegative(t *testing.T) {
 	}
 }
 
+// The stream watchdog is a provider property like the request timeout: one
+// endpoint thinks in silence for longer than another. A file that never heard
+// of the field resolves to zero, which the client reads as its default.
+func TestProviderStreamIdleTimeoutFlowsFromMergeToResolve(t *testing.T) {
+	savedP, savedM := providers, catalog
+	t.Cleanup(func() { providers, catalog = savedP, savedM })
+	ps, ms, _, _, _, err := merge(map[string]Provider{}, nil, fileConfig{
+		Providers: map[string]providerFile{
+			"slow":   {BaseURL: "http://10.2.3.4:8080/v1", KeyEnv: "SLOW_API_KEY", StreamIdleTimeoutSeconds: 900, ResponseHeaderTimeoutSeconds: 600},
+			"legacy": {BaseURL: "http://10.2.3.5:8080/v1", KeyEnv: "SLOW_API_KEY"},
+		},
+		Models: []modelFile{
+			{ID: "slow-thinker", Provider: "slow", ContextWindow: 32768, MaxTokens: 8192},
+			{ID: "legacy-model", Provider: "legacy", ContextWindow: 32768, MaxTokens: 8192},
+		},
+	})
+	if err != nil {
+		t.Fatalf("merge: %v", err)
+	}
+	providers, catalog = ps, ms
+	t.Setenv("SLOW_API_KEY", "test-key")
+	if r, err := Resolve("slow-thinker"); err != nil || r.StreamIdleTimeout != 15*time.Minute || r.ResponseHeaderTimeout != 10*time.Minute {
+		t.Errorf("Resolved timeouts = %v / %v (err %v), want 15m and 10m", r.StreamIdleTimeout, r.ResponseHeaderTimeout, err)
+	}
+	if r, err := Resolve("legacy-model"); err != nil || r.StreamIdleTimeout != 0 || r.ResponseHeaderTimeout != 0 {
+		t.Errorf("legacy provider timeouts = %v / %v (err %v), want zero for the client defaults", r.StreamIdleTimeout, r.ResponseHeaderTimeout, err)
+	}
+	if err := validateProvider("bad", providerFile{BaseURL: "https://api.vendor.example/v1", ResponseHeaderTimeoutSeconds: -1}); err == nil ||
+		!strings.Contains(err.Error(), "response_header_timeout_seconds") {
+		t.Errorf("negative response_header_timeout_seconds accepted: %v", err)
+	}
+	if err := validateProvider("bad", providerFile{BaseURL: "https://api.vendor.example/v1", StreamIdleTimeoutSeconds: -1}); err == nil ||
+		!strings.Contains(err.Error(), "stream_idle_timeout_seconds") {
+		t.Errorf("negative stream_idle_timeout_seconds accepted: %v", err)
+	}
+}
+
 // An empty key would become a body field no gateway could read; it is refused
 // at load rather than sent.
 func TestExtraBodyEmptyKeyIsRefused(t *testing.T) {
@@ -811,11 +848,11 @@ func TestLostFieldsNamesOnlyWhatBehaviourDependsOn(t *testing.T) {
 	yes := true
 	full := Model{
 		ID: "m", Provider: "p", Aliases: []string{"a"},
-		ContextWindow: 1000, MaxTokens: 100, SubagentModel: "s", FollowupModel: "f", Subagent: true,
+		ContextWindow: 1000, WorkingWindow: 500, MaxTokens: 100, SubagentModel: "s", FollowupModel: "f", Subagent: true,
 		Vision: &yes,
 	}
-	if got := lostFields(full, Model{ID: "m", Provider: "p"}); len(got) != 7 {
-		t.Errorf("lostFields = %v, want all seven named", got)
+	if got := lostFields(full, Model{ID: "m", Provider: "p"}); len(got) != 8 {
+		t.Errorf("lostFields = %v, want all eight named", got)
 	}
 	if got := lostFields(full, full); len(got) != 0 {
 		t.Errorf("lostFields = %v, want none for an identical entry", got)
@@ -831,5 +868,121 @@ func TestLostFieldsNamesOnlyWhatBehaviourDependsOn(t *testing.T) {
 	bare := Model{ID: "m", Provider: "p"}
 	if got := lostFields(bare, bare); len(got) != 0 {
 		t.Errorf("lostFields = %v, want none when the built-in had nothing", got)
+	}
+}
+
+// working_window travels from the file to Resolve untouched — the default and
+// the cap by context_window are applied by its one reader, agent.WorkingWindow,
+// so that "not configured" stays visible here — and a negative value is refused
+// rather than read as "not configured", because someone typed it on purpose.
+func TestWorkingWindowFlowsFromMergeToResolveAndRejectsNegative(t *testing.T) {
+	ps, ms := baseFixture()
+	_, gotMs, _, _, _, err := merge(ps, ms, fileConfig{Models: []modelFile{
+		{ID: "roomy", Provider: "vendor", ContextWindow: 1_000_000, WorkingWindow: 272_000},
+		{ID: "plain", Provider: "vendor", ContextWindow: 1_000_000},
+	}})
+	if err != nil {
+		t.Fatalf("merge: %v", err)
+	}
+	got := map[string]int{}
+	for _, m := range gotMs {
+		got[m.ID] = m.WorkingWindow
+	}
+	if got["roomy"] != 272_000 || got["plain"] != 0 {
+		t.Errorf("working windows after merge = %v, want roomy=272000 and plain=0 (unset stays unset)", got)
+	}
+
+	_, _, _, _, _, err = merge(ps, ms, fileConfig{Models: []modelFile{
+		{ID: "broken", Provider: "vendor", WorkingWindow: -1},
+	}})
+	if err == nil || !strings.Contains(err.Error(), "working_window") || !strings.Contains(err.Error(), "broken") {
+		t.Errorf("a negative working_window: err = %v, want a refusal naming the model and the field", err)
+	}
+
+	// A size with no room left under it used to load and turn the reductions
+	// off without a word (compaction for a model with no declared window at
+	// 16,384 and below, clearing as well at 1). It is refused, with the bound.
+	for _, tiny := range []int{1, 8_000, WorkingWindowFloor} {
+		_, _, _, _, _, err = merge(ps, ms, fileConfig{Models: []modelFile{{ID: "tiny", Provider: "vendor", WorkingWindow: tiny}}})
+		if err == nil || !strings.Contains(err.Error(), "working_window") || !strings.Contains(err.Error(), "tiny") || !strings.Contains(err.Error(), "16384") {
+			t.Errorf("working_window %d: err = %v, want a refusal naming the model, the field and the bound", tiny, err)
+		}
+	}
+	// Just above it, and the size the trial instructions use, load.
+	for _, small := range []int{WorkingWindowFloor + 1, 20_000} {
+		if _, _, _, _, _, err = merge(ps, ms, fileConfig{Models: []modelFile{{ID: "small", Provider: "vendor", WorkingWindow: small}}}); err != nil {
+			t.Errorf("working_window %d was refused: %v", small, err)
+		}
+	}
+}
+
+// The template an installation without keys ships (docs/design/offline-
+// readiness.md, 4.5): one stand-in provider on a private address with no key,
+// its one model the default. It has to load — strictly, as a restart reads it
+// — and resolve, or pogo would not start; and it has to read as "nothing is
+// connected", so pages and runs can say so instead of trying the address.
+func TestPlaceholderProviderLoadsResolvesAndIsNotConfigured(t *testing.T) {
+	savedP, savedM, savedD, savedV := providers, catalog, defaultModel, visionModel
+	t.Cleanup(func() { providers, catalog, defaultModel, visionModel = savedP, savedM, savedD, savedV })
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, FileName)
+	file := `{
+  "default": "company-model",
+  "providers": {"company": {"base_url": "http://10.0.0.1:8080/v1", "placeholder": true}},
+  "models": [{"id": "company-model", "provider": "company", "context_window": 131072, "max_tokens": 8192}]
+}`
+	if err := os.WriteFile(path, []byte(file), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(PathEnv, path)
+	if _, err := Load(); err != nil {
+		t.Fatalf("Load refused the placeholder template: %v", err)
+	}
+	r, err := Resolve("")
+	if err != nil {
+		t.Fatalf("the placeholder default does not resolve, so pogo would not start: %v", err)
+	}
+	if !r.Placeholder || r.Model != "company-model" {
+		t.Errorf("Resolve = %+v, want the placeholder company-model", r)
+	}
+	if Configured("company") {
+		t.Error("a placeholder provider reads as configured")
+	}
+	if !Placeholder("company") {
+		t.Error("Placeholder(company) = false")
+	}
+
+	// A real provider beside it is neither.
+	providers["corp"] = Provider{Name: "corp", BaseURL: "https://llm.corp.internal/v1"}
+	if Placeholder("corp") || !Configured("corp") {
+		t.Error("an ordinary provider without a key_env must be configured and not a placeholder")
+	}
+}
+
+// Lane 2's offline package ships exactly this file when it carries no keys
+// (build-offline.py refuses to pack a template whose keys Go does not know).
+// Kept verbatim: if either side changes, this is where it shows. The address
+// is a .invalid name that never resolves, so nothing inside a company network
+// is ever reached by mistake.
+func TestOfflinePackageTemplateLoadsAsAPlaceholder(t *testing.T) {
+	savedP, savedM, savedD, savedV := providers, catalog, defaultModel, visionModel
+	t.Cleanup(func() { providers, catalog, defaultModel, visionModel = savedP, savedM, savedD, savedV })
+
+	path := filepath.Join(t.TempDir(), FileName)
+	template := `{"providers": {"intranet": {"base_url": "https://model.invalid/v1", "placeholder": true}}, "models": [{"id": "intranet-model", "provider": "intranet", "context_window": 131072, "max_tokens": 8192}], "default": "intranet-model"}`
+	if err := os.WriteFile(path, []byte(template), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(PathEnv, path)
+	if _, err := Load(); err != nil {
+		t.Fatalf("the offline package's template does not load, so pogo would not start: %v", err)
+	}
+	r, err := Resolve("")
+	if err != nil || r.Model != "intranet-model" || !r.Placeholder {
+		t.Fatalf("Resolve = %+v, %v; want the placeholder intranet-model", r, err)
+	}
+	if Configured("intranet") || !Placeholder("intranet") {
+		t.Error("the template's provider must read as a placeholder, not as connected")
 	}
 }

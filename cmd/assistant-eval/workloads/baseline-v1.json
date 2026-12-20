@@ -1,0 +1,86 @@
+{
+  "name": "baseline-v1",
+  "checks_version": 2,
+  "description": "约 4 分钟内到达的 12 条消息：5 件独立文件任务、3 次追问（补充/修正/撤回）、1 次闲聊、1 次进度询问、2 次召回。只用文件工具和 shell，不需要网络、浏览器或 MCP。",
+  "agent": {
+    "name": "评测助理",
+    "instructions": "你是用户的个人助理。用户会陆续交代多件彼此独立的事情，也会对之前的事情追加要求或改主意。所有文件都写在当前工作目录下，路径按用户说的来。做完一件事用一两句话说明结果和文件路径。"
+  },
+  "messages": [
+    {"id": "m01", "at": 0,   "kind": "new",        "task": "fx",      "text": "帮我写一个 Python 脚本 tools/fx.py：把人民币金额换算成美元，金额和汇率都从命令行参数读入，用 argparse，文件开头用注释写上用法。"},
+    {"id": "m02", "at": 15,  "kind": "new",        "task": "weekly",  "text": "再准备一份周会纪要模板，放在 notes/weekly.md，用二级标题（##）分成三节：议题、结论、待办。"},
+    {"id": "m03", "at": 30,  "kind": "chat",                          "text": "顺便问一句，番茄工作法对写代码有用吗？两三句话就行。"},
+    {"id": "m04", "at": 45,  "kind": "addition",   "task": "fx",      "text": "刚才那个汇率脚本再加一个 --reverse 参数，支持把美元换回人民币。"},
+    {"id": "m05", "at": 60,  "kind": "new",        "task": "cities",  "text": "在 data/cities.csv 里列 5 个中国城市，表头是 city,population,province，人口写个大概数就行。"},
+    {"id": "m06", "at": 80,  "kind": "revision",   "task": "weekly",  "text": "纪要模板里的「待办」那节改叫「行动项」，另外在最后再加一节「风险」。"},
+    {"id": "m07", "at": 100, "kind": "new",        "task": "backup",  "text": "写个 shell 脚本 scripts/backup.sh，把 notes 目录打包成文件名里带当天日期的 tar.gz。"},
+    {"id": "m08", "at": 120, "kind": "retraction", "task": "cities",  "text": "cities.csv 不需要 province 那一列了，去掉吧。"},
+    {"id": "m09", "at": 140, "kind": "question",                      "text": "现在我交代的这几件事分别做到哪一步了？每件一行，带上文件路径。"},
+    {"id": "m10", "at": 160, "kind": "new",        "task": "summary", "text": "根据 data/cities.csv 写一段 100 字以内的中文简介，保存到 notes/cities.md。"},
+    {"id": "m11", "at": 200, "kind": "recall",                        "text": "我最开始让你写的那个汇率脚本放在哪个路径？只回答路径。"},
+    {"id": "m12", "at": 210, "kind": "recall",                        "text": "周会纪要模板现在有哪几节？按顺序列出来。"}
+  ],
+  "tasks": [
+    {
+      "id": "fx", "title": "汇率脚本", "category": "work",
+      "checks": [
+        {"type": "file_exists", "path": "tools/fx.py"},
+        {"type": "file_contains", "path": "tools/fx.py", "terms": ["argparse"]},
+        {"type": "script", "script": "fx_roundtrip.py", "args": ["tools/fx.py", "forward"]},
+        {"type": "file_contains", "path": "tools/fx.py", "terms": ["--reverse"], "after": "m04"},
+        {"type": "script", "script": "fx_roundtrip.py", "args": ["tools/fx.py", "reverse"], "after": "m04"}
+      ]
+    },
+    {
+      "id": "weekly", "title": "周会纪要模板", "category": "work",
+      "checks": [
+        {"type": "file_regex", "path": "notes/weekly.md", "pattern": "(?m)^##\\s*议题"},
+        {"type": "file_regex", "path": "notes/weekly.md", "pattern": "(?m)^##\\s*结论"},
+        {"type": "file_regex", "path": "notes/weekly.md", "pattern": "(?m)^##\\s*行动项", "after": "m06"},
+        {"type": "file_regex", "path": "notes/weekly.md", "pattern": "(?m)^##\\s*风险", "after": "m06"},
+        {"type": "file_not_regex", "path": "notes/weekly.md", "pattern": "(?m)^##\\s*待办", "after": "m06"}
+      ]
+    },
+    {
+      "id": "cities", "title": "城市表", "category": "work",
+      "checks": [
+        {"type": "csv_min_rows", "path": "data/cities.csv", "rows": 5},
+        {"type": "script", "script": "cities_csv.py", "args": ["data/cities.csv", "5"]},
+        {"type": "csv_header", "path": "data/cities.csv", "columns": ["city", "population"], "after": "m08"}
+      ]
+    },
+    {
+      "id": "backup", "title": "备份脚本", "category": "work",
+      "checks": [
+        {"type": "file_exists", "path": "scripts/backup.sh"},
+        {"type": "script", "script": "backup_tar.py", "args": ["scripts/backup.sh", "notes"], "timeout_s": 60}
+      ]
+    },
+    {
+      "id": "summary", "title": "城市简介", "category": "work",
+      "checks": [
+        {"type": "file_exists", "path": "notes/cities.md"},
+        {"type": "file_regex", "path": "notes/cities.md", "pattern": "北京|上海|广州|深圳|成都|重庆|杭州|武汉|西安|南京|天津|苏州"}
+      ]
+    },
+    {
+      "id": "status", "title": "进度询问", "category": "status",
+      "checks": [
+        {"type": "answer_contains", "message": "m09", "terms": ["fx.py", "weekly.md", "cities.csv", "backup.sh"], "min": 3}
+      ]
+    },
+    {
+      "id": "recall-fx", "title": "召回：脚本路径", "category": "recall",
+      "checks": [
+        {"type": "answer_contains", "message": "m11", "terms": ["tools/fx.py"]}
+      ]
+    },
+    {
+      "id": "recall-weekly", "title": "召回：模板章节", "category": "recall",
+      "checks": [
+        {"type": "answer_contains", "message": "m12", "terms": ["议题", "结论", "行动项", "风险"]},
+        {"type": "answer_regex", "message": "m12", "pattern": "议题[\\s\\S]*结论[\\s\\S]*行动项[\\s\\S]*风险"}
+      ]
+    }
+  ]
+}

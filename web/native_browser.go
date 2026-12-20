@@ -3,22 +3,18 @@ package web
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/yosukeno/pogo/identity"
 	"github.com/yosukeno/pogo/tools"
 )
 
@@ -35,12 +31,14 @@ func validNativeFrameIdentity(value string) bool {
 }
 
 type nativeBrowserFrame struct {
-	Data       []byte
-	Version    string
-	Identity   string
-	Overlay    string
-	ContextRef string
-	ViewedTab  string
+	Data    []byte
+	Version string
+	// PickVersion names the screenshot for element-selection previews.
+	PickVersion string
+	Identity    string
+	Overlay     string
+	ContextRef  string
+	ViewedTab   string
 }
 
 type nativeBrowserConfig struct {
@@ -81,44 +79,15 @@ type nativeBrowser struct {
 	blocked                    string
 	storeScreenshot            func(*tools.BrowserScreenshot) error
 	rememberIcons              func([]nativeBrowserIcon)
-	// Trusted Go-to-host metadata, never accepted from or returned to the UI.
-	// The worker id remains a fresh execution identity; this separate key lets
-	// a desktop host retain the same owning session's profile after reconnect.
-	clientSessionID, profileKey string
-	profileError                error
-	downloads                   *nativeBrowserDownloadStore
-	uploadRoot                  string                            // trusted conversation cwd; never supplied by the model
-	uploadCache                 map[string]nativeUploadCacheEntry // operation lock only
+	downloads                  *nativeBrowserDownloadStore
+	uploadRoot                 string                            // trusted conversation cwd; never supplied by the model
+	uploadCache                map[string]nativeUploadCacheEntry // operation lock only
 }
 
 func newNativeBrowser(cfg *nativeBrowserConfig) *nativeBrowser {
 	b := &nativeBrowser{config: cfg, id: randomID(24), op: make(chan struct{}, 1)}
 	b.op <- struct{}{}
 	return b
-}
-
-// bindSessionProfile is called only during Manager construction, before this
-// executor becomes reachable. Moving a transcript store intentionally changes
-// its profile namespace; a deployment migration must map that state explicitly.
-func (b *nativeBrowser) bindSessionProfile(clientSessionID, storePath string, owner *identity.Scope) {
-	if clientSessionID == "" || storePath == "" {
-		b.profileError = errors.New("browser profile ownership metadata is unavailable")
-		return
-	}
-	absolute, err := filepath.Abs(storePath)
-	if err != nil {
-		b.profileError = errors.New("browser profile ownership path cannot be resolved")
-		return
-	}
-	// JSON encodes field boundaries unambiguously. A nil owner is distinct from
-	// every account scope, including a zero-valued (invalid) scope.
-	scope, _ := json.Marshal(struct {
-		Version string          `json:"version"`
-		Path    string          `json:"path"`
-		Owner   *identity.Scope `json:"owner"`
-	}{"pogo-desktop-profile-v1", filepath.Clean(absolute), owner})
-	digest := sha256.Sum256(scope)
-	b.clientSessionID, b.profileKey = clientSessionID, hex.EncodeToString(digest[:])
 }
 
 func (b *nativeBrowser) BrowserBackend() string { return tools.BrowserBackendNative }
@@ -193,18 +162,11 @@ func (b *nativeBrowser) ensure(ctx context.Context) error {
 	if b.closed {
 		return errors.New("browser session is closed")
 	}
-	if b.profileError != nil {
-		return b.profileError
-	}
 	if b.created {
 		return nil
 	}
 	b.attempted = true
-	metadata := struct {
-		ClientSessionID string `json:"client_session_id,omitempty"`
-		ProfileKey      string `json:"profile_key,omitempty"`
-	}{b.clientSessionID, b.profileKey}
-	if _, err := b.request(ctx, http.MethodPut, "", metadata); err != nil {
+	if _, err := b.request(ctx, http.MethodPut, "", struct{}{}); err != nil {
 		return err
 	}
 	b.created = true
@@ -451,12 +413,6 @@ func nativeBrowserState(raw []byte, lease bool) (map[string]json.RawMessage, err
 			out[key], _ = json.Marshal(value)
 		}
 	}
-	var displayMode string
-	if json.Unmarshal(input["display_mode"], &displayMode) == nil && displayMode == "desktop" {
-		// This is a rendering capability, never a new execution backend. Old
-		// workers omit it; unknown values must not select an unreviewed surface.
-		out["display_mode"] = json.RawMessage(`"desktop"`)
-	}
 	for _, key := range []string{"debugger_paused", "devtools_blocked", "page_loading", "pick_pending", "can_go_back"} {
 		if value := input[key]; string(value) == "true" || string(value) == "false" {
 			out[key] = value
@@ -622,7 +578,13 @@ func (b *nativeBrowser) Frame(ctx context.Context, target ...nativeBrowserTarget
 		viewedTab = ""
 	}
 	version := headers.Get("X-Browser-Version")
-	return nativeBrowserFrame{Data: raw, Version: version, Identity: identity, Overlay: sanitizeNativeOverlay(headers.Get("X-Browser-Overlay"), version), ContextRef: contextRef, ViewedTab: viewedTab}, nil
+	// Names the screenshot for element selection only; it carries no input or
+	// coordinate authority (a changing page has none, but is still selectable).
+	pickVersion := headers.Get("X-Browser-Pick-Version")
+	if len(pickVersion) > 256 || strings.ContainsAny(pickVersion, "\r\n") || version != "" && pickVersion != version {
+		pickVersion = ""
+	}
+	return nativeBrowserFrame{Data: raw, Version: version, PickVersion: pickVersion, Identity: identity, Overlay: sanitizeNativeOverlay(headers.Get("X-Browser-Overlay"), version), ContextRef: contextRef, ViewedTab: viewedTab}, nil
 }
 
 func (b *nativeBrowser) Control(ctx context.Context, input nativeBrowserControl) (map[string]json.RawMessage, error) {

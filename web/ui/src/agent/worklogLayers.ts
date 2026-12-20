@@ -1,4 +1,5 @@
 import { gt } from "@/i18n";
+import { bashDispatchStatus, dispatchStatusLabel } from "./shellTasks";
 import type { TimelineCall, TurnItem } from "./timeline";
 import { diffOf, formatDuration, shortPath, summarizeArgs } from "./timeline";
 import type { BashDetails } from "@/api/types";
@@ -91,11 +92,14 @@ export function prosePreview(text: string): string {
 
 function commandMeta(call: TimelineCall): { meta?: string; failed: boolean } {
   const d = call.result?.details as BashDetails | undefined;
-  const failed = call.result?.is_error === true || (typeof d?.exit_code === "number" && d.exit_code !== 0) || (!!d?.status && d.status !== "running" && d.status !== "completed");
+  const dispatch = bashDispatchStatus(d);
+  if (dispatch) return { meta: gt(dispatchStatusLabel(dispatch)), failed: false };
+  const failed = call.result?.is_error === true || (typeof d?.exit_code === "number" && d.exit_code !== 0) || (!!d?.status && d.status !== "completed");
   const parts: string[] = [];
-  if (typeof d?.duration_ms === "number" && Number.isFinite(d.duration_ms) && d.duration_ms >= 0 && !(d.background && (!d.status || d.status === "running"))) parts.push(formatDuration(d.duration_ms));
+  // Under a second there is nothing to write (timeText): the slot stays out.
+  const took = typeof d?.duration_ms === "number" ? formatDuration(d.duration_ms) : "";
+  if (took) parts.push(took);
   if (typeof d?.exit_code === "number" && d.exit_code !== 0) parts.push(`exit ${d.exit_code}`);
-  if (d?.background && (!d.status || d.status === "running")) parts.push(gt(d.status === "running" ? "bashResult.backgroundRunning" : "bashResult.backgroundDispatched"));
   return { meta: parts.join(" · ") || undefined, failed };
 }
 
@@ -103,7 +107,8 @@ function changeMeta(call: TimelineCall): string | undefined {
   const d = diffOf(call.result?.details);
   const parts: string[] = [];
   if (d) parts.push(`+${d.added} −${d.removed}`);
-  if (call.result?.duration_ms) parts.push(formatDuration(call.result.duration_ms));
+  const took = call.result?.duration_ms ? formatDuration(call.result.duration_ms) : "";
+  if (took) parts.push(took);
   return parts.join(" · ") || undefined;
 }
 
@@ -112,7 +117,7 @@ function changeMeta(call: TimelineCall): string | undefined {
 function exploreMeta(calls: TimelineCall[]): string | undefined {
   let total = 0;
   for (const c of calls) total += c.result?.duration_ms ?? 0;
-  return total > 0 ? formatDuration(total) : undefined;
+  return (total > 0 && formatDuration(total)) || undefined;
 }
 
 export function buildWorkLogRows(exchange: Exchange): WorkLogRow[] {
@@ -125,7 +130,7 @@ export function buildWorkLogRows(exchange: Exchange): WorkLogRow[] {
         kind: "thinking",
         turn,
         verb: gt("workLog.thinking"),
-        detail: turn.thinkingMs ? formatDuration(turn.thinkingMs) : undefined,
+        detail: (turn.thinkingMs && formatDuration(turn.thinkingMs)) || undefined,
       });
     }
 

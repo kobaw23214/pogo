@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { effectScope, nextTick, reactive } from "vue";
 import type { WebServiceChange, WebServiceRecord } from "@/api/webServices";
-const host = vi.hoisted(() => ({ list: vi.fn(), status: vi.fn(), logs: vi.fn(), action: vi.fn(), start: vi.fn(), rename: vi.fn(), remove: vi.fn() }));
-vi.mock("@/api/client", () => ({ api: { webServices: host.list, webService: host.status, webServiceLogs: host.logs, webServiceAction: host.action, startWebService: host.start, renameWebService: host.rename, deleteWebService: host.remove } }));
+const host = vi.hoisted(() => ({ list: vi.fn(), status: vi.fn(), action: vi.fn(), start: vi.fn(), rename: vi.fn(), remove: vi.fn() }));
+vi.mock("@/api/client", () => ({ api: { webServices: host.list, webService: host.status, webServiceAction: host.action, startWebService: host.start, renameWebService: host.rename, deleteWebService: host.remove } }));
 vi.mock("@/i18n", () => ({ gt: (key: string) => key }));
 import { useWebServices } from "./useWebServices";
 const record = (generation = 1, revision = generation): WebServiceRecord => ({ service_id: "ws_one", name: "counter", generation, revision, state: "ready", profile: "python-web", project_root: "app", lease_expires_at: new Date(Date.now() + 7200000).toISOString() });
@@ -17,7 +17,6 @@ function mount(onDeleted = vi.fn()) {
 }
 beforeEach(() => {
   vi.useFakeTimers(); host.list.mockReset().mockResolvedValue({ services: [record()] }); host.status.mockReset().mockResolvedValue(record());
-  host.logs.mockReset().mockResolvedValue({ generation: 1, from_cursor: "", next_cursor: "next", text: "first log", truncated: false, eof: false });
   host.action.mockReset().mockResolvedValue({ ...record(), operation_status: "accepted" });
   host.rename.mockReset().mockResolvedValue({ ...record(), operation_status: "completed" });
   host.start.mockReset().mockResolvedValue({ ...record(2), operation_status: "accepted" });
@@ -25,19 +24,19 @@ beforeEach(() => {
 });
 afterEach(() => { for (const scope of scopes.splice(0)) scope.stop(); vi.useRealTimers(); });
 describe("current conversation websites", () => {
-  it("removes a confirmed website and its log without reviving it from old lists or events", async () => {
-    const { state, context, onDeleted } = mount(); await flush(); await state.readLog(record());
+  it("removes a confirmed service without reviving it from old lists or events", async () => {
+    const { state, context, onDeleted } = mount(); await flush();
     expect(await state.remove(record())).toBe(true); await flush();
     expect(host.remove).toHaveBeenCalledExactlyOnceWith("first", "ws_one", expect.any(AbortSignal));
-    expect(state.records.value).toEqual([]); expect(state.selected.value).toBeNull(); expect(state.log.value).toBeNull();
+    expect(state.records.value).toEqual([]);
     state.accept(record(5, 100)); context.change = { sessionId: "first", record: record(6, 200) }; await flush(); await state.refresh();
     expect(state.records.value).toEqual([]); expect(onDeleted).toHaveBeenCalledExactlyOnceWith({ sessionId: "first", serviceId: "ws_one" });
   });
   it("blocks duplicate deletion and other controls until the deletion request settles", async () => {
     const { state } = mount(); await flush(); const pending = deferred<void>(); host.remove.mockReturnValueOnce(pending.promise);
     const removing = state.remove(record()); expect(state.busy.value.ws_one).toBe("delete");
-    expect(await state.remove(record())).toBe(false); await state.action(record(), "restart"); await state.readLog(record());
-    expect(host.remove).toHaveBeenCalledOnce(); expect(host.action).not.toHaveBeenCalled(); expect(host.logs).not.toHaveBeenCalled();
+    expect(await state.remove(record())).toBe(false); await state.action(record(), "restart");
+    expect(host.remove).toHaveBeenCalledOnce(); expect(host.action).not.toHaveBeenCalled();
     pending.resolve(); expect(await removing).toBe(true); expect(state.busy.value.ws_one).toBeUndefined();
   });
   it("keeps a lost deletion visible and retries only that service", async () => {
@@ -57,7 +56,7 @@ describe("current conversation websites", () => {
     const { state, onDeleted } = mount(); await flush();
     host.remove.mockRejectedValueOnce(Object.assign(new Error("SERVICE_DELETE_PENDING: cleanup incomplete"), { status: 503, code: "SERVICE_DELETE_PENDING" }));
     await state.remove(record()); await flush();
-    expect(state.records.value).toHaveLength(1); expect(state.deleting.value.ws_one).toBe(true); expect(state.deleteErrors.value.ws_one).toBe("webServices.deletePending"); expect(onDeleted).not.toHaveBeenCalled();
+    expect(state.records.value).toHaveLength(1); expect(state.deleting.value.ws_one).toBe(true); expect(state.deleteErrors.value.ws_one).toBe("webServicePanel.reason.deletePending"); expect(onDeleted).not.toHaveBeenCalled();
   });
   it("confirms a lost deletion when a list started afterward no longer contains the service", async () => {
     const { state, onDeleted } = mount(); await flush();
@@ -85,8 +84,8 @@ describe("current conversation websites", () => {
   });
   it("blocks controls for a persisted deletion intent while permitting deletion retry", async () => {
     const deleting = { ...record(), state: "stopping" as const, phase: "deleting" }; host.list.mockResolvedValue({ services: [deleting] });
-    const { state } = mount(); await flush(); await state.action(deleting, "restart"); await state.readLog(deleting);
-    expect(host.action).not.toHaveBeenCalled(); expect(host.logs).not.toHaveBeenCalled(); expect(await state.remove(deleting)).toBe(true);
+    const { state } = mount(); await flush(); await state.action(deleting, "restart");
+    expect(host.action).not.toHaveBeenCalled(); expect(await state.remove(deleting)).toBe(true);
   });
   it("keeps a cold view deleted when a terminal deletion event precedes an old ready event", async () => {
     host.list.mockResolvedValue({ services: [] }); const { state, context, onDeleted } = mount(); await flush();
@@ -135,16 +134,22 @@ describe("current conversation websites", () => {
     const { state, context } = mount(); context.sessionId = "second"; await flush();
     late.resolve({ services: [record()] }); await flush(); expect(state.records.value).toEqual([]);
   });
-  it("waits for the in-flight owner list when revealing a deep link", async () => {
+  it("waits for the in-flight owner list when a link names a service", async () => {
     const late = deferred<{ services: WebServiceRecord[] }>(); host.list.mockReturnValueOnce(late.promise);
-    const { state } = mount(); const reveal = state.reveal("ws_one"); late.resolve({ services: [record()] });
-    expect((await reveal)?.service_id).toBe("ws_one"); expect(host.list).toHaveBeenCalledOnce();
+    const { state } = mount(); const found = state.find("ws_one"); late.resolve({ services: [record()] });
+    expect((await found)?.service_id).toBe("ws_one"); expect(host.list).toHaveBeenCalledOnce();
   });
-  it("clears a previous-generation log and discards its delayed page", async () => {
-    const { state } = mount(); await flush(); await state.readLog(record()); expect(state.log.value?.text).toBe("first log");
-    const late = deferred<unknown>(); host.logs.mockReturnValueOnce(late.promise);
-    const reading = state.readLog(record(), true); state.accept(record(2)); expect(state.log.value).toBeNull();
-    late.resolve({ generation: 1, text: "old", next_cursor: "next", eof: true }); await reading; expect(state.log.value).toBeNull();
+  it("lets go of a service that was kept, and says nothing was deleted", async () => {
+    const { state, context, onDeleted } = mount(); await flush(); expect(state.listed.value).toBe(true);
+    context.change = { sessionId: "first", record: { ...record(1, 2), unit: "unit-1" } }; await flush();
+    expect(state.records.value).toEqual([]); expect(onDeleted).not.toHaveBeenCalled();
+    // The list may still be from before that.
+    await state.refresh(); expect(state.records.value).toEqual([]);
+  });
+  it("takes no standing service in from the conversation's stream", async () => {
+    host.list.mockResolvedValue({ services: [] }); const { state, context, onDeleted } = mount(); await flush();
+    context.change = { sessionId: "first", record: { ...record(), unit: "unit-1" } }; await flush();
+    expect(state.records.value).toEqual([]); expect(onDeleted).not.toHaveBeenCalled();
   });
   it("reuses an uncertain operation after a lost response but does not replay a definite 4xx failure forever", async () => {
     const { state } = mount(); await flush();
@@ -156,12 +161,24 @@ describe("current conversation websites", () => {
   it("keeps the entry absent when the feature is disabled and does not keep polling it", async () => {
     host.list.mockRejectedValue(Object.assign(new Error("disabled"), { code: "FEATURE_DISABLED", status: 503 }));
     const { state } = mount(); await flush(); await vi.advanceTimersByTimeAsync(30000);
-    expect(state.visible.value).toBe(false); expect(host.list).toHaveBeenCalledOnce();
+    expect(state.unavailable.value).toBe(true); expect(state.listed.value).toBe(false); expect(host.list).toHaveBeenCalledOnce();
   });
   it("accepts a scoped live update even when the Agent's tool selection is no longer involved", async () => {
     host.list.mockResolvedValue({ services: [] }); const { state, context } = mount(); await flush();
     context.change = { sessionId: "other", record: record() }; await nextTick(); expect(state.records.value).toEqual([]);
-    context.change = { sessionId: "first", record: record() }; await nextTick(); expect(state.visible.value).toBe(true);
+    context.change = { sessionId: "first", record: record() }; await nextTick(); expect(state.records.value).toHaveLength(1);
+  });
+  it("asks at once whether what was asked for is done, when something about it is pushed", async () => {
+    const { state, context } = mount(); await flush();
+    host.status.mockResolvedValue({ ...record(), operation_status: "accepted" } as WebServiceRecord);
+    await state.action(record(), "restart"); await flush(); const id = state.operations.value.ws_one!.id;
+    expect(state.operations.value.ws_one).toMatchObject({ action: "restart", generation: 1 });
+    host.list.mockResolvedValue({ services: [record(2)] }); host.status.mockResolvedValue({ ...record(2), operation_id: id, operation_status: "completed" } as WebServiceRecord);
+    context.change = { sessionId: "first", record: record(2) }; await flush(); await flush();
+    expect(state.operations.value.ws_one).toBeUndefined(); expect(state.records.value[0]!.generation).toBe(2);
+    // About one that nothing was asked of, the record is enough.
+    const asked = host.list.mock.calls.length; context.change = { sessionId: "first", record: record(3) }; await flush();
+    expect(host.list.mock.calls.length).toBe(asked);
   });
   it("does not let a delayed old operation status clear a newer stop request", async () => {
     const { state } = mount(); await flush();

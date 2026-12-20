@@ -18,7 +18,7 @@ import { browserFavicon } from "@/agent/browserFavicon";
 // are still running — at a glance. A dropdown hides exactly that; see the
 // opencode and Claude Code tab requests for how the complaint reads when it
 // does.
-export type SheetId = "files" | "hub" | "shortcuts" | "tasks" | "skills" | "workflows";
+export type SheetId = "files" | "hub" | "shortcuts" | "tasks" | "automations" | "skills" | "workflows" | "web-services";
 
 export const PANEL_PREFIX = "panel:";
 export const SUBAGENT_PREFIX = "subagent:";
@@ -29,14 +29,29 @@ export const HTML_PREFIX = "html:";
 export const WEBSITE_PREFIX = "website:";
 export const SENTINEL_PREFIX = "sentinel:";
 export const TASK_PREFIX = "task:";
+export const WORKSPACE_PREVIEW_PREFIX = "wspreview:";
 
-export type TabKind = "shell" | "panel" | "subagent" | "browser" | "preview" | "skill" | "html" | "website" | "sentinel" | "task";
+/** The tab a service's page is shown in: a conversation's own, and a standing one. */
+export const siteTabId = (sessionId: string, serviceId: string) => `${WEBSITE_PREFIX}${sessionId}:${serviceId}`;
+export const unitTabId = (unitId: string) => `${WEBSITE_PREFIX}unit:${unitId}`;
+/** The tab a working copy's private preview is shown in (ui-details 57), in the conversation it was opened from. */
+export const workspacePreviewTabId = (parentSession: string, sid: string, serviceId: string, root: string) =>
+  `${WORKSPACE_PREVIEW_PREFIX}${parentSession}:${sid}:${serviceId}:${encodeURIComponent(root)}`;
+
+export type TabKind = "shell" | "panel" | "subagent" | "browser" | "preview" | "skill" | "html" | "website" | "sentinel" | "task" | "workspace-preview";
 
 export interface OpenFileTarget {
   path: string;
   name: string;
   skill?: string;
   skillPath?: string;
+  /** The round (its user message) that changed the file, when opened from that
+   * round's file card: the preview shows that round's change first (first-use
+   * list #18 of 11-15). */
+  round?: string;
+  /** The path is a folder (a read that named a directory): it opens in the
+   * files tree, since a preview could only say it is not a file. */
+  folder?: boolean;
 }
 
 export interface DockTab {
@@ -53,6 +68,10 @@ export interface DockTab {
   skill?: string;
   /** The current file opened from a citation; not a historical snapshot. */
   citation?: boolean;
+  /** The round whose change to the file is shown first (OpenFileTarget.round). */
+  round?: string;
+  /** Bumped each time the file is opened from a round's card, so it shows that change again. */
+  roundVersion?: number;
   lineStart?: number;
   lineEnd?: number;
   /** Repeated file or citation clicks reveal their location in an open tab. */
@@ -75,8 +94,16 @@ export interface DockTab {
   htmlPreviewId?: string;
   /** Stable website reference only; a pane owns its transient grant URL. */
   webServiceId?: string;
+  /** A standing service: the account's, so its tab stays from one conversation to the next. */
+  webUnitId?: string;
   /** Explicit open click, deliberately omitted from persisted tabs. */
   websiteOpenRequest?: number;
+  /** A working copy's preview: the conversation whose workspace holds the copy, its service and folder. */
+  previewSession?: string;
+  previewService?: string;
+  previewRoot?: string;
+  /** What the service is called, apart from the tab's own label. */
+  previewName?: string;
   /** Validated image data from the current browser page, never a remote URL. */
   favicon?: string;
   browserBinding?: BrowserSheetBinding;
@@ -134,7 +161,7 @@ export function migrateSheet(stored: StoredSheet): SheetState {
   // Memory management moved to platform settings. Do not restore a removed
   // sheet as an empty open dock for users with an older saved layout.
   if (v === "memory") return { sheet: null, tab: null };
-  if (v === "files" || v === "hub" || v === "shortcuts" || v === "tasks" || v === "skills" || v === "workflows") return { sheet: v, tab: null };
+  if (v === "files" || v === "hub" || v === "shortcuts" || v === "tasks" || v === "automations" || v === "skills" || v === "workflows" || v === "web-services") return { sheet: v, tab: null };
   if (v === "shell") return { sheet: "hub", tab: "shell" };
   if (v && v.startsWith(PANEL_PREFIX)) return { sheet: "hub", tab: v };
   if (v) return { sheet: null, tab: null };
@@ -165,6 +192,10 @@ export function openTab(tabs: DockTab[], tab: DockTab): DockTab[] {
   }
   if (tab.kind === "subagent" && tab.agentId && tab.parentSession && tabs.some(t => t.id === tab.id)) {
     return tabs.map(t => t.id === tab.id ? { ...t, agentId: tab.agentId, parentSession: tab.parentSession } : t);
+  }
+  // Opened again from a round's file card: that round's change, shown first again.
+  if (tab.kind === "preview" && tab.round && tabs.some((t) => t.id === tab.id)) {
+    return tabs.map((t) => t.id === tab.id ? { ...t, round: tab.round, roundVersion: (t.roundVersion ?? 0) + 1 } : t);
   }
   return tabs.some((t) => t.id === tab.id) ? tabs : [...tabs, tab];
 }
@@ -224,6 +255,7 @@ function normalizeStoredTab(t: DockTab): DockTab | null {
   if (!t || typeof t !== "object") return null;
   if (t.kind === "website") {
     const valid = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value);
+    if (valid(t.webUnitId) && t.id === unitTabId(t.webUnitId)) return { id: t.id, label: typeof t.label === "string" && t.label ? t.label : t.webUnitId, kind: "website", webUnitId: t.webUnitId, closable: true };
     if (!valid(t.parentSession) || !valid(t.webServiceId) || t.id !== `${WEBSITE_PREFIX}${t.parentSession}:${t.webServiceId}`) return null;
     return { id: t.id, label: typeof t.label === "string" && t.label ? t.label : t.webServiceId, kind: "website", parentSession: t.parentSession, webServiceId: t.webServiceId, closable: true };
   }
@@ -242,6 +274,16 @@ function normalizeStoredTab(t: DockTab): DockTab | null {
     if (!valid(t.sentinelId) || !valid(t.agentId) || t.parentSession !== undefined && !valid(t.parentSession)) return null;
     return { id: SENTINEL_PREFIX + t.sentinelId, kind: "sentinel", sentinelId: t.sentinelId, agentId: t.agentId,
       ...(t.parentSession ? { parentSession: t.parentSession } : {}), label: typeof t.label === "string" && t.label ? t.label : "Sentinel", closable: true };
+  }
+  if (t.kind === "workspace-preview") {
+    const valid = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9_.-]{1,128}$/.test(value);
+    const root = typeof t.previewRoot === "string" && t.previewRoot && t.previewRoot.length <= 1024 && !t.previewRoot.split("/").includes("..") ? t.previewRoot : "";
+    if (!valid(t.parentSession) || !valid(t.previewSession) || !valid(t.previewService) || !root) return null;
+    const id = workspacePreviewTabId(t.parentSession, t.previewSession, t.previewService, root);
+    if (t.id !== id) return null;
+    const name = typeof t.previewName === "string" && t.previewName.trim() ? t.previewName.trim().slice(0, 200) : "";
+    return { id, kind: "workspace-preview", parentSession: t.parentSession, previewSession: t.previewSession, previewService: t.previewService, previewRoot: root,
+      ...(name ? { previewName: name } : {}), label: typeof t.label === "string" && t.label ? t.label : root, closable: true };
   }
   if (t.kind === "shell") return { id: "shell", label: t.label || "Shell", kind: "shell", closable: true };
   if (t.kind === "html" && typeof t.path === "string" && typeof t.parentSession === "string" && t.path && /^[A-Za-z0-9_.-]{1,128}$/.test(t.parentSession)) {

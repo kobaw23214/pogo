@@ -15,7 +15,7 @@ func TestToolScreenshotReachesNextModelRequestByReference(t *testing.T) {
 		return tools.Result{Text: "page version v1", Images: []llm.Block{{Type: llm.BlockImage, ImageRef: "uploads/browser.jpg", ImageMime: "image/jpeg", DataURL: "must-not-persist"}}}, nil
 	}}
 	client := &fakeClient{responses: []llm.Response{toolCalls("browser")}}
-	a := New(Config{Client: client, Registry: tools.NewRegistry(tool), ImageResolver: func(ref string) (string, bool) {
+	a := newWithEvidence(Config{Client: client, Registry: tools.NewRegistry(tool), ImageResolver: func(ref string) (string, bool) {
 		return "data:image/jpeg;base64,wire-only", ref == "uploads/browser.jpg"
 	}})
 	for range drain(a.Run(context.Background(), "observe page")) {

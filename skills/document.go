@@ -17,8 +17,8 @@ import (
 const DocumentPreviewLimit = 256 << 10
 
 var (
-	ErrDocumentPath        = errors.New("Skill 文档路径无效，只能读取当前 Skill 包内的相对路径")
-	ErrDocumentUnavailable = errors.New("Skill 文档不存在或不可读取")
+	ErrDocumentPath        = errors.New("技能文档路径无效，只能读取当前技能包内的相对路径")
+	ErrDocumentUnavailable = errors.New("技能文档不存在或不可读取")
 	ErrDocumentNotText     = errors.New("此文件不是可预览的 UTF-8 文本文档")
 )
 

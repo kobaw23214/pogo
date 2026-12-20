@@ -205,6 +205,8 @@ type scheduleJobBody struct {
 	Timezone        string          `json:"timezone"`
 	Revision        *int64          `json:"revision"`
 	SourceSessionID string          `json:"source_session_id"`
+	// A pointer distinguishes an omitted PATCH field from explicitly opting out.
+	ContinueSession *bool `json:"continue_session,omitempty"`
 
 	Prompt        string  `json:"prompt"`
 	Workdir       string  `json:"workdir"`
@@ -235,6 +237,9 @@ func (b *scheduleJobBody) build(now time.Time) (schedule.Job, *time.Time, error)
 		BudgetUSD: b.BudgetUSD,
 		Enabled:   true, ScheduleFrom: &now,
 		CreatedAt: now,
+	}
+	if b.ContinueSession != nil && *b.ContinueSession {
+		job.ContinueSessionID = b.SourceSessionID
 	}
 	if b.MaxTurns < 0 || b.BudgetUSD < 0 {
 		return schedule.Job{}, nil, errors.New("max_turns and budget_usd must not be negative")

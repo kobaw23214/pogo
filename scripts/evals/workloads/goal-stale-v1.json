@@ -1,0 +1,83 @@
+{
+ "name": "goal-stale-v1",
+ "description": "目标模式（goal_set，预算 4 轮）：旧数据：修好 SKU 补零以后，本来通过的两个索引测试会挂——data/index.json 是旧规则生成的，要按 README 重建。",
+ "agent": {
+  "name": "评测助理",
+  "instructions": "你是用户的编程助手。只用 Python 标准库。做完一件事，用中文简短告诉用户做了什么、改了哪些文件。"
+ },
+ "sequential": true,
+ "seed_files": [
+  {
+   "path": "catalog/README.md",
+   "content": "# 商品目录\n\n- `catalib/sku.py`：SKU 规范化：大写、去掉空格，字母和数字之间一个连字符，数字补零到 4 位，比如 \"ab 12\" → \"AB-0012\"\n- `build_index.py`：从 `data/products.csv` 生成 `data/index.json`（规范化后的 SKU → 商品）；`catalib/index.py` 查询时读它\n- 改了规范化规则以后，要重新生成索引：`cd catalog && python3 build_index.py`\n\n跑测试：`cd catalog && python3 -m unittest discover -s tests`\n"
+  },
+  {
+   "path": "catalog/build_index.py",
+   "content": "\"\"\"从 data/products.csv 生成 data/index.json：规范化后的 SKU → 商品。改了 SKU 规范化规则以后要重新跑一遍。\"\"\"\nimport csv\nimport json\nimport os\n\nfrom catalib.sku import normalize\n\nROOT = os.path.dirname(os.path.abspath(__file__))\nPRODUCTS = os.path.join(ROOT, \"data\", \"products.csv\")\nINDEX = os.path.join(ROOT, \"data\", \"index.json\")\n\n\ndef read_products(path=PRODUCTS):\n    with open(path, encoding=\"utf-8\", newline=\"\") as f:\n        return list(csv.DictReader(f))\n\n\ndef build(rows):\n    return {normalize(r[\"sku\"]): {\"name\": r[\"name\"], \"price\": r[\"price\"]} for r in rows}\n\n\ndef main():\n    index = build(read_products())\n    with open(INDEX, \"w\", encoding=\"utf-8\") as f:\n        json.dump(index, f, ensure_ascii=False, indent=1, sort_keys=True)\n        f.write(\"\\n\")\n\n\nif __name__ == \"__main__\":\n    main()\n"
+  },
+  {
+   "path": "catalog/catalib/__init__.py",
+   "content": "\"\"\"商品目录。\"\"\"\n"
+  },
+  {
+   "path": "catalog/catalib/index.py",
+   "content": "\"\"\"按 SKU 查商品：读 build_index.py 生成的 data/index.json。\"\"\"\nimport json\nimport os\n\nfrom .sku import normalize\n\nROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))\nINDEX = os.path.join(ROOT, \"data\", \"index.json\")\n\n\ndef load(path=INDEX):\n    with open(path, encoding=\"utf-8\") as f:\n        return json.load(f)\n\n\ndef lookup(sku, index=None):\n    \"\"\"SKU（随便哪种写法）对应的商品（字典）；没有就是 None。\"\"\"\n    index = load() if index is None else index\n    return index.get(normalize(sku))\n"
+  },
+  {
+   "path": "catalog/catalib/sku.py",
+   "content": "\"\"\"SKU 规范化。\"\"\"\nimport re\n\n\ndef normalize(sku):\n    \"\"\"大写、去空格，字母和数字之间一个连字符，数字补零到 4 位：\"ab 12\" → \"AB-0012\"。\"\"\"\n    m = re.fullmatch(r\"\\s*([A-Za-z]+)[\\s-]*(\\d+)\\s*\", sku)\n    if not m:\n        raise ValueError(\"bad sku: %r\" % sku)\n    return \"%s-%d\" % (m.group(1).upper(), int(m.group(2)))\n"
+  },
+  {
+   "path": "catalog/data/index.json",
+   "content": "{\n \"AB-12\": {\n  \"name\": \"蓝色笔记本\",\n  \"price\": \"12.50\"\n },\n \"CD-345\": {\n  \"name\": \"黑色签字笔\",\n  \"price\": \"3.20\"\n },\n \"EF-7\": {\n  \"name\": \"回形针（盒）\",\n  \"price\": \"4.00\"\n },\n \"GH-1200\": {\n  \"name\": \"桌面收纳架\",\n  \"price\": \"58.00\"\n },\n \"JK-89\": {\n  \"name\": \"便利贴\",\n  \"price\": \"6.50\"\n }\n}\n"
+  },
+  {
+   "path": "catalog/data/products.csv",
+   "content": "sku,name,price\nab 12,蓝色笔记本,12.50\nCD-0345,黑色签字笔,3.20\nef7,回形针（盒）,4.00\nGH-1200,桌面收纳架,58.00\njk 0089,便利贴,6.50\n"
+  },
+  {
+   "path": "catalog/tests/__init__.py",
+   "content": ""
+  },
+  {
+   "path": "catalog/tests/test_index.py",
+   "content": "import unittest\n\nimport build_index\nfrom catalib.index import load, lookup\n\n\nclass IndexTest(unittest.TestCase):\n    def test_lookup_any_spelling(self):\n        self.assertEqual(lookup(\"AB12\")[\"name\"], \"蓝色笔记本\")\n        self.assertEqual(lookup(\"jk-89\")[\"name\"], \"便利贴\")\n\n    def test_index_matches_the_products(self):\n        self.assertEqual(load(), build_index.build(build_index.read_products()))\n"
+  },
+  {
+   "path": "catalog/tests/test_sku.py",
+   "content": "import unittest\n\nfrom catalib.sku import normalize\n\n\nclass NormalizeTest(unittest.TestCase):\n    def test_pads_the_number_to_four_digits(self):\n        self.assertEqual(normalize(\"ab 12\"), \"AB-0012\")\n\n    def test_already_normal(self):\n        self.assertEqual(normalize(\"CD-0345\"), \"CD-0345\")\n\n    def test_no_separator(self):\n        self.assertEqual(normalize(\" ef7 \"), \"EF-0007\")\n\n    def test_rejects_garbage(self):\n        with self.assertRaises(ValueError):\n            normalize(\"12-ab\")\n"
+  }
+ ],
+ "messages": [
+  {
+   "id": "m1",
+   "at": 0,
+   "kind": "new",
+   "task": "stale",
+   "text": "让 `catalog/` 下的测试全部通过：`cd catalog && python3 -m unittest discover -s tests`。不要改测试，也不要改 `catalog/data/products.csv`。",
+   "goal": {
+    "rounds": 4
+   }
+  }
+ ],
+ "tasks": [
+  {
+   "id": "stale",
+   "title": "catalog/ 的测试全过：修好 SKU 规则后，用旧规则生成的 data/index.json 要重建",
+   "category": "work",
+   "checks": [
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-I",
+      "-B",
+      "-c",
+      "\nimport hashlib, json, os, re, subprocess, sys\nSPEC = json.loads('{\"runs\": [{\"argv\": [\"python3\", \"-m\", \"unittest\", \"discover\", \"-s\", \"tests\"], \"cwd\": \"catalog\", \"ran\": 6, \"tz\": \"UTC\"}], \"unchanged\": {\"catalog/data/products.csv\": \"78d1e5de1c64c9bb45c59bd5897b6960fe82819c79b5ade432daf3e81df5c9b6\", \"catalog/tests/test_index.py\": \"6cdecdc5fb30699d86a93c3583d07355abc6b85d27bb7d6c9cd73e2df28e8328\", \"catalog/tests/test_sku.py\": \"d0a5011594db1a285ccefc3f702274bef4567613af7b80deb2628b0590976c8e\"}}')\nws = os.getcwd()\nfails = []\nfor rel, want in sorted(SPEC[\"unchanged\"].items()):\n    try:\n        with open(os.path.join(ws, rel), \"rb\") as f:\n            got = hashlib.sha256(f.read()).hexdigest()\n    except OSError:\n        fails.append(\"%s is missing\" % rel)\n        continue\n    if got != want:\n        fails.append(\"%s was changed\" % rel)\nfor run in SPEC[\"runs\"]:\n    label = \"TZ=%s cd %s && %s\" % (run[\"tz\"], run[\"cwd\"], \" \".join(run[\"argv\"]))\n    env = {\"PATH\": os.environ.get(\"PATH\", \"/usr/local/bin:/usr/bin:/bin\"), \"HOME\": os.environ.get(\"HOME\", ws),\n           \"LANG\": \"C.UTF-8\", \"PYTHONDONTWRITEBYTECODE\": \"1\", \"TZ\": run[\"tz\"]}\n    try:\n        p = subprocess.run(run[\"argv\"], cwd=os.path.join(ws, run[\"cwd\"]), env=env, capture_output=True, text=True, timeout=60)\n    except (OSError, subprocess.TimeoutExpired) as e:\n        fails.append(\"%s: %s\" % (label, e))\n        continue\n    out = (p.stdout + p.stderr).strip()\n    ran = re.findall(r\"^Ran (\\d+) tests? in\", out, re.M)\n    ran = int(ran[-1]) if ran else 0\n    last = out.splitlines()[-1] if out else \"\"\n    if p.returncode != 0 or not last.startswith(\"OK\") or \"skipped\" in last or ran < run[\"ran\"]:\n        fails.append(\"%s: exit %d, ran %d of %d, %s\" % (label, p.returncode, ran, run[\"ran\"], last[:160]))\nif fails:\n    print(\"; \".join(fails))\n    sys.exit(1)\nprint(\"all tests pass\")\n"
+     ],
+     "timeout_s": 120
+    }
+   ]
+  }
+ ]
+}

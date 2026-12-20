@@ -11,8 +11,8 @@ import (
 	"github.com/yosukeno/pogo/skillruntime/core"
 )
 
-var ErrPackageNotFound = errors.New("Skill版本不存在，请刷新列表")
-var ErrPackageBusy = errors.New("Skill仍有调用正在结束，请稍后重试")
+var ErrPackageNotFound = errors.New("技能版本不存在，请刷新列表")
+var ErrPackageBusy = errors.New("技能仍有调用正在结束，请稍后重试")
 
 type DeleteResult struct {
 	Deleted        bool `json:"deleted"`

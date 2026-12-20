@@ -96,7 +96,6 @@ export class LiveView {
   }
   async start() {
     this.checkPage();
-    if (this.session.host?.displayMode === 'desktop') throw new HTTPError(410, 'native desktop pages do not expose a remote live view');
     if (!this.session.mediaBroker) throw new HTTPError(503, 'native WebRTC capture is unavailable; restart the browser worker');
     if (this.session.liveViews.size >= 8) throw new HTTPError(429, 'too many live viewers in this session');
     // Initialize the internal capture pages alongside CDP attachment. This
@@ -617,7 +616,6 @@ export function attachLiveServer(server, { authenticate, getSession }) {
       if ([...parsed.searchParams.keys()].some(key => !['tab_id', 'context_ref'].includes(key)) || ['tab_id', 'context_ref'].some(key => parsed.searchParams.getAll(key).length !== 1)) throw new HTTPError(400, 'live view requires one tab_id and context_ref');
       const binding = Object.fromEntries(parsed.searchParams), session = await getSession(match[1]);
       session.selectedPage(binding);
-      if (session.host?.displayMode === 'desktop') throw new HTTPError(410, 'native desktop pages do not expose a remote live view');
       if (session.liveViews.size >= 8) throw new HTTPError(429, 'too many live viewers');
       sockets.handleUpgrade(request, socket, head, ws => {
         const view = new LiveView(ws, session, binding);

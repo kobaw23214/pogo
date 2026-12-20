@@ -129,7 +129,7 @@ func recoveryBudget(opt options, resolved config.Resolved, mode string) agent.To
 }
 
 func recoveryAgent(measured *measuredClient, registry *tools.Registry, workdir, system string, budget agent.ToolOutputBudgetConfig) *agent.Agent {
-	return agent.New(agent.Config{Client: measured, Registry: registry, SystemPrompt: system, MaxTurns: 12, TokenBudget: recoveryTokenBudget, TimeBudget: 180 * time.Second, Cwd: workdir, Citations: true, ToolExecution: tools.Sequential, ToolOutputBudget: budget})
+	return agent.New(agent.Config{Client: measured, Registry: registry, SystemPrompt: system, MaxTurns: 12, TokenBudget: recoveryTokenBudget, TimeBudget: 180 * time.Second, Cwd: workdir, Citations: true, ToolExecution: tools.Sequential, ToolOutputBudget: budget, FinishChecks: agent.EvidenceFinishChecks()})
 }
 
 // A phase never supplies a result ID to a user task. These helpers inspect host

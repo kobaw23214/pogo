@@ -1706,7 +1706,15 @@ func (l *mcpLayer) submitTask(ctx context.Context, req *mcp.CallToolRequest) (*m
 	// run bash unreviewed. The channel's policy is the ceiling its runs get.
 	// Read per submission: a policy edit (PUT /api/mcp) binds the next run,
 	// not the process's start.
-	sess.SetPolicy(l.effectivePolicy(), 0)
+	//
+	// Plan mode is left as it is. A ceiling does not lift anything, and a
+	// conversation its owner put in plan mode changes nothing until a plan is
+	// approved: applied here, the channel's mode took a continued conversation
+	// out of plan mode and the run changed files nobody had approved a plan
+	// for.
+	if Mode(sess.policy.State().Mode) != ModePlan {
+		sess.SetPolicy(l.effectivePolicy(), 0)
+	}
 
 	// The subscription cursor is taken before Start so the watcher cannot miss
 	// a run that fails before its goroutine gets scheduled: everything Start
@@ -2289,12 +2297,27 @@ func (l *mcpLayer) taskApprove(_ context.Context, req *mcp.CallToolRequest) (*mc
 	}
 	gateID := in.GateID
 	if gateID == "" {
-		// Convenience for the common case: exactly one card on the table.
-		gates := sess.Hub().Snapshot().Live.PendingGates
+		// Convenience for the common case: exactly one card on the table that a
+		// client can answer.
+		pending := sess.Hub().Snapshot().Live.PendingGates
+		gates := make([]PendingGate, 0, len(pending))
+		for _, g := range pending {
+			if !personOnlyCard(g.Tool) {
+				gates = append(gates, g)
+			}
+		}
+		if len(gates) == 0 && len(pending) == 1 {
+			gates = pending
+		}
 		if len(gates) != 1 {
 			return mcpErr("gate_id is required while %d gates are pending (see pending_gates in agent_task_status)", len(gates)), nil
 		}
 		gateID = gates[0].GateID
+	}
+	// Whether a version of a service is put into use is a person's to say, in
+	// Pogo, whoever started the run that asks.
+	if sess.Gate().answeredByPerson(gateID) {
+		return mcpErr("gate %s is answered by a person in Pogo: it asks whether a new version of a service is put into use", gateID), nil
 	}
 	v := Verdict{Allow: allow, Args: in.Args, Reason: in.Feedback, Remember: in.Remember}
 	if err := sess.Gate().Decide(gateID, v); err != nil {
@@ -2410,7 +2433,12 @@ func (l *mcpLayer) taskFile(_ context.Context, req *mcp.CallToolRequest) (*mcp.C
 	if err != nil {
 		return mcpErr("%v", err), nil
 	}
-	data, err := os.ReadFile(target)
+	// Read as the file tools read (beneath a directory handle, or by path
+	// with POGO_FILE_HANDLES=0): the check above looked at the path, and a
+	// command of the task's could swap a directory on it before the open.
+	files := tools.FilesIn(base, sess.trunk(), sess.owner != nil || sess.held != "")
+	defer files.Close()
+	data, err := files.ReadFile(target)
 	if err != nil {
 		return mcpErr("read %s: %v", in.Path, err), nil
 	}
@@ -2814,6 +2842,9 @@ func pendingGatesView(gates []PendingGate) []any {
 		}
 		if g.Origin != "" {
 			entry["origin"] = g.Origin
+		}
+		if personOnlyCard(g.Tool) {
+			entry["answered_by"] = "a person in Pogo"
 		}
 		out = append(out, entry)
 	}

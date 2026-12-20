@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { vTip } from "@/components/base/tip";
 import { computed, ref, useId } from "vue";
 import { useI18n } from "vue-i18n";
 import Chevron from "../Chevron.vue";
@@ -49,7 +50,7 @@ function formatSize(bytes?: number): string {
   <div class="skill-call result-call" :class="{ failed }">
     <div v-if="!headerless" class="meta">
       <span class="identity">{{ details.capability }}</span>
-      <span v-if="result.duration_ms != null" class="dur">{{ formatDuration(result.duration_ms) }}</span>
+      <span v-if="result.duration_ms != null && formatDuration(result.duration_ms)" class="dur">{{ formatDuration(result.duration_ms) }}</span>
       <span v-if="failed" class="chip bad">{{ t("skillResult.failed") }}</span>
     </div>
     <ResultPreview v-if="failed" :text="result.text" :more-label="t('skillResult.previewMore')" error />
@@ -57,7 +58,7 @@ function formatSize(bytes?: number): string {
     <ResultPreview v-if="independentText" :text="independentText" :more-label="t('skillResult.previewMore')" />
 
     <div v-if="artifacts.length" class="artifacts">
-      <span v-for="(artifact, i) in artifacts" :key="artifact.artifactId ?? i" class="chip" :title="artifact.digest">
+      <span v-for="(artifact, i) in artifacts" :key="artifact.artifactId ?? i" class="chip" v-tip="artifact.digest">
         {{ artifact.name || artifact.artifactId }}<template v-if="artifact.mediaType"> · {{ artifact.mediaType }}</template> · {{ formatSize(artifact.sizeBytes) }}
       </span>
     </div>
@@ -65,7 +66,7 @@ function formatSize(bytes?: number): string {
     <button class="detail-toggle" :aria-expanded="detailsOpen" :aria-controls="detailsId" @click="detailsOpen = !detailsOpen">
       <Chevron :open="detailsOpen" />{{ t("skillResult.details") }}
     </button>
-    <button v-if="hasData || result.text" class="copy-result" :title="t('skillResult.copyResult')" :aria-label="t('skillResult.copyResult')" @click="copyResult">
+    <button v-if="hasData || result.text" class="copy-result" v-tip="t('skillResult.copyResult')" :aria-label="t('skillResult.copyResult')" @click="copyResult">
       {{ copied ? t("common.copied") : t("common.copy") }}
     </button>
     <div v-if="detailsOpen" :id="detailsId" class="raw-details">

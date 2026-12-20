@@ -56,9 +56,14 @@ onBeforeUnmount(() => { generation++; });
 <style scoped>
 .skill-document-preview{display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--el-bg-color)}
 .skill-document-preview>:deep(.skill-document-viewer){display:flex;flex:1;flex-direction:column;min-height:0;border:0;border-radius:0}
-.skill-document-preview>:deep(.document-content){flex:1;max-height:none;min-height:0}
-.document-state{margin:auto;padding:24px;color:var(--el-text-color-secondary);font-size:13px;line-height:1.8;text-align:center}
-.document-error{color:var(--el-color-danger)}
+/* The reading area fills the tab to its foot. The viewer caps it at 65vh for
+   its place in a page (SkillDocumentViewer); here it is the whole tab, so the
+   cap goes — on the viewer's own content, which is inside the viewer, not a
+   child of this section (a `>` straight to .document-content matched nothing,
+   and the preview stopped two thirds down the dock). */
+.skill-document-preview>:deep(.skill-document-viewer>.document-content){flex:1;max-height:none;min-height:0}
+.document-state{margin:auto;padding:24px;color:var(--el-text-color-secondary);font-size:0.8125rem;line-height:1.8;text-align:center}
+.document-error{color:var(--pg-danger-text)}
 .document-error p{white-space:pre-wrap;overflow-wrap:anywhere}
-.document-error button{padding:5px 12px;border:1px solid var(--el-border-color);border-radius:6px;background:var(--el-bg-color);color:var(--el-text-color-primary);font:inherit;cursor:pointer}
+.document-error button{padding:5px 12px;border:1px solid var(--el-border-color);border-radius:var(--pg-radius-tag);background:var(--el-bg-color);color:var(--el-text-color-primary);font:inherit;cursor:pointer}
 </style>

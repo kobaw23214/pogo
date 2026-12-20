@@ -33,7 +33,7 @@ func TestDurableCompactionKeptResultRestoresScopeAndOriginalStamp(t *testing.T) 
 	}
 	model := &summariser{reply: "Earlier unrelated work is complete; continue the most recent inspection."}
 	cfg := Config{Client: model, Registry: registry, Citations: true, ToolOutputBudget: ToolOutputBudgetConfig{PerResultTokens: 512, BatchTokens: 1024}}
-	a := New(cfg)
+	a := newWithEvidence(cfg)
 	origin := a.sources.Next("mcp_audit_logs", details, "remote-once", prepared.Text, nil)
 	origin.Time = 1234
 	beforeSource := marshalSource(origin)
@@ -64,7 +64,7 @@ func TestDurableCompactionKeptResultRestoresScopeAndOriginalStamp(t *testing.T) 
 	}
 	registryAfterRestart := tools.New(options)
 	cfg.Client, cfg.Registry = &fakeClient{}, registryAfterRestart
-	resumed := New(cfg)
+	resumed := newWithEvidence(cfg)
 	resumed.SetMessages(active)
 	binding, known := resumed.sources.resultOrigin(prepared.ResultID)
 	if !known || binding.ambiguous || binding.source == nil || string(marshalSource(binding.source)) != string(beforeSource) {

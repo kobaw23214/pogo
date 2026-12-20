@@ -13,7 +13,6 @@ Agent 编辑器把原生工具分成“Skill 关联工具”和“一般工具�
 | 内置 Skill | 联动的原生工具 |
 | --- | --- |
 | `agent-workflows` | `agent_workflow_read`、`agent_workflow_edit`、`agent_workflow_enable`、`agent_workflow_run` |
-| `background-tasks` | `background_task` |
 | `browser-use` | `browser` |
 | `skill-creator` | `skill_save` |
 
@@ -21,17 +20,17 @@ Agent 编辑器把原生工具分成“Skill 关联工具”和“一般工具�
 
 编辑器会在保存时明确提交本次采用的关联组。旧客户端如果选中了 Skill，却在工具数组中限制了它的关联工具，又没有确认整组关联，服务端会返回刷新和确认提示，不会静默补齐超出请求范围的工具权限。
 
-后台任务使用统一的 `background_task` 入口；`watch`、`watch_test` 不再列为新的可选工具，保留旧授权的兼容执行。只拥有旧 `watch` 或 `watch_test` 不会获得完整 `background_task` 权限。`watch_decide` 是哨兵事件批次的上下文能力，仅在宿主分发真实事件时暴露，普通聊天不提供该工具。
+会话后台任务使用 `bash` 的 `run_in_background` 参数启动。`shell_task` 可以列出本会话的任务、查看输出或停止进程。宿主仅在分发真实哨兵事件时提供 `watch_decide`。
 
 | 工具 | 参数 | 说明 |
 |---|---|---|
-| `read` | `path` \| `paths[]`, `offset?`, `limit?` | 读文件，超过 2000 行或 50KB 截断并提示用 `offset` 续读。`paths` 一次读多个文件（额度均分，见下） |
+| `read` | `path` \| `paths[]`, `offset?`, `limit?` | 读文本文件，超过 2000 行或 50KB 截断并提示用 `offset` 续读。`paths` 一次读多个文件（额度均分，见下）。不是文本的文件按内容识别后拒绝，并说明该用什么：图片用 `analyze_image`，PDF 和 Office 用 docs 技能，其余用命令（`tools/binary.go`） |
 | `ls` | `path?`, `limit?` | 列一层目录，目录带 `/`，含点文件，500 条或 50KB 截断 |
 | `find` | `pattern`, `path?`, `limit?` | 按 glob 找文件。含 `/` 时匹配相对路径，否则匹配文件名。默认 200 条 |
 | `grep` | `pattern`, `path?`, `include?`, `limit?` | Go 正则搜内容，输出 `path:line:text`。`(?i)` 开头即不分大小写。跳过二进制和 8MB 以上的文件，默认 100 条匹配 |
 | `write` | `path`, `content` | 写文件，自动建父目录 |
 | `edit` | `path`, `edits[{oldText,newText}]` | 精确字符串替换，`oldText` 必须唯一匹配 |
-| `bash` | `command`, `workdir?`, `timeout?` | 执行命令，`timeout` 可调（默认 120 秒，上限 600 秒，超出按 600 秒执行），输出保留末尾 2000 行 / 50KB。**输出边跑边显示**，见下。`workdir` 换执行目录，见下 |
+| `bash` | `command`, `workdir?`, `timeout?`, `run_in_background?`, `description?` | 执行命令，`timeout` 可调（前台默认 120 秒、上限 600 秒，显式后台命令默认 600 秒并受[部署配置的上限](background-tasks.md)约束），输出保留末尾 2000 行 / 50KB。前台命令到时限时，会话有后台执行器（网页模式）就把同一个进程转成后台任务、不杀，返回任务号，最多跑到启动后 600 秒。会话里已有 4 个后台任务、或者时限本身就是 600 秒时，和命令行一样到时限停掉（`tools/handoff.go`）。**输出边跑边显示**，见下。`workdir` 换执行目录，见下 |
 
 **参数会先按 schema 校验再执行**，而且在审批闸门之前 —— 一个缺字段的调用无论怎么批准都跑不起来。错误里会点名缺哪个字段、列出这个工具接受的全部字段，拼错时还会给线索（`file_path` → 「你是不是想写 path」）。未知字段一律容忍：模型常加些无害的额外键，为此废掉一轮不值得。
 
@@ -46,6 +45,8 @@ Agent 编辑器把原生工具分成“Skill 关联工具”和“一般工具�
 待答状态保存在会话 Hub 中，页面刷新与 SSE 重连可以恢复；进程重启不会恢复一个已中断的同步等待调用。已回答的问题和答案随普通工具结果进入会话记录。
 
 `request_user_input_async` 用于可选偏好和补充信息：工具只登记问题并立即返回受理回执，Agent 可以继续或结束当前回合。问题按会话持久化，任务结束和 Docker 重启后仍可回答；回答经 Inbox 幂等交接，活跃回合在工具边界接收，空闲时开启新的后续回合，不重复执行原工具。记录区分 `pending`、`answered`、`delivered` 和 `cancelled`，回答保存与交付确认分开，交付失败可重试，不会把已回答误记为已交付。异步问题没有同步调用的 30 分钟超时，也不构成执行授权。
+
+`submit_plan` 把计划交给用户并等待决定（`tools/plan.go`）：参数是 `plan`（Markdown，最多 20,000 字）和可选的 `title`。计划作为一道宿主自己出的题挂在提问卡上（`pending_user_inputs[].plan`），用户同意并选之后用哪一档，或者写下要改什么；同意时宿主切换档位，结果里写明切到了哪一档；没同意时用户的原话作为结果回给模型，不算工具出错。计划留在会话转录里（调用的参数和结果的 `details`），不写进工作区。只在有人值守的主会话里登记；任何档位下都不出确认卡。进入计划档由用户切换，没有“进入”工具：切换后宿主在下一次模型调用前追加一条 `[pogo] Plan mode is on.` 的消息；拦改动在策略层（见 `web/plan.go` 开头的说明）。群聊和后台执行里档位不由计划卡来选：计划卡只有“同意 / 不同意”，同意之后会话回到进入计划档之前的那一档（从限轮次的自动档进入的，回标准档）。计划档只由这个会话里的人来结束：外部 MCP 客户端用 `agent_submit_task` 续跑一个在计划档的会话时，通道的档位不会套上去，会话仍在计划档。
 
 ### `bash` 的 `workdir`：比 `cd x && ...` 好的那个答案
 
@@ -104,6 +105,28 @@ pogo 的 bash 本来就是每次新进程，所以 Codex 那个答案是匹配�
 · edit {"edits":[{"oldText":"y = 2\nx = 1","newText":"y = 2\nx = 99"}],"path":"dup.txt"}
   Successfully replaced 1 block(s) in dup.txt
 ```
+
+### 什么都没有的结果
+
+工具跑完却没有东西可给时，模型拿到的不是一个空白，而是一句话，说明“没有”的是什么：
+
+| 情况 | 模型读到的 |
+|---|---|
+| `read` 读到空文件 | `[The file is empty: 0 bytes.]` |
+| `read` 读到只有空白的文件、或者选中的几行全是空行 | `[The file is blank: only white space, N bytes.]`、`[Lines a-b of N are blank.]` |
+| `read` 用 `paths[]` 读多个文件，其中一个是空的 | 那个文件的小节里写 `[The file is empty: 0 bytes.]` |
+| `bash` 和技能声明的工具没有输出 | `(no output)` |
+| `grep`、`find` 没有匹配，`ls` 空目录 | `No matches for …`、`No files matching …`、`(empty directory)` |
+| 其它任何工具返回了空结果 | `[<工具名> returned no output.]`（失败而没有原因时是 `failed and gave no reason`，只有图片时说明图片随后给出） |
+
+以前 `read` 读空文件返回的是空字符串。模型分不清“文件是空的”和“调用出了问题”；更糟的是有的服务商（DeepSeek）不接受没有 `content` 的工具消息，整个请求被拒，运行以传输错误结束，一个空的 `__init__.py` 就够了。
+
+两层保证，各管一件事：
+
+- **请求里的工具消息一定有非空的 `content`**（`llm/convert.go` 的 `ToolResultContent`、`llm/wire.go`）。结果的文字是空白时，发出去的是这条结果自己带的那句话；没有带的（旧版本存下的会话）发 `[The tool returned no output.]`。助理消息只有工具调用、没有文字时不带 `content`，和以前一样。
+- **这句话不放进结果的文字里，而是放在旁边**（工具给 `tools.Result.Empty`，循环记进 `llm.Block.EmptyNote`，转录里是 `empty_note`）。空结果不是“读到的内容”：结果的文字会被打上引用标签、算作证据、被上下文清理、显示成工具的输出，宿主写的一句话不该经历这些。所以转录里这条结果的文字仍然是空的，页面上看到的也和以前一样。
+
+新写工具时：有“没有”这种情况的，在 `Result.Empty` 里说清是哪一种；不写也行，会得到通用的那一句。
 
 ## 第九个工具:todo
 
@@ -171,6 +194,8 @@ web 会话里 subagent **默认后台跑**：调用立即返回一个 task id，
 
 providers.json 里写了 `vision_model` 的部署，web 会话会多注册一个 `analyze_image`（`tools/image.go`、`web/vision.go`）：文本模型把用户附件或当前工作区里的图片连同一句话问题交给配置的视觉模型描述，描述作为工具结果回到会话里。图片可用附件名、引用或工作区内的相对/绝对路径指定。它存在的原因是主力模型不收图：与其整个会话迁去一个收图但更贵的模型，不如让「看一眼」成为一个可以按需调用的工具。配置细节见[「模型」](configuration.md#模型)。
 
+它还有第二个用处。收图的模型每次请求只带最近的图片：历史里的图片按引用保存，每次请求重新变成像素，一个请求里最多 20 张、合计不超过 8 MiB（`agent/image_budget.go`）。超出时一次把较早的退到只剩 10 张（字节超出时退到一半），而不是每轮退一张，这样两次退役之间请求的前缀不变，服务商的缓存能命中。退役的图片在请求里换成一行说明，保留它的引用路径和当时的描述，并写明可以用 `analyze_image` 再看；没有配置 `vision_model` 的部署则提示重新获取。转录不受影响，图片仍按引用完整保存。退役发生时页面会收到一条 `images_retired` 事件，写明是哪些图片、因为张数还是字节、这次请求还带着几张。
+
 
 ---
 
@@ -184,13 +209,13 @@ Nine resident in the terminal, all under `tools/`; **a web session registers two
 
 | Tool | Args | Description |
 |---|---|---|
-| `read` | `path` \| `paths[]`, `offset?`, `limit?` | read a file; truncated past 2000 lines or 50KB with a hint to continue via `offset`. `paths` reads several in one call (budget split, see below) |
+| `read` | `path` \| `paths[]`, `offset?`, `limit?` | read a text file; truncated past 2000 lines or 50KB with a hint to continue via `offset`. `paths` reads several in one call (budget split, see below). A file that is not text is recognised by its content and refused with what to use instead: `analyze_image` for an image, the docs skill for PDF and Office files, a command for the rest (`tools/binary.go`) |
 | `ls` | `path?`, `limit?` | list one directory level; directories carry `/`, dotfiles included, truncated at 500 entries or 50KB |
 | `find` | `pattern`, `path?`, `limit?` | find files by glob. With `/` it matches the relative path, otherwise the filename. Default 200 entries |
 | `grep` | `pattern`, `path?`, `include?`, `limit?` | search content with a Go regex; output `path:line:text`. Leading `(?i)` is case-insensitive. Skips binary and files over 8MB; default 100 matches |
 | `write` | `path`, `content` | write a file; auto-creates parent directories |
 | `edit` | `path`, `edits[{oldText,newText}]` | exact string replacement; `oldText` must match uniquely |
-| `bash` | `command`, `workdir?`, `timeout?` | run a command; `timeout` is adjustable (default 120s, ceiling 600s — larger values are clamped to 600s); output keeps the last 2000 lines / 50KB. **Output streams while running**, see below. `workdir` changes where it runs, see below |
+| `bash` | `command`, `workdir?`, `timeout?`, `run_in_background?`, `description?` | run a command; `timeout` is adjustable (foreground default 120s and ceiling 600s, explicit background default 600s subject to the [deployment limit for explicit background commands](background-tasks.md)); output keeps the last 2000 lines / 50KB. **Output streams while running**, see below. `workdir` changes where it runs, see below |
 
 **Args are validated against the schema before execution**, and before the approval gate — a call with a missing field cannot run no matter what you approve. The error names the missing field, lists every field the tool accepts, and on a misspelling gives a hint (`file_path` → "did you mean path"). Unknown fields are always tolerated: the model often adds harmless extra keys, and wasting a turn over that is not worth it.
 
@@ -199,6 +224,8 @@ Nine resident in the terminal, all under `tools/`; **a web session registers two
 `request_user_input` collects decisions that genuinely belong to the user: 1–4 questions, each with 2–4 described options, single- or multi-select, and custom text. Host-owned request IDs and revisions bind answers to the original call. Identical retries are idempotent; stale, cross-session, cancelled and timed-out submissions never select a recommendation or authorize another tool. Children, unattended runs and same-named external tools do not receive this capability. Browser reconnects restore pending questions from the session Hub; a process restart does not resume an interrupted synchronous wait, while settled answers remain ordinary persisted tool results.
 
 `request_user_input_async` registers optional preferences and returns an acknowledgement immediately. Questions persist across completed turns and process restarts. Answers use the existing Inbox for exactly-once delivery: an active run receives them at a tool boundary, while an idle session starts a new turn instead of re-executing the original tool. `pending`, `answered`, `delivered` and `cancelled` are distinct states; delivery failures remain retryable, and an asynchronous answer never grants execution approval.
+
+`submit_plan` hands a plan to the user and waits for their decision (`tools/plan.go`): `plan` (Markdown, at most 20,000 characters) and an optional `title`. The plan rides on a question of the host's own (`pending_user_inputs[].plan`); the user approves it and picks the approval mode the work goes on under, or writes what should change. On an approval the host switches the mode and the result names it; otherwise the user's words come back as the result, which is not a tool error. The plan lives in the transcript (the call's arguments and the result's `details`), never in the workspace. It is registered only in an attended main conversation and never raises a confirmation card. Plan mode is switched on by the user, not by a tool: the host then appends a `[pogo] Plan mode is on.` message before the next model call; refusing changes is the policy layer's job (see the head of `web/plan.go`).
 
 ### `bash`'s `workdir`: the better answer than `cd x && …`
 
@@ -257,6 +284,28 @@ The terminal only prints like this when **a single tool is in flight** — two c
 · edit {"edits":[{"oldText":"y = 2\nx = 1","newText":"y = 2\nx = 99"}],"path":"dup.txt"}
   Successfully replaced 1 block(s) in dup.txt
 ```
+
+### A result with nothing in it
+
+When a tool runs and has nothing to give, the model is not handed a blank: it gets a sentence saying what the nothing was.
+
+| Case | What the model reads |
+|---|---|
+| `read` on an empty file | `[The file is empty: 0 bytes.]` |
+| `read` on a file that is only white space, or a range of blank lines | `[The file is blank: only white space, N bytes.]`, `[Lines a-b of N are blank.]` |
+| `read` with `paths[]` where one file is empty | that file's section says `[The file is empty: 0 bytes.]` |
+| `bash` and Skill-declared tools with no output | `(no output)` |
+| `grep` or `find` with no match, `ls` on an empty directory | `No matches for …`, `No files matching …`, `(empty directory)` |
+| Any other tool that returned an empty result | `[<tool> returned no output.]` (`failed and gave no reason` for a failure without one; a note that the picture follows when images are all there is) |
+
+`read` used to return an empty string for an empty file. The model could not tell "the file is empty" from "the call went wrong", and worse, some providers (DeepSeek) refuse a tool message that has no `content`: the whole request was rejected and the run ended as a transport error. One empty `__init__.py` was enough.
+
+Two layers, each with one job:
+
+- **A tool message in a request always has non-blank `content`** (`ToolResultContent` in `llm/convert.go`, and `llm/wire.go`). Where the result's text is blank, the request carries the result's own sentence, and for a result that has none (a conversation saved by an older build) `[The tool returned no output.]`. An assistant message that only calls tools still has no `content`, as before.
+- **The sentence sits beside the result's text, not in it** (a tool gives `tools.Result.Empty`, the loop records it as `llm.Block.EmptyNote`, `empty_note` in a transcript). An empty result is not something that was read: a result's text gets a citation header, counts as evidence, is cleared by context editing and is shown as the tool's output, and a sentence the host wrote should go through none of that. So the result's text in the transcript is still empty, and the page shows what it showed before.
+
+When writing a tool that has a "nothing" case, say which one in `Result.Empty`. Leaving it out is fine too: the general sentence is used.
 
 ## The Ninth Tool: todo
 
@@ -324,6 +373,8 @@ The terminal has none of this: a one-shot process has no "later" to deliver a re
 
 Deployments whose providers.json declares a `vision_model` get one more web-session tool, `analyze_image` (`tools/image.go`, `web/vision.go`): the text model hands an attached image or any image in the session workspace, plus a one-line question, to the configured vision model, and the description comes back as a tool result. Images can be named by attachment reference or by a workspace-relative/absolute path. The reason it exists is that the main model does not take images: rather than move the whole session to a costlier model that does, "look at this" becomes a tool called on demand. Configuration is in [Models](configuration.md#models).
 
+It has a second use. A model that does take images is sent only the recent ones: images are kept in the history by reference and turned into pixels again for each request, at most 20 per request and 8 MiB in all (`agent/image_budget.go`). Past that, the older ones are retired in one batch, down to 10 (or to half the byte bound), rather than one per turn, so the request prefix holds between batches and a provider's cache keeps hitting. A retired image is replaced in the request by one line that keeps its reference path and the description it carried, and says it can be looked at again with `analyze_image`; a deployment with no `vision_model` is told to fetch the image again instead. The transcript is unaffected: every image stays in it by reference. When a batch is retired the page receives an `images_retired` event naming the images, saying whether the count or the bytes did it, and how many the request still carries.
+
 ### Agent 私有快捷方式（Web）
 
 绑定到 Agent 的 Web 会话通过 `shortcut_query` 查询资料，通过 `shortcut_manage` 创建和整理快捷方式。删除和合并仍是独立工具及权限。查询返回宿主授权的资料快照；管理需要在 Agent 的原生工具选择中启用，审批规则与 `write` / `edit` 一致。普通未绑定会话、CLI、子 Agent 和独立工作流执行器不获得这份私有存储的写入口。
@@ -333,9 +384,11 @@ Deployments whose providers.json declares a `vision_model` get one more web-sess
 | 工具 | 能力 |
 | --- | --- |
 | `shortcut_query` | `action: search/read/list` 分别搜索资料、读取快照及浏览目录。分页、面包屑、只读来源与版本信息保持原语义；空 `parent_id` 表示根目录。 |
-| `shortcut_manage` | `action: create/update/folder_create/folder_rename/move` 分别创建卡片、更新卡片、新建文件夹、文件夹改名和移动。参数与 `action` 放在同一层；更新使用 query/read 返回的完整 graph，保留混排和嵌套。 |
+| `shortcut_manage` | `action: create/update/folder_create/folder_rename/move` 分别创建卡片、更新卡片、新建文件夹、文件夹改名和移动。参数与 `action` 放在同一层；更新使用 query/read 返回的完整 graph，保留混排和嵌套，和创建一样用 `root_id`、`nodes` 两个参数给出（原来嵌在 `graph` 里的写法仍然接受）。 |
 | `shortcut_delete` | 删除指定卡片或目录；非空目录需要显式 `recursive:true`，不删除原文件或历史引用所需的资产。 |
 | `shortcut_merge` | 默认仅预览同目录的完全重复卡片；提供原计划 ID、版本和 `apply:true` 才应用，保留一个稳定 ID。 |
+
+四个工具的声明只列参数的名字、类型、取值和上限，每条规则在工具说明里说一次；图的形状和上限、可用的高亮语言、`request_id` 的格式这些细节不随每次请求发送，调用被拒时随报错给出（`tools/shortcut_grouped.go`）。每次调用仍按它那个动作的完整结构校验。
 
 `shortcut_query` 为只读基础能力。新启用 `shortcut_manage` 授予其五个管理动作，不包含删除或合并。旧配置中的细分工具名继续有效：例如只勾选过 `shortcut_create`，模型看到的管理工具只开放 `create`，不会因此获得修改或移动权限。管理工具的参数枚举和执行检查均遵循实际授权。已有会话继续沿用工具配置同步规则：空闲时生效，运行中等本轮结束再应用；管理动作范围变化也会触发同步。标准审批模式下，创建、建目录、编辑、改名和移动遵循 `write` / `edit`；删除和应用合并需要审批，完全访问模式沿用其自动执行规则；合法合并预览只读，无需写入审批。
 

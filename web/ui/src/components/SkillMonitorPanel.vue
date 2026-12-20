@@ -17,7 +17,7 @@
 // never presented as success.
 import { onBeforeUnmount, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { Refresh } from "@element-plus/icons-vue";
+import { Refresh } from "@/components/icons/lineIcons";
 import { api } from "@/api/client";
 import {
   asSkillMonitorBridge,
@@ -621,11 +621,11 @@ onBeforeUnmount(() => {
 }
 .sm-subtitle {
   margin: 0;
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--el-text-color-secondary);
 }
 .sm-groups {
-  font-size: 12px;
+  font-size: 0.75rem;
   summary { cursor: pointer; padding: 4px 0; }
   table { width: 100%; border-collapse: collapse; text-align: left; }
   th, td { padding: 3px 8px; border-bottom: 1px solid var(--el-border-color-lighter); }
@@ -641,21 +641,21 @@ onBeforeUnmount(() => {
   flex-direction: column;
   padding: 6px 10px;
   border: 1px solid var(--el-border-color-lighter);
-  border-radius: 6px;
+  border-radius: var(--pg-radius-tag);
   min-width: 72px;
 }
 .sm-stat-label {
-  font-size: 11px;
+  font-size: var(--pg-font-note);
   color: var(--el-text-color-secondary);
 }
 .sm-stat-value {
-  font-size: 15px;
+  font-size: 0.9375rem;
   font-weight: 600;
-  &.ok { color: var(--el-color-success); }
-  &.error { color: var(--el-color-danger); }
+  &.ok { color: var(--pg-success-text); }
+  &.error { color: var(--pg-danger-text); }
 }
 .sm-notice {
-  font-size: 12px;
+  font-size: 0.75rem;
   padding: 4px 8px;
   border-radius: 4px;
   background: var(--el-color-info-light-9);
@@ -673,22 +673,22 @@ onBeforeUnmount(() => {
 }
 .sm-spacer { flex: 1; }
 .sm-auto {
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--el-text-color-secondary);
 }
 .sm-corr {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 12px;
-  color: var(--el-color-primary);
+  font-size: 0.75rem;
+  color: var(--pg-accent-text);
 }
 .sm-error {
-  font-size: 12px;
+  font-size: 0.75rem;
   padding: 6px 8px;
   border-radius: 4px;
   background: var(--el-color-danger-light-9);
-  color: var(--el-color-danger);
+  color: var(--pg-danger-text);
 }
 .sm-body {
   display: flex;
@@ -708,10 +708,10 @@ onBeforeUnmount(() => {
   padding: 24px 0;
   text-align: center;
   color: var(--el-text-color-secondary);
-  font-size: 13px;
+  font-size: 0.8125rem;
 }
 .sm-empty-hint {
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--el-text-color-secondary);
 }
 .sm-row {
@@ -724,7 +724,7 @@ onBeforeUnmount(() => {
   border-radius: 4px;
   background: transparent;
   font: inherit;
-  font-size: 12px;
+  font-size: 0.75rem;
   text-align: left;
   cursor: pointer;
   color: var(--el-text-color-primary);
@@ -740,7 +740,7 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
   padding: 0 6px;
   border-radius: 3px;
-  font-size: 11px;
+  font-size: var(--pg-font-note);
   &.discovery { background: var(--el-color-info-light-9); color: var(--el-text-color-secondary); }
   &.load { background: var(--el-color-primary-light-9); color: var(--el-color-primary-dark-2); }
   &.execute { background: var(--el-color-success-light-9); color: var(--el-color-success-dark-2); }
@@ -757,7 +757,7 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
   padding: 0 6px;
   border-radius: 3px;
-  font-size: 11px;
+  font-size: var(--pg-font-note);
   &.ok { background: var(--el-color-success-light-9); color: var(--el-color-success-dark-2); }
   &.running { background: var(--el-color-primary-light-9); color: var(--el-color-primary-dark-2); }
   &.error, &.timeout { background: var(--el-color-danger-light-9); color: var(--el-color-danger-dark-2); }
@@ -765,8 +765,8 @@ onBeforeUnmount(() => {
 }
 .sm-running-badge {
   flex-shrink: 0;
-  font-size: 11px;
-  color: var(--el-color-primary);
+  font-size: var(--pg-font-note);
+  color: var(--pg-accent-text);
 }
 .sm-duration {
   flex-shrink: 0;
@@ -788,7 +788,7 @@ onBeforeUnmount(() => {
   padding: 6px 4px;
 }
 .sm-total {
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--el-text-color-secondary);
 }
 .sm-detail {
@@ -818,11 +818,11 @@ onBeforeUnmount(() => {
 }
 .sm-detail-title {
   font-weight: 600;
-  font-size: 13px;
+  font-size: 0.8125rem;
 }
 .sm-detail-loading {
   padding: 12px 0;
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--el-text-color-secondary);
 }
 .sm-fields {
@@ -834,7 +834,7 @@ onBeforeUnmount(() => {
 .sm-field {
   display: flex;
   gap: 8px;
-  font-size: 12px;
+  font-size: 0.75rem;
   dt {
     flex-shrink: 0;
     width: 92px;

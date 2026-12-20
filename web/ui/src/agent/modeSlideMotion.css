@@ -1,0 +1,55 @@
+/* The slide between assistant mode and session mode (modeSlideMotion.ts) as a
+   view transition. The conversation is captured on its own: its old image
+   moves out toward the mode the user goes to while the live new conversation
+   comes in from the other side, both at once, so there is never an empty
+   beat. The rest of the page (the session list, the assistant's column)
+   crossfades briefly. Nothing here applies outside a mode slide. */
+html[data-mode-slide="to-session"] {
+  --mode-slide-out: -24px;
+  --mode-slide-in: 24px;
+}
+html[data-mode-slide="to-assistant"] {
+  --mode-slide-out: 24px;
+  --mode-slide-in: -24px;
+}
+html[data-mode-slide]::view-transition-old(root),
+html[data-mode-slide]::view-transition-new(root) {
+  /* The switch between the assistant and a conversation is the slow step, its
+     leaving half one step faster, on the one curve (ui-details 11, 33). */
+  animation-duration: var(--pg-dur-slow);
+  animation-timing-function: var(--pg-ease);
+}
+/* The conversation's box moves to its new place (the columns beside it
+   change); its images keep their own size, so text never stretches, and
+   stay inside the box while they slide. */
+html[data-mode-slide]::view-transition-group(assistant-conv) {
+  animation-duration: var(--pg-dur-slow);
+  animation-timing-function: var(--pg-ease);
+  overflow: clip;
+}
+html[data-mode-slide]::view-transition-old(assistant-conv),
+html[data-mode-slide]::view-transition-new(assistant-conv) {
+  width: auto;
+  height: auto;
+  object-fit: none;
+  mix-blend-mode: normal;
+}
+html[data-mode-slide]::view-transition-old(assistant-conv) {
+  animation: mode-conv-out var(--pg-dur-mid) var(--pg-ease) both;
+}
+html[data-mode-slide]::view-transition-new(assistant-conv) {
+  animation: mode-conv-in var(--pg-dur-slow) var(--pg-ease) both;
+}
+@keyframes mode-conv-out {
+  to { transform: translate3d(var(--mode-slide-out), 0, 0); opacity: 0; }
+}
+@keyframes mode-conv-in {
+  from { transform: translate3d(var(--mode-slide-in), 0, 0); opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  html[data-mode-slide]::view-transition-group(*),
+  html[data-mode-slide]::view-transition-old(*),
+  html[data-mode-slide]::view-transition-new(*) {
+    animation: none !important;
+  }
+}

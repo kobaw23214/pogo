@@ -165,6 +165,93 @@ func awTestRestart(t *testing.T, h *muHarness) {
 	t.Cleanup(h.srv.Close)
 }
 
+func TestAgentWorkflowWorkspaceCreatedOnSave(t *testing.T) {
+	h := newMultiuserHarness(t, nil)
+	a := awTestAgent(t, h, "工作流目录")
+	owner := identity.LocalScope("alice")
+	dir := filepath.Join(h.mgr.UserRoot(owner), "agents", a.ID, ".pogo-workflows")
+
+	d := awSecurityConfirmFlow(t, h, a.ID)
+	if _, err := os.ReadDir(dir); err != nil {
+		t.Fatalf("saved workflow has no workspace directory: %v", err)
+	}
+	runs, err := taskRunsDB(t, h.mgr).AWRuns(sessionResultOwnerKey(&owner), a.ID, d.ID)
+	if err != nil || len(runs) != 0 {
+		t.Fatalf("saving the workflow started a run: %v, %v", runs, err)
+	}
+}
+
+func TestAgentWorkflowWorkspaceSaveFailureCanRetry(t *testing.T) {
+	h := newMultiuserHarness(t, nil)
+	a := awTestAgent(t, h, "工作流保存")
+	owner := identity.LocalScope("alice")
+	agentDir := filepath.Join(h.mgr.UserRoot(owner), "agents", a.ID)
+	dir := filepath.Join(agentDir, ".pogo-workflows")
+	req := af.EditRequest{Action: "create", RequestID: "save", Name: "资料检查", Steps: []af.Step{{ID: "review", Kind: "invalid"}}}
+	awTestCall(t, h, aliceToken, a.ID, "edit", req, http.StatusConflict)
+	if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+		t.Fatalf("invalid definition created its workspace: %v", err)
+	}
+
+	writeFixture(t, agentDir, ".pogo-workflows", "existing file")
+	req.Steps[0] = af.Step{ID: "review", Kind: "confirm", Prompt: "核对资料"}
+	r := h.doAs(aliceToken, http.MethodPost, "/api/apps/"+a.ID+"/agent-workflows/edit", studioBody(req))
+	r.Body.Close()
+	if r.StatusCode < 400 {
+		t.Fatalf("workspace path conflict returned %d", r.StatusCode)
+	}
+	if b, err := os.ReadFile(dir); err != nil || string(b) != "existing file" {
+		t.Fatalf("conflicting file changed: %q, %v", b, err)
+	}
+	db := taskRunsDB(t, h.mgr)
+	rows, err := db.AWList(sessionResultOwnerKey(&owner), a.ID)
+	if err != nil || len(rows) != 0 {
+		t.Fatalf("unsuccessful save left a workflow: %v, %v", rows, err)
+	}
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	awTestCall(t, h, aliceToken, a.ID, "edit", req, http.StatusOK)
+	if _, err := os.ReadDir(dir); err != nil {
+		t.Fatalf("retry did not create its workspace: %v", err)
+	}
+}
+
+func TestAgentWorkflowWorkspaceBackfillOnFileListing(t *testing.T) {
+	h := newMultiuserHarness(t, nil)
+	a := awTestAgent(t, h, "旧工作流")
+	owner := identity.LocalScope("alice")
+	agentDir := filepath.Join(h.mgr.UserRoot(owner), "agents", a.ID)
+	db := taskRunsDB(t, h.mgr)
+	_, _, err := db.AWEdit(sessionResultOwnerKey(&owner), a.ID, af.EditRequest{
+		Action: "create", RequestID: "legacy", Name: "旧报告",
+		Steps: []af.Step{{ID: "review", Kind: "confirm", Prompt: "核对报告"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var list struct{ Entries []fileEntry }
+	data := h.expect(aliceToken, http.MethodGet, "/api/files?path=agents/"+a.ID, "", http.StatusOK)
+	if err := json.Unmarshal(data, &list); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(list.Entries, func(e fileEntry) bool { return e.Name == ".pogo-workflows" && e.Dir && e.Hidden }) {
+		t.Fatalf("first file listing did not include the saved workflow directory: %+v", list.Entries)
+	}
+	if _, err := os.ReadDir(filepath.Join(agentDir, ".pogo-workflows")); err != nil {
+		t.Fatalf("workspace folder was not created on disk: %v", err)
+	}
+
+	otherDir := filepath.Join(h.mgr.UserRoot(identity.LocalScope("bob")), "agents", a.ID)
+	if err := os.MkdirAll(otherDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	h.expect(bobToken, http.MethodGet, "/api/files?path=agents/"+a.ID, "", http.StatusOK)
+	if _, err := os.Lstat(filepath.Join(otherDir, ".pogo-workflows")); !os.IsNotExist(err) {
+		t.Fatalf("listing another owner's workspace created a workflow directory: %v", err)
+	}
+}
+
 // This deterministic model performs real read/write/bash tools through the
 // ordinary Agent runtime. The test never creates output files on its behalf.
 type awReportClient struct {
@@ -216,7 +303,7 @@ func (c *awReportClient) Stream(_ context.Context, _ string, history []llm.Messa
 			return llm.Response{}, fmt.Errorf("actual human feedback missing from resumed step")
 		}
 		c.gateCheck = true
-		return response("bash", `{"command":"printf 'approval-check'"}`), nil
+		return response("bash", `{"command":"printf 'approval-check' | tee /dev/null"}`), nil
 	case 5:
 		return response("write", `{"path":"report.md","content":"# 测试资料报告\n\nQA-SOURCE-731，预算1000元。\n\n已根据本人意见确认提纲，保留来源。\n来源：inputs/01-source.md。"}`), nil
 	case 6:

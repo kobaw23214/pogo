@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -146,6 +147,58 @@ func TestExhaustsRetriesThenReports(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "after 4 attempts") {
 		t.Errorf("error should report the attempt count, got %v", err)
+	}
+}
+
+func TestIsExhaustedRateLimit(t *testing.T) {
+	tests := []struct {
+		name         string
+		status       int
+		retries      int
+		retryAfterMS string
+		noRetry      bool
+		body         string
+		attempts     int32
+		exhausted    bool
+	}{
+		{name: "spent budget", status: 429, retries: 2, attempts: 3, exhausted: true},
+		{name: "zero budget", status: 429, retries: -1, attempts: 1, exhausted: true},
+		{name: "provider forbids replay", status: 429, retries: 2, noRetry: true, attempts: 1},
+		{name: "provider asks for six minutes", status: 429, retries: 2, retryAfterMS: "360000", attempts: 1},
+		{name: "balance exhausted", status: 429, retries: 2, body: `{"error":{"code":"1113","message":"balance is insufficient"}}`, attempts: 1},
+		{name: "usage exhausted", status: 429, retries: 2, body: `{"error":{"code":"1308","message":"usage limit reached"}}`, attempts: 1},
+		{name: "server error after retries", status: 503, retries: 2, attempts: 3},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				calls.Add(1)
+				wait := tc.retryAfterMS
+				if wait == "" {
+					wait = "0"
+				}
+				w.Header().Set("Retry-After-Ms", wait)
+				if tc.noRetry {
+					w.Header().Set("x-should-retry", "false")
+				}
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.body)
+			}))
+			t.Cleanup(srv.Close)
+			c := New(Options{BaseURL: srv.URL, Model: "m", MaxRetries: tc.retries})
+			_, err := c.Stream(context.Background(), "", []Message{UserText("hi")}, nil, nil)
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) || apiErr.Status != tc.status || calls.Load() != tc.attempts {
+				t.Fatalf("error = %v after %d calls, want status %d after %d calls", err, calls.Load(), tc.status, tc.attempts)
+			}
+			if got := IsExhaustedRateLimit(fmt.Errorf("model failed: %w", err)); got != tc.exhausted {
+				t.Errorf("IsExhaustedRateLimit(%v) = %v, want %v", err, got, tc.exhausted)
+			}
+		})
+	}
+	if !IsExhaustedRateLimit(&APIError{Status: 429}) || IsExhaustedRateLimit(errors.New("429 Too Many Requests")) || IsExhaustedRateLimit(nil) {
+		t.Error("a structured 429 from a custom client must be distinguishable from plain text or a successful call")
 	}
 }
 

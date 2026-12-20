@@ -1,0 +1,1 @@
+import{w as e}from"./get-DRVRPdT6.js";var t=function(){return e.Date.now()};export{t};

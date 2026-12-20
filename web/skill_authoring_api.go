@@ -33,15 +33,17 @@ func (s *Server) authoredSkillOwner(w http.ResponseWriter, r *http.Request) (*id
 		writeErr(w, 401, errors.New("请先登录"))
 		return nil, nil, false
 	}
+	// An Agent the caller reaches, or their own (reachableOrOwnAgent): not
+	// any published one, another account's assistant among them, and not any
+	// draft for an operator.
 	aid := r.PathValue("aid")
-	a, ok := s.mgr.studio.get(aid)
-	if !validAgentDirName(aid) || !ok || a.Status != "ready" && !s.adminRequest(r) {
+	if _, ok := s.reachableOrOwnAgent(r, aid); !validAgentDirName(aid) || !ok {
 		writeErr(w, 404, ErrNotFound)
 		return nil, nil, false
 	}
 	store, err := s.mgr.authoredSkillStore(owner, aid)
 	if err != nil {
-		writeErr(w, 503, errors.New("Skill 存储不可用"))
+		writeErr(w, 503, errors.New("技能存储不可用"))
 		return nil, nil, false
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -244,16 +246,16 @@ func (s *Server) handleAuthoredSkillExport(w http.ResponseWriter, r *http.Reques
 	for _, file := range entry.Files {
 		out, err := archive.Create(entry.Name + "/" + file.Path)
 		if err != nil {
-			writeErr(w, 500, errors.New("Skill 导出失败"))
+			writeErr(w, 500, errors.New("技能导出失败"))
 			return
 		}
 		if _, err = io.WriteString(out, file.Content); err != nil {
-			writeErr(w, 500, errors.New("Skill 导出失败"))
+			writeErr(w, 500, errors.New("技能导出失败"))
 			return
 		}
 	}
 	if err := archive.Close(); err != nil {
-		writeErr(w, 500, errors.New("Skill 导出失败"))
+		writeErr(w, 500, errors.New("技能导出失败"))
 		return
 	}
 	w.Header().Set("Content-Type", "application/zip")

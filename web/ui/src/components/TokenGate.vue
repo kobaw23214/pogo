@@ -1,307 +1,340 @@
 <script setup lang="ts">
-import { ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
-import Logo from "./Logo.vue";
-import { api, setToken } from "@/api/client";
+import SignInField from "./SignInField.vue";
+import SignInNote from "./SignInNote.vue";
+import { PgButton, PgSegmented } from "@/components/base";
+import { api, setToken, token, tokenFromLink, wasSignedIn } from "@/api/client";
+import { cleanKey, refusedKeyProblem, signInProblem, type SignInProblem } from "@/agent/signIn";
 
-// The gate, sibling of the cannot-connect screen (Unreachable.vue): the app's
-// chrome stays mounted behind a veil while this takes the viewport.
+// The door of the workbench (ui-details 43), sibling of the cannot-connect
+// screen (Unreachable.vue): the page stays mounted behind it.
 //
-// Two keys on one door. The token field is always there — a fixed access
-// token carries no expiry and may be a personal one (users.json "token"), so
-// pasting it enters that account's space. When the deployment has accounts,
-// the username/password form is a toggle away: submit calls the login API and
-// the server sets an HttpOnly cookie, so success just reloads and boot runs
-// authorized.
-const props = defineProps<{ rejected?: boolean; password?: boolean; published?: boolean }>();
+// It has two looks, for two moments.
+//
+//   Arriving — no key, or one the server refused before anything was shown.
+//   A card that asks for one thing, says where it comes from, and after a
+//   refusal says why and what next.
+//
+//   Halfway through — the page was working and the server stopped taking its
+//   sign-in. A dialog over the page, in place: the new key brings the same
+//   page back, and what had not been sent is still in the composer (it keeps
+//   its own drafts across the reload this ends in).
+//
+// Two keys fit the lock. The access key always does — a deployment has one at
+// the least, and an account's own key enters that account. Where accounts
+// exist, the account and its password are one switch away; that sign-in is a
+// cookie the server sets.
+const props = defineProps<{
+  /** The server refused what the page presented. */
+  rejected?: boolean;
+  /** Accounts exist: the password form is offered beside the key. */
+  password?: boolean;
+  /** A published Agent's page: a visitor signs in to talk to it. */
+  published?: boolean;
+}>();
 const { t } = useI18n();
+const say = (problem: SignInProblem) => t(problem.key, problem.params ?? {});
 
-const value = ref("");
-const shake = ref(false);
-// Token first — it always works (the deployment token at minimum); the
-// password form is the toggle away when accounts exist.
-const tab = ref<"token" | "password">("token");
+// Fixed for the life of this gate: it is mounted for one refusal.
+const again = !!props.rejected && wasSignedIn();
+const mode = ref<"token" | "password">(again && !token && props.password ? "password" : "token");
+const modes = computed(() => [
+  { value: "token" as const, label: t("signIn.byKey") },
+  { value: "password" as const, label: t("signIn.byAccount") },
+]);
 
+const key = ref("");
 const username = ref("");
 const passphrase = ref("");
-const message = ref("");
 const busy = ref(false);
+// A key the page arrived with and the server would not take: the card opens
+// on which key that was. Halfway through, the dialog's own text says it.
+const problem = ref(props.rejected && token && !again ? say(refusedKeyProblem(tokenFromLink)) : "");
 
-function nudge() {
-  shake.value = true;
-  window.setTimeout(() => (shake.value = false), 400);
+type Field = InstanceType<typeof SignInField>;
+const dialog = ref<HTMLDialogElement | null>(null);
+const keyField = ref<Field | null>(null);
+const accountField = ref<Field | null>(null);
+const passwordField = ref<Field | null>(null);
+
+const title = computed(() => {
+  if (again) return t(mode.value === "token" ? "signIn.againTitle" : "signIn.againAccountTitle");
+  return t(props.published ? "settingsCoverage.publishedTitle" : "signIn.title");
+});
+const lead = computed(() => {
+  if (again) return t(mode.value === "token" ? "signIn.againBody" : "signIn.againAccountBody");
+  if (props.published) return t("settingsCoverage.publishedSubtitle");
+  return t(mode.value === "token" ? "signIn.keyLead" : "signIn.accountLead");
+});
+const noteId = computed(() => (problem.value ? "token-gate-problem" : again ? undefined : "token-gate-source"));
+
+function focusEntry() {
+  if (mode.value === "token") keyField.value?.focus();
+  else if (!username.value.trim()) accountField.value?.focus();
+  else passwordField.value?.focus();
 }
 
-function submit() {
-  const trimmed = value.value.trim();
-  if (!trimmed) {
-    nudge();
+function clearProblem() {
+  problem.value = "";
+}
+
+function onMode() {
+  clearProblem();
+  void nextTick(focusEntry);
+}
+
+async function refuse(reason: string) {
+  problem.value = reason;
+  busy.value = false;
+  // What was typed stays; the cursor goes back to it.
+  await nextTick();
+  focusEntry();
+}
+
+async function submit() {
+  if (busy.value) return;
+  if (mode.value === "token") {
+    const typed = cleanKey(key.value);
+    if (!typed) return refuse(t("signIn.keyMissing"));
+    busy.value = true;
+    problem.value = "";
+    try {
+      // Checked before it is stored: a wrong key saved blind reloads into
+      // this same gate with nothing said.
+      await api.verifyAccessKey(typed);
+    } catch (error) {
+      return refuse(say(signInProblem(error, "token")));
+    }
+    setToken(typed);
+    window.location.reload();
     return;
   }
-  setToken(trimmed);
+  if (!username.value.trim() || !passphrase.value) return refuse(t("signIn.accountMissing"));
+  busy.value = true;
+  problem.value = "";
+  try {
+    await api.login(username.value.trim(), passphrase.value);
+  } catch (error) {
+    return refuse(say(signInProblem(error, "password")));
+  }
   window.location.reload();
 }
 
-async function submitPassword() {
+/** Leave instead of signing in again: the gate a stranger would meet. */
+async function signOut() {
   if (busy.value) return;
-  if (!username.value.trim() || !passphrase.value) {
-    message.value = "";
-    nudge();
-    return;
-  }
   busy.value = true;
-  message.value = "";
   try {
-    await api.login(username.value.trim(), passphrase.value);
-    window.location.reload();
-  } catch (err) {
-    const status = (err as { status?: number }).status;
-    if (status === 429) message.value = t("loginGate.locked");
-    else if (status === 401) message.value = t("loginGate.rejected");
-    else message.value = (err as Error).message;
-    nudge();
-    busy.value = false;
+    await api.logout();
+  } catch {
+    // The cookie is best-effort; the stored key goes either way.
   }
+  setToken("");
+  window.location.reload();
 }
+
+// A modal dialog: the page behind cannot be tabbed into or clicked, and there
+// is no way past the gate but through it — Esc does not close it.
+onMounted(() => {
+  if (dialog.value && !dialog.value.open) dialog.value.showModal();
+  void nextTick(focusEntry);
+});
+onBeforeUnmount(() => {
+  dialog.value?.close();
+});
 </script>
 
 <template>
-  <div class="veil">
-    <div class="card" :class="{ shake }">
-      <div class="mark">
-        <Logo :size="40" />
+  <dialog ref="dialog" class="gate" :class="{ 'is-again': again }" aria-labelledby="token-gate-title" :aria-describedby="again ? 'token-gate-lead' : undefined" @cancel.prevent>
+    <form class="card" novalidate :aria-busy="busy" @submit.prevent="submit">
+      <h1 id="token-gate-title">{{ title }}</h1>
+      <p id="token-gate-lead" class="lead">{{ lead }}</p>
+
+      <PgSegmented v-if="password" v-model="mode" class="modes" :options="modes" :label="t('signIn.methods')" @update:model-value="onMode" />
+
+      <div class="fields">
+        <SignInField
+          v-if="mode === 'token'"
+          id="token-gate-key"
+          ref="keyField"
+          v-model="key"
+          kind="key"
+          :bare="again"
+          :invalid="!!problem"
+          :disabled="busy"
+          :describedby="noteId"
+          @update:model-value="clearProblem"
+        />
+        <template v-else>
+          <SignInField id="token-gate-account" ref="accountField" v-model="username" kind="account" :invalid="!!problem" :disabled="busy" :describedby="noteId" @update:model-value="clearProblem" />
+          <SignInField id="token-gate-password" ref="passwordField" v-model="passphrase" kind="password" :invalid="!!problem" :disabled="busy" :describedby="noteId" @update:model-value="clearProblem" />
+        </template>
       </div>
-      <h1>{{ t(published ? "settingsCoverage.publishedTitle" : "tokenGate.title") }}</h1>
-      <p class="sub">{{ t(published ? "settingsCoverage.publishedSubtitle" : "tokenGate.subtitle") }}</p>
 
-      <p v-if="rejected" class="rejected">{{ t(published ? "settingsCoverage.publishedRejected" : "tokenGate.rejected") }}</p>
-      <p v-else-if="message" class="rejected">{{ message }}</p>
+      <!-- Arriving: where the key comes from, or why it was refused. Halfway
+           through, the dialog's text has already said where things stand, so
+           only a refusal is written here. -->
+      <SignInNote :kind="mode === 'token' ? 'key' : 'account'" :problem="problem" source-id="token-gate-source" problem-id="token-gate-problem" :quiet="again" />
 
-      <template v-if="tab === 'token'">
-        <ul v-if="!published" class="causes">
-          <i18n-t keypath="tokenGate.hintStartup" tag="li" scope="global">
-            <template #url><code>?token=</code></template>
-          </i18n-t>
-          <i18n-t keypath="tokenGate.hintDocker" tag="li" scope="global">
-            <template #url2><code>http://localhost:17779/?token=…</code></template>
-          </i18n-t>
-        </ul>
-
-        <form class="entry" @submit.prevent="submit">
-          <input
-            v-model="value"
-            type="password"
-            :placeholder="t('tokenGate.placeholder')"
-            autocomplete="off"
-            autocapitalize="off"
-            spellcheck="false"
-          />
-          <button class="primary" type="submit">{{ t("tokenGate.enter") }}</button>
-        </form>
-      </template>
-
-      <form v-else class="entry column" @submit.prevent="submitPassword">
-        <input
-          v-model="username"
-          type="text"
-          :placeholder="t('loginGate.username')"
-          autocomplete="username"
-          autocapitalize="off"
-          spellcheck="false"
-        />
-        <input
-          v-model="passphrase"
-          type="password"
-          :placeholder="t('loginGate.password')"
-          autocomplete="current-password"
-        />
-        <button class="primary" type="submit" :disabled="busy">
-          {{ busy ? t("loginGate.busy") : t("loginGate.enter") }}
-        </button>
-      </form>
-
-      <button v-if="password" class="swap" type="button" @click="tab = tab === 'token' ? 'password' : 'token'; message = ''">
-        {{ tab === "token" ? t("tokenGate.usePassword") : t("tokenGate.useToken") }}
-      </button>
-    </div>
-  </div>
+      <div v-if="again" class="actions">
+        <PgButton class="act" :disabled="busy" @click="signOut">{{ t("signIn.signOut") }}</PgButton>
+        <PgButton class="act" variant="solid" type="submit" :loading="busy">{{ busy ? t("signIn.checking") : t("signIn.continue") }}</PgButton>
+      </div>
+      <PgButton v-else class="enter" variant="solid" type="submit" block :loading="busy">{{ busy ? t("signIn.entering") : t("signIn.enter") }}</PgButton>
+    </form>
+  </dialog>
 </template>
 
 <style scoped lang="scss">
-.veil {
+/* The dialog is the veil; the card sits in it. The veil is not ::backdrop,
+   which older browsers do not hand the skin's variables to. */
+.gate {
   position: fixed;
   inset: 0;
-  z-index: 1000; /* below element-plus poppers, above everything of ours */
-  display: grid;
-  place-items: center;
-  background: color-mix(in srgb, var(--el-bg-color) 92%, transparent);
+  width: 100vw;
+  max-width: none;
+  height: 100dvh;
+  max-height: none;
+  margin: 0;
+  padding: 16px;
+  border: 0;
+  overflow: auto;
+  background: color-mix(in srgb, var(--el-bg-color-page) 92%, transparent);
   backdrop-filter: blur(8px);
+  color: var(--el-text-color-primary);
+  font-size: var(--pg-font-ui);
+  line-height: var(--pg-line-ui);
+
+  &[open] {
+    display: grid;
+    place-items: center;
+    animation: gate-veil var(--pg-dur-mid) var(--pg-ease);
+  }
+
+  &::backdrop {
+    background: transparent;
+  }
+
+  /* Over a page that was working: the page stays readable behind the mask. */
+  &.is-again {
+    background: var(--el-mask-color);
+    backdrop-filter: none;
+  }
 }
 
 .card {
-  max-width: 460px;
-  padding: 32px;
-  text-align: center;
-  animation: rise 0.25s ease-out;
-
-  &.shake {
-    animation: shake 0.4s ease-out;
-  }
+  display: flex;
+  flex-direction: column;
+  width: min(360px, 100%);
+  padding: 24px;
+  border: 1px solid var(--el-border-color-light);
+  border-radius: var(--pg-radius-bubble);
+  background: var(--el-bg-color);
+  box-shadow: var(--el-box-shadow-light);
+  animation: gate-card var(--pg-dur-mid) var(--pg-ease);
 }
 
-@keyframes rise {
+.is-again .card {
+  width: min(420px, 100%);
+  padding: 20px;
+  box-shadow: var(--el-box-shadow-dark);
+}
+
+@keyframes gate-veil {
   from {
     opacity: 0;
-    transform: translateY(8px);
   }
 }
 
-/* Empty submit or bad credentials: a nudge, not a punishment. */
-@keyframes shake {
-  20%,
-  60% {
-    transform: translateX(-6px);
+@keyframes gate-card {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.98);
   }
-  40%,
-  80% {
-    transform: translateX(6px);
-  }
-}
-
-.mark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 76px;
-  height: 76px;
-  border-radius: 50%;
-  background: var(--el-fill-color);
-  color: var(--el-text-color-secondary);
-  margin-bottom: 20px;
 }
 
 h1 {
-  margin: 0 0 8px;
-  font-size: 20px;
+  margin: 0;
+  font-size: var(--pg-font-title);
   font-weight: 600;
-  color: var(--el-text-color-primary);
+  line-height: var(--pg-line-title);
 }
 
-.sub {
-  margin: 0 0 20px;
-  font-size: 13px;
-  line-height: 1.6;
+.lead {
+  margin: 4px 0 0;
   color: var(--el-text-color-secondary);
+  font-size: var(--pg-font-aux);
+  line-height: var(--pg-line-aux);
 }
 
-/* The credential was refused or the IP is cooling down. */
-.rejected {
-  margin: 0 0 14px;
-  font-size: 12.5px;
-  line-height: 1.6;
-  color: var(--el-color-danger);
+.is-again h1 {
+  font-size: var(--pg-font-body);
+  line-height: 1.5rem;
 }
 
-/* Where the token lives, in the same checklist voice as Unreachable's causes. */
-.causes {
-  margin: 0 0 16px;
-  padding: 14px 18px;
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: 12px;
-  background: var(--el-fill-color-lighter);
-  list-style: none;
-  text-align: left;
-
-  li {
-    position: relative;
-    padding-left: 16px;
-    font-size: 12.5px;
-    line-height: 1.7;
-    color: var(--el-text-color-regular);
-
-    & + li {
-      margin-top: 6px;
-    }
-
-    &::before {
-      content: "";
-      position: absolute;
-      left: 2px;
-      top: 0.75em;
-      width: 5px;
-      height: 5px;
-      border-radius: 50%;
-      background: var(--el-text-color-placeholder);
-    }
-
-    code {
-      padding: 1px 5px;
-      border-radius: 4px;
-      background: var(--el-fill-color);
-      border: 1px solid var(--el-border-color-lighter);
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 11px;
-    }
-  }
+.is-again .lead {
+  margin-top: 8px;
+  color: var(--el-text-color-regular);
+  font-size: var(--pg-font-ui);
+  line-height: var(--pg-line-ui);
 }
 
-.entry {
-  display: flex;
-  gap: 10px;
-
-  &.column {
-    flex-direction: column;
-  }
-
-  input {
-    flex: 1;
-    min-width: 0;
-    padding: 8px 12px;
-    border: 1px solid var(--el-border-color);
-    border-radius: 8px;
-    background: var(--el-bg-color);
-    color: var(--el-text-color-primary);
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 13px;
-
-    &:focus {
-      outline: none;
-      border-color: var(--el-color-primary);
-    }
-  }
-
-  .primary {
-    padding: 8px 20px;
-    border: 1px solid var(--el-color-primary);
-    border-radius: 8px;
-    background: var(--el-color-primary);
-    color: #fff;
-    font-size: 13px;
-    cursor: pointer;
-
-    &:hover {
-      opacity: 0.88;
-    }
-
-    &:disabled {
-      opacity: 0.6;
-      cursor: default;
-    }
-  }
-}
-
-/* The one-click hop between the two keys; quiet on purpose. */
-.swap {
+.modes {
+  align-self: flex-start;
   margin-top: 16px;
-  padding: 0;
-  border: none;
-  background: none;
-  color: var(--el-color-primary);
-  font-size: 12.5px;
-  cursor: pointer;
+}
 
-  &:hover {
-    text-decoration: underline;
+.fields {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-top: 20px;
+}
+
+.is-again .fields {
+  margin-top: 16px;
+}
+
+/* The form's size: the button is as tall as the field it stands under. */
+.pg-btn.enter {
+  height: 36px;
+  margin-top: 16px;
+}
+
+/* Checking: dimmed, and its label says what is happening. */
+.pg-btn.enter.is-loading {
+  border-color: var(--el-text-color-placeholder);
+  background: var(--el-text-color-placeholder);
+}
+
+.actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+/* A phone: targets are 44 high, and two buttons that would crowd one row
+   stack, the one that goes on at the top. */
+@media (max-width: 600px) {
+  .card,
+  .is-again .card {
+    padding: 20px;
+  }
+
+  .pg-btn.enter {
+    height: 46px;
+    font-size: var(--pg-font-body);
+  }
+
+  .actions {
+    flex-direction: column-reverse;
+
+    .pg-btn.act {
+      width: 100%;
+      height: 44px;
+    }
   }
 }
 </style>

@@ -4,6 +4,8 @@ import type { CiteCardItem } from "./cite";
 import { sourcePreview, type SourcePreview } from "./citePreview";
 import { citeNavigationKey } from "./citeNavigation";
 import { canJumpToCite, jumpToCite } from "./citeJump";
+import { useFullContent } from "./fullContent";
+import { leaveCite, pointAtCite } from "./citeHover";
 
 interface CitationProps { source: string; sources?: CiteSource[]; streaming?: boolean }
 interface CardState { items: CiteCardItem[]; left: number; top: number; above: boolean; pinned: boolean }
@@ -12,6 +14,9 @@ const OPEN_EVENT = "pogo:citation-open";
 
 /** Resolve anchors after each Markdown render instead of retaining detached nodes. */
 export function useCitePopover(props: CitationProps, numbers: ComputedRef<Map<string, number>>) {
+  // A cited result a lite snapshot shortened is fetched whole when its card
+  // opens; the card re-resolves when the sources change (the watch below).
+  const fullContent = useFullContent();
   const root = ref<HTMLElement | null>(null);
   const card = ref<CardState | null>(null);
   const cardId = "citation-" + useId();
@@ -24,6 +29,37 @@ export function useCitePopover(props: CitationProps, numbers: ComputedRef<Map<st
   let restoreTriggerFocus = false;
   const previews = new Map<string, { content?: string; excerpt: string; context: string; value: SourcePreview }>();
   function bindRoot(element: unknown) { root.value = element instanceof HTMLElement ? element : null; }
+
+  // What this answer listens for outside itself — a click elsewhere, Esc,
+  // another answer's card opening, the page scrolling or resizing under an
+  // open card — it listens for only while it has a marker in hand (`active`:
+  // a card about to open, or open). Every answer in a conversation is one of
+  // these: left on from mount, a two-hundred-turn conversation ran a few
+  // hundred handlers on each scroll event, each to find it had no card.
+  let listening = false;
+  function listenOutside() {
+    if (listening) return;
+    listening = true;
+    document.addEventListener("click", onDocumentClick, true);
+    document.addEventListener("keydown", onDocumentKey);
+    window.addEventListener(OPEN_EVENT, onOtherCard);
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", positionCard);
+  }
+  function stopListeningOutside() {
+    if (!listening) return;
+    listening = false;
+    document.removeEventListener("click", onDocumentClick, true);
+    document.removeEventListener("keydown", onDocumentKey);
+    window.removeEventListener(OPEN_EVENT, onOtherCard);
+    window.removeEventListener("scroll", onScroll, true);
+    window.removeEventListener("resize", positionCard);
+  }
+  /** Takes a marker in hand. The one place `active` is set, so the listeners above are on exactly while it is. */
+  function hold(anchor: AnchorState) {
+    active = anchor;
+    listenOutside();
+  }
 
   function eventAnchor(e: Event): HTMLAnchorElement | null {
     const a = (e.target as Element | null)?.closest?.(".cite a[data-cite-anchor]");
@@ -69,6 +105,7 @@ export function useCitePopover(props: CitationProps, numbers: ComputedRef<Map<st
     return describeAnchor(a).labels.map((label) => {
       const src = props.sources?.find((s) => s.label === label);
       if (!src) return { label, num: numbers.value.get(label), state: props.streaming ? "pending" : "unavailable" };
+      if (src.call_id && fullContent?.resultClipped(src.call_id)) void fullContent.complete({ calls: [src.call_id] }).catch(() => {});
       let cached = previews.get(label);
       if (!cached || cached.content !== src.content || cached.excerpt !== src.excerpt || cached.context !== context) {
         cached = { content: src.content, excerpt: src.excerpt, context, value: sourcePreview(src, context) };
@@ -90,7 +127,9 @@ export function useCitePopover(props: CitationProps, numbers: ComputedRef<Map<st
     markAnchor(null);
     card.value = null;
     active = null;
+    stopListeningOutside();
     previews.clear();
+    leaveCite(props.sources);
     if (anchor) {
       suppressFocus = true;
       anchor.focus({ preventScroll: true });
@@ -103,7 +142,7 @@ export function useCitePopover(props: CitationProps, numbers: ComputedRef<Map<st
     if (!anchor) { closeCard(); return; }
     const rect = anchor.getBoundingClientRect();
     if (!card.value.pinned && (rect.bottom < 0 || rect.top > window.innerHeight)) { closeCard(); return; }
-    const width = Math.min(360, window.innerWidth - 24);
+    const width = Math.min(340, window.innerWidth - 24);
     const height = Math.min(cardElement()?.getBoundingClientRect().height || 290, window.innerHeight - 24);
     const below = window.innerHeight - rect.bottom;
     const above = below < height + 8 && rect.top > below;
@@ -127,7 +166,7 @@ export function useCitePopover(props: CitationProps, numbers: ComputedRef<Map<st
     cancelHide();
     if (active && a === findAnchor() && (card.value || showTimer !== undefined)) return;
     closeCard();
-    active = target;
+    hold(target);
     showTimer = window.setTimeout(() => { showTimer = undefined; show(false); }, delay);
   }
   function cancelHide() { window.clearTimeout(hideTimer); }
@@ -145,6 +184,7 @@ export function useCitePopover(props: CitationProps, numbers: ComputedRef<Map<st
     if (!a) return;
     if (e.relatedTarget instanceof Node && a.contains(e.relatedTarget)) return;
     scheduleShow(a);
+    pointAtCite(props.sources, describeAnchor(a).label);
   }
   function onMouseOut(e: MouseEvent) {
     const a = eventAnchor(e);
@@ -154,7 +194,9 @@ export function useCitePopover(props: CitationProps, numbers: ComputedRef<Map<st
   function onFocusIn(e: FocusEvent) {
     if (suppressFocus) return;
     const a = eventAnchor(e);
-    if (a) scheduleShow(a, 0);
+    if (!a) return;
+    scheduleShow(a, 0);
+    pointAtCite(props.sources, describeAnchor(a).label);
   }
   function onFocusOut(e: FocusEvent) {
     if (!inCard(e.relatedTarget)) scheduleHide();
@@ -166,12 +208,13 @@ export function useCitePopover(props: CitationProps, numbers: ComputedRef<Map<st
     const a = eventAnchor(e);
     if (!a) return;
     e.preventDefault();
-    active = describeAnchor(a);
+    const held = describeAnchor(a);
+    hold(held);
     // A single local file is an actionable destination. Hover/focus still
     // previews the recorded excerpt; activating the link opens its file and
     // recorded range. Groups need the chooser, and unavailable destinations
     // retain the same source-details fallback (including shared answers).
-    const src = active.labels.length === 1 ? props.sources?.find((s) => s.label === active!.label) : undefined;
+    const src = held.labels.length === 1 ? props.sources?.find((s) => s.label === held.label) : undefined;
     if (src && canOpenFile(src)) {
       onOpenFile(src);
       return;
@@ -186,7 +229,7 @@ export function useCitePopover(props: CitationProps, numbers: ComputedRef<Map<st
     // evidence and its actions reachable without a pointer or a trip through
     // the rest of the document to the teleported dialog.
     e.preventDefault();
-    active = describeAnchor(a);
+    hold(describeAnchor(a));
     show(true);
     void nextTick(() => cardElement()?.querySelector<HTMLElement>("button:not(:disabled), a[href]")?.focus());
   }
@@ -235,11 +278,6 @@ export function useCitePopover(props: CitationProps, numbers: ComputedRef<Map<st
     el.addEventListener("focusin", onFocusIn);
     el.addEventListener("focusout", onFocusOut);
     if (hoverCapable) { el.addEventListener("mouseover", onMouseOver); el.addEventListener("mouseout", onMouseOut); }
-    document.addEventListener("click", onDocumentClick, true);
-    document.addEventListener("keydown", onDocumentKey);
-    window.addEventListener(OPEN_EVENT, onOtherCard);
-    window.addEventListener("scroll", onScroll, true);
-    window.addEventListener("resize", positionCard);
   });
   onBeforeUnmount(() => {
     closeCard();
@@ -250,11 +288,8 @@ export function useCitePopover(props: CitationProps, numbers: ComputedRef<Map<st
     el?.removeEventListener("focusout", onFocusOut);
     el?.removeEventListener("mouseover", onMouseOver);
     el?.removeEventListener("mouseout", onMouseOut);
-    document.removeEventListener("click", onDocumentClick, true);
-    document.removeEventListener("keydown", onDocumentKey);
-    window.removeEventListener(OPEN_EVENT, onOtherCard);
-    window.removeEventListener("scroll", onScroll, true);
-    window.removeEventListener("resize", positionCard);
+    // closeCard() above has already let go of the page and the window.
+    stopListeningOutside();
   });
   return { bindRoot, card, cardId, closeCard, dismissCard, cancelHide, scheduleHide, onCardBlur, onLocate, canLocate, canOpenFile, onOpenFile, positionCard };
 }

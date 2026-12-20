@@ -8,9 +8,9 @@ Pogo 应复用现成 Office 编辑器，自己实现文档会话、Agent 操作�
 
 ## Pogo 当前能力与升级范围
 
-内置 `docs` 提供 Word 的结构和正文读取、Excel 的工作表与行范围读取、PDF 文字层读取。Word 解析采用 OOXML，Excel 使用 openpyxl，公式只读取文件已有缓存值。[当前技能说明](/Users/wangy/Documents/DiscoverAgent/pogo/skills/builtin/docs/SKILL.md:20)
+内置 `docs` 提供 Word 的结构和正文读取、Excel 的工作表与行范围读取、PDF 文字层读取。Word 解析采用 OOXML，Excel 使用 openpyxl，公式只读取文件已有缓存值。[当前技能说明](../skills/builtin/docs/SKILL.md:20)
 
-前端已有文件预览入口：Excel 使用异步加载的 `@vue-office/excel`，Word 展示后端转换的 Markdown；当前编辑按钮仅对完整读取的文本文件开放。现有网格预览和 Word 文本转换没有形成可写回原 Office 文件的编辑会话。[文件预览组件](/Users/wangy/Documents/DiscoverAgent/pogo/web/ui/src/components/FilePreview.vue:12)、[编辑条件](/Users/wangy/Documents/DiscoverAgent/pogo/web/ui/src/components/FilePreview.vue:212)
+前端已有文件预览入口：Excel 使用异步加载的 `@vue-office/excel`，Word 展示后端转换的 Markdown；当前编辑按钮仅对完整读取的文本文件开放。现有网格预览和 Word 文本转换没有形成可写回原 Office 文件的编辑会话。[文件预览组件](../web/ui/src/components/FilePreview.vue:12)、[编辑条件](../web/ui/src/components/FilePreview.vue:212)
 
 升级需要四个部分：Web Office 编辑器、文档会话和存储、Agent 结构化操作接口、技能说明。仅修改 `SKILL.md` 或增加 Python 写文件脚本，无法自动获得同屏编辑、撤销和保存同步。
 
@@ -25,7 +25,7 @@ Pogo 应复用现成 Office 编辑器，自己实现文档会话、Agent 操作�
 
 Claude 聊天中的文件生成另外使用隔离执行环境，运行代码并交付文件；它与 Office 插件操作已打开的文档是不同交付方式。[Claude 文件创建与编辑](https://support.claude.com/en/articles/12111783-create-and-edit-files-with-claude)
 
-当前 Codex 环境中 Excel Live Control 的技能定义更明确：工作簿读写通过连接的文档工具完成，Computer Use 用于设置、目标确认和焦点管理。这能作为 Pogo 工具契约的参考，不代表 OpenAI 已公开完整产品内部架构。[当前技能定义](/Users/wangy/.codex/plugins/cache/openai-primary-runtime/spreadsheets/26.1011.11113/skills/excel-live-control/SKILL.md:9)
+当前 Codex 环境中 Excel Live Control 的技能定义更明确：工作簿读写通过连接的文档工具完成，Computer Use 用于设置、目标确认和焦点管理。这能作为 Pogo 工具契约的参考，不代表 OpenAI 已公开完整产品内部架构。[当前技能定义]($HOME/.codex/plugins/cache/openai-primary-runtime/spreadsheets/26.1011.11113/skills/excel-live-control/SKILL.md:9)
 
 公开资料未披露 ChatGPT 文档预览底层使用哪家 Office 引擎，也不足以断言 Claude 或 Copilot 的内部实现全部使用 Office.js。可借鉴的是可观察的编辑与审阅流程。
 

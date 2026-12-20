@@ -163,6 +163,7 @@ func renderSessionMarkdown(store *session.Store, id, title, model, cwd string, p
 	// Totals last, so the document leads with the conversation itself.
 	b.WriteString("---\n\n## 会话统计\n\n")
 	usage, delegated := store.UsageTotals()
+	usage = withDiagramRepairSpend(usage, store.Path())
 	b.WriteString("- 消息数：" + strconv.Itoa(msgCount) + "（工具调用 " + strconv.Itoa(toolCalls) + " 次）\n")
 	b.WriteString("- Token（直接）：输入 " + commize(usage.Input) +
 		" · 输出 " + commize(usage.Output))

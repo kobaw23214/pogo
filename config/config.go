@@ -28,10 +28,26 @@ type Resolved struct {
 	Headers map[string]string
 	// ExtraBody is merged over the request body's top level — the body-side
 	// sibling of Headers.
-	ExtraBody     map[string]any
-	Timeout       time.Duration
-	MaxTokens     int64
-	ContextWindow int
+	ExtraBody map[string]any
+	// OptionalBody names the ExtraBody fields a caller added as an
+	// optimization rather than read from the configuration: one the provider
+	// refuses is dropped and the request sent again (llm.Options.Optional).
+	// Never set from a configuration file.
+	OptionalBody []string
+	Timeout      time.Duration
+	// StreamIdleTimeout is the provider's stream watchdog setting, zero when
+	// the provider declares none — which the client reads as its default.
+	StreamIdleTimeout time.Duration
+	// ResponseHeaderTimeout is the provider's wait for a response to begin,
+	// zero when it declares none.
+	ResponseHeaderTimeout time.Duration
+	MaxTokens             int64
+	ContextWindow         int
+	// WorkingWindow is the model's configured working window, or 0 when its
+	// entry declares none. agent.WorkingWindow then uses ContextWindow, or 200K
+	// only if both are unknown, and caps W at the model limit. It stays unresolved
+	// here so that "not configured" is still visible when printing configuration.
+	WorkingWindow int
 	// Price is the declared per-million-token rate, or nil when nobody declared one
 	// — which is the case for every built-in. Only -cost-budget reads it, and it
 	// refuses to run rather than treating nil as free. See llm.Price.
@@ -40,6 +56,10 @@ type Resolved struct {
 	// see Model.SeesImages. The layer that builds prompts reads it to decide
 	// between inline pixels and the described-text fallback.
 	SeesImages bool
+	// Placeholder is set for a model of the installation's stand-in provider
+	// (Provider.Placeholder). It resolves, so that pogo starts with it as the
+	// default; a run on it is refused before anything is sent.
+	Placeholder bool
 }
 
 // Resolve looks up a model by id or alias and attaches its provider's endpoint
@@ -77,24 +97,39 @@ func Resolve(name string) (Resolved, error) {
 		}
 	}
 	return Resolved{
-		Model:         m.ID,
-		Provider:      p.Name,
-		BaseURL:       strings.TrimSuffix(baseURL, "/"),
-		APIKey:        key,
-		Headers:       p.Headers,
-		ExtraBody:     p.ExtraBody,
-		Timeout:       time.Duration(p.TimeoutSeconds) * time.Second,
-		Compatibility: m.Compatibility,
-		MaxTokens:     m.MaxTokens,
-		ContextWindow: m.ContextWindow,
-		Price:         m.Price,
-		SeesImages:    m.SeesImages(),
+		Model:             m.ID,
+		Provider:          p.Name,
+		BaseURL:           strings.TrimSuffix(baseURL, "/"),
+		APIKey:            key,
+		Headers:           p.Headers,
+		ExtraBody:         p.ExtraBody,
+		Timeout:           time.Duration(p.TimeoutSeconds) * time.Second,
+		StreamIdleTimeout: time.Duration(p.StreamIdleTimeoutSeconds) * time.Second,
+
+		ResponseHeaderTimeout: time.Duration(p.ResponseHeaderTimeoutSeconds) * time.Second,
+		Compatibility:         m.Compatibility,
+		MaxTokens:             m.MaxTokens,
+		ContextWindow:         m.ContextWindow,
+		WorkingWindow:         m.WorkingWindow,
+		Price:                 m.Price,
+		SeesImages:            m.SeesImages(),
+		Placeholder:           p.Placeholder,
 	}, nil
+}
+
+// Placeholder reports whether a provider is the installation's stand-in
+// (Provider.Placeholder): its models are listed, and none of them is
+// connected to anything.
+func Placeholder(provider string) bool {
+	catalogMu.RLock()
+	defer catalogMu.RUnlock()
+	return providers[provider].Placeholder
 }
 
 // Configured reports whether a provider's key is present, for listing models
 // without attempting a call. A provider with no key_env needs no credential and
-// is always configured.
+// is configured, unless it is the installation's placeholder: that one has
+// nothing behind it to call.
 func Configured(provider string) bool {
 	catalogMu.RLock()
 	defer catalogMu.RUnlock()
@@ -103,7 +138,7 @@ func Configured(provider string) bool {
 
 func configuredLocked(provider string) bool {
 	p, ok := providers[provider]
-	if !ok {
+	if !ok || p.Placeholder {
 		return false
 	}
 	if p.KeyEnv == "" {

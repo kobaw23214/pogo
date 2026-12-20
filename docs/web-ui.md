@@ -16,7 +16,7 @@ pogo web  model=glm-5.2  cwd=/Users/you/project
 
 顶栏有模型切换器（切换保留对话历史，运行中禁用）和**上下文占用条**：超 70% 变黄、85% 变红。那个百分比用的是**最近一轮 prompt 的大小**，不是会话累计——累计值随轮次增长得快得多（每轮都要重发全部历史），只适合看计费。点开它会展开构成面板：谁在吃上下文、以及**该拉哪个杠杆**（见「压缩」——同一份数据会给出两种相反的建议）。
 
-占用条现在会自己往回掉：默认在窗口的五分之四处上下文清理就开始丢弃旧的工具输出（见「上下文清理」），下一轮的实测 prompt 因此变小。**所以占用条的黄/红是按触发线算的，不是按窗口的固定百分比**——清理会把占用压在触发线下面一点，用固定百分比的话那个条会整场发黄，而一个永远亮着的警示色不携带信息。绿=还没到触发线；黄=清理已经在跑（正常）；红=清理跟不上了，该动手。`-context-edit off` 时没有东西把 prompt 拉回来，色带退回固定的 70%/85%。掉下去的原因走 `turn_start` 事件上的 `context_edit` 字段，终端会打一行，浏览器目前只体现为占用条回落。**但清理不是压缩**：被对话文本而不是工具输出撑大的会话没有可清理的对象。那时候该做的是 `/compact`（见「压缩」），而不是开新会话——点开占用条，构成面板会直接告诉你是哪一种。
+占用条现在会自己往回掉：默认在工作窗口的一半处（工作窗口默认 20 万 token）上下文清理就开始丢弃旧的工具输出（见「上下文清理」），下一轮的实测 prompt 因此变小。**所以占用条的黄/红是按触发线算的，不是按窗口的固定百分比**——清理会把占用压在触发线下面一点，用固定百分比的话那个条会整场发黄，而一个永远亮着的警示色不携带信息。绿=还没到触发线；黄=清理已经在跑（正常）；红=清理跟不上了，该动手。`-context-edit off` 时没有东西把 prompt 拉回来，色带退回固定的 70%/85%。掉下去的原因走 `turn_start` 事件上的 `context_edit` 字段，终端会打一行，浏览器目前只体现为占用条回落。**但清理不是压缩**：被对话文本而不是工具输出撑大的会话没有可清理的对象。那时候该做的是 `/compact`（见「压缩」），而不是开新会话——点开占用条，构成面板会直接告诉你是哪一种。
 
 页面打进了二进制，不需要单独部署。改前端后要重新构建：
 
@@ -27,7 +27,7 @@ cd ../.. && go build -o pogo .
 
 开发时用 `pogo -web -web-dev http://localhost:5173`（另一个终端 `cd web/ui && npm run dev`）：浏览器只跟 Go 服务器打交道，非 API 路由被反代给 vite，所以单一 origin、token 照常工作，HMR 也能用。
 
-**外部面板：`-web-panel 名称=url`（可重复）。** 外部应用经 `/panels/<名称>/` 反代接入（与页面同源，不开 CORS），恶意代码分析平台这类场景应用不用改 pogo 就能挂进来。只注册你信任的后端：面板与页面同源，和 `-skill` 一样是运营者的显式决定。面板也可以**运行时注册**：浏览器页签的新标签页添加跨源快捷方式时默认勾选「经内置反代同源打开」，背后是 token 门禁的 `POST /api/panels`（按 URL 幂等，名称从卡片标题推导），注册结果持久化在 `<状态根>/panels.json`（`POGO_PANELS_FILE` 可改路径）——信任门槛与旗标相同，只是决定权从命令行移到了持有 token 的界面用户手上。还有一个**默认关闭**的自动注册开关 `POGO_PANEL_AUTO_REGISTER=1`：导航到任何页面都把它注册成面板。开着它等于把「同源 + 持 token」的身份发给每一次导航的目标——`serve.go` 的注释写着它为什么必须是显式的环境变量而不是默认行为。容器内部署再设 `POGO_PANEL_LOOPBACK_MAP=host.docker.internal`：代理在服务端取数，用户按浏览器视角填的 `localhost` 地址会被改写到宿主，否则在容器里指的会是容器自己。
+**外部面板：`-web-panel 名称=url`（可重复）。** 外部应用经 `/panels/<名称>/` 反代接入（与页面同源，不开 CORS），恶意代码分析平台这类场景应用不用改 pogo 就能挂进来。只注册你信任的后端：面板与页面同源，和 `-skill` 一样是运营者的显式决定。面板也可以**运行时注册**：浏览器页签的新标签页添加跨源快捷方式时默认勾选「经内置反代同源打开」，背后是 token 门禁的 `POST /api/panels`（按 URL 幂等，名称从卡片标题推导），注册结果持久化在 `<状态根>/panels.json`（`POGO_PANELS_FILE` 可改路径）——信任门槛与旗标相同，只是决定权从命令行移到了持有 token 的界面用户手上。还有一个**默认关闭**的自动注册开关 `POGO_PANEL_AUTO_REGISTER=1`：导航到任何页面都把它注册成面板。开着它等于把「同源 + 持 token」的身份发给每一次导航的目标——`serve.go` 的注释写着它为什么必须是显式的环境变量而不是默认行为。容器内部署再设 `POGO_PANEL_LOOPBACK_MAP=host.docker.internal`：代理在服务端取数，用户按浏览器视角填的 `localhost` 地址会被改写到宿主，否则在容器里指的会是容器自己。开了账号的实例上，`/panels/` 只给登录了的人（任何账号都行，答法对存在和不存在的面板名一样）；用访问密钥登录的页面在启动时取面板清单（`GET /api/panels`）时拿到一个只在 `/panels/` 下有效、绑定这把密钥的 Cookie（`pogo_panel_grant`），退出登录、密钥换掉或账号删掉就失效。不论有没有账号，应用自己的登录 Cookie 和访问密钥（`Authorization` 头里的或 `?token=` 里的）都不转给面板后端，后端也不能经代理设置这两个 Cookie（2026-11-16）。
 
 右侧 dock 的图标栏**固定三颗**：**文件**（工作区）、**面板**和**技能与工具**。面板是一个容器，Shell 和每个注册的 `-web-panel` 都是它的住户，由标题栏左侧的下拉切换——注册再多面板也不会让图标栏变长；面板标题栏还有最大化（临时占满宽度，不持久化）和右侧/底部布局切换。技能与工具面板是 skill 的管理面：**按技能**列出每个 skill 的说明、存放路径和它 `tools.json` 声明的工具，**按工具**平铺全部已声明工具（带过滤），点技能名可读其 `SKILL.md` 原文——工具卡片上的徽章就是审批待遇（只读免审、破坏性必审、仅目录不可直调）。
 
@@ -97,7 +97,7 @@ curl -X POST -H "Authorization: Bearer $T" \
 
 ### 密码登录：users.json（可选）
 
-默认是上面那条 token 单通道。把 `POGO_USERS_FILE` 指向一个 users.json 后启用**账号密码登录**（`web/auth.go`）：浏览器走登录页 + session cookie（HttpOnly、SameSite=Strict，7 天期；签名密钥持久化在 users.json 旁边，容器重建不踢人），**token 继续对脚本和 API 有效**——`/api/*` 的门禁是双通道，token 或登录会话任一放行（`web/server.go` 的 `authorized`）。文件不存在时启动会生成一个随机 admin 密码打印到日志（没有默认密码可扫）；登录按 IP 限流，5 次失败锁 15 分钟。
+默认是上面那条 token 单通道。把 `POGO_USERS_FILE` 指向一个 users.json 后启用**账号密码登录**（`web/auth.go`）：浏览器走登录页 + session cookie（HttpOnly、SameSite=Strict，7 天期；签名密钥持久化在 users.json 旁边，容器重建不踢人），**token 继续对脚本和 API 有效**——`/api/*` 的门禁是双通道，token 或登录会话任一放行（`web/server.go` 的 `authorized`）。文件不存在时启动会生成一个随机 admin 密码打印到日志（没有默认密码可扫）；登录按 IP 限流，5 次失败锁 15 分钟。前面有反向代理时，要把代理的地址或地址段写进 `POGO_TRUSTED_PROXIES`（逗号或空格分隔，如 `10.0.0.0/8, ::1`）：只对从这些地址连上来的请求读 `X-Forwarded-For`，取最右边一个不在列表里的地址；没配这一项时，所有人共用一个计数，任何人失败 5 次就把所有人锁住（2026-11-16）。应用的页面只让应用自己框住（`Content-Security-Policy: frame-ancestors 'self'` 和 `X-Frame-Options: SAMEORIGIN`），别的网站不能把登录了的页面套在自己下面诱导点击；为别的网站准备的两个页面例外：已发布 Agent 的嵌入页（`/a/<id>?embed=1`，发布对话框给的那段代码）和 `/embed/`（2026-11-16）。
 
 users.json 就是账号管理本身：一个 `{"users": [...]}` 数组，加一行就是加一个账号。账号行用 `-hash-password` 生成（从 stdin 读密码，不进 shell 历史和进程列表）：
 
@@ -105,6 +105,8 @@ users.json 就是账号管理本身：一个 `{"users": [...]}` 数组，加一�
 $ echo '正确的密码' | pogo -hash-password
 {"username":"<名字>","hash":"pbkdf2-sha256$600000$..."}
 ```
+
+普通账号也可以由管理员在设置的「账号与安全」里直接新建：填用户名和这个账号自己的访问密钥（可一键生成），密码可不填；写进 users.json 即刻生效，不用重启。对方在登录页选「访问密钥」输入它，就进入自己的账号。规则见 `docs/multiuser.md`。
 
 ### 浏览器里的文件面板
 
@@ -169,9 +171,11 @@ journal 在第一次 `edit`/`write` 那个文件时记一份前像,之后重复�
 - **清理必须重写幸存的撤回点**,否则一个字节都不会释放:每个 checkpoint 提交都以前一个为父,分支把整条链拴在一起,删掉旧 ref 之后新提交仍然把它列为祖先。所以 prune 会在同样的 tree 上重建一条新链——**ref 名不变,commit id 变**——然后 `gc` 才真的能丢掉只有被删除的点引用过的对象。改 id 是安全的,因为和 transcript 的连接键是 ref **名**:预览和恢复每次都重新解析这个名字。
 - **排序不能用提交时间**。git 时间戳只有秒精度,几次快速的 run 会带着同一个时间,`--sort=-committerdate` 于是静默退化成按 ref 名排序——保留 `rec0`、`rec1` 而丢掉 `rec4`、`rec5`,正好是保留策略的反面。真正的顺序是提交链本身,所以用 `rev-list --all --topo-order` 拿一次全序。
 
-#### Git 产品功能已退役
+#### 会话改动与项目 Git
 
-文件面板不再展示仓库状态、分支、提交入口、提交信息生成或提交规则，模型上下文也不再自动注入用户仓库状态。旧的 `/api/workspace/git`、`/api/workspace/commit`、`/api/workspace/commit/message`、`/api/workspace/commit/rules` 接口已移除，已认证请求返回 404。
+聊天回复下方的变更卡按轮展示文件和差异，支持逐行反馈和还原有记录的文件。文件面板专注于文件浏览和按需启用的 Git 管理。主动代码评审可从文件菜单或命令面板打开，点击评审发现可定位对应的历史差异。可用完整路径筛选文件，大批量改动支持逐文件翻阅。需要保存项目版本时，可在文件夹的更多菜单启用「Git 管理」，查看未提交、未暂存、已暂存的差异，浏览当前分支的近期提交，并提交选中的文件。混合文件在提交确认页展示将写入的暂存版本。旧的 `/api/workspace/git`、`/api/workspace/commit`、`/api/workspace/commit/message`、`/api/workspace/commit/rules` 接口已移除，已认证请求返回 404。
+
+在已启用 Git 管理的目录里，可让有 Bash 能力的会话代为提交。Agent 读取当前改动，按路径选择文件，用 Pogo 的提交身份创建本地提交，并返回提交哈希。其他会话或编辑器在此期间改变了待提交内容时，需要重新审阅。已有仓库里受保护目录的历史条目和暂存状态会保留，这些文件不出现在可提交清单里。
 
 「工作区改动」继续使用 file journal，保留文件差异和清空基线。它记录 `edit` / `write` 及文件面板保存；仅由 Bash 或外部编辑器修改的文件不再通过 Git 补进列表。工作区不需要 `.git`，这套查看能力也不依赖 Git 可执行文件。
 
@@ -219,7 +223,7 @@ cd ../.. && go build -o pogo .
 
 For development use `pogo -web -web-dev http://localhost:5173` (in another terminal `cd web/ui && npm run dev`): the browser only talks to the Go server, non-API routes are reverse-proxied to vite, so single origin, the token still works, and HMR is usable.
 
-**External panels: `-web-panel name=url` (repeatable).** Panel apps are reverse-proxied at `/panels/<name>/` (same origin as the page, no CORS), so scenario applications plug in without touching pogo. Register only backends you trust: panels share the page's origin, and like `-skill` the flag is an explicit operator decision. Panels can also be **registered at runtime**: the browser sheet's new-tab page offers a checked-by-default "open same-origin via the built-in proxy" option when a shortcut's URL is cross-origin — the token-gated `POST /api/panels` behind it (idempotent per URL, name derived from the card title), persisted to `<state-root>/panels.json` (`POGO_PANELS_FILE` to relocate) — same trust bar as the flag, with the decision moved from the command line to whoever holds the token in the UI. There is also an **off-by-default** auto-register switch, `POGO_PANEL_AUTO_REGISTER=1`: navigating to any page registers it as a panel. Leaving that on hands the "same-origin, token-holding" identity to the target of every navigation — the comment in `serve.go` records why it must be an explicit environment variable rather than a default. Container deployments also set `POGO_PANEL_LOOPBACK_MAP=host.docker.internal`: the proxy fetches server-side, and this rewrites the browser-user's loopback URLs to the host so they keep meaning what the user meant.
+**External panels: `-web-panel name=url` (repeatable).** Panel apps are reverse-proxied at `/panels/<name>/` (same origin as the page, no CORS), so scenario applications plug in without touching pogo. Register only backends you trust: panels share the page's origin, and like `-skill` the flag is an explicit operator decision. Panels can also be **registered at runtime**: the browser sheet's new-tab page offers a checked-by-default "open same-origin via the built-in proxy" option when a shortcut's URL is cross-origin — the token-gated `POST /api/panels` behind it (idempotent per URL, name derived from the card title), persisted to `<state-root>/panels.json` (`POGO_PANELS_FILE` to relocate) — same trust bar as the flag, with the decision moved from the command line to whoever holds the token in the UI. There is also an **off-by-default** auto-register switch, `POGO_PANEL_AUTO_REGISTER=1`: navigating to any page registers it as a panel. Leaving that on hands the "same-origin, token-holding" identity to the target of every navigation — the comment in `serve.go` records why it must be an explicit environment variable rather than a default. Container deployments also set `POGO_PANEL_LOOPBACK_MAP=host.docker.internal`: the proxy fetches server-side, and this rewrites the browser-user's loopback URLs to the host so they keep meaning what the user meant. Where accounts exist, `/panels/` is for people signed in (any account; the answer is the same for a panel name that exists and one that does not); a page signed in with an access key gets, from the panel list it loads at boot (`GET /api/panels`), a cookie good only under `/panels/` and bound to that key (`pogo_panel_grant`), which signing out, a changed key or a deleted account ends. With or without accounts, Pogo's own sign-in cookie and keys (in the `Authorization` header or `?token=`) are never forwarded to a panel backend, and a backend cannot set those cookies through the proxy (2026-11-16).
 
 The right dock's rail is **fixed at three buttons**: **files** (the workspace), **panel**, and **skills & tools**. The panel is a container whose tenants are the shell and every registered `-web-panel`, switched from a dropdown in its header — registering more panels never grows the rail. The header also carries maximize (fills the width temporarily, not persisted) and the right/bottom layout toggle. The skills & tools panel is the management surface for skills: **by skill** it lists each one's description, on-disk path, and the tools its `tools.json` declares; **by tool** it lays out every declared tool (filterable); clicking a skill's name opens its `SKILL.md` — and the badges on a tool card are its approval treatment (read-only skips review, destructive always reviewed, directory-only not directly callable).
 
@@ -289,7 +293,7 @@ Full endpoint and event list in `docs/web-ui-design.md` §6 / §11; design trade
 
 ### Password login: users.json (optional)
 
-The default is the single token channel above. Point `POGO_USERS_FILE` at a users.json to enable **username/password login** (`web/auth.go`): browsers go through a login page plus a session cookie (HttpOnly, SameSite=Strict, 7-day TTL; the signing key persists beside users.json, so container rebuilds don't kick everyone out), while **the token keeps working for scripts and APIs** — the `/api/*` gate is dual-channel, admitting either the token or a login session (`authorized` in `web/server.go`). When the file does not exist, startup generates a random admin password and prints it to the log (there is no default password to scan for); logins are rate-limited per IP, 5 failures locking 15 minutes.
+The default is the single token channel above. Point `POGO_USERS_FILE` at a users.json to enable **username/password login** (`web/auth.go`): browsers go through a login page plus a session cookie (HttpOnly, SameSite=Strict, 7-day TTL; the signing key persists beside users.json, so container rebuilds don't kick everyone out), while **the token keeps working for scripts and APIs** — the `/api/*` gate is dual-channel, admitting either the token or a login session (`authorized` in `web/server.go`). When the file does not exist, startup generates a random admin password and prints it to the log (there is no default password to scan for); logins are rate-limited per IP, 5 failures locking 15 minutes. Behind a reverse proxy, put the proxy's addresses or ranges in `POGO_TRUSTED_PROXIES` (commas or spaces, e.g. `10.0.0.0/8, ::1`): only for connections from those addresses is `X-Forwarded-For` read, and the client is its rightmost entry not in the list. Without it, everyone behind the proxy shares one count, and five failures from anyone lock everyone out (2026-11-16). The app's pages may be framed only by the app (`Content-Security-Policy: frame-ancestors 'self'` and `X-Frame-Options: SAMEORIGIN`), so another site cannot put a signed-in page under its own and steer clicks into it; the two pages made for other sites are the exceptions: a published Agent's embed (`/a/<id>?embed=1`, the publish dialog's snippet) and `/embed/` (2026-11-16).
 
 users.json *is* account management: a `{"users": [...]}` array, and adding a line adds an account. Account lines are generated with `-hash-password` (reads the password from stdin, so it never lands in shell history or process listings):
 
@@ -297,6 +301,8 @@ users.json *is* account management: a `{"users": [...]}` array, and adding a lin
 $ echo 'the password' | pogo -hash-password
 {"username":"<name>","hash":"pbkdf2-sha256$600000$..."}
 ```
+
+An admin can also create ordinary accounts from the settings' Account & Security pane: a username plus the account's own access key (or a generated one), the password optional; the row is written to users.json and works at once, no restart. That person picks "Access key" on the sign-in page and enters it. Rules in `docs/multiuser.md`.
 
 ### File panel in the browser
 
@@ -342,7 +348,7 @@ Beyond the conversation you can also **restore the files** to "the state when yo
 A few design decisions:
 
 - **The shadow repo lives under the session directory, never in the workspace** (`<session-dir>/checkpoints/<project>/`). So **your workspace does not need to be a git repo**, and if it is, **not a word of your own git history is touched**.
-- This is what the market has converged on (Codex's ghost commit, Gemini CLI's `~/.gemini/history`, Cline's per-task shadow repo); the reason is that **whole-tree snapshots catch things per-file hooks cannot**: what bash wrote, deletions, renames.
+- Comparing snapshots can reveal changes outside the file tools, including files written or removed while a foreground shell command ran. The comparison alone cannot identify who wrote them.
 - The checkpoint is named with **the transcript head record id at the moment the run started** (`refs/checkpoints/<recordID>`). And the forking point of a rewind happens to be exactly such a record id — **this is the join key between the two trees**: the conversation forks in the JSONL, the shadow branch forks here.
 - **The failure mode of a checkpoint is always "unavailable," never "blocking."** No git, directory not writable — the run goes ahead, there is just nothing to restore at that point, and rewind degrades to conversation-only — i.e., the behavior that existed before checkpoints.
 - **Restore previews and asks, it does not guess.** A snapshot cannot tell "what the agent changed" from "what you changed after the checkpoint," so the dialog first lists which files will move (git's name-status: `M` restore / `D` recover / `A` delete) and each one's line delta, and states clearly that **files created afterwards will be deleted and your manual edits will be overwritten**. Binary files report "binary" rather than a made-up line count.
@@ -361,9 +367,13 @@ A snapshot is taken at every run start and kept, so both of those are otherwise 
 - **Pruning has to rewrite the survivors** or it frees nothing: every checkpoint commit parents the one before it, so the branch keeps the whole chain reachable and a newer commit still lists a deleted ref's commit as an ancestor. Prune therefore rebuilds a fresh chain over the same trees — **same ref names, new commit ids** — and only then can `gc` drop the objects that only the discarded points referenced. Rewriting ids is safe because the join key with the transcript is the ref **name**: preview and restore resolve it every time.
 - **Ordering cannot come from commit dates.** Git timestamps have one-second resolution, so a handful of quick runs share one date and `--sort=-committerdate` silently falls back to sorting by ref name — keeping `rec0` and `rec1` while discarding `rec4` and `rec5`, the exact opposite of a retention policy. The real order is the commit chain, so a single `rev-list --all --topo-order` provides the total order.
 
-#### Git product features have been retired
+#### Conversation changes and project Git
 
-The file panel no longer exposes repository status, branches, commits, commit-message drafting or commit rules. User-repository state is no longer injected into the model context. The former `/api/workspace/git`, `/api/workspace/commit`, `/api/workspace/commit/message` and `/api/workspace/commit/rules` endpoints have been removed; authenticated requests receive 404.
+After a turn changes files, its reply and the file panel offer the same review. Expanding a file shows its diff as it stood at the end of that turn. The file panel opens the latest round with changes. Select a different prompt to inspect an earlier round, filter by path or step through large file lists. Line comments go back to the originating conversation. The review identifies changes observed during shell commands separately. Only edits verified against the file tools' before-and-after contents can be undone, and each file must still match. Size and file-count limits are surfaced as incomplete results. Older conversations show the tool records they actually retained.
+
+Project Git management is optional. Enable it from the folder menu to review uncommitted, unstaged or staged changes and recent commits on the current branch. When a selected file has both staged and unstaged changes, the commit preview shows its staged version. Ordinary chat edits use the workspace directly and leave the project's index and commit history alone. The former `/api/workspace/git`, `/api/workspace/commit`, `/api/workspace/commit/message` and `/api/workspace/commit/rules` endpoints have been removed. Authenticated requests receive 404.
+
+A conversation with Bash access can make a local commit in a managed folder on request. The Agent reads the current changes, selects exact paths and returns the commit hash. The commit uses the Pogo identity. A changed revision requires a fresh review. Protected files already tracked by Git keep their history and staging state and are excluded from the list of files available to commit.
 
 Workspace changes still use the file journal, with diffs and baseline clearing. The journal records `edit`, `write` and file-panel saves. Files changed only by Bash or external editors are no longer added through Git. This view works without a `.git` directory or a Git executable.
 

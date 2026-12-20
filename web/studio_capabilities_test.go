@@ -1084,12 +1084,83 @@ func TestStudioSessionCapabilityReadsRequireTheOwner(t *testing.T) {
 		t.Fatalf("alice session skills: %d, want 200", resp.StatusCode)
 	}
 
-	// The capabilities catalog itself is operator-only.
+	// The capabilities catalog (names, transports and states — no
+	// credentials) is the Agent editor's, and every account authors its own
+	// Agents now (studio_owners.go): open to accounts.
 	for _, token := range []string{alice, bob} {
 		resp := h.doAs(token, http.MethodGet, "/api/manage/capabilities", "")
 		resp.Body.Close()
-		if resp.StatusCode != http.StatusForbidden {
-			t.Fatalf("non-admin capabilities catalog: %d, want 403", resp.StatusCode)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("account capabilities catalog: %d, want 200", resp.StatusCode)
 		}
 	}
+}
+
+// Walkthrough 8: the model chosen on an empty draft is sent with the first
+// message, when the conversation is made. The server takes one of the Agent's
+// allowed models, the same as a switch right after would; anything else is
+// refused before a conversation is made, and nothing is left behind.
+func TestStudioConversationStartsOnTheModelChosenOnTheDraft(t *testing.T) {
+	h, _ := newStudioHarness(t, []llm.Response{textTurn("ok")})
+	addStudioTestModel(t, "glm-5.3")
+	addStudioTestModel(t, "other-model")
+	a := postStudioAgent(t, h, studioAgentCapsBody("Draft Picker", "ready", map[string]any{
+		"models": []string{"k3", "glm-5.3"},
+	}), http.StatusCreated)
+
+	create := func(body string, want int) map[string]any {
+		t.Helper()
+		resp := h.do(http.MethodPost, "/api/apps/"+a.ID+"/sessions", body)
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != want {
+			t.Fatalf("POST %s: %d (%s), want %d", body, resp.StatusCode, raw, want)
+		}
+		out := map[string]any{}
+		_ = json.Unmarshal(raw, &out)
+		return out
+	}
+	chosen := create(`{"model":"glm-5.3"}`, http.StatusCreated)
+	sid, _ := chosen["id"].(string)
+	if chosen["model"] != "glm-5.3" {
+		t.Errorf("created on %v, want glm-5.3", chosen["model"])
+	}
+	if _, model := sessionCwdAndModel(h.session(sid)); model != "glm-5.3" {
+		t.Errorf("conversation model = %q, want glm-5.3", model)
+	}
+	if caps := sessionCapabilities(t, h, a.ID, sid); caps["model"] != "glm-5.3" {
+		t.Errorf("capabilities model = %v, want glm-5.3", caps["model"])
+	}
+
+	plain := create(`{}`, http.StatusCreated)
+	if plain["model"] != "k3" {
+		t.Errorf("without a choice: %v, want the Agent's default k3", plain["model"])
+	}
+
+	before := len(studioSessionIDs(t, h, a.ID))
+	for _, body := range []string{`{"model":"other-model"}`, `{"model":"no-such-model"}`} {
+		create(body, http.StatusBadRequest)
+	}
+	if after := len(studioSessionIDs(t, h, a.ID)); after != before {
+		t.Errorf("a refused model left %d conversation(s) behind", after-before)
+	}
+}
+
+func studioSessionIDs(t *testing.T, h *harness, aid string) []string {
+	t.Helper()
+	resp := h.do(http.MethodGet, "/api/apps/"+aid+"/sessions", "")
+	defer resp.Body.Close()
+	var out struct {
+		Sessions []struct {
+			ID string `json:"id"`
+		} `json:"sessions"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	ids := []string{}
+	for _, s := range out.Sessions {
+		ids = append(ids, s.ID)
+	}
+	return ids
 }

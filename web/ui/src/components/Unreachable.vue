@@ -64,7 +64,7 @@ const reload = () => window.location.reload();
   max-width: 460px;
   padding: 32px;
   text-align: center;
-  animation: rise 0.25s ease-out;
+  animation: rise var(--pg-dur-mid) var(--pg-ease);
 }
 
 @keyframes rise {
@@ -88,14 +88,14 @@ const reload = () => window.location.reload();
 
 h1 {
   margin: 0 0 8px;
-  font-size: 20px;
+  font-size: 1.25rem;
   font-weight: 600;
   color: var(--el-text-color-primary);
 }
 
 .sub {
   margin: 0 0 20px;
-  font-size: 13px;
+  font-size: 0.8125rem;
   line-height: 1.6;
   color: var(--el-text-color-secondary);
 }
@@ -105,7 +105,7 @@ h1 {
   margin: 0 0 16px;
   padding: 14px 18px;
   border: 1px solid var(--el-border-color-lighter);
-  border-radius: 12px;
+  border-radius: var(--pg-radius-card);
   background: var(--el-fill-color-lighter);
   list-style: none;
   text-align: left;
@@ -113,7 +113,7 @@ h1 {
   li {
     position: relative;
     padding-left: 16px;
-    font-size: 12.5px;
+    font-size: var(--pg-font-aux);
     line-height: 1.7;
     color: var(--el-text-color-regular);
 
@@ -139,7 +139,7 @@ h1 {
       background: var(--el-fill-color);
       border: 1px solid var(--el-border-color-lighter);
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 11px;
+      font-size: var(--pg-font-note);
     }
   }
 }
@@ -148,7 +148,7 @@ h1 {
 .detail {
   margin: 0 0 14px;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 11px;
+  font-size: var(--pg-font-note);
   color: var(--el-text-color-placeholder);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -161,7 +161,7 @@ h1 {
   justify-content: center;
   gap: 7px;
   margin: 0 0 22px;
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--el-text-color-secondary);
 
   .dot {
@@ -169,19 +169,13 @@ h1 {
     height: 7px;
     border-radius: 50%;
     background: var(--el-color-warning);
-    animation: breathe 1.4s ease-in-out infinite;
+    animation: var(--pg-breathe);
   }
 
   /* gave up: a still, red dot — no more motion to promise progress with. */
   &.stopped .dot {
     background: var(--el-color-danger);
     animation: none;
-  }
-}
-
-@keyframes breathe {
-  50% {
-    opacity: 0.3;
   }
 }
 
@@ -192,15 +186,15 @@ h1 {
 
   button {
     padding: 8px 20px;
-    border-radius: 8px;
-    font-size: 13px;
+    border-radius: var(--pg-radius-control);
+    font-size: 0.8125rem;
     cursor: pointer;
   }
 
   .primary {
-    border: 1px solid var(--el-color-primary);
-    background: var(--el-color-primary);
-    color: #fff;
+    border: 1px solid var(--pg-solid);
+    background: var(--pg-solid);
+    color: var(--pg-on-solid);
 
     &:hover {
       opacity: 0.88;

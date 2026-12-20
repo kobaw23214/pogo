@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { ToolGlyphKind } from "@/agent/toolPresentation";
+import { Monitor, Plug, Skill, Sparkles, Tool } from "@/components/icons/lineIcons";
 /**
  * Shared semantic glyphs for tool headers and the work log's rail.
  *
@@ -12,19 +13,35 @@ import type { ToolGlyphKind } from "@/agent/toolPresentation";
  * Colour is the row's category channel — set from the outside, on the node;
  * the glyph itself only ever draws currentColor. Shape is the other half of
  * the encoding: colour is never the only thing telling rows apart (WCAG 1.4.1).
+ *
+ * Four of them are the icon family's own (icons/lineIcons.ts), so that one
+ * thing is one drawing wherever it shows: MCP is the plug of the Studio rail
+ * and the slash menu; a skill is the box of the slash menu; a task handed to
+ * another Agent is the sparkle of the card that asked about it; a tool call
+ * of no kind drawn here is the wrench of that card and of a content block.
+ * The skill was a four-point star here, which is what marks an Agent
+ * (icons/meanings.test.ts).
  */
 const props = defineProps<{
   kind: ToolGlyphKind;
 }>();
+/** The kinds this file draws itself. */
+const OWN: ReadonlySet<ToolGlyphKind> = new Set(["thinking", "explore", "command", "change", "read", "list", "browser", "office", "todo", "shortcut", "service", "build", "test", "propose", "failed", "background"]);
 </script>
 
 <template>
+  <Plug v-if="props.kind === 'mcp'" class="glyph" />
+  <Monitor v-else-if="props.kind === 'computer'" class="glyph" />
+  <Skill v-else-if="props.kind === 'skill'" class="glyph" />
+  <Sparkles v-else-if="props.kind === 'subagent'" class="glyph" />
+  <Tool v-else-if="!OWN.has(props.kind)" class="glyph" />
   <svg
+    v-else
     class="glyph"
     viewBox="0 0 24 24"
     fill="none"
     stroke="currentColor"
-    stroke-width="2"
+    stroke-width="1.75"
     stroke-linecap="round"
     stroke-linejoin="round"
     aria-hidden="true"
@@ -40,10 +57,11 @@ const props = defineProps<{
       <circle cx="11" cy="11" r="8" />
       <path d="m21 21-4.3-4.3" />
     </template>
-    <!-- command: a terminal prompt — >_ -->
+    <!-- command: a terminal window — a prompt in a frame, so it reads as an icon, not as part of the command beside it -->
     <template v-else-if="props.kind === 'command'">
-      <polyline points="4 17 10 11 4 5" />
-      <line x1="12" x2="20" y1="19" y2="19" />
+      <rect x="3" y="4" width="18" height="16" rx="2.5" />
+      <path d="m7.5 9.5 2.5 2.5-2.5 2.5" />
+      <path d="M12.5 14.5h4" />
     </template>
     <!-- change: a pencil — "this file was edited" -->
     <template v-else-if="props.kind === 'change'">
@@ -66,28 +84,36 @@ const props = defineProps<{
       <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8ZM14 2v6h6" />
       <path d="M8 12h8v7H8ZM8 15.5h8M12 12v7" />
     </template>
-    <template v-else-if="props.kind === 'mcp'">
-      <path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0ZM12 17v5" />
-    </template>
-    <template v-else-if="props.kind === 'skill'">
-      <path d="m12 2 2.7 6.8L22 12l-7.3 3.2L12 22l-2.7-6.8L2 12l7.3-3.2Z" />
-    </template>
-    <template v-else-if="props.kind === 'subagent'">
-      <rect x="4" y="7" width="16" height="14" rx="3" />
-      <path d="M12 3v4M9 16h6M1 12v5M23 12v5M8 11h.01M16 11h.01" />
-    </template>
     <template v-else-if="props.kind === 'todo'">
       <path d="m3 6 2 2 3-4M11 6h10M3 13h5M11 13h10M3 20h5M11 20h10" />
     </template>
     <template v-else-if="props.kind === 'shortcut'">
       <path d="m10 13 4-4M8 16l-1 1a4 4 0 0 1-6-6l5-5a4 4 0 0 1 6 0M12 18a4 4 0 0 0 6 0l5-5a4 4 0 0 0-6-6l-1 1" transform="translate(0 -1)" />
     </template>
+    <!-- A Web service's steps (boards 54, 56): the service is a rack of two, a build its box, a test a tick,
+         a version proposed an arrow going up; a step that did not pass is a circle with a cross. -->
+    <template v-else-if="props.kind === 'service'">
+      <rect x="3.5" y="4" width="17" height="7" rx="2" />
+      <rect x="3.5" y="13" width="17" height="7" rx="2" />
+      <path d="M7.5 7.5h.01M7.5 16.5h.01M11 7.5h5M11 16.5h5" />
+    </template>
+    <template v-else-if="props.kind === 'build'">
+      <path d="M4 8h16v11a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1z" />
+      <path d="M3 4h18v4H3zM10 12h4" />
+    </template>
+    <template v-else-if="props.kind === 'test'">
+      <path d="M5 12.5l4.5 4.5L19 7.5" />
+    </template>
+    <template v-else-if="props.kind === 'propose'">
+      <path d="M12 19V5M5 12l7-7 7 7" />
+    </template>
+    <template v-else-if="props.kind === 'failed'">
+      <circle cx="12" cy="12" r="8.5" />
+      <path d="M9.5 9.5l5 5M14.5 9.5l-5 5" />
+    </template>
     <template v-else-if="props.kind === 'background'">
       <circle cx="12" cy="12" r="9" />
       <path d="M12 7v5l3 2" />
-    </template>
-    <template v-else>
-      <path d="m14 6 4-4 4 4-4 4M10 18l-4 4-4-4 4-4M8 16l8-8" />
     </template>
   </svg>
 </template>

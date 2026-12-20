@@ -151,6 +151,7 @@ func TestAgentWorkflowStructuredCallsAndDiagnostics(t *testing.T) {
 		{"enable", `{"action":"enable","workflow_id":"af_one","expected_revision":2,"expected_hash":"` + hash + `"}`},
 		{"run", `{"action":"trial","workflow_id":"af_one","request_id":"trial-1","expected_revision":2,"expected_hash":"` + hash + `","inputs":{"topic":"样例主题"},"files":["资料/one.md"]}`},
 		{"run", `{"action":"start","workflow_id":"af_one","request_id":"start-1","version_id":"` + hash + `"}`},
+		{"run", `{"action":"run_saved","workflow_id":"af_one","request_id":"run-current","expected_revision":2,"expected_hash":"` + hash + `"}`},
 		{"run", `{"action":"cancel","workflow_id":"af_one","run_id":"ar_one","request_id":"cancel-1"}`},
 		{"run", `{"action":"retry","workflow_id":"af_one","run_id":"ar_one","request_id":"retry-1"}`},
 	}
@@ -195,6 +196,7 @@ func TestAgentWorkflowRejectsIdentityConfirmationAndBlindEdits(t *testing.T) {
 		{"enable", `{"action":"enable","workflow_id":"af_one","expected_revision":1,"expected_hash":"latest"}`},
 		{"run", `{"action":"confirm","workflow_id":"af_one","run_id":"ar_one","request_id":"yes"}`},
 		{"run", `{"action":"trial","workflow_id":"af_one","request_id":"try-1","expected_revision":1}`},
+		{"run", `{"action":"run_saved","workflow_id":"af_one","request_id":"run-current","expected_revision":2}`},
 		{"run", `{"action":"retry","workflow_id":"af_one","run_id":"ar_one","request_id":"again","inputs":{"topic":"changed"}}`},
 		{"run", `{"action":"start","workflow_id":"af_one","request_id":"start-1","approval_mode":"auto"}`},
 	}

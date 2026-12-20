@@ -39,7 +39,7 @@ func (s *Server) startBrowserMediaRelay(listener net.Listener) (net.Listener, er
 	if mode := os.Getenv("POGO_BROWSER_MEDIA_RELAY"); mode != "" && mode != "web-port" {
 		return nil, errors.New("POGO_BROWSER_MEDIA_RELAY must be web-port")
 	}
-	if s.mgr.cfg.browser == nil || s.mgr.cfg.browserDesktopOwner != nil {
+	if s.mgr.cfg.browser == nil {
 		return listener, nil
 	}
 	worker, err := url.Parse(s.mgr.cfg.browser.url)

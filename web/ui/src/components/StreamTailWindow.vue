@@ -9,11 +9,14 @@ const props = withDefaults(
     text: string;
     streaming?: boolean;
     lines?: number;
+    /** Hold only the rows there are, up to `lines`, instead of keeping
+     * `lines` rows of room from the first character. */
+    grow?: boolean;
     maxUnits?: number;
     /** Accepted for older callers; recent previews no longer queue playback. */
     paceMs?: number;
   }>(),
-  { streaming: true, lines: 3, paceMs: 420 },
+  { streaming: true, lines: 3, grow: false, paceMs: 420 },
 );
 const root = ref<HTMLElement | null>(null);
 const measuredMaxUnits = ref<number>();
@@ -37,11 +40,13 @@ useResizeObserver(root, entries => {
 });
 const effectiveMaxUnits = computed(() => props.maxUnits ?? measuredMaxUnits.value ?? 72);
 const visible = computed(() => recentTailLines(props.text, effectiveMaxUnits.value, props.lines));
+const rows = computed(() => props.grow ? Math.max(1, Math.min(props.lines, visible.value.length)) : props.lines);
 </script>
 
 <template>
-  <!-- Fixed height preserves the surrounding layout as the latest rows change. -->
-  <div ref="root" class="stw" :style="{ '--stw-lines': lines }" :data-streaming="streaming">
+  <!-- Fixed height preserves the surrounding layout as the latest rows change;
+       a growing window only adds rows until it is full. -->
+  <div ref="root" class="stw" :style="{ '--stw-lines': rows }" :data-streaming="streaming">
     <TransitionGroup name="stwroll">
       <p v-for="l in visible" :key="l.key" class="stw-line">{{ l.text }}</p>
     </TransitionGroup>
@@ -75,8 +80,7 @@ const visible = computed(() => recentTailLines(props.text, effectiveMaxUnits.val
 .stwroll-move,
 .stwroll-enter-active {
   transition:
-    transform 0.14s ease-out,
-    opacity 0.14s;
+    transform var(--pg-dur-fast) var(--pg-ease), opacity var(--pg-dur-fast) var(--pg-ease);
 }
 
 .stwroll-enter-from {

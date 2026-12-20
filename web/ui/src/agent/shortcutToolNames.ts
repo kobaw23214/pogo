@@ -5,7 +5,12 @@ export const legacyShortcutManagementNames = [
   "shortcut_create", "shortcut_update", "shortcut_folder_create", "shortcut_folder_rename", "shortcut_move",
 ] as const;
 
+// One declared tool that does several things by its `action` is shown as the
+// thing it did. The names on the right are the tools these used to be, which
+// old conversations still carry: both spellings read the same on the page.
 const groupedActions: Record<string, Record<string, ToolName>> = {
+  // core-toolsurface: the three background-command tools became shell_task.
+  shell_task: { list: "shell_tasks", output: "shell_output", stop: "shell_stop" },
   shortcut_query: { search: "shortcut_search", read: "shortcut_read", list: "shortcut_list" },
   shortcut_manage: { create: "shortcut_create", update: "shortcut_update", folder_create: "shortcut_folder_create", folder_rename: "shortcut_folder_rename", move: "shortcut_move" },
 };

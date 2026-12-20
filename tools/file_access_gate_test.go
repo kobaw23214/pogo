@@ -69,7 +69,7 @@ func TestDelegatedFileAccessRejectsRootReplacementAndStripsAmbientGrants(t *test
 	if g.FileAccess().FullAccess() {
 		t.Fatal("legacy verdict retained a broader grant")
 	}
-	env := fileAccessChildEnv([]string{envFileAccessRoot + "=/foreign", envFileAccessFull + "=true", "KEEP=value"}, "", false)
+	env := fileAccessChildEnv([]string{envFileAccessRoot + "=/foreign", envFileAccessFull + "=true", "KEEP=value"}, "", false, false, "")
 	if strings.Join(env, "|") != "KEEP=value" {
 		t.Fatalf("ambient grant leaked: %v", env)
 	}

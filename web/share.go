@@ -12,23 +12,32 @@ package web
 // what they had published.
 //
 // Access: the page is /share/{id} — a non-/api path, so it is public the way
-// the SPA shell and the panels are (content, not operations). The data
-// endpoint GET /api/share/{id} is the one API path exempted from the token
-// gate for GET only — withToken holds that exemption. Creation stays
-// token-gated: publishing is the owner's act. There is deliberately no
-// revoke endpoint: the operator's answer to a link that should die is
-// removing the entry from shares.json, not another API surface.
+// the SPA shell is (content, not operations). The data endpoint
+// GET /api/share/{id} is the one API path exempted from the token gate for GET
+// only — withToken holds that exemption. Creation stays token-gated:
+// publishing is the owner's act.
+//
+// Taking a share back is the owner's act too. GET /api/sessions/{sid}/shares
+// lists the conversation's shares and DELETE /api/sessions/{sid}/shares/{id}
+// removes one, for whoever may create them there (the conversation's owner;
+// a group conversation's owner, not its members). A share taken back answers
+// exactly as an id that never existed. Deleting the conversation takes its
+// shares (Manager.afterSessionDelete), and deleting an account takes the
+// shares it made (removeAccountShares).
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"sort"
 	"sync"
 	"time"
 
+	"github.com/yosukeno/pogo/identity"
 	"github.com/yosukeno/pogo/llm"
 )
 
@@ -54,8 +63,9 @@ type shareEntry struct {
 	Title     string `json:"title,omitempty"`
 	Model     string `json:"model,omitempty"`
 	CreatedAt int64  `json:"created_at"`
-	// SessionID is provenance for the owner ("which session was this from");
-	// the snapshot itself never reads the session again.
+	// SessionID is provenance for the owner ("which session was this from"),
+	// kept in shares.json and not sent (handleShareView); the snapshot itself
+	// never reads the session again.
 	SessionID string `json:"session_id,omitempty"`
 	Question  string `json:"question,omitempty"`
 	Answer    string `json:"answer"`
@@ -67,6 +77,10 @@ type shareEntry struct {
 	// falls back to the question/answer layout for those.
 	Messages []Message             `json:"messages,omitempty"`
 	Results  map[string]ToolResult `json:"results,omitempty"`
+	// CreatedBy is the account that made the share, so that deleting the
+	// account takes it. Kept in shares.json, never sent: handleShareView
+	// blanks it. Empty outside multi-user mode and on older shares.
+	CreatedBy string `json:"created_by,omitempty"`
 }
 
 // shareStore is the shares.json persistence: a mutex, a path, the entries.
@@ -132,17 +146,41 @@ func (s *shareStore) get(id string) (shareEntry, bool) {
 }
 
 func (s *shareStore) removeSessions(ids []string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	remove := make(map[string]bool, len(ids))
 	for _, id := range ids {
 		remove[id] = true
 	}
-	for id, e := range s.entries {
-		if remove[e.SessionID] {
-			delete(s.entries, id)
+	return s.removeWhere(func(e shareEntry) bool { return remove[e.SessionID] })
+}
+
+// removeWhere removes the entries drop picks. drop runs outside the lock
+// (it may ask the catalog), on a copy of the entries.
+func (s *shareStore) removeWhere(drop func(shareEntry) bool) error {
+	s.mu.RLock()
+	all := make([]shareEntry, 0, len(s.entries))
+	for _, e := range s.entries {
+		all = append(all, e)
+	}
+	s.mu.RUnlock()
+	var gone []string
+	for _, e := range all {
+		if drop(e) {
+			gone = append(gone, e.ID)
 		}
 	}
+	if len(gone) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, id := range gone {
+		delete(s.entries, id)
+	}
+	s.compactOrderLocked()
+	return s.save()
+}
+
+func (s *shareStore) compactOrderLocked() {
 	order := s.order[:0]
 	for _, id := range s.order {
 		if _, ok := s.entries[id]; ok {
@@ -150,7 +188,37 @@ func (s *shareStore) removeSessions(ids []string) error {
 		}
 	}
 	s.order = order
-	return s.save()
+}
+
+// forSession lists sid's shares, newest first.
+func (s *shareStore) forSession(sid string) []shareEntry {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []shareEntry
+	for i := len(s.order) - 1; i >= 0; i-- {
+		if e, ok := s.entries[s.order[i]]; ok && e.SessionID == sid {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// revoke removes share id when it is one of sid's. A store that cannot be
+// written keeps the share: the owner is told it was not taken back.
+func (s *shareStore) revoke(sid, id string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.entries[id]
+	if !ok || e.SessionID != sid {
+		return false, nil
+	}
+	delete(s.entries, id)
+	if err := s.save(); err != nil {
+		s.entries[id] = e
+		return false, err
+	}
+	s.compactOrderLocked()
+	return true, nil
 }
 
 // put stores an entry and persists, evicting past the count cap.
@@ -181,6 +249,11 @@ func (s *Server) handleShareCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.rejectBackgroundTaskWrite(w, sess.ID) {
+		return
+	}
+	// A group conversation's exchanges hold other members' words; publishing
+	// them is the owner's call.
+	if s.roomRefuses(w, r, sess.ID, "分享对话", roomRoleOwner) {
 		return
 	}
 	var body struct {
@@ -217,8 +290,8 @@ func (s *Server) handleShareCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	// The nil-safe redactor still removes path capabilities when the optional
 	// runtime is disabled; a public share must not depend on its current flag.
-	question = s.mgr.cfg.WebServices.RedactPreviewURLs(question)
-	answer = s.mgr.cfg.WebServices.RedactPreviewURLs(answer)
+	question = s.redactSharedAddresses(question)
+	answer = s.redactSharedAddresses(answer)
 	if len(answer) > shareMaxText || len(question) > shareMaxText {
 		writeErr(w, http.StatusRequestEntityTooLarge,
 			errors.New("answer or question exceeds the share size cap"))
@@ -246,6 +319,11 @@ func (s *Server) handleShareCreate(w http.ResponseWriter, r *http.Request) {
 	proj := NewHub()
 	proj.Seed(span)
 	snap := proj.Snapshot()
+	// A share shows what was asked and answered. Which model answered, how
+	// long each call took and what it was billed is the owner's bookkeeping.
+	for i := range snap.Messages {
+		snap.Messages[i].Call = nil
+	}
 
 	packed, err := json.Marshal(struct {
 		M []Message             `json:"m"`
@@ -261,7 +339,7 @@ func (s *Server) handleShareCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	{
-		clean, err := redactSharedServiceSnapshot(packed, s.mgr.cfg.WebServices.RedactPreviewURLs)
+		clean, err := redactSharedServiceSnapshot(packed, s.redactSharedAddresses)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
@@ -308,7 +386,8 @@ func (s *Server) handleShareCreate(w http.ResponseWriter, r *http.Request) {
 		Messages:  snap.Messages,
 		Results:   snap.Results,
 	}
-	entry.Title = s.mgr.cfg.WebServices.RedactPreviewURLs(entry.Title)
+	entry.Title = s.redactSharedAddresses(entry.Title)
+	entry.CreatedBy = callerName(r)
 	if err := s.shares.put(entry); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -330,5 +409,94 @@ func (s *Server) handleShareView(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, ErrNotFound)
 		return
 	}
+	// Who made it and which conversation it came from are the owner's
+	// bookkeeping; the page renders neither.
+	e.CreatedBy, e.SessionID = "", ""
 	writeJSON(w, http.StatusOK, e)
+}
+
+// shareManager resolves the conversation whose shares the caller manages:
+// the same door as creating one there.
+func (s *Server) shareManager(w http.ResponseWriter, r *http.Request) (*Session, bool) {
+	sess, ok := s.session(w, r)
+	if !ok {
+		return nil, false
+	}
+	if s.roomRefuses(w, r, sess.ID, "管理分享", roomRoleOwner) {
+		return nil, false
+	}
+	return sess, true
+}
+
+// shareQuestionPreview is how much of a share's question the list carries:
+// enough to tell the conversation's shares apart.
+const shareQuestionPreview = 200
+
+// handleShareList answers GET /api/sessions/{sid}/shares: the conversation's
+// shares, newest first, as {shares: [{id, url, created_at, question}]}, the
+// question cut to its first shareQuestionPreview characters.
+func (s *Server) handleShareList(w http.ResponseWriter, r *http.Request) {
+	sess, ok := s.shareManager(w, r)
+	if !ok {
+		return
+	}
+	type listed struct {
+		ID        string `json:"id"`
+		URL       string `json:"url"`
+		CreatedAt int64  `json:"created_at"`
+		Question  string `json:"question,omitempty"`
+	}
+	out := []listed{}
+	for _, e := range s.shares.forSession(sess.ID) {
+		q := []rune(e.Question)
+		if len(q) > shareQuestionPreview {
+			q = q[:shareQuestionPreview]
+		}
+		out = append(out, listed{ID: e.ID, URL: "/share/" + e.ID, CreatedAt: e.CreatedAt, Question: string(q)})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"shares": out})
+}
+
+// handleShareRevoke answers DELETE /api/sessions/{sid}/shares/{id}: {ok: true}
+// once the share is gone, 404 for an id that is not one of this
+// conversation's shares (taken back already, another conversation's, or
+// none at all).
+func (s *Server) handleShareRevoke(w http.ResponseWriter, r *http.Request) {
+	sess, ok := s.shareManager(w, r)
+	if !ok {
+		return
+	}
+	gone, err := s.shares.revoke(sess.ID, r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if !gone {
+		writeErr(w, http.StatusNotFound, ErrNotFound)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// removeAccountShares takes the shares an account made when the account is
+// deleted. A share made before its maker was recorded goes when its
+// conversation is the account's, or is a group conversation the account
+// owns (asked before the room passes to another member).
+func (s *Server) removeAccountShares(username string) {
+	scope := identity.LocalScope(username)
+	err := s.shares.removeWhere(func(e shareEntry) bool {
+		if e.CreatedBy != "" {
+			return e.CreatedBy == username
+		}
+		if s.mgr.cfg.Catalog != nil {
+			if rec, err := s.mgr.cfg.Catalog.OwnerOf(context.Background(), e.SessionID); err == nil && rec.Scope == scope {
+				return true
+			}
+		}
+		room, ok := s.roomOf(e.SessionID)
+		return ok && room.owner() == username
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "shares: remove deleted account %q's shares: %v\n", username, err)
+	}
 }

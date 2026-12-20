@@ -35,27 +35,40 @@ type Provider struct {
 	ExtraBody map[string]any
 	// TimeoutSeconds bounds one model request. Zero uses the client's default.
 	TimeoutSeconds int64
+	// StreamIdleTimeoutSeconds is how long a started response may deliver no
+	// bytes before the attempt is abandoned. Zero uses the client's default.
+	StreamIdleTimeoutSeconds int64
+	// ResponseHeaderTimeoutSeconds is how long an attempt waits for a response
+	// to begin once its request is sent. Zero uses the client's default.
+	ResponseHeaderTimeoutSeconds int64
 	// BaseURLEnv names an environment variable that, when set, replaces BaseURL
 	// at resolve time — the escape hatch for pointing at a proxy or a mirror
 	// without editing the configuration. It is only honoured where it was
 	// explicitly declared: an ambient variable must never reroute a base_url
 	// whose owner did not mark it as reroutable.
 	BaseURLEnv string
+	// Placeholder marks the stand-in provider of an installation that shipped
+	// without keys (providerFile.Placeholder): no request is ever sent to it.
+	Placeholder bool
 	// pinnedBaseURL marks a base_url that ignores BaseURLEnv: every file-loaded
 	// entry that did not itself declare the variable.
 	pinnedBaseURL bool
 }
 
-// Model is one entry in the catalog. MaxTokens caps output; ContextWindow is what
-// the gauges read against and what agent.ParseContextEdit halves to get a clearing
-// threshold, so it now constrains what the model is actually sent rather than being
-// informational as it was before context editing existed.
+// Model is one entry in the catalog. MaxTokens caps output; ContextWindow is the
+// hard limit and the default working window (agent.WorkingWindow). The gauges
+// and both context reductions use the working window, capped at that limit.
 type Model struct {
 	Compatibility llm.Compatibility
 	ID            string
 	Provider      string
 	Aliases       []string
 	ContextWindow int
+	// WorkingWindow is the prompt size the two context reductions are measured
+	// against, or 0 to use ContextWindow (agent.FallbackWorkingWindow only when
+	// both are unknown). It is capped by ContextWindow where declared. Only ever
+	// set from the user's config file: see modelFile.
+	WorkingWindow int
 	MaxTokens     int64
 	// SubagentModel is the model a read-only subagent runs instead of this one, or
 	// "" to inherit it. Only ever set from the user's config file: see modelFile.
@@ -93,12 +106,12 @@ var providers = map[string]Provider{}
 // catalog lists the models worth exposing. Order matters: the first entry is the
 // default unless the file names one explicitly.
 //
-// ContextWindow is load-bearing beyond display: -context-edit auto takes half of
-// it, and the browser's context gauge turns yellow and red at fractions of it. An
-// under-declared window therefore makes pogo clear too early — paying cache misses
-// and re-reads — and advise starting a new session while most of the window is
-// still free. So the figures in the shipped providers.json are checked against
-// the endpoints rather than copied once.
+// ContextWindow defaults and caps the working window that drives both context
+// reductions and the browser's context gauge. An under-declared window makes
+// pogo clear too early — paying cache misses and re-reads — and advise starting a
+// new session while most of the window is free; an over-declared one lets a session grow
+// past what the endpoint accepts. So the figures in the shipped providers.json are
+// checked against the endpoints rather than copied once.
 var catalog = []Model{}
 
 // Catalog returns the known models in display order.
@@ -211,6 +224,18 @@ func SetProvidersForTest(ps map[string]Provider) {
 	catalogMu.Lock()
 	defer catalogMu.Unlock()
 	providers = maps.Clone(ps)
+}
+
+// SetDefaultModelForTest names the default model as a config file's
+// "default" does ("" leaves it to catalogue order) and returns the name it
+// replaced, for the test to put back. The third piece of the same state:
+// Reload sets it from whatever file a test pointed at, and nothing else sets
+// it back, so a test that saved a default would hand it to the next test.
+func SetDefaultModelForTest(id string) (previous string) {
+	catalogMu.Lock()
+	defer catalogMu.Unlock()
+	previous, defaultModel = defaultModel, id
+	return previous
 }
 
 // Providers returns a snapshot of the provider table, including for tests'

@@ -50,26 +50,49 @@ type resultQueryStatistics struct {
 
 func resultQueryWhereSchema() map[string]any {
 	condition := object([]string{"pointer", "op"}, map[string]any{
-		"pointer": prop("string", "Row RFC 6901 pointer; empty selects the row; null invalid."),
+		"pointer": prop("string", "Row pointer; empty selects the row"),
 		"op":      map[string]any{"type": "string", "enum": []string{"eq", "ne", "lt", "lte", "gt", "gte", "contains", "exists"}},
-		"value":   map[string]any{"description": "Required except exists (boolean, default true); null valid for eq/ne. Exact numbers: <=256 mantissa digits, |exponent|<=512."},
+		"value":   map[string]any{"description": "Required except for exists; null valid for eq/ne"},
 	})
 	condition["additionalProperties"] = false
 	return map[string]any{
 		"type": "array", "maxItems": resultQueryMaxConditions,
-		"description": "Up to 16 ordered AND filters. exists tests presence (null is present); use before optional-field comparisons. eq needs equal JSON types; ne permits differing types. Ordered comparisons need numbers or strings. contains tests substring or exact array member. Type errors fail; no coercion.",
+		"description": "query: AND filters in order; exists tests presence (null is present); no type coercion",
 		"items":       condition,
 	}
 }
 
 func resultQueryAggregateSchema() map[string]any {
 	schema := object([]string{"op"}, map[string]any{
-		"op":      map[string]any{"type": "string", "enum": []string{"count", "sum", "min", "max", "avg"}, "description": "All matching saved rows or each full group, before pagination. count counts rows; numeric ops use JSON numbers and report missing/null/non-numeric counts. Exact integer/rational string; null when no numbers."},
-		"pointer": prop("string", "Row RFC 6901 pointer; count requires omitted/empty."),
+		"op":      map[string]any{"type": "string", "enum": []string{"count", "sum", "min", "max", "avg"}, "description": "Over all matching rows or each group, before paging; numbers come back as exact strings"},
+		"pointer": prop("string", "Row pointer; omit for count"),
 	})
 	schema["additionalProperties"] = false
 	return schema
 }
+
+// resultQueryRules is everything the query parameters' declarations used to
+// say at length. A refused query carries it (resultQueryError): that is when
+// the rules are needed, and declaring them on every request of every
+// conversation cost about 2 KB for a view a few percent of runs use.
+const resultQueryRules = "Query rules: where is up to 16 ordered AND filters. exists tests presence (null is present), so use it before comparing optional fields; " +
+	"eq needs equal JSON types, ne permits differing types; lt, lte, gt and gte need numbers or strings; contains tests a substring or an exact array member; " +
+	"type errors fail and nothing is coerced; exact numbers allow 256 mantissa digits and an exponent up to 512. " +
+	"select keeps up to 32 row pointers and preserves missing and null; it cannot be combined with group_by. " +
+	"aggregate (count, sum, min, max, avg) runs over all matching rows, or each whole group, before pagination; count takes no pointer; " +
+	"numeric results are exact integer or rational strings, null when there were no numbers, with missing, null and non-numeric rows counted apart. " +
+	"include_rows defaults to false with aggregate and true otherwise; false forbids offset, limit and select except when paging groups; groups forbid true. " +
+	"sort takes up to 4 stable keys applied before paging; each key needs one scalar type (mixed types or containers fail); null, then missing, sort last; ties keep row or group-key order; rows must be included. " +
+	"group_by takes up to 4 keys and requires aggregate; missing and null are distinct groups and equal numbers merge; items carry keys, count, aggregate and group_index; " +
+	"the whole array is scanned before groups page by offset and limit (default 20, max 200); at most 1,000 groups and 8,192 encoded key bytes, beyond which the query fails; " +
+	"default key order is boolean, number, string, null, missing; offset counts groups, not source rows. Grouped sort pointers: /count, /aggregate/value, /keys/0/value; aggregate values sort as exact rationals. " +
+	"The array may hold up to 100,000 rows."
+
+// resultQueryError is a refused query with the query rules attached.
+type resultQueryError struct{ err error }
+
+func (e *resultQueryError) Error() string { return e.err.Error() + "\n\n" + resultQueryRules }
+func (e *resultQueryError) Unwrap() error { return e.err }
 
 // Query requests are intentionally stricter than legacy tool arguments. In a
 // local analysis request, silently ignoring sort/group_by changes its meaning.

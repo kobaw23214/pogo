@@ -12,6 +12,9 @@ import {
   invalidateIndex,
   scheduleTreeInvalidate,
   flushTreeInvalidate,
+  revealTreeFolder,
+  treeExpanded,
+  treeReveal,
 } from "./fileTreeStore";
 
 const f = (name: string, size: number, mtime: number, dir = false): FileEntry => ({
@@ -123,5 +126,32 @@ describe("invalidateIndex", () => {
 
     expect(indexEpoch.value).toBe(i + 1);
     expect(treeEpoch.value).toBe(t);
+  });
+});
+
+describe("revealTreeFolder", () => {
+  afterEach(() => {
+    treeExpanded.clear();
+    treeReveal.value = null;
+  });
+
+  it("opens every folder from the root down to the one asked for, and asks the panel to show it", () => {
+    expect(revealTreeFolder("users/u/agents/a", "users/u/agents/a/expand-mcp/src/world")).toBe(true);
+    expect([...treeExpanded]).toEqual(["users/u/agents/a/expand-mcp", "users/u/agents/a/expand-mcp/src", "users/u/agents/a/expand-mcp/src/world"]);
+    expect(treeReveal.value?.path).toBe("users/u/agents/a/expand-mcp/src/world");
+  });
+
+  it("works from the server's root, and for the root itself", () => {
+    expect(revealTreeFolder("", "a/b")).toBe(true);
+    expect([...treeExpanded]).toEqual(["a", "a/b"]);
+    expect(revealTreeFolder("a", "a")).toBe(true);
+    expect(treeReveal.value?.path).toBe("a");
+  });
+
+  it("leaves the tree alone for a folder outside its root, a sibling with the same prefix included", () => {
+    expect(revealTreeFolder("users/u/agents/a", "users/u/agents/ab/x")).toBe(false);
+    expect(revealTreeFolder("users/u/agents/a", "users/other")).toBe(false);
+    expect(treeExpanded.size).toBe(0);
+    expect(treeReveal.value).toBeNull();
   });
 });

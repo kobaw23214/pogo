@@ -12,6 +12,16 @@
 // the three largest: subagent, todo and subagent_tasks together are more than half
 // the total, and a measurement that omits the biggest items is worse than none.
 //
+// What it measures is the registry a session starts from, thirteen tools. A
+// conversation on the page declares more — the tools the server adds to every
+// session, and whatever its Agent selected — and those shapes can only be built
+// by the server itself, so they are measured where it can be driven:
+//
+//	go test ./web -run TestPageSessionToolDeclarationsStayWithinBudget -v
+//
+// prints the same per-tool list for a default Agent's conversation and for one
+// with everything selected, and holds both under a ceiling.
+//
 // The bytes come from llm.ToolsWireJSON, which is the same function the request
 // path uses. This program used to carry its own copy of that conversion with a
 // comment saying it was copied "to maintain consistency"; a second renderer of the
@@ -84,7 +94,10 @@ func main() {
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].wire > rows[j].wire })
 
-	fmt.Printf("Tool schemas on the wire: %d bytes across %d tools\n\n", len(all), len(schemas))
+	fmt.Printf("Tool schemas on the wire: %d bytes across %d tools (fingerprint %s)\n", len(all), len(schemas), llm.Fingerprint(all))
+	fmt.Println("This is the registry a session starts from. For what a page conversation declares, run:")
+	fmt.Println("  go test ./web -run TestPageSessionToolDeclarationsStayWithinBudget -v")
+	fmt.Println()
 	fmt.Printf("%-16s %8s %8s %8s %8s\n", "tool", "wire", "desc", "params", "struct")
 	fmt.Println("-------------------------------------------------------")
 	for _, r := range rows {

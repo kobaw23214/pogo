@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { vTip } from "@/components/base/tip";
 import { computed, ref, useId } from "vue";
 import { useI18n } from "vue-i18n";
 import Chevron from "../Chevron.vue";
@@ -7,6 +8,7 @@ import ResultContent from "./ResultContent.vue";
 import { hasResultArgs, isExactResultJSON, resultTextPreview, resultValueText, structuredResultText } from "./resultPresentation";
 import { useCardDisclosure } from "@/agent/cardDisclosure";
 import { formatDuration } from "@/agent/timeline";
+import { elicitationLine } from "@/agent/elicitForm";
 import type { MCPDetails, ToolResult } from "@/api/types";
 
 const props = defineProps<{ result: ToolResult; details: MCPDetails; args?: unknown; headerless?: boolean; disclosureKey?: string | null }>();
@@ -41,6 +43,9 @@ const fallbackText = computed(() => {
   // Embedded resource bodies live in the model-facing text, not in blocks.
   return originalBlocks.some(block => block.type === "resource") ? props.result.text : "";
 });
+// What the server asked during the call and how it ended (web/mcp_elicit.go):
+// the fields' titles or the link's host, never what was typed.
+const elicitLines = computed(() => (props.details.elicitations ?? []).map(e => ({ text: elicitationLine(e, props.details.server, t), host: e.outcome === "refused_secret" || e.outcome === "no_one" || e.outcome === "invalid" })));
 const copied = ref(false);
 async function copyStructured() {
   try {
@@ -64,13 +69,16 @@ function mediaSrc(block: { mime_type?: string; data?: string }, fallback: string
         <span class="identity">{{ details.title || details.tool }}</span>
         <span v-if="details.title && details.title !== details.tool" class="protocol">{{ details.tool }}</span>
         <span class="server">{{ details.server }}</span>
-        <span v-if="duration != null" class="dur">{{ formatDuration(duration) }}</span>
+        <span v-if="duration != null && formatDuration(duration)" class="dur">{{ formatDuration(duration) }}</span>
         <span v-if="failed" class="chip bad">{{ t("mcpResult.failed") }}</span>
       </template>
       <span v-if="details.timed_out" class="chip warn">{{ t("mcpResult.timedOut") }}</span>
-      <span v-if="details.truncated" class="chip warn" :title="details.full_output_path">{{ t("mcpResult.truncated") }}</span>
+      <span v-if="details.truncated" class="chip warn" v-tip="details.full_output_path">{{ t("mcpResult.truncated") }}</span>
     </div>
 
+    <ul v-if="elicitLines.length" class="elicit-notes" data-testid="mcp-elicit-notes">
+      <li v-for="(line, i) in elicitLines" :key="i" :class="{ host: line.host }">{{ line.text }}</li>
+    </ul>
     <ResultPreview v-if="failed" :text="result.text" :more-label="t('mcpResult.previewMore')" card error />
     <ResultPreview v-if="hasStructured" :text="structuredText" :more-label="t('mcpResult.previewMore')" card />
     <template v-for="(block, i) in blocks" :key="i">
@@ -92,7 +100,7 @@ function mediaSrc(block: { mime_type?: string; data?: string }, fallback: string
     <button class="detail-toggle" :aria-expanded="detailsOpen" :aria-controls="detailsId" @click="detailsOpen = !detailsOpen">
       <Chevron :open="detailsOpen" />{{ t("mcpResult.details") }}
     </button>
-    <button v-if="hasStructured || result.text" class="copy-result" :title="t(hasStructured ? 'mcpResult.copyStructured' : 'mcpResult.copyOutput')" :aria-label="t(hasStructured ? 'mcpResult.copyStructured' : 'mcpResult.copyOutput')" @click="copyStructured">
+    <button v-if="hasStructured || result.text" class="copy-result" v-tip="t(hasStructured ? 'mcpResult.copyStructured' : 'mcpResult.copyOutput')" :aria-label="t(hasStructured ? 'mcpResult.copyStructured' : 'mcpResult.copyOutput')" @click="copyStructured">
       {{ copied ? t("common.copied") : t("common.copy") }}
     </button>
     <div v-if="detailsOpen" :id="detailsId" class="raw-details">
@@ -108,8 +116,11 @@ function mediaSrc(block: { mime_type?: string; data?: string }, fallback: string
 <style scoped lang="scss" src="./resultPresentation.scss"></style>
 <style scoped lang="scss">
 .media { margin: 5px 0; }
-.media img { display: block; max-width: 100%; max-height: 320px; border-radius: 6px; border: 1px solid var(--el-border-color-lighter); }
+.media img { display: block; max-width: 100%; max-height: 320px; border-radius: var(--pg-radius-tag); border: 1px solid var(--el-border-color-lighter); }
 .media audio { max-width: 100%; height: 32px; }
-.omitted { font-size: 11px; color: var(--el-text-color-secondary); }
-.reslink { display: inline-block; margin: 3px 8px 3px 0; color: var(--el-color-primary); font-size: 12px; overflow-wrap: anywhere; }
+.omitted { font-size: var(--pg-font-note); color: var(--el-text-color-secondary); }
+.elicit-notes { display: grid; gap: 2px; margin: 4px 0 6px; padding: 0; list-style: none; color: var(--el-text-color-secondary); font-size: var(--pg-font-note); line-height: var(--pg-line-note); }
+.elicit-notes li { overflow-wrap: anywhere; }
+.elicit-notes li.host { color: var(--el-text-color-regular); }
+.reslink { display: inline-block; margin: 3px 8px 3px 0; color: var(--pg-accent-text); font-size: 0.75rem; overflow-wrap: anywhere; }
 </style>

@@ -559,8 +559,7 @@ func TestRouterAdminUnixClientAndPrivatePathProtection(t *testing.T) {
 		t.Skip("private Unix management is unsupported on this platform")
 	}
 	f := testRouter(t, nil, nil, func(o *RouterOptions) { o.ControlTimeout = 2 * time.Second }, false)
-	parent := filepath.Join(t.TempDir(), "admin")
-	socket := filepath.Join(parent, "control.sock")
+	socket := adminSocketPath(t)
 	server, err := ListenAdmin(socket, f.router)
 	if err != nil {
 		t.Fatal(err)
@@ -639,7 +638,7 @@ func TestRouterNewControllerRevokesOldGrantsUntilFreshApply(t *testing.T) {
 			}
 		}
 	}), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "main-ok") }), nil, false)
-	socket := filepath.Join(t.TempDir(), "admin", "control.sock")
+	socket := adminSocketPath(t)
 	server, err := ListenAdmin(socket, f.router)
 	if err != nil {
 		t.Fatal(err)
@@ -766,7 +765,7 @@ func TestRouterControllerTakeoverFencesInFlightMutations(t *testing.T) {
 	for _, action := range []string{"apply", "open"} {
 		t.Run(action, func(t *testing.T) {
 			f := testRouter(t, nil, nil, nil, false)
-			socket := filepath.Join(t.TempDir(), "admin", "control.sock")
+			socket := adminSocketPath(t)
 			server, err := ListenAdmin(socket, f.router)
 			if err != nil {
 				t.Fatal(err)

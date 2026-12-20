@@ -1,9 +1,18 @@
 import { getLocale } from "@/i18n";
 // A folder upload reaches the message as one file entry per member, each
-// carrying its workspace-relative path ("uploads/<root>/<sub>/file"). The
+// carrying its stored workspace-relative path. The
 // bubble's flat chip row throws that structure away; this rebuilds the tree
 // the paths describe so the folder renders as a folder — collapsible, with a
 // descendant count — while a message of loose files keeps the flat chips.
+
+export const attachmentRoot = ".pogo/uploads";
+
+export function relativeAttachmentName(path: string): string {
+  for (const root of [attachmentRoot, "uploads"]) {
+    if (path.startsWith(root + "/")) return path.slice(root.length + 1);
+  }
+  return path;
+}
 
 export interface AttachFile {
   /** Workspace-relative path, slash-separated ("uploads/root/a.pdf"). */
@@ -62,18 +71,18 @@ export function buildAttachTree(files: AttachFile[]): AttachTree {
   const list = [...uniq.values()];
   if (!list.length) return { roots: [], hasDir: false };
 
-  // Hide the first segment every path shares — it is the workspace's uploads/
-  // inbox, not part of what the user picked. Any path too short to share it
-  // keeps the segment (and nothing is hidden).
-  const segs = list.map((f) => f.path.split("/"));
+  // Old and new attachment paths can coexist in one conversation. Use the
+  // original path for all open actions and hide the storage prefix in labels.
+  const display = list.map(f => f.path.startsWith(attachmentRoot + "/") ? f.path.slice(".pogo/".length) : f.path);
+  const segs = display.map(name => name.split("/"));
   const head = segs[0][0];
-  const drop = segs.every((s) => s.length > 1 && s[0] === head) ? 1 : 0;
+  const drop = segs.every(s => s.length > 1 && s[0] === head) ? 1 : 0;
 
   const root: Raw = { name: "", path: "", dir: true, kids: new Map() };
   list.forEach((f, i) => {
     const parts = segs[i].slice(drop);
     let node = root;
-    let acc = segs[i].slice(0, drop).join("/");
+    let acc = f.path.slice(0, f.path.length - parts.join("/").length).replace(/\/$/, "");
     for (let d = 0; d < parts.length - 1; d++) {
       acc = acc ? `${acc}/${parts[d]}` : parts[d];
       let next = node.kids.get(parts[d]);

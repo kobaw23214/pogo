@@ -109,6 +109,9 @@ type Job struct {
 	// SessionID is the session the last run wrote, empty until the first run —
 	// the transcript handle for "what did it actually do".
 	SessionID string `json:"session_id,omitempty"`
+	// ContinueSessionID is the ordinary conversation this task resumes, sealed
+	// as part of its definition rather than updated with execution state.
+	ContinueSessionID string `json:"continue_session_id,omitempty"`
 	// ExpiresAt is an RFC3339 deadline after which the job refuses to fire and
 	// disables itself. Empty means never — the pre-hardening behaviour, kept
 	// for jobs that existed before the field did. An unattended, self-refiring
@@ -167,27 +170,28 @@ func NewID(seed ...string) string {
 // reformatting jobs.json by hand does not read as tampering.
 func DefinitionHash(j Job) string {
 	canon := struct {
-		Prompt        string          `json:"prompt"`
-		Workdir       string          `json:"workdir"`
-		WorkflowID    string          `json:"workflow_id,omitempty"`
-		Kind          string          `json:"kind"`
-		Cron          string          `json:"cron,omitempty"`
-		EverySec      int64           `json:"every_sec,omitempty"`
-		At            string          `json:"at,omitempty"`
-		MaxTurns      int             `json:"max_turns,omitempty"`
-		BudgetUSD     float64         `json:"budget_usd,omitempty"`
-		Model         string          `json:"model,omitempty"`
-		ExpiresAt     string          `json:"expires_at,omitempty"`
-		Title         string          `json:"title,omitempty"`
-		AgentID       string          `json:"agent_id,omitempty"`
-		Owner         *identity.Scope `json:"owner,omitempty"`
-		Parts         []inputref.Part `json:"parts,omitempty"`
-		InputLayout   string          `json:"input_layout,omitempty"`
-		Timezone      string          `json:"timezone,omitempty"`
-		ScheduleFrom  *time.Time      `json:"schedule_from,omitempty"`
-		TurnLimitMode string          `json:"turn_limit_mode,omitempty"`
-		ApprovalMode  string          `json:"approval_mode,omitempty"`
-	}{j.Prompt, j.Workdir, j.WorkflowID, j.Kind, j.Cron, j.EverySec, j.At, j.MaxTurns, j.BudgetUSD, j.Model, j.ExpiresAt, j.Title, j.AgentID, j.Owner, j.Parts, j.InputLayout, j.Timezone, j.ScheduleFrom, j.TurnLimitMode, j.ApprovalMode}
+		Prompt            string          `json:"prompt"`
+		Workdir           string          `json:"workdir"`
+		WorkflowID        string          `json:"workflow_id,omitempty"`
+		Kind              string          `json:"kind"`
+		Cron              string          `json:"cron,omitempty"`
+		EverySec          int64           `json:"every_sec,omitempty"`
+		At                string          `json:"at,omitempty"`
+		MaxTurns          int             `json:"max_turns,omitempty"`
+		BudgetUSD         float64         `json:"budget_usd,omitempty"`
+		Model             string          `json:"model,omitempty"`
+		ExpiresAt         string          `json:"expires_at,omitempty"`
+		Title             string          `json:"title,omitempty"`
+		AgentID           string          `json:"agent_id,omitempty"`
+		Owner             *identity.Scope `json:"owner,omitempty"`
+		Parts             []inputref.Part `json:"parts,omitempty"`
+		InputLayout       string          `json:"input_layout,omitempty"`
+		Timezone          string          `json:"timezone,omitempty"`
+		ScheduleFrom      *time.Time      `json:"schedule_from,omitempty"`
+		TurnLimitMode     string          `json:"turn_limit_mode,omitempty"`
+		ApprovalMode      string          `json:"approval_mode,omitempty"`
+		ContinueSessionID string          `json:"continue_session_id,omitempty"`
+	}{j.Prompt, j.Workdir, j.WorkflowID, j.Kind, j.Cron, j.EverySec, j.At, j.MaxTurns, j.BudgetUSD, j.Model, j.ExpiresAt, j.Title, j.AgentID, j.Owner, j.Parts, j.InputLayout, j.Timezone, j.ScheduleFrom, j.TurnLimitMode, j.ApprovalMode, j.ContinueSessionID}
 	data, _ := json.Marshal(canon)
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])

@@ -60,7 +60,7 @@ func (s *studioStore) commitSkillPolicy(id string, revision int, p *studioSkillP
 		return ErrNotFound
 	}
 	if a.Revision != revision {
-		return errors.New("Agent 配置已变化，请重试同步 Skill")
+		return errors.New("Agent 配置已变化，请重试同步技能")
 	}
 	next := s.data
 	next.Bindings = maps.Clone(s.data.Bindings)
@@ -75,6 +75,27 @@ func (s *studioStore) commitSkillPolicy(id string, revision int, p *studioSkillP
 func (s *Session) SyncStudioSkillPolicy() (studioSkillSync, error) {
 	return s.syncStudioSkillPolicy("")
 }
+
+func (s *Session) resolveSlashSkill(ctx context.Context, name string) (skills.Skill, bool, error) {
+	if s.studioID == "" {
+		sk, found := skills.Find(s.mgr.Skills(), name)
+		return sk, found, nil
+	}
+	// A client can send its next slash command as soon as it sees run_end.
+	// The previous run still owns its pinned skills until it releases the slot.
+	if err := s.lockAfterRunEnd(ctx); err != nil {
+		return skills.Skill{}, false, err
+	}
+	s.mu.Unlock()
+	if _, err := s.SyncStudioSkillPolicy(); err != nil {
+		return skills.Skill{}, false, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sk, found := skills.Find(s.invocationSkills, name)
+	return sk, found, nil
+}
+
 func (s *Session) syncStudioSkillPolicy(startingInput string) (studioSkillSync, error) {
 	if sealed, err := s.sealedAgentWorkflow(); sealed {
 		return studioSkillSync{}, err
@@ -98,7 +119,10 @@ func (s *Session) syncStudioSkillPolicy(startingInput string) (studioSkillSync, 
 	for _, sk := range loaded {
 		known[skillIDOf(sk)] = sk
 	}
-	memoryRoots := s.mgr.workspaceFor(s.root).memory.Roots()
+	// Less a directory that left the account's workspace since it was listed:
+	// these become roots the read tools take with their links followed
+	// (memory_held.go).
+	memoryRoots := s.heldStore(s.mgr.workspaceFor(s.root).memory).Roots()
 	// Pool ownership is resolved before Session.mu; projection below uses the
 	// future Skill set while retaining this session's effective MCP selection.
 	pool := s.mgr.poolFor(s.owner)
@@ -137,7 +161,7 @@ func (s *Session) syncStudioSkillPolicy(startingInput string) (studioSkillSync, 
 		if err := s.mgr.prepareRuntimeSkillAgent(ctx, desired); err != nil {
 			return result, err
 		}
-		if err := s.mgr.cfg.SkillRuntime.MaterializeWorkspaceData(desired.SkillBinding, s.cwd); err != nil {
+		if err := s.mgr.cfg.SkillRuntime.MaterializeWorkspaceData(desired.SkillBinding, s.trunk(), s.cwd); err != nil {
 			return result, err
 		}
 		lock, err = s.mgr.cfg.SkillRuntime.MakeLock(desired.SkillBinding, s.ID)
@@ -173,10 +197,6 @@ func (s *Session) syncStudioSkillPolicy(startingInput string) (studioSkillSync, 
 			v = s.mgr.filterSkillViews(v, available)
 		}
 	}
-	if !s.mgr.browserAllowed(s.owner) {
-		available = slices.DeleteFunc(slices.Clone(available), func(sk skills.Skill) bool { return sk.BrowserTask })
-		v = s.mgr.filterSkillViews(v, available)
-	}
 	var bound *skillruntime.BoundSession
 	var runtimeTools []tools.Tool
 	var runtimePrompt string
@@ -187,9 +207,23 @@ func (s *Session) syncStudioSkillPolicy(startingInput string) (studioSkillSync, 
 			bound, runtimeTools, runtimePrompt = s.mgr.runtimeSkillTools(nextBinding, s.ID)
 		}
 		if bound == nil {
-			return result, errors.New("Skill 绑定暂不可用，请检查运行环境后重试")
+			return result, errors.New("技能绑定暂不可用，请检查运行环境后重试")
 		}
 		available = append(append([]skills.Skill(nil), available...), bound.Skills()...)
+	}
+	// A conversation with a role takes the selection as a list only
+	// (keepsRoleTools): the Skills that may be attached there to go with its
+	// next hand-off, and that its page lists. Its model keeps the tools and
+	// the prompt of its role. Applying the selection below gave it the tools
+	// its Skills declare, Office and MCP tools; taking none of it left the
+	// lists as they were when the conversation was made.
+	if s.isAssistantRouter() {
+		if err := s.mgr.studio.commitSkillPolicy(s.ID, desired.Revision, p); err != nil {
+			return result, err
+		}
+		s.invocationSkills, s.runtimeSkill = available, bound
+		s.hub.Publish(Event{Type: EvCapabilitiesChanged})
+		return studioSkillSync{Changed: true, Revision: desired.Revision, DesiredRevision: desired.Revision}, nil
 	}
 	projected := append(append([]tools.Tool(nil), v.synthTools...), runtimeTools...)
 	// Keep the active Office bridge, including its leases and dirty editor state.
@@ -225,9 +259,10 @@ func (s *Session) syncStudioSkillPolicy(startingInput string) (studioSkillSync, 
 	update := tools.SkillContextUpdate{Previous: s.mcpReserved, Tools: projected, ReadRoots: roots, ChildReadRoots: v.readRoots, SkillReads: skillReadTargets(v.snapshot), SkillPaths: v.pathFlags, ExplicitSkills: nextBinding.Agent.Skills != nil, ReadOnlySkillTools: tools.ReadOnlySynthNames(v.synthTools), Cwd: s.cwd, ProtectionManifest: s.skillProtectionManifest}
 	var mcpProjected []tools.Tool
 	var mcpTrusted []string
-	if pool != nil {
-		all, grants, _ := pool.SnapshotServers(s.mcpOnly)
+	if pool != nil || s.plugins != nil && s.mgr.plugins != nil {
+		all, grants := sessionMCPSnapshot(pool, s.mcpOnly)
 		mcpProjected, mcpTrusted = dedupeMCP(all, grants, projected)
+		mcpProjected = s.plugins.project(s.mgr.plugins, mcpProjected, projected, mcpTrusted)
 		update.MCP = &mcpProjected
 	}
 	prompt, promptParts := s.buildSkillPrompt(v, runtimePrompt)
@@ -256,7 +291,7 @@ func (m *Manager) syncStudioSkills(agentID string) {
 	for _, s := range sessions {
 		result, err := s.SyncStudioSkillPolicy()
 		if err != nil {
-			s.hub.Publish(Event{Type: EvError, Error: "Skill 配置尚未同步：" + err.Error()})
+			s.hub.Publish(Event{Type: EvError, Error: "技能配置尚未同步：" + err.Error()})
 		} else if result.Deferred {
 			s.hub.Publish(Event{Type: EvCapabilitiesChanged})
 		}

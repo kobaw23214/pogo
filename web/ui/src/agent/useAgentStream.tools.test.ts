@@ -1,6 +1,18 @@
 import { describe, expect, it, vi } from "vitest";
 import { useAgentStream } from "./useAgentStream";
+import { workspaceChangesTick } from "@/components/changesStore";
 const config = { changed: false, deferred: true, revision: 1, desired_revision: 2, tools: ["read"] };
+it("refreshes the Git panel only when the host returns a commit receipt", () => {
+  const stream = useAgentStream({ attachments: false });
+  const before = workspaceChangesTick.value;
+  const end = { type: "tool_end" as const, name: "project_git", seq: 1, ts: 1, call_id: "g1" };
+  stream.apply({ ...end, text: "status" });
+  stream.apply({ ...end, seq: 2, call_id: "g2", is_error: true });
+  expect(workspaceChangesTick.value).toBe(before);
+  stream.apply({ ...end, seq: 3, call_id: "g3", details: { action: "commit", committedHash: "abcdef1234".repeat(4) } });
+  expect(workspaceChangesTick.value).toBe(before + 1);
+  stream.disconnect();
+});
 describe("tool configuration stream receipts", () => {
   it("accepts only explicitly scoped live host receipts and leaves conversation state unchanged", () => {
     const s = useAgentStream({ attachments: false });

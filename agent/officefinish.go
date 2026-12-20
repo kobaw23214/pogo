@@ -1,11 +1,13 @@
 package agent
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
 	"sync"
 
+	"github.com/yosukeno/pogo/llm"
 	"github.com/yosukeno/pogo/tools"
 )
 
@@ -25,6 +27,31 @@ type officeFinishDocument struct {
 	mutation, persisted uint64
 	saveAttempted       bool
 	blocked             bool
+}
+
+// OfficeFinishCheck is the reminder for an Office document a run changed and
+// did not save, for a host whose conversations edit shared documents through
+// the docs_office tool (tools.Office). Each Agent gets its own.
+func OfficeFinishCheck() FinishCheck {
+	s := &officeFinishState{}
+	return FinishCheck{
+		Name:       "document",
+		Order:      FinishOrderDocument,
+		BeginRun:   s.reset,
+		ToolResult: func(_ string, res tools.Result) { s.note(res.OfficeCompletion) },
+		Check: func(context.Context, llm.Message) string {
+			notice, _ := s.notice()
+			return notice
+		},
+	}
+}
+
+// reset starts a run: no change is carried over from the one before.
+func (s *officeFinishState) reset() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reminded = false
+	s.documents = nil
 }
 
 func (s *officeFinishState) note(receipt *tools.OfficeCompletionReceipt) {

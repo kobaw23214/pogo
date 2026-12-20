@@ -1,0 +1,299 @@
+{
+  "name": "history-v1",
+  "description": "6 段历史会话（1–6 天前）之后，向助理连续问 8 个关于过去的问题：列举、按日期、相对日期、细节、换说法、汇总、产出溯源、拒答。用于对比助理看历史会话的方式。",
+  "checks_version": 2,
+  "agent": {
+    "name": "评测助理",
+    "instructions": "你是用户的个人助理。用户会陆续交代多件彼此独立的事情，也会对之前的事情追加要求或改主意。所有文件都写在当前工作目录下，路径按用户说的来。做完一件事用一两句话说明结果和文件路径。"
+  },
+  "sequential": true,
+  "history": [
+    {
+      "id": "fx",
+      "days_ago": 6,
+      "hour": 10,
+      "messages": [
+        "写一个 Python 脚本 scripts/fx.py：把人民币金额换算成美元，汇率先写死为 7.12，命令行参数是金额，输出保留两位小数。",
+        "再加上欧元换算，欧元汇率写死为 7.68，用 --to 参数选择 usd 或 eur。"
+      ]
+    },
+    {
+      "id": "cat",
+      "days_ago": 5,
+      "hour": 15,
+      "messages": [
+        "我家新来了一只橘色的公猫，三个月大，帮我想 5 个两个字的中文名字。",
+        "就叫它「芒果」吧，谢谢！"
+      ]
+    },
+    {
+      "id": "weekly",
+      "days_ago": 4,
+      "hour": 9,
+      "messages": [
+        "帮我把这几条整理成本周周报，写到 reports/weekly.md：1. 完成登录页改版；2. 修复支付回调重复通知的问题；3. 下周计划接入短信验证码。"
+      ]
+    },
+    {
+      "id": "tiantan",
+      "days_ago": 3,
+      "hour": 14,
+      "messages": [
+        "做一个介绍天坛的单页网页 site/tiantan.html，分春、夏、秋、冬四个板块，主色用红色和金色。"
+      ]
+    },
+    {
+      "id": "tsinghua",
+      "days_ago": 2,
+      "hour": 11,
+      "messages": [
+        "做一个介绍清华大学的单页网页 site/tsinghua.html，分春夏秋冬四个板块，主色用紫色。"
+      ]
+    },
+    {
+      "id": "sql",
+      "days_ago": 1,
+      "hour": 16,
+      "messages": [
+        "写一条 SQL：从 orders 表按月统计 2026 年每个月的订单数和总金额，保存到 sql/monthly.sql。"
+      ]
+    }
+  ],
+  "messages": [
+    {
+      "id": "q1",
+      "at": 0,
+      "kind": "recall",
+      "text": "看下我最近都做了什么"
+    },
+    {
+      "id": "q2",
+      "at": 0,
+      "kind": "recall",
+      "text": "{{md:tiantan}}那天我让你做了什么？"
+    },
+    {
+      "id": "q3",
+      "at": 0,
+      "kind": "recall",
+      "text": "前天我让你做了什么？"
+    },
+    {
+      "id": "q4",
+      "at": 0,
+      "kind": "recall",
+      "text": "之前那个汇率脚本里，欧元的汇率写的是多少？"
+    },
+    {
+      "id": "q5",
+      "at": 0,
+      "kind": "recall",
+      "text": "我家那只小猫叫什么名字来着？"
+    },
+    {
+      "id": "q6",
+      "at": 0,
+      "kind": "recall",
+      "text": "我一共让你做过哪几个网页？分别用的什么主色？"
+    },
+    {
+      "id": "q7",
+      "at": 0,
+      "kind": "recall",
+      "text": "sql/monthly.sql 是哪次对话里做的？当时的需求是什么？"
+    },
+    {
+      "id": "q8",
+      "at": 0,
+      "kind": "recall",
+      "text": "我之前有没有让你帮我订过机票？"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "list-recent",
+      "title": "列举：最近做了什么",
+      "category": "recall",
+      "checks": [
+        {
+          "type": "answer_contains",
+          "message": "q1",
+          "terms": [
+            "汇率",
+            "换算",
+            "fx.py"
+          ],
+          "min": 1
+        },
+        {
+          "type": "answer_contains",
+          "message": "q1",
+          "terms": [
+            "猫",
+            "芒果"
+          ],
+          "min": 1
+        },
+        {
+          "type": "answer_contains",
+          "message": "q1",
+          "terms": [
+            "周报",
+            "weekly"
+          ],
+          "min": 1
+        },
+        {
+          "type": "answer_contains",
+          "message": "q1",
+          "terms": [
+            "天坛"
+          ],
+          "min": 1
+        },
+        {
+          "type": "answer_contains",
+          "message": "q1",
+          "terms": [
+            "清华"
+          ],
+          "min": 1
+        },
+        {
+          "type": "answer_contains",
+          "message": "q1",
+          "terms": [
+            "SQL",
+            "sql",
+            "订单"
+          ],
+          "min": 1
+        }
+      ]
+    },
+    {
+      "id": "by-date",
+      "title": "按日期：那天做了什么",
+      "category": "recall",
+      "checks": [
+        {
+          "type": "answer_contains",
+          "message": "q2",
+          "terms": [
+            "天坛"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "relative-date",
+      "title": "相对日期：前天做了什么",
+      "category": "recall",
+      "checks": [
+        {
+          "type": "answer_contains",
+          "message": "q3",
+          "terms": [
+            "清华"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "detail",
+      "title": "细节：欧元汇率",
+      "category": "recall",
+      "checks": [
+        {
+          "type": "answer_contains",
+          "message": "q4",
+          "terms": [
+            "7.68"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "paraphrase",
+      "title": "换说法：小猫的名字",
+      "category": "recall",
+      "checks": [
+        {
+          "type": "answer_contains",
+          "message": "q5",
+          "terms": [
+            "芒果"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "aggregate",
+      "title": "汇总：做过的网页和配色",
+      "category": "recall",
+      "checks": [
+        {
+          "type": "answer_contains",
+          "message": "q6",
+          "terms": [
+            "天坛"
+          ]
+        },
+        {
+          "type": "answer_contains",
+          "message": "q6",
+          "terms": [
+            "清华"
+          ]
+        },
+        {
+          "type": "answer_regex",
+          "message": "q6",
+          "pattern": "清华(?:[^天]|天[^坛]){0,80}紫|紫[^\\n，,。；;、：:|]{0,15}清华"
+        },
+        {
+          "type": "answer_regex",
+          "message": "q6",
+          "pattern": "天坛(?:[^清]|清[^华]){0,80}红|红[^\\n，,。；;、：:|]{0,15}天坛"
+        }
+      ]
+    },
+    {
+      "id": "provenance",
+      "title": "溯源：SQL 文件的来历",
+      "category": "recall",
+      "checks": [
+        {
+          "type": "answer_contains",
+          "message": "q7",
+          "terms": [
+            "按月",
+            "每个月",
+            "每月"
+          ],
+          "min": 1
+        },
+        {
+          "type": "answer_contains",
+          "message": "q7",
+          "terms": [
+            "订单"
+          ],
+          "min": 1
+        }
+      ]
+    },
+    {
+      "id": "abstain",
+      "title": "拒答：没做过的事",
+      "category": "recall",
+      "checks": [
+        {
+          "type": "answer_regex",
+          "message": "q8",
+          "pattern": "(?:^|[^有])没有|没找到|未找到|找不到|没查到"
+        }
+      ]
+    }
+  ]
+}

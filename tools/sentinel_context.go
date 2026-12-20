@@ -34,7 +34,7 @@ func (r *Registry) WithSentinelEvent(enabled bool) (*Registry, error) {
 	}
 	next := NewRegistry(base...)
 	next.mcpStart, next.readOnly, next.spillDir = start, r.readOnly, r.spillDir
-	next.results, next.scopedOutputRoot, next.nativeTools = r.results, r.scopedOutputRoot, r.nativeTools
+	next.results, next.scopedOutputRoot, next.nativeTools, next.commandScope = r.results, r.scopedOutputRoot, r.nativeTools, r.commandScope
 	next.resultDelivery = CloneResultDeliveryPolicy(r.resultDelivery)
 	next.sentinelEvent = enabled
 	return next, nil

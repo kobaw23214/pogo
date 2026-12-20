@@ -76,7 +76,7 @@ func (s *Subagent) wireGate(cmd *exec.Cmd, subagentID string) (func(), error) {
 	cmd.ExtraFiles = append(cmd.ExtraFiles, reqW, verR)
 	cmd.Env = append(cmd.Env, EnvGateFD+"="+strconv.Itoa(base))
 	root, full := fileAccessSnapshot(s.FileAccess, s.Cwd)
-	cmd.Env = fileAccessChildEnv(cmd.Env, root, full)
+	cmd.Env = fileAccessChildEnv(cmd.Env, root, full, s.FileAccess != nil && s.FileAccess.Confine, memoryFenceEnv(s.FileAccess))
 
 	done := make(chan struct{})
 	go func() {

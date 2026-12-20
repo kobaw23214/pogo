@@ -74,7 +74,7 @@ for (const task of TASKS) test(`reference browser solution: ${task.id}`, { timeo
   } finally { await request(`/sessions/${id}`, 'DELETE'); }
 });
 
-// Asynchronous results (iframe receipt, delayed fetches, SPA re-render, popup
+// Asynchronous results (iframe receipt, delayed fetches, SPA re-render, new
 // tab) must already be in the reply of the action that caused them, so a model
 // does not spend another turn waiting or re-observing. The reference scripts
 // keep their explicit waits; this inspects the replies they received.
@@ -91,8 +91,11 @@ test('post-action replies already contain the asynchronous results tasks depend 
     },
     'spa-a': log => assert.match(log.find(e => e.args.action === 'click').reply.text, /Pending: 3/),
     'tabs-a': log => {
-      const { reply } = log.find(e => e.args.action === 'click' && e.args.target === '#quote');
-      assert.deepEqual(reply.opened_tabs.map(t => t.id), [reply.active_tab]);
+      // An ordinary target=_blank link stays in the current tab, so the
+      // reference opens each one in a tab of its own instead of clicking it.
+      const home = log.find(e => e.args.action === 'navigate').reply.active_tab;
+      const { reply } = log.find(e => e.args.action === 'tab' && e.args.tab_action === 'new' && e.args.url.endsWith('/quote'));
+      assert.notEqual(reply.active_tab, home);
       assert.match(reply.text, /Quote Q-\d+/);
       // The quote page's /visit ping is never read; it must not look pending.
       assert.equal(reply.pending_requests, undefined);

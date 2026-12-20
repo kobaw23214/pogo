@@ -138,6 +138,9 @@ func (s *Server) officeAccessDocument(r *http.Request, conversation, requestedPa
 	if !validID(conversation) || !s.ownsSession(r, conversation) {
 		return nil, "", "", nil, officeFail(404, "CONVERSATION_NOT_FOUND", "会话不存在。")
 	}
+	if r.Method != http.MethodGet && s.roomViewer(r, conversation) {
+		return nil, "", "", nil, officeFail(403, "READ_ONLY_MEMBER", "观察者只能查看，不能打开或编辑文档。")
+	}
 	session, err := s.mgr.Get(conversation)
 	if err != nil {
 		return nil, "", "", nil, officeFail(404, "CONVERSATION_NOT_FOUND", "会话不存在。")
@@ -801,7 +804,7 @@ func (s *Server) handleOfficeSavedCopy(w http.ResponseWriter, r *http.Request) {
 		officeHTTPError(w, err)
 		return
 	}
-	copyPanel, err := officePanelPath(s.requestRoot(r), target)
+	copyPanel, err := officePanelPath(s.officeRoot(r, session.owner), target)
 	if err != nil {
 		officeHTTPError(w, err)
 		return

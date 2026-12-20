@@ -49,6 +49,80 @@ func shellFixtureRecord(t *testing.T, r *ShellJobRunner, status, output string) 
 	return record
 }
 
+func TestBackgroundBashTimeoutConfiguration(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want time.Duration
+	}{{"", MaxBashTimeout}, {"36000", MaxBashTimeout}, {"-1m", MaxBashTimeout}, {"0s", MaxBashTimeout}, {" 12h ", 12 * time.Hour}, {"24h", 24 * time.Hour}, {"25h", 24 * time.Hour}, {"50ms", 50 * time.Millisecond}} {
+		t.Run(tc.raw, func(t *testing.T) {
+			t.Setenv(envBackgroundBashMaxTimeout, tc.raw)
+			if got := configuredBackgroundBashMaxTimeout(); got != tc.want {
+				t.Fatalf("configured maximum: got %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestOnlyExplicitBackgroundBashCanRequestExtendedTimeout(t *testing.T) {
+	t.Setenv(envBackgroundBashMaxTimeout, "12h")
+	managed := &Bash{Jobs: shellFixtureRunner(t, t.TempDir())}
+	foregroundOnly := &Bash{}
+	for _, tc := range []struct {
+		name string
+		tool *Bash
+		args bashArgs
+		want time.Duration
+	}{
+		{"explicit long background", managed, bashArgs{RunInBackground: true, Timeout: 36000}, 10 * time.Hour},
+		{"background request exceeds cap", managed, bashArgs{RunInBackground: true, Timeout: 1e300}, 12 * time.Hour},
+		{"shorter requested deadline", managed, bashArgs{RunInBackground: true, Timeout: 1.5}, 1500 * time.Millisecond},
+		{"background default covers delayed commands without requesting the extended cap", managed, bashArgs{RunInBackground: true}, MaxBashTimeout},
+		{"host default override", &Bash{Jobs: managed.Jobs, Timeout: time.Minute}, bashArgs{RunInBackground: true}, time.Minute},
+		{"foreground default", managed, bashArgs{}, DefaultBashTimeout},
+		{"ordinary foreground tool", foregroundOnly, bashArgs{Timeout: 36000}, MaxBashTimeout},
+		{"synchronous or timeout handoff", managed, bashArgs{Timeout: 36000}, MaxBashTimeout},
+		{"yield changes no deadline", managed, bashArgs{Timeout: 36000, YieldAfter: 1}, MaxBashTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.tool.timeLimit(tc.args); got != tc.want {
+				t.Fatalf("run deadline: got %s, want %s", got, tc.want)
+			}
+		})
+	}
+	for _, schema := range []map[string]any{managed.InputSchema(), managed.Schema()} {
+		timeout := schema["properties"].(map[string]any)["timeout"].(map[string]any)
+		if timeout["maximum"] != (12*time.Hour).Seconds() || !strings.Contains(timeout["description"].(string), "run_in_background=true") {
+			t.Fatalf("managed timeout schema: %+v", timeout)
+		}
+	}
+	if _, err := foregroundOnly.Execute(context.Background(), json.RawMessage(`{"command":"pwd","run_in_background":true,"timeout":36000}`)); err == nil {
+		t.Fatal("foreground-only runner accepted a managed request")
+	}
+}
+
+func TestBackgroundBashTimeoutReachesProcess(t *testing.T) {
+	t.Setenv(envBackgroundBashMaxTimeout, "80ms")
+	f := newHandoffFixture(t, 0)
+	for _, tc := range []struct {
+		name string
+		args string
+	}{
+		{"explicit timeout is capped", `{"command":"sleep 5","run_in_background":true,"timeout":36000}`},
+		{"default is capped", `{"command":"sleep 5","run_in_background":true}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			receipt, err := f.bash.Execute(context.Background(), json.RawMessage(tc.args))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := awaitRecord(t, f.completed, "background command timeout")
+			if got.TaskID != receipt.Details.(BashDetails).TaskID || got.Status != "timed_out" {
+				t.Fatalf("expected the accepted command to time out, got %+v", got)
+			}
+		})
+	}
+}
+
 func TestShellRecoveryRetainsOutputAndAcknowledgesExactNotification(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "jobs")
 	r := shellFixtureRunner(t, dir)
@@ -78,6 +152,29 @@ func TestShellRecoveryRetainsOutputAndAcknowledgesExactNotification(t *testing.T
 	final := shellFixtureRunner(t, dir)
 	if len(final.PendingNotifications()) != 0 {
 		t.Fatal("acknowledgement did not survive reopening")
+	}
+}
+
+func TestForegroundRecordStaysOutOfBackgroundTools(t *testing.T) {
+	r := shellFixtureRunner(t, t.TempDir())
+	record := shellFixtureRecord(t, r, "completed", "foreground result")
+	// A command that finished before yield_after retained a foreground receipt.
+	r.jobs[record.TaskID].disk.Background = false
+	for _, tool := range []Tool{&ShellTask{Jobs: r}, &ShellTasks{Jobs: r}} {
+		args := json.RawMessage(`{"active_only":false}`)
+		if tool.Name() == ShellTaskName {
+			args = json.RawMessage(`{"action":"list","active_only":false}`)
+		}
+		result, err := tool.Execute(context.Background(), args)
+		if err != nil || result.Text != `{"tasks":[]}` {
+			t.Fatalf("%s returned %+v, %v", tool.Name(), result, err)
+		}
+	}
+	if _, err := r.Output(record.TaskID, 0, 64); !errors.Is(err, ErrShellJobNotFound) {
+		t.Fatalf("foreground output lookup: %v", err)
+	}
+	if err := r.Stop(record.TaskID, ""); !errors.Is(err, ErrShellJobNotFound) {
+		t.Fatalf("foreground stop: %v", err)
 	}
 }
 
@@ -152,11 +249,13 @@ func TestShellHelpersFollowBashSelectionAndRunningReceiptHasNoExitCode(t *testin
 			t.Fatal("foreground-only Bash advertises background support")
 		}
 	}
-	data, err := json.Marshal(BashDetails{TaskID: "shell_fixture", Background: true, Status: "running"})
-	if err != nil || strings.Contains(string(data), "exit_code") {
-		t.Fatalf("running receipt fabricated an exit: %s, %v", data, err)
+	for _, status := range []string{"queued", "running"} {
+		data, err := json.Marshal(BashDetails{TaskID: "shell_fixture", Background: true, Status: status})
+		if err != nil || strings.Contains(string(data), "exit_code") {
+			t.Fatalf("%s receipt fabricated an exit: %s, %v", status, data, err)
+		}
 	}
-	data, err = json.Marshal(BashDetails{ExitCode: 0})
+	data, err := json.Marshal(BashDetails{ExitCode: 0})
 	if err != nil || !strings.Contains(string(data), `"exit_code":0`) {
 		t.Fatalf("completed zero exit missing: %s, %v", data, err)
 	}
@@ -351,5 +450,25 @@ func TestShellOutputBatchesRefreshes(t *testing.T) {
 	}
 	if job.savedBytes != 3+256<<10 || job.disk.OutputBytes != 3+256<<10 {
 		t.Fatalf("large flush lost bytes: saved=%d total=%d", job.savedBytes, job.disk.OutputBytes)
+	}
+}
+
+// The receipt of a command started in the background tells the model to end
+// its reply: the result comes back as a new message, and a reply that goes on
+// "waiting" is what invented a user's request on 11-19.
+func TestABackgroundReceiptSaysToEndTheReply(t *testing.T) {
+	f := newHandoffFixture(t, 0)
+	receipt, err := f.bash.Execute(context.Background(), json.RawMessage(`{"command":"sleep 5","run_in_background":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := receipt.Details.(BashDetails)
+	for _, want := range []string{d.TaskID, "End your reply now", "new message when the command exits", "Do not wait for it, poll it, or write that you are waiting"} {
+		if !strings.Contains(receipt.Text, want) {
+			t.Errorf("receipt %q lacks %q", receipt.Text, want)
+		}
+	}
+	if !d.Background || (d.Status != "queued" && d.Status != "running") {
+		t.Errorf("details = %+v; want a background launch", d)
 	}
 }

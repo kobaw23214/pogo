@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { starterSample } from "@/components/starterSample";
-import { starterIconNames } from "@/components/starterIcons";
+import { STARTER_ICONS_NOT_FOR_OPENERS, openerIconName, starterIconFor, starterIconNames } from "@/components/starterIcons";
 
 // A copy of the Go side's skills.starterIcons. The list lives there because the
 // server is what enforces it; this copy exists so the frontend table and the
@@ -23,6 +23,33 @@ const serverIcons = [
 describe("the closed icon set", () => {
   it("renders the same fifty names the server validates", () => {
     expect([...starterIconNames].sort()).toEqual([...serverIcons].sort());
+  });
+});
+
+// An opening suggestion's icon says what the task is about. A mark that only
+// says "this is an AI" says nothing there — every suggestion goes to the Agent
+// — and the model that writes suggestions reached for the little robot.
+describe("an opening suggestion's icon", () => {
+  it("is never a mark that only says AI: one saved with it is drawn as 'say this'", () => {
+    expect(STARTER_ICONS_NOT_FOR_OPENERS).toEqual(["robot", "wand"]);
+    for (const name of STARTER_ICONS_NOT_FOR_OPENERS) {
+      expect(openerIconName(name)).toBe("message");
+      // Still a name the server accepts and a shortcut may use.
+      expect(starterIconNames).toContain(name);
+      expect(starterIconFor(name)).not.toBeNull();
+    }
+    expect(starterIconFor("message")).not.toBeNull();
+  });
+
+  it("is its own otherwise, and nothing when none was chosen", () => {
+    expect(openerIconName("search")).toBe("search");
+    expect(openerIconName("spark")).toBe("spark");
+    expect(openerIconName("")).toBe("");
+    expect(openerIconName(undefined)).toBeUndefined();
+  });
+
+  it("has no suggestion in the sample that uses one", () => {
+    expect(starterSample.cards.filter((card) => STARTER_ICONS_NOT_FOR_OPENERS.includes(card.icon ?? ""))).toEqual([]);
   });
 });
 

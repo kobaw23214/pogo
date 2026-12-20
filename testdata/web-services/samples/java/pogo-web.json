@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "name": "sample-java",
+  "profile": "java-web",
+  "version": "17",
+  "build": [
+    { "toolchain": "java", "argv": ["mvn", "-B", "-DskipTests", "package"] }
+  ],
+  "test": [
+    { "toolchain": "java", "argv": ["mvn", "-B", "test"], "report": "target/surefire-reports/*.xml" }
+  ],
+  "artifact": { "include": ["target/sample-java-*.jar"], "entry": "target/sample-java-*.jar" },
+  "start": ["java", "-jar", "{{ARTIFACT}}"],
+  "health": "/health",
+  "start_timeout_seconds": 120,
+  "resources": { "cpus": 1, "memory_mib": 512, "pids": 256 },
+  "env": [
+    { "name": "APP_MODE", "value": "demo" },
+    { "name": "API_TOKEN", "secret": true }
+  ]
+}

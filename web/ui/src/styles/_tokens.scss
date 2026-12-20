@@ -1,0 +1,97 @@
+/* Type, shape and motion: the structural half of the design tokens.
+
+   No skin overrides these, so they are not among the Paper colours in
+   styles.scss. The values are the design boards' (docs/design/ui-details 10,
+   11, 32, 33), and styles/tokens.test.ts keeps the source from growing a
+   sixth size or a fifth radius again. */
+:root {
+  /* Type: five sizes and one mono, each a size with its line height. 12px is
+     the floor — nothing in the interface is set smaller. Written in rem, so
+     text follows the reader's own text size (ui-details 46): the pixels below
+     are at the browser's default of 16; 200% doubles every one of them.
+
+       title  20/28  600   page and dialog titles
+       body   16/28        answers, questions, the composer
+       ui     14/22        buttons, menus, the sidebar, cards; 500 to emphasise
+       aux    13/20        process rows, descriptions, toolbar controls
+       note   12/18        times, counts, tags
+       code   13/20  mono  code blocks, commands, paths */
+  --pg-font-title: 1.25rem;
+  --pg-line-title: 1.75rem;
+  --pg-font-body: 1rem;
+  --pg-line-body: 1.75rem;
+  --pg-font-ui: 0.875rem;
+  --pg-line-ui: 1.375rem;
+  --pg-font-aux: 0.8125rem;
+  --pg-line-aux: 1.25rem;
+  --pg-font-note: 0.75rem;
+  --pg-line-note: 1.125rem;
+  --pg-font-code: 0.8125rem;
+  --pg-line-code: 1.25rem;
+
+  /* Radii: four, named for what they round, and the pill.
+
+       tag       6  tags, badges, key caps
+       control   8  buttons, inputs, list rows
+       card     12  cards, content blocks, menus and popovers
+       bubble   16  the composer, message bubbles, the confirm card
+       full         avatars, dots, pills
+
+     Element's own two follow the same scale (base is control, small is tag). */
+  --pg-radius-tag: 6px;
+  --pg-radius-control: 8px;
+  --pg-radius-card: 12px;
+  --pg-radius-bubble: 16px;
+  --pg-radius-full: 999px;
+
+  /* Motion: three durations and one curve — quick off the mark, settled at the
+     end, never a bounce. Leaving is one step faster than arriving: what took
+     mid to appear takes fast to go, what took slow takes mid.
+
+       fast  120ms  hover, press, tick, icon swap, menus, tooltips
+       mid   180ms  cards, dialogs and toasts arriving
+       slow  240ms  panels and folds, the things that change layout
+
+     Only opacity and transform move; the one thing that changes height is a
+     fold, through grid-template-rows. */
+  --pg-dur-fast: 120ms;
+  --pg-dur-mid: 180ms;
+  --pg-dur-slow: 240ms;
+  --pg-ease: cubic-bezier(0.2, 0, 0.38, 0.9);
+  /* The shorthand most components reach for: "transition: color var(--pg-transition)". */
+  --pg-transition: var(--pg-dur-fast) var(--pg-ease);
+  /* A row, a card, a tab under the press: a veil of the ink over whatever fill
+     it has, one step deeper than its hover (styles/_press.scss). */
+  --pg-press: color-mix(in srgb, var(--el-text-color-primary) 5%, transparent);
+  /* What travels as far as the window is wide: the browser going immersive
+     and coming back, the floating conversation folding into its pill. Longer
+     than a panel, and on a second curve with a longer tail. Scripts move
+     these (agent/motionTokens.ts holds the same numbers); a stylesheet that
+     ever joins in takes them from here. */
+  --pg-dur-stage-in: 420ms;
+  --pg-dur-stage-out: 340ms;
+  --pg-dur-float-in: 260ms;
+  --pg-dur-float-out: 220ms;
+  --pg-ease-stage: cubic-bezier(0.22, 1, 0.36, 1);
+  /* The one thing allowed to loop: the breathing dot that means "in progress"
+     (components/base/PgBreathingDot.vue). animation: var(--pg-breathe). */
+  --pg-breathe: pg-breathe 1.6s ease-in-out infinite;
+  /* And a skeleton's blocks, breathing at the same pace while the content loads. */
+  --pg-skeleton: pg-skeleton 1.6s ease-in-out infinite;
+  /* A spinner, for a wait that ends in a moment (components/base/PgSpinner.vue
+     and the few panes that draw their own ring): one turn in 0.8s, wherever
+     it is. They used to turn in 0.8, 0.9 and 1 second. */
+  --pg-spin: pg-spin 0.8s linear infinite;
+
+  /* Layers above Element's own overlays, which count up from 2000. */
+  --pg-z-popup: 10000;
+  --pg-z-toast: 10100;
+  --pg-z-tip: 10200;
+
+  /* Element Plus ships 300ms and its own two curves; menus, dialogs and every
+     hover transition it draws follow these four variables. */
+  --el-transition-duration: var(--pg-dur-mid);
+  --el-transition-duration-fast: var(--pg-dur-fast);
+  --el-transition-function-ease-in-out-bezier: var(--pg-ease);
+  --el-transition-function-fast-bezier: var(--pg-ease);
+}

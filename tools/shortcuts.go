@@ -72,6 +72,23 @@ func (*ShortcutCreate) Description() string {
 	return "Create one private shortcut for the current Agent. Supply a flat graph: root_id selects one node; ordered parts use text, an authorized ref_id, or node_id for new inline nested cards. Every node must be reachable and acyclic. Only the root is published; new children remain snapshots inside it. Limits apply after expansion: 5 shortcut levels including root, 512 nodes and 256 KiB including metadata. Reuse the same request_id for an identical retry; use a new request_id for changed content. parent_id may identify only this Agent's private folder. Referenced files are copied safely; originals remain unchanged. This does not update an existing shortcut or grant referenced Skills."
 }
 
+// shortcutLanguages are the highlighting languages a card may name
+// (skills.ValidShortcutLanguage; an empty one means plain text).
+var shortcutLanguages = []string{"text", "go", "ts", "java", "c", "python", "rust", "sql", "yara", "css", "xml", "json", "shell", "bash", "yaml", "yml", "properties", "markdown"}
+
+// shortcutGraphUsage is the shape and the limits of a card graph. The
+// declaration of shortcut_manage names the fields and leaves this out: it is
+// what a refused create or update is answered with, so it is read by the call
+// that needs it instead of being sent with every request.
+func shortcutGraphUsage() string {
+	return "Shortcut graph: nodes is one flat list of new cards in any order, and root_id is the local_id of the one to publish. " +
+		"A node is {local_id, title, parts, icon?, language?}: local_id is unique within the call (1-160 letters, digits, underscores or hyphens), title is not empty and at most 120 characters, parts is not empty. " +
+		"A part is {kind:\"text\", text} (exact text, whitespace included), {kind:\"ref\", ref_id} (an opaque handle the host issued) or {kind:\"node\", node_id} (the local_id of a new inline child); the order of parts is the order of the content. " +
+		"Every node must be reachable from the root and none may refer to an ancestor. " +
+		fmt.Sprintf("After expansion a shortcut has at most %d levels including the root, %d nodes and %d KiB including metadata. ", shortcuts.MaxDepth, shortcuts.MaxNodes, shortcuts.MaxBytes>>10) +
+		"language is one of " + strings.Join(shortcutLanguages, ", ") + "; omit it for plain text."
+}
+
 func shortcutObject(required []string, props map[string]any) map[string]any {
 	out := object(required, props)
 	out["additionalProperties"] = false
@@ -100,7 +117,7 @@ func shortcutGraphSchema() map[string]any {
 		"local_id": prop("string", "Unique request-local identifier, letters/digits/underscore/hyphen"),
 		"title":    prop("string", "Card title, at most 120 Unicode characters"),
 		"icon":     prop("string", "Optional icon name; omit for no icon"),
-		"language": map[string]any{"type": "string", "enum": []string{"text", "go", "ts", "java", "c", "python", "rust", "sql", "yara", "css", "xml", "json", "shell", "bash", "yaml", "yml", "properties", "markdown"}},
+		"language": map[string]any{"type": "string", "enum": shortcutLanguages},
 		"parts":    map[string]any{"type": "array", "items": part},
 	})
 	return shortcutObject([]string{"root_id", "nodes"}, map[string]any{

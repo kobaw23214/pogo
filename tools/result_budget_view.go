@@ -129,7 +129,7 @@ func resultModelBudgetBytes(tokens int64) int {
 // incomplete when retaining that observation for budget recovery.
 func resultBudgetIsReturnedPage(tool string) bool {
 	switch tool {
-	case "read", "ls", "find", "grep", "todo":
+	case "read", "ls", WorkspaceInfoName, MemorySearchName, "find", "grep", "todo":
 		return true
 	default:
 		return false

@@ -58,8 +58,10 @@ func officeOwnerPath(manager *Manager, owner *identity.Scope, input string) (str
 	if strings.HasPrefix(clean, prefix+"/") {
 		return strings.TrimPrefix(clean, prefix+"/"), true, nil
 	}
-	if clean == "users" || strings.HasPrefix(clean, "users/") {
-		return "", false, officeFail(400, "PATH_REJECTED", "文档不在当前账号工作区。")
+	for _, top := range []string{"users", "rooms"} {
+		if clean == top || strings.HasPrefix(clean, top+"/") {
+			return "", false, officeFail(400, "PATH_REJECTED", "文档不在当前账号工作区。")
+		}
 	}
 	return clean, false, nil
 }
@@ -91,13 +93,24 @@ func (s *Server) officeRequestedPath(r *http.Request, owner *identity.Scope, inp
 	if err != nil {
 		return "", "", err
 	}
-	root := s.requestRoot(r)
+	root := s.officeRoot(r, owner)
 	absolute, err := tools.Resolve(root, path)
 	if err != nil {
 		return "", "", officeFail(400, "PATH_REJECTED", "文档不在当前账号工作区。")
 	}
 	canonical, err := officePanelPath(root, absolute)
 	return absolute, canonical, err
+}
+
+// officeRoot is the tree an Office request's paths are relative to. In a
+// group conversation that is the room's root, whichever member asks: the
+// documents are the room's, like its other files. Everywhere else it is the
+// requester's own root, as it always was.
+func (s *Server) officeRoot(r *http.Request, owner *identity.Scope) string {
+	if owner != nil && owner.IsRoom() {
+		return s.mgr.UserRoot(*owner)
+	}
+	return s.requestRoot(r)
 }
 
 // recoverOpenClaim only retrieves this exact authenticated opener's claim. It

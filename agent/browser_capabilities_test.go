@@ -22,7 +22,7 @@ func (capabilityBrowserLink) Execute(context.Context, json.RawMessage) (tools.Br
 func TestBrowserModelVisionRefreshesActualSchemasAndAccounting(t *testing.T) {
 	b := &tools.Browser{Link: capabilityBrowserLink{}, ImageMode: tools.BrowserImageNone}
 	client := &viewClient{}
-	a := New(Config{Client: client, Registry: tools.NewRegistry(b)})
+	a := newWithEvidence(Config{Client: client, Registry: tools.NewRegistry(b)})
 	a.SetMessages([]llm.Message{llm.UserText("keep history")})
 	a.SetUsage(llm.Usage{Input: 17}, llm.Usage{})
 	a.lastInput, a.measuredThrough = 100, len(a.messages)
@@ -57,7 +57,7 @@ func TestBrowserVisionUsesOnlyRegisteredHelperAndRefusesActiveRunChanges(t *test
 		if helper {
 			registry = tools.NewRegistry(b, &tools.ImageAnalyze{})
 		}
-		a := New(Config{Client: &viewClient{}, Registry: registry})
+		a := newWithEvidence(Config{Client: &viewClient{}, Registry: registry})
 		a.running = true
 		if err := a.SetBrowserModelVision(false); err == nil || b.ImageMode != tools.BrowserImageDirect {
 			t.Fatal("active run allowed changing the browser contract")

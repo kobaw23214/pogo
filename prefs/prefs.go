@@ -48,6 +48,17 @@ const maxRetentionDays = 3650
 // unattended-looking cap is exactly what DefaultMaxTurns exists to prevent.
 const MaxTurnsBound = 1000
 
+const (
+	DefaultAssistantMaxRunning = 10
+	AssistantMaxRunningBound   = 100
+)
+
+// WorkflowTimeLimitBound bounds the WorkflowTimeLimitMinutes override: one
+// day. A workflow execution holds one of the server's two background
+// execution slots for as long as it runs, so a longer limit can keep every
+// scheduled task waiting for longer; beyond a day the value is a typo.
+const WorkflowTimeLimitBound = 24 * 60
+
 // Prefs is the whole preferences file. Unknown fields in the file are
 // tolerated on load (forward-compatible: an older binary must not choke on a
 // newer one's settings); unknown fields in memory do not exist.
@@ -88,6 +99,19 @@ type Prefs struct {
 	// value at each run's end, so a change applies to the next run of an
 	// already-open conversation without a reload.
 	MemoryAuto bool `json:"memory_auto,omitempty"`
+	// MemoryConsolidate turns on the automatic memory consolidation of each
+	// Agent (web/memory_consolidate.go): proposals for review, about once a
+	// day when conversations ended since. False leaves it to the memory page.
+	MemoryConsolidate bool `json:"memory_consolidate,omitempty"`
+	// WorkflowTimeLimitMinutes is the runtime override of how long one
+	// execution of an Agent workflow may spend executing before it is stopped
+	// as timed out, in minutes. 0 means the built-in default (two hours). Set
+	// by the settings dialog's workflow page; a change applies to executions
+	// that start after it, without a restart (web/agent_workflow_budget.go).
+	WorkflowTimeLimitMinutes int `json:"workflow_time_limit_minutes,omitempty"`
+	// AssistantMaxRunning limits simultaneous delegated conversations per
+	// assistant. Older files omit it, so zero uses DefaultAssistantMaxRunning.
+	AssistantMaxRunning int `json:"assistant_max_running,omitempty"`
 }
 
 // Default is the configuration of a machine with no preferences file.
@@ -123,6 +147,14 @@ func (p Prefs) Validate() error {
 	if p.MaxTurns < 0 || p.MaxTurns > MaxTurnsBound {
 		return fmt.Errorf("max_turns must be 0 (unlimited) or 1..%d, got %d",
 			MaxTurnsBound, p.MaxTurns)
+	}
+	if p.WorkflowTimeLimitMinutes < 0 || p.WorkflowTimeLimitMinutes > WorkflowTimeLimitBound {
+		return fmt.Errorf("workflow_time_limit_minutes must be 0 (the default) or 1..%d, got %d",
+			WorkflowTimeLimitBound, p.WorkflowTimeLimitMinutes)
+	}
+	if p.AssistantMaxRunning < 0 || p.AssistantMaxRunning > AssistantMaxRunningBound {
+		return fmt.Errorf("assistant_max_running must be 0 (the default) or 1..%d, got %d",
+			AssistantMaxRunningBound, p.AssistantMaxRunning)
 	}
 	return nil
 }

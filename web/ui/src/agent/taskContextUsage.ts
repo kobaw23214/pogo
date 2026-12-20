@@ -1,4 +1,4 @@
-import { createContextUsageReader, type ContextReading } from "./contextUsage";
+import { contextUsageWindow, createContextUsageReader, type ContextReading } from "./contextUsage";
 import type { TaskContextSnapshot } from "./taskSessionSnapshot";
 
 /** The reading is carried with its authenticated execution scope, so a parent
@@ -31,7 +31,7 @@ export function createTaskContextUsageReader() {
       const liveRunId = snapshot.run.active ? snapshot.run.run_id || snapshot.live.run_id : snapshot.live.active ? snapshot.live.run_id : undefined;
       if (latestUser?.run_id !== activeRunId || liveRunId && liveRunId !== activeRunId) { previous = null; return null; }
     }
-    const reading = read({ used: snapshot.context_tokens || 0, window: snapshot.run.context_window || 0,
+    const reading = read({ used: snapshot.context_tokens || 0, window: contextUsageWindow(snapshot.run),
       overhead: snapshot.overhead_tokens || 0, estimated: snapshot.context_estimated, messages: snapshot.messages, results: snapshot.results });
     const next: TaskContextReading = { ...reading, sessionId, ...(activeRunId ? { activeRunId } : {}), ...(snapshot.run.model ? { model: snapshot.run.model } : {}),
       ...(snapshot.clear_trigger ? { clearTrigger: snapshot.clear_trigger } : {}), ...(stale ? { stale: true } : {}) };

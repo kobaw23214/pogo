@@ -49,10 +49,12 @@ async function loadMermaid() {
           background: canvas,
           primaryColor: cssVar("--pg-diagram-node", "#f4f4f5"),
           primaryTextColor: ink,
-          primaryBorderColor: cssVar("--el-border-color-dark", "#6b7280"),
+          // The frame's own tones (ui-details 06): a node's edge is the border colour
+          // of a control, and a connector the quiet ink that still clears 4.5:1.
+          primaryBorderColor: cssVar("--el-border-color", "#d3ccc2"),
           secondaryColor: cssVar("--pg-diagram-alt", "#fefce8"),
           tertiaryColor: cssVar("--el-fill-color-lighter", "#f8fafc"),
-          lineColor: cssVar("--el-text-color-regular", "#374151"),
+          lineColor: cssVar("--el-text-color-placeholder", "#79736a"),
           textColor: ink,
           clusterBkg: cssVar("--pg-diagram-cluster", "#fffde7"),
           clusterBorder: cssVar("--el-border-color", "#c9bc64"),
@@ -123,6 +125,22 @@ async function sanitizeSVG(input: string): Promise<string> {
     }
   }
   return svg.outerHTML;
+}
+
+/**
+ * Checks a source against mermaid's own parser without drawing it: null when
+ * it parses, mermaid's message when it does not. It is how a block that may be
+ * mended or written again is judged (blocks/blockRepair.ts). Mermaid failing
+ * to load is not the source's fault, and rejects instead.
+ */
+export async function parseMermaid(source: string): Promise<string | null> {
+  const mermaid = await loadMermaid();
+  try {
+    await mermaid.parse(source);
+    return null;
+  } catch (cause) {
+    return cause instanceof Error ? cause.message : String(cause);
+  }
 }
 
 export async function renderMermaid(source: string): Promise<string> {

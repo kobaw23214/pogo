@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildTimeline } from "./timeline";
-import { buildConversationExchanges, buildExchanges, foldable } from "./exchanges";
+import { buildConversationExchanges, buildExchanges, exchangeAfter, firstWords, foldable, latestTurnIndex, spanStartLabel } from "./exchanges";
 import { emptyLive, type Message, type ToolResult } from "@/api/types";
 
 // Fixture helpers mirror timeline.test.ts: buildTimeline is the real input
@@ -125,7 +125,7 @@ describe("buildExchanges", () => {
     expect(foldable(buildExchanges(silent, false)[0])).toBe(false);
   });
 
-  it("counts calls, failures and touched files", () => {
+  it("counts calls, failures and the files that changed", () => {
     const items = buildTimeline(
       [
         user("u1", "a"),
@@ -141,7 +141,17 @@ describe("buildExchanges", () => {
       emptyLive(),
     );
     const ex = buildExchanges(items, false)[0];
-    expect(ex.stats).toEqual({ calls: 4, failed: 1, files: 2, tools: { bash: 1, edit: 2, write: 1 } });
+    // b.ts was never written: its write failed.
+    expect(ex.stats).toEqual({ calls: 4, failed: 1, files: 1, tools: { bash: 1, edit: 2, write: 1 } });
+  });
+
+  it("does not count a write plan mode turned away as a touched file", () => {
+    const items = buildTimeline(
+      [user("u1", "a"), assistant("m1", [{ type: "tool_use", id: "c1", name: "write", input: { path: "notes.md" } }]), assistant("m2", [{ type: "text", text: "done" }])],
+      { c1: { ...result("c1", { is_error: true }), text: "Plan mode is on: nothing may be changed yet, so this call was not run." } },
+      emptyLive(),
+    );
+    expect(buildExchanges(items, false)[0].stats.files).toBe(0);
   });
 
   it("reads the duration off message timestamps and tolerates their absence", () => {
@@ -206,5 +216,95 @@ describe("buildExchanges", () => {
     expect(nodes[1].user?.text).toBe("first");
     expect(nodes[2].compaction?.summary).toBe("summary first");
     expect(nodes[2].turns).toHaveLength(0);
+  });
+
+  it("keeps the answer above a tidy-up marker as the newest turn", () => {
+    const items = buildTimeline([
+      user("u1", "first"), assistant("m1", [{ type: "text", text: "one" }]),
+      user("u2", "second"), assistant("m2", [{ type: "text", text: "two" }]),
+    ], {}, emptyLive());
+    const card = (id: string, after: number) => ({ id, after, ts: after, summary: "s", before: 4, before_tokens: 100, after_tokens: 20 });
+    // No marker: the last entry is the newest turn.
+    expect(latestTurnIndex(buildConversationExchanges(items, [], false))).toBe(1);
+    // The conversation was tidied after the second answer: the marker is the
+    // last entry, and the second turn is still the newest.
+    const tidied = buildConversationExchanges(items, [card("end", 4)], false);
+    expect(tidied.map(node => node.id)).toEqual(["u1", "u2", "compaction:end"]);
+    expect(latestTurnIndex(tidied)).toBe(1);
+    // Tidied twice in a row, and a list of markers only.
+    expect(latestTurnIndex(buildConversationExchanges(items, [card("a", 4), card("b", 4)], false))).toBe(1);
+    expect(latestTurnIndex(buildConversationExchanges([], [card("only", 0)], false))).toBe(-1);
+    expect(latestTurnIndex([])).toBe(-1);
+  });
+});
+
+// A compaction the person aimed at one of their messages (docs/compact-at.md).
+describe("the line an aimed compaction leaves", () => {
+  const items = buildTimeline([
+    user("u1", "先看一下 parser 的结构"), assistant("m1", [{ type: "text", text: "one" }]),
+    user("u2", "把登录  和注册都改成\n新的接口，旧的先别删，等我确认"), assistant("m2", [{ type: "text", text: "two" }]),
+    user("u3", "再跑一遍测试"), assistant("m3", [{ type: "text", text: "three" }]),
+  ], {}, emptyLive());
+  const card = (over: { id: string; after: number; scope: "from" | "upto"; from?: number }) =>
+    ({ ts: 1, summary: "s", before: 2, before_tokens: 100, after_tokens: 20, ...over });
+
+  it("puts 'up to here' above the message it was aimed at", () => {
+    // The second message was aimed at: two visible messages come before it,
+    // and they are what the summary stands for.
+    const nodes = buildConversationExchanges(items, [card({ id: "upto", after: 2, scope: "upto" })], false);
+    expect(nodes.map(node => node.id)).toEqual(["u1", "compaction:upto", "u2", "u3"]);
+    expect(nodes[1].compaction?.scope).toBe("upto");
+    expect(latestTurnIndex(nodes)).toBe(3);
+  });
+
+  it("puts 'from here' where the summarised part ends and knows where it began", () => {
+    const nodes = buildConversationExchanges(items, [card({ id: "from", after: 6, scope: "from", from: 2 })], false);
+    expect(nodes.map(node => node.id)).toEqual(["u1", "u2", "u3", "compaction:from"]);
+    expect(exchangeAfter(nodes, 2)?.id).toBe("u2");
+    // Counted the same with an earlier marker in the list.
+    const twice = buildConversationExchanges(items, [card({ id: "upto", after: 2, scope: "upto" }), card({ id: "from", after: 6, scope: "from", from: 4 })], false);
+    expect(twice.map(node => node.id)).toEqual(["u1", "compaction:upto", "u2", "u3", "compaction:from"]);
+    expect(exchangeAfter(twice, 4)?.id).toBe("u3");
+    expect(exchangeAfter(twice, 0)?.id).toBe("u1");
+    // Nothing begins in the middle of an exchange, or past the end.
+    expect(exchangeAfter(nodes, 3)).toBeUndefined();
+    expect(exchangeAfter(nodes, 6)).toBeUndefined();
+  });
+
+  it("quotes the first words of the message the part began at", () => {
+    const nodes = buildConversationExchanges(items, [card({ id: "from", after: 6, scope: "from", from: 2 })], false);
+    // White space folded, sixteen characters, then an ellipsis.
+    expect(spanStartLabel(nodes, 2)).toBe("把登录 和注册都改成 新的接口，…");
+    expect(spanStartLabel(nodes, 4)).toBe("再跑一遍测试");
+    // Counted by character, not by UTF-16 unit.
+    const emoji = buildConversationExchanges(buildTimeline([
+      user("a", "first"), assistant("b", [{ type: "text", text: "one" }]),
+      user("c", "😀".repeat(20)), assistant("d", [{ type: "text", text: "two" }]),
+    ], {}, emptyLive()), [], false);
+    expect(spanStartLabel(emoji, 2)).toBe(`${"😀".repeat(16)}…`);
+    expect(firstWords("  保留\t测试命令 \n")).toBe("保留 测试命令");
+    expect(firstWords(undefined)).toBe("");
+    // No such message, or none named: the line does without.
+    expect(spanStartLabel(nodes, 3)).toBe("");
+    expect(spanStartLabel(nodes, undefined)).toBe("");
+    expect(spanStartLabel(nodes, 0)).toBe("");
+  });
+});
+
+describe("the files a turn changed", () => {
+  it("does not count a file written back with what it already said", () => {
+    const items = buildTimeline(
+      [user("u1", "a"), assistant("m1", [
+        { type: "tool_use", id: "c1", name: "write", input: { path: "Makefile" } },
+        { type: "tool_use", id: "c2", name: "edit", input: { path: "README.md" } },
+      ]), assistant("m2", [{ type: "text", text: "done" }])],
+      {
+        // What the tool records for a rewrite that changed nothing: no counts, a patch of its two header lines.
+        c1: { ...result("c1"), details: { path: "/w/Makefile", bytes: 80, created: false, patch: "--- a/Makefile\n+++ b/Makefile\n" } as never },
+        c2: { ...result("c2"), details: { path: "/w/README.md", edits: 1, diff: "-a\n+b", patch: "", added: 1, removed: 1 } as never },
+      },
+      emptyLive(),
+    );
+    expect(buildExchanges(items, false)[0].stats.files).toBe(1);
   });
 });

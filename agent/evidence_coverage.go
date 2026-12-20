@@ -845,3 +845,28 @@ func (l *evidenceLedger) CoverageNotice() (string, bool) {
 	}
 	return "[pogo] saved-result coverage checkpoint: the current task's actual model-request receipts contain only part of these selected saved results: " + string(data) + ". A completed scan/count is not delivery of all matching rows. Each undelivered_matches count applies only to that selector; another observed read may independently contain the same body. Cross-search receipts compare exact literals on the same complete delivered line only: a counterexample refutes exclusion, verified_disjoint proves only that bounded literal relation, and unknown proves no exclusion. Native selector delivery gaps remain unchanged even when other body witnesses are known. Do not infer or add properties of undelivered matches from counts, scan completion, or a decision not to rely on them. Any such property needs actual delivered body evidence from this or another read; otherwise leave it undetermined. If the existing answer is already supported within the observed scope, preserve its supported facts, exact quotations and scope without adding explanations about unseen content. Read only a necessary saved continuation with tool_result when extra detail is required; otherwise keep conclusions within the delivered evidence. Do not repeat the original tool/action, do not read unrelated pages, and do not claim remote-source completeness. Return the complete answer requested by the user after this check. Preserve the full requested format: for raw or fenced JSON, return the complete JSON with all keys, value types and schema intact. Do not reply with only an acknowledgement, a statement that the previous answer is unchanged, or a reference back to an earlier answer. This is one delivery checkpoint, not a semantic judgment of your wording.", true
 }
+
+// evidenceCoverageCheck is the coverage checkpoint. A partial page is not a
+// body-wide proof. The checkpoint is about observed delivery, not a
+// natural-language verdict: the model may read a necessary next page or
+// retain a suitably limited conclusion.
+func evidenceCoverageCheck(a *Agent, f *finishAttempt) (string, finishStep) {
+	text := f.answer.Text()
+	if f.stop != llm.StopEndTurn || f.repairing || !a.hasTurnCapacity(f.turn+1) ||
+		(parseCitationJSONObject(text) == nil && !citationReviewableProse(text)) {
+		return "", finishPass
+	}
+	if reason, _ := a.checkBudgets(); reason != "" {
+		return "", finishPass
+	}
+	notice, ok := f.run.evidence.CoverageNotice()
+	if !ok {
+		return "", finishPass
+	}
+	f.run.coveragePending = true
+	if parseCitationJSONObject(text) != nil {
+		complete := f.answer
+		f.run.coverageAnswer = &complete
+	}
+	return notice, finishAgain
+}

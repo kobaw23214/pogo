@@ -11,6 +11,18 @@
 // where a reader's chunk ends anyway.
 const CLAUSE_END = /[。！？；…，、,.!?;:\n]/;
 
+/**
+ * Settled thinking shorter than this is part of the step it led to, not a row
+ * of its own (board 15). What follows from that is said once, here: the row
+ * is not drawn (ThinkingBlock), and a moment's thought is not work to open
+ * either — an answer with nothing else behind it gets no work line (WorkLog).
+ * Thinking whose length was never recorded is kept: it may be long.
+ */
+export const THINKING_ROW_MIN_MS = 1000;
+export function thinkingIsARow(durationMs: number | undefined): boolean {
+  return durationMs === undefined || durationMs >= THINKING_ROW_MIN_MS;
+}
+
 /** Split stream text into clauses; each keeps its punctuation. The last piece
  * is the clause still being written (it has no boundary yet). */
 export function splitClauses(raw: string): string[] {
@@ -126,4 +138,13 @@ export function recentTailLines(raw: string, maxUnits = 72, count = 3): RecentTa
   }
   push(start, raw.length);
   return rows;
+}
+
+/** Rows of live thinking a collapsed thinking block previews: three, so a
+ * glance carries a whole thought, and fewer on a short window, where the
+ * preview would crowd out the conversation it sits in. How much text a row
+ * holds follows the width (StreamTailWindow measures it). */
+export function thinkingPreviewLines(viewportHeight: number): number {
+  if (!(viewportHeight >= 480)) return 1;
+  return viewportHeight >= 640 ? 3 : 2;
 }

@@ -205,9 +205,9 @@ data: {"seq":42,"ts":1785672346123,"call_id":"tool_abc","name":"edit","args":{..
 
 | SSE event | payload 要点 | 说明 |
 |---|---|---|
-| `snapshot` | `{seq, messages, results, live, run, policy, usage, bg_tasks, context_tokens, overhead_tokens, overhead_breakdown, clear_trigger, followups}` | **不带 `?from=` 时的第一帧**，见 §7.3 |
+| `snapshot` | `{seq, messages, results, live, run, policy, usage, bg_tasks, context_tokens, overhead_tokens, overhead_breakdown, clear_trigger, followups, recap}` | **不带 `?from=` 时的第一帧**，见 §7.3 |
 | `run_start` | `{run_id, model, provider}` | web 自有；JSON 模式对应的是首行 `session` header |
-| `user_message` | `{message_id, text, content?, client_id?}` | 用户的提问。多标签页时 B 页要看到 A 页提交的问题出现。**跑动中的插话也走这个类型**（由 loop 在真正送达的那一刻发出，见 §7.7），所以前端不需要第二套渲染。带附件时 `content` 是完整首条消息（image/file 块都在，与快照口径一致——增量路径丢掉它曾导致 chip 刷新页面才出现）；`client_id` 回显 POST 里的乐观气泡 id，发送方据此让占位气泡退场 |
+| `user_message` | `{message_id, text, content?, client_id?, message_origin?}` | 用户的提问。多标签页时 B 页要看到 A 页提交的问题出现。**跑动中的插话也走这个类型**（由 loop 在真正送达的那一刻发出，见 §7.7），所以前端不需要第二套渲染。带附件时 `content` 是完整首条消息（image/file 块都在，与快照口径一致——增量路径丢掉它曾导致 chip 刷新页面才出现）；`client_id` 回显 POST 里的乐观气泡 id，发送方据此让占位气泡退场 |
 | `turn_start` | `{turn, message_id, context_edit?, overhead_tokens?, overhead_breakdown?}` | loop 的第 N 轮，UI 用它划分轮次。本轮 prompt 清过旧 tool_result 时带 `context_edit`，是上下文仪表突然下降的解释。工具视图改变了固定开销时（Skill 带来了工具、选中了 MCP 工具）带新的 `overhead_tokens` 和分项 |
 | `thinking` / `token` | `{message_id, text}` | 增量，**不入日志**，见 §7.4 |
 | `message` | `{message_id, role, content:[Block], usage}` | 定稿的 assistant 消息，客户端用它替换累积的增量文本（纠偏）。`usage` 是**这一轮自己的**，不是累计——口径与仪表见 `web-ui-frontend.md` §6 |
@@ -219,17 +219,20 @@ data: {"seq":42,"ts":1785672346123,"call_id":"tool_abc","name":"edit","args":{..
 | `gate_deadline` | `{gate_id, deadline, frozen?, remaining_ms?}` | 改写时同步暂停状态与剩余时间；取消改写后恢复为新的绝对时间 |
 | `gate_resolved` | `{gate_id, allow, reason, by}` | `by` = `user` / `timeout` / `cancel` |
 | `gate_auto` | `{call_id, tool, rule}` | 自动放行的审计记录，不弹卡。`rule` = `policy:auto` / `policy:standard` / `session:tool:<name>` / `session:command` |
-| `policy_changed` | `{policy, by}` | 广播给该会话所有订阅者 |
+| `policy_changed` | `{policy, by}` | 广播给该会话所有订阅者。`by` 为 `plan` 表示这次切换是用户同意一份计划时选的档位（`web/plan.go`） |
 | `policy_reverted` | `{policy, from, to, reason}` | 限轮 auto 到期自动回退（§8.9） |
 | `model_changed` | `{model, provider, context_window, clear_trigger?, overhead_tokens?, overhead_breakdown?}` | 热切换要广播；窗口变了仪表要跟着重算 |
-| `retry` | `{attempt, max, delay_ms, reason}` | 来自 `llm.OnRetry` 钩子 |
+| `retry` | `{attempt, max, delay_ms, reason, retry_kind, http_status?, server_delay?}` | 一次模型请求要重发。两个来源共用这一帧：模型客户端的 `llm.OnRetry` 钩子（还没出字的请求：`retry_kind` 是 `connect` / `no_response` / `status` / `stream` / `stalled`），和 Agent 循环（已经出字的回复被丢弃后重问：`interrupted` / `provider_error` / `repetition`）。`http_status` 只在 `status` 时有；`server_delay` 表示等待时长是服务商用 Retry-After 要求的 |
+| `images_retired` | `{images_retired:{images:[{ref, name?, call_id?}], reason, sent, sent_bytes, retired_total, max_images, max_bytes?}}` | 这次请求不再把一批较早的图片按像素发送（`agent/image_budget.go`）。`reason` 是 `count` 或 `bytes`。在所属回合的 `turn_start` 之后、第一个 token 之前到达。转录不变；快照的 `retired_images` 是历次事件折叠出的路径列表 |
+| `review` | `{review:{round, state, files, findings?, error?, duration_ms?}}` | 可选评审者（`agent/finishreview.go`、`review/`、`web/review.go`）一轮评审的进度。`state` 依次是 `started`，然后是 `passed`、`needs_work`（`findings` 是评审意见，同时作为 `[pogo] Review, round n of 2` 的消息交给模型）或 `failed`（`error` 说明原因，运行照常结束）。一次运行最多两轮；只有 Agent 定义里 `review: true` 的会话才有。评审期间没有别的事件，一轮可能要一分钟 |
 | `rewound` | — | 会话被撤回到更早的消息：手里那条点之后的一切都描述一条不再存在的分支，只有新快照能重建真相。**不入日志**——它是控制信号而不是历史，日志清空本身就会逼重连的客户端走快照路径 |
 | `subagent_start` / `subagent_frame` / `subagent_end` | `{task_id, ...}` | 一个**后台**委派的进度。web 自有，因为后台任务属于会话而不属于任何 run：发起它的 run 通常早就结束了，进度没法走 run 的事件通道。`subagent_frame` 是进度，不入日志（折进 `bg_tasks`）；start/end 是状态迁移，入日志。`subagent_end` 由 Hub 补 `frames[]`，让漏过帧的客户端把卡片补全 |
 | `compacted` | — | 对话被压缩成自己的摘要。结构上与 `rewound` 是同一种消息（手里的一切已失效，只有新快照能重建），但刻意不同名：一个是被放弃的分支，一个是整段历史的浓缩 |
-| `followups` | `{message_id, chips[]}` | 刚结束那轮 run 的生成式追问建议（§20）。web 自有：生成发生在 run 结束之后、loop 不知道的 goroutine 里，所以可以远晚于 `run_end` 到达——建议绝不应该拖累它所依附的回答 |
+| `followups` | `{message_id, chips[], next_step?}` | 刚结束那轮 run 的生成式追问建议（§20）。web 自有：生成发生在 run 结束之后、loop 不知道的 goroutine 里，所以可以远晚于 `run_end` 到达——建议绝不应该拖累它所依附的回答。`next_step` 是可以作输入框灰字（按 Tab 填入）的那一条在 `chips` 里的下标，由服务端判断，没有就是都不可以（docs/followups.md） |
+| `recap` | `{recap?: {text, message_id?, ended_at?}}` | 运行结束而没有页面开着这场对话时，服务端另调一次模型写的一行回顾（docs/recap.md）。和 `followups` 一样在 `run_end` 之后到。带 `recap` 是新写好的一行；不带是这一行被拿掉了（有人看过，控制动作 `recap_seen`）。`run_start` 到了页面也要把它去掉，服务端不另发 |
 | `attachment_uploaded` | `{attachment:{path, name, kind, mime, size, ...}}` | 文件经上传端点落盘的那一刻发布——先于、也不依赖于任何消息携带它。文件树据此（防抖）刷新，「本会话的文件」浮层据此计数。**入日志**，`?from=` 恢复的重放能补听；全新快照不重放它，那是 GET attachments 列表的用途 |
 | `image_describe_start` / `image_describe_end` | `{image_ref, image_name}`，end 带 `{text? , error?, duration_ms}` | 文本模型发图时的**步骤 1/2**：视觉模型逐图描述。web 自有——helper 不是 loop，且描述发生在首个 turn 之前，伪装成 tool 事件就是伪造转录里不存在的 tool_use 块。入日志（同 subagent start/end 的理由），重连重放到 start 就显示「识别中」。描述同时写进该图 block 的 `image_alt`：首条消息落盘带它，Hub fold 在 end 时把它补丁进内存态消息（copy-on-write，Content 切片与已扇出事件共享）——气泡的「识别描述」和快照路径都读它，刷新后卡片不丢；end 失败时 alt 是占位说明，run 照常继续 |
-| `run_end` | `{stop_reason, end_reason, usage, error, undelivered[]}` | `end_reason` 是 harness 自己的词汇（`turn_limit`、`stagnation` 等，定义在 `agent/endreason.go`），是唯一能说出运行为何结束的字段。`undelivered` 是接受了但没送达的插话，见 §7.7 |
+| `run_end` | `{stop_reason, end_reason, abort_reason?, usage, error, undelivered[]}` | `end_reason` 是 harness 自己的词汇（`turn_limit`、`stagnation`、`empty_reply` 等，定义在 `agent/endreason.go`），是唯一能说出运行为何结束的字段。`empty_reply` 是模型结束时什么都没给（没有文字也没有工具调用），提醒过一次还是空：这次运行不算完成，`error` 里有一句英文说明。`undelivered` 是接受了但没送达的插话，见 §7.7 | 服务端自己停掉的运行，`end_reason` 是 `aborted`，`abort_reason` 写明是哪道时限：`idle`（连续一段时间没有任何进展，且没有在等人）或 `time_limit`（到了总上限），`error` 是同一件事的一句话；人按停止时两者都为空 |
 | `error` | `{error}` | |
 
 YX 剩下的 11 种（`route`/`plan`/`replan`/`task_update`/`sources`/`clarify`/`skill_hit`/`result_table`/`expand_graph`/`feedback`/`cancelled`）都是它的领域事件，**一个都不补**。`cancelled` 不单独发，取消体现在 `run_end.stop_reason`。
@@ -335,7 +338,7 @@ GET /stream?from=42    → 增量路径
 
 | 机制 | 说明 |
 |---|---|
-| **单 run 硬超时** | `context.WithTimeout`，默认 30 分钟 |
+| **run 的两道时限** | 连续 15 分钟没有任何运行事件、且没有在等人确认或回答 → 停止；另有 2 小时的总上限（墙钟，不暂停）。结束事件的 `abort_reason` 写明是哪一道（`idle` / `time_limit`），`error` 是一句说明。见 `web/run_watch.go`；2026-11 之前只有 30 分钟的墙钟 |
 | **空闲回收** | 无订阅者且无活跃 run 持续 15 分钟 → 从内存驱逐（状态在 JSONL 里，下次请求透明重建） |
 | **显式取消** | `POST /control {action:"cancel"}` → `context.CancelFunc` → 贯穿 HTTP 请求与 bash 的整个进程组 |
 | **进程退出** | 优雅关闭时取消所有 run，5 秒后强制关闭连接（SSE handler 不会自己返回） |
@@ -585,9 +588,9 @@ func (g *WebGate) Review(ctx context.Context, req agent.GateRequest) agent.GateD
 
 ### 8.9 全自动模式与斜杠命令
 
-**web 输入框目前唯一可执行的斜杠命令是 `/compact`**（把对话替换为它的摘要；运行中返回 409，入口同时挂在 ContextMeter 的压缩按钮上）。其余命令的入口都已变成专门的控件：`/auto`、`/strict`、`/standard` 移到了输入区的 **PolicyPicker**（三档模式，auto 是橙色的「完全访问」按钮，限轮时的剩余轮次直接显示在按钮上）；模型切换走 ModelPicker；用量在 ContextMeter 的 popover 里。这些命令留下来只会是 TUI 习惯的复读，所以退役——TUI 自己的命令表（含 `/compact`）不动。
+**web 输入框可执行的斜杠命令有两个：`/compact` 和 `/btw`。** `/compact` 把对话替换为它的摘要（运行中返回 409，入口同时挂在 ContextMeter 的压缩按钮上）。`/btw` 是旁问（Claude Code 的叫法，能力对照第 4 项）：后面写的问题在输入框上方的旁问区里问，不进对话记录，运行不停；只打 `/btw` 就打开旁问区。它在输入框里保持打出来的字、不变成命令小块（`noChip`），因为后面跟的是问题；群聊和嵌入页的 `/` 列表里没有它。其余命令的入口都已变成专门的控件：`/auto`、`/strict`、`/standard` 移到了输入区的 **PolicyPicker**（三档模式，auto 是橙色的「完全访问」按钮，限轮时的剩余轮次直接显示在按钮上）；模型切换走 ModelPicker；用量在 ContextMeter 的 popover 里。这些命令留下来只会是 TUI 习惯的复读，所以退役——TUI 自己的命令表（含 `/compact`）不动。
 
-**缩写机制还在，但目前没有可缩写的命令。** 唯一的 `/compact` 标了 `noAbbrev`：「`/c` + 回车」两个键就换掉整段对话，这个捷径给不起。光一个 `/` 不匹配任何东西。`/skill:` 不是命令而是 prompt（服务端展开，进 transcript），前缀匹配和命令提示都刻意绕开它。
+**缩写机制还在，只有 `/btw` 用得上。** `/compact` 标了 `noAbbrev`：「`/c` + 回车」两个键就换掉整段对话，这个捷径给不起。`/btw` 只开一个旁问、不动对话，所以 `/b`、`/bt` 能扩成它。光一个 `/` 不匹配任何东西。`/skill:` 不是命令而是 prompt（服务端展开，进 transcript），前缀匹配和命令提示都刻意绕开它。
 
 **服务端的策略能力没有随命令退役。** `POST /control` 的 `set_policy` action 接受 `{mode, turns}`，`turns > 0` 就是限轮 auto——即原来 `/auto <n>` 的服务端形态。限轮语义不变：预算按 **loop 轮次**（`turn_start`）递减，**在轮开始时消耗，回退发生在最后一轮之后的那一轮开始时**，所以 3 轮预算覆盖的正好是三轮；到期回退 `standard` 并发 `policy_reverted`，界面给提示——悄悄变回去会让人困惑。`TestPolicyIsServerStateAndTravelsInTheSnapshot`（经 HTTP 设 `turns:3` 并断言它进了快照）和 `TestAutoTurnBudgetCoversExactlyNTurns` 守着。注意当前 web 界面没有给 `turns` 的入口（PolicyPicker 只切模式），限轮 auto 要走 control API/脚本。
 
@@ -624,7 +627,7 @@ approval modes only apply to the browser UI (pogo -web).
 1. **审批卡在父界面上弹，并标明是谁的命令。** `Origin` 非空的调用走子运行泳道，卡片标注它来自哪个委派任务——一条用户从没要求过的命令，不说明是谁要的就没法审。父子共用一个 `WebGate`、一个 Policy、一份危险模式表。
 2. **两条串行泳道，互不阻塞**（§8.7）。后台委派的审批卡可以横跨多个 run 等人，共用一条泳道会让它把主会话自己的审批压在后面一整个闸门超时。
 3. **Origin 调用的批准不能被记为「始终允许」**（`web/gate.go` 的 decide 分支强制）。grant 是会话级的，记住一次委派的批准等于让子运行拓宽用户自己调用的判定标准——不变式的方向恰好相反，而这是唯一可能反转它的地方。
-4. **启动时校验超时不等式。** 委派运行的审批在 §9 的整批预算**之外**：子进程是执行阶段才拉起的，它的每个问题可以等满一个 `-gate-timeout`，N 个并发子进程就是 N 个。所以 `web/subagent.go` 的 `CheckApprovalBudget` 在启动时校验「整批审批预算（运行超时/2）+ N × 闸门超时 ≤ 运行超时」，不成立就拒绝启动——否则把 `-gate-timeout` 调大之后，run 会死在自己的 deadline 上，每个调用都报「已中止」而没有任何解释。
+4. **启动时校验超时不等式。** 委派运行的审批在 §9 的整批预算**之外**：子进程是执行阶段才拉起的，它的每个问题可以等满一个 `-gate-timeout`，N 个并发子进程就是 N 个。所以 `web/subagent.go` 的 `CheckApprovalBudget` 在启动时校验「整批审批预算（运行上限的一半，最多 15 分钟）+ N × 闸门超时 ≤ 运行上限」，不成立就拒绝启动——否则把 `-gate-timeout` 调大之后，run 会死在自己的 deadline 上，每个调用都报「已中止」而没有任何解释。
 
 当年列的另两个堵法（子进程工具集受限不给 bash、subagent 只在 auto 模式可用）因此都没有采用。
 
@@ -645,7 +648,7 @@ approval modes only apply to the browser UI (pogo -web).
 
 **一个客户端必须知道的后果：不能预先批准一整批。** g2 在 g1 被解决之前不存在，所以「全部批准」只能做成随到随答。一口气 POST 三个 `gate_decide` 的脚本，后两个会因为对象还不存在而被静默忽略，然后各自等满超时。
 
-~~代价是 N 个调用各有自己的超时窗口，最坏情况一批花 N × `-gate-timeout`。~~ 这个说法已被 **ReviewBudget** 封顶：整批审批的总预算是运行超时的一半（`web/manager.go` 的 `ReviewBudget: RunTimeout / 2`——一半用来等人，另一半留给活本身）。逐个审意味着等待是累加的，没有上限的话八个没人理的调用各等五分钟就能耗死一个三十分钟的 run，然后 run 自己的 deadline 杀掉一切、每个调用都报「已中止」而没人知道为什么。预算耗尽后，批内其余调用不再开卡，直接以一条模型能读懂的「本批审批预算已在前面的调用上耗尽，请重新发起或请用户早点批准」文本落账（`agent/loop.go` 的 `reviewBudgetSpent`，`is_error` 的 tool result，run 继续）。上界因此是**预算 + 至多一个闸门超时**（已在审的那个允许问完），且第一个调用永远问得出口——一个能拒绝一切的预算等于闸门坏了。对人这仍是对的（一次只问一个问题），对脚本化的超时预算按「半个 run」算而不是按 N 算。
+~~代价是 N 个调用各有自己的超时窗口，最坏情况一批花 N × `-gate-timeout`。~~ 这个说法已被 **ReviewBudget** 封顶：整批审批的总预算是运行上限的一半、最多 15 分钟（`web/run_watch.go` 的 `reviewBudget`；上限从 30 分钟放宽到 2 小时之后，预算留在原来的 15 分钟——run 变长并不会让一个不在场的审批人更在场）。逐个审意味着等待是累加的，没有上限的话八个没人理的调用各等五分钟就能耗死一个三十分钟的 run，然后 run 自己的 deadline 杀掉一切、每个调用都报「已中止」而没人知道为什么。预算耗尽后，批内其余调用不再开卡，直接以一条模型能读懂的「本批审批预算已在前面的调用上耗尽，请重新发起或请用户早点批准」文本落账（`agent/loop.go` 的 `reviewBudgetSpent`，`is_error` 的 tool result，run 继续）。上界因此是**预算 + 至多一个闸门超时**（已在审的那个允许问完），且第一个调用永远问得出口——一个能拒绝一切的预算等于闸门坏了。对人这仍是对的（一次只问一个问题），对脚本化的超时预算按「半个 run」算而不是按 N 算。
 
 **委派运行的审批不在这个预算里。** 子进程是派发之后才拉起的，它的问题到达时审查阶段早已结束，每次可以等满一个 `-gate-timeout`，N 个并发子进程就是 N 个——由 §8.10 的启动不等式兜底。
 
@@ -718,7 +721,15 @@ GET    /api/sessions/{sid}/stream[?from=] SSE
 POST   /api/sessions/{sid}/control      cancel / steer（§7.7）/ set_model / set_policy（含 turns，§8.9）/
                                           gate_decide / gate_freeze / gate_thaw（§8）/ compact（§8.9）/
                                           rewind / rewind_preview（§18）/ subagent_cancel（§12）/
+                                          recap_seen（回顾看过了，docs/recap.md）/
                                           browser_result 已退役（410，§21）
+POST   /api/sessions/{sid}/side-question  旁问：不进对话记录、不打断运行的提问，只有对话的主人能问
+                                          （docs/side-question.md）；Accept: text/event-stream 时边写边回
+POST   /api/sessions/{sid}/diagram-repair  回答写完后，把画不出来的图表、Mermaid 图、公式、JSON 数据表交给
+                                          模型重写一次（web/diagram_repair.go）：能读这场对话的人都能问；
+                                          只修这场对话里确有的块（否则 422 not_in_conversation），群聊预算
+                                          用完时 403 budget；结果按「种类 + sha256(内容)」存在
+                                          <对话文件>.diagram-repairs.json，花费也记在那里，不写进对话文件
 GET    /api/sessions/{sid}/terminal     websocket：会话内的 pty shell（§17）
 GET    /api/files?path=                 目录列表：目录优先排序、跳过 .git、500 条截断（§16）
 GET    /api/files/content?path=[&raw=1]   文本预览（256KB/5000 行截断，NUL 判二进制只报 mime）；
@@ -916,7 +927,9 @@ GET    /api/workspace/git                 真 git 状态：分支/上游/ahead/b
 - **backlog 上限 256KB。** 几屏噪声很大的构建输出都装得下；再多客户端自己有 scrollback。
 - **同时只有一个视图。** 第二个客户端 attach 会把第一个踢掉（`StatusGoingAway`，理由 "replaced by a newer view"）。最新那个窗口才是用户真正在看的那个；两个视图共享一个 pty 只会互相打断彼此的输入。
 - **重放先于实时。** attach 的第一件事是把 backlog 写出去，这样重绘落在新输出**下面**而不是后面。
-- shell 取自用户自己的 `$SHELL`；`$SHELL` 未设时**优先 `/bin/bash`、再退 `/bin/sh`**。容器里 `$SHELL` 几乎必然未设（没有登录 shell 设它），所以这个硬编码回退决定面板打不打得起——代码注释里记着当初的教训：默认 zsh 时它在 Debian/Alpine 官方镜像里不存在，`startTerminal` 直接报 "no such file"，面板永远 attach 不上。环境原样继承，只额外设 `TERM=xterm-256color` 和 `COLORTERM=truecolor`。比这更少都会让它在用户已有的终端旁边显得是坏的。
+- 终端优先使用用户的 `$SHELL`。容器里常常没有设置这个变量，此时优先启动 `/bin/bash`，找不到时使用 `/bin/sh`。终端声明 `TERM=xterm-256color` 和 `COLORTERM=truecolor`，会话沙箱沿用原有的环境变量过滤规则。
+- 交互式 Bash 通过内嵌的 `terminal.bashrc` 为用户名、主机和路径配色。它会读取用户原有的 `~/.bashrc`，保留自定义提示符和别名，不写入用户目录。Pogo 的 Linux 镜像为 `ls`、`grep` 开启自动配色，输出到管道或文件时保持纯文本。设置非空的服务环境变量 `NO_COLOR` 可跳过这套启动配置。Agent 的命令执行和后台任务独立运行。
+- 所有皮肤的终端都用深色背景。xterm 使用专门的 16 色调色板，切换皮肤时原地更新底色、文字和光标，保留滚动记录。
 
 ### 17.2 并发面
 
@@ -1162,7 +1175,7 @@ hub 标题栏还有一颗**最大化**：force graph 或宽表格值得临时占
 
 编辑器顺着这条校验做成了**只选不填**：对话框的面板名是注册面板的下拉（`GET /api/panels`），不提供手输——能打字的地方就能写出一张保存即被跳过的死卡；列表为空时「面板」动作直接禁用。`at` 深链留在 schema 里（JSON 导入照常可用），对话框不提供这个格子：需要一个路由的人才写得出路由，让他们走导入。
 
-**后续建议（followups）** 有两个来源，按优先级：**生成式为主**——一轮结束后服务端用一次异步模型调用预测用户接下来最可能问的追问，作为 `followups` 事件推给客户端并折进 snapshot（整页刷新也能恢复）；最多 8 条，prompt 要求尽量给满、实在没有更多有价值的问题时可以少给，但绝不为凑数硬造。这次调用在回答渲染完之后才开始，所以永远不会拖累它所要建议的那个回答。同一个 `starters.json` 文件里的规则组是**兜底**：生成被关掉（`-followups=false`）、调用失败、或模型判断「这里沉默是对的」（寒暄、报错、一次性事实回答）时，由 `when` 匹配接管的 chips。
+**后续建议（followups）** 有两个来源，按优先级：**生成式为主**——一轮结束后服务端用一次异步模型调用预测用户接下来最可能问的追问，作为 `followups` 事件推给客户端并折进 snapshot（整页刷新也能恢复）；最多 8 条，prompt 要求尽量给满、实在没有更多有价值的问题时可以少给，但绝不为凑数硬造。这次调用在回答渲染完之后才开始，所以永远不会拖累它所要建议的那个回答。同一个 `starters.json` 文件里的规则组是**兜底**：生成被关掉（`-followups=false`）、调用失败、或模型判断「这里沉默是对的」（寒暄、报错、一次性事实回答）时，由 `when` 匹配接管的 chips。输入框里的灰字（下一句建议，按 Tab 填入）取的是其中一条：生成式的由服务端在事件里点名（`next_step`，只点地址都出自用户自己的话的第一条，一条都没有就不点），规则组的取第一条；规则和结果见 docs/followups.md。
 
 规则兜底这一半的两个决定仍然成立，都是为了不烦人：
 

@@ -34,7 +34,7 @@ func noticesIn(msgs []llm.Message) []string {
 func TestSoftCapInjectsCheckpointsAndOnlyTheHardCapStops(t *testing.T) {
 	tool := &fakeTool{name: "t"}
 	c := &fakeClient{responses: alwaysTools(10)}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(tool), MaxTurns: 5, SoftTurns: 2})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool), MaxTurns: 5, SoftTurns: 2})
 
 	events := drain(a.Run(context.Background(), "go"))
 
@@ -75,7 +75,7 @@ func TestSoftCapInjectsCheckpointsAndOnlyTheHardCapStops(t *testing.T) {
 func TestSoftCapNoticeReachesTheModel(t *testing.T) {
 	tool := &fakeTool{name: "t"}
 	c := &fakeClient{responses: alwaysTools(10)}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(tool), MaxTurns: 4, SoftTurns: 2})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool), MaxTurns: 4, SoftTurns: 2})
 
 	drain(a.Run(context.Background(), "go"))
 
@@ -95,7 +95,7 @@ func TestSoftCapNoticeThenModelFinishes(t *testing.T) {
 		Message:    llm.Message{Role: llm.RoleAssistant, Content: []llm.Block{{Type: llm.BlockText, Text: "done, nothing left"}}},
 		StopReason: llm.StopEndTurn,
 	})}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(tool), MaxTurns: 10, SoftTurns: 2})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool), MaxTurns: 10, SoftTurns: 2})
 
 	events := drain(a.Run(context.Background(), "go"))
 
@@ -120,7 +120,7 @@ func TestSoftCapNoticeThenModelFinishes(t *testing.T) {
 func TestSoftCapZeroInjectsNothing(t *testing.T) {
 	tool := &fakeTool{name: "t"}
 	c := &fakeClient{responses: alwaysTools(10)}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(tool), MaxTurns: 3})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool), MaxTurns: 3})
 
 	events := drain(a.Run(context.Background(), "go"))
 
@@ -144,7 +144,7 @@ func TestSoftCapAtOrAboveHardCapNeverFires(t *testing.T) {
 	for _, soft := range []int{3, 10} {
 		tool := &fakeTool{name: "t"}
 		c := &fakeClient{responses: alwaysTools(10)}
-		a := New(Config{Client: c, Registry: tools.NewRegistry(tool), MaxTurns: 3, SoftTurns: soft})
+		a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool), MaxTurns: 3, SoftTurns: soft})
 
 		drain(a.Run(context.Background(), "go"))
 
@@ -160,7 +160,7 @@ func TestSoftCapAtOrAboveHardCapNeverFires(t *testing.T) {
 func TestSoftCapNoticeStatesThePositionAndTheChoice(t *testing.T) {
 	tool := &fakeTool{name: "t"}
 	c := &fakeClient{responses: alwaysTools(10)}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(tool), MaxTurns: 8, SoftTurns: 2})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool), MaxTurns: 8, SoftTurns: 2})
 
 	drain(a.Run(context.Background(), "go"))
 

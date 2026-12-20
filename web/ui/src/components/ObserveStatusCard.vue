@@ -151,8 +151,8 @@ function fmtTime(ms: number | undefined): string {
   gap: 4px;
   padding: 6px 8px;
   border: 1px solid var(--el-border-color-lighter);
-  border-radius: 6px;
-  font-size: 12px;
+  border-radius: var(--pg-radius-tag);
+  font-size: 0.75rem;
 }
 .obs-line {
   display: flex;
@@ -183,10 +183,10 @@ function fmtTime(ms: number | undefined): string {
   font-variant-numeric: tabular-nums;
 }
 .obs-bad {
-  color: var(--el-color-danger);
+  color: var(--pg-danger-text);
 }
 .obs-unavailable {
-  color: var(--el-color-danger);
+  color: var(--pg-danger-text);
 }
 .obs-loading {
   color: var(--el-text-color-secondary);

@@ -4,9 +4,9 @@ export default { namespace: "shortcutTools", messages: {
     list: "浏览快捷方式", folderCreate: "创建文件夹", update: "更新快捷方式", folderRename: "重命名文件夹", move: "移动快捷方式", delete: "删除快捷方式", merge: "合并重复快捷方式", mergePreview: "预览重复项",
     private: "仅当前 Agent", acknowledged: "已确认此前操作", applied: "已保存修改", unchanged: "内容已一致，无需修改", updated: "已更新此 Agent 的快捷方式",
     libraryRevision: "资料版本 {revision}", originalRevision: "首次生效版本 {revision}", changeCount: "查看 {count} 项变更", root: "根目录", folder: "文件夹", shortcut: "快捷方式",
-    affected: "{count} 项", moved: "已移动 {count} 项", deleted: "已删除 {count} 项", merged: "已移除 {count} 项重复内容",
-    previewOnly: "仅预览，尚未修改快捷方式", previewCount: "{groups} 组重复项，可移除 {count} 项", noDuplicates: "未发现完全相同的重复快捷方式", previewHint: "仅合并同一文件夹中内容完全相同的卡片；确认执行后才会修改。",
-    inspectPlan: "查看保留和移除清单", keep: "保留", remove: "移除", destination: "目标位置", source: "原位置",
+    affected: "{count} 项", moved: "已移动 {count} 项", deleted: "已删除 {count} 项", merged: "已删除 {count} 项重复内容",
+    previewOnly: "仅预览，尚未修改快捷方式", previewCount: "{groups} 组重复项，可删除 {count} 项", noDuplicates: "未发现完全相同的重复快捷方式", previewHint: "仅合并同一文件夹中内容完全相同的卡片；确认执行后才会修改。",
+    inspectPlan: "查看保留和删除的清单", keep: "保留", remove: "删除", destination: "目标位置", source: "原位置",
   },
   en: {
     saved: "Saved to this Agent's shortcuts", reused: "Previously applied; no changes were repeated", view: "View content", read: "Read reference snapshot", create: "Create shortcut",

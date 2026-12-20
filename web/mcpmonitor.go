@@ -23,6 +23,7 @@ func (s *Server) Close() {
 		return
 	}
 	s.closeOnce.Do(func() {
+		s.events.close()
 		if s.mgr != nil {
 			s.mgr.mu.Lock()
 			if s.mgr.agentWorkflowHost == s {
@@ -33,6 +34,8 @@ func (s *Server) Close() {
 		s.closeHTMLPreviews()
 		s.closeOffice()
 		s.closeBrowserLive()
+		// What is waiting for an account's webhook is dropped, not retried.
+		s.webhooks.Close()
 		if s.observation != nil {
 			s.observation.Close()
 		} else {

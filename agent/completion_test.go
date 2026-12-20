@@ -15,13 +15,16 @@ import (
 )
 
 func TestIncompleteStreamNeverExecutesTools(t *testing.T) {
+	// The stream breaks after a tool call has started, so the loop asks again
+	// (cutoff.go) before giving up; the waits in between are not under test.
+	recordCutoffBackoff(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"write\",\"arguments\":\"{}\"}}]}}]}\n\n")
 	}))
 	defer srv.Close()
 	tool := &fakeTool{name: "write"}
 	reg := tools.NewRegistry(tool)
-	a := New(Config{Client: llm.New(llm.Options{BaseURL: srv.URL, Model: "fake", MaxRetries: -1}), Registry: reg})
+	a := newWithEvidence(Config{Client: llm.New(llm.Options{BaseURL: srv.URL, Model: "fake", MaxRetries: -1}), Registry: reg})
 	var failed bool
 	for event := range a.Run(context.Background(), "write") {
 		if errors.Is(event.Err, llm.ErrIncompleteStream) {
@@ -42,7 +45,7 @@ func TestCompactRequiresCompleteSummaryAndChargesRejectedUsage(t *testing.T) {
 	for _, reason := range []llm.StopReason{llm.StopMaxTokens, llm.StopAborted, llm.StopToolUse, ""} {
 		t.Run(string(reason), func(t *testing.T) {
 			c := &fakeClient{responses: []llm.Response{{Message: llm.Message{Role: llm.RoleAssistant, Content: []llm.Block{{Type: llm.BlockText, Text: "partial summary"}}}, StopReason: reason, Usage: llm.Usage{Input: 100, Output: 10}}}}
-			a := New(Config{Client: c, Registry: emptyRegistry()})
+			a := newWithEvidence(Config{Client: c, Registry: emptyRegistry()})
 			a.SetMessages([]llm.Message{llm.UserText("keep all constraints"), llm.UserText(strings.Repeat("history ", 1000))})
 			before := a.Messages()
 			committed := false

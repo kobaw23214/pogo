@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { getLocale, setLocale, SUPPORTED_LOCALES } from "@/i18n";
 import { sourceIdentity, sourcePreview } from "./citePreview";
 import { sourceTypeName } from "./cite";
-import { fmtRel } from "./fmtRel";
+import { formatRelativeShort } from "./timeText";
 import { scheduleDate, scheduleTimezoneLabel } from "./schedulePresentation";
 import { taskCenterDate } from "./taskCenterPresentation";
 import { ScheduleDateTimeError } from "./scheduleDateTime";
@@ -21,26 +21,29 @@ describe("presentation follows the selected interface language", () => {
   it.each(SUPPORTED_LOCALES)("uses the selected %s locale for dates and relative time", locale => {
     setLocale(locale);
     const instant = Date.UTC(2026, 10, 5, 12, 30);
-    expect(fmtRel(instant - 3600_000, instant)).toBe(new Intl.RelativeTimeFormat(locale, { style: "narrow" }).format(-1, "hour"));
+    // Dates in a list row come from Intl in the selected language; Chinese
+    // sets the numbers apart (agent/timeText.ts).
+    const monthDay = new Intl.DateTimeFormat(locale, { month: "short", day: "numeric" }).format(instant - 40 * 24 * 3600_000);
+    expect(formatRelativeShort(instant - 40 * 24 * 3600_000, instant).replace(/ /g, "")).toBe(monthDay.replace(/ /g, ""));
     expect(scheduleDate(new Date(instant).toISOString(), "UTC")).toBe(new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short", timeZone: "UTC" }).format(new Date(instant)));
     expect(taskCenterDate(instant)).toBe(new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(new Date(instant)));
   });
 
   it("reformats sidebar relative time after a language switch", () => {
-    const now = Date.UTC(2026, 10, 5);
+    const now = new Date(2026, 10, 5, 15, 0).getTime();
     setLocale("zh-CN");
-    const chinese = fmtRel(now - 3600_000, now);
-    expect(chinese).toContain("小时前");
+    const chinese = formatRelativeShort(now - 3600_000, now);
+    expect(chinese).toBe("1 小时前");
     setLocale("en");
     expect(getLocale()).toBe("en");
-    expect(fmtRel(now - 3600_000, now)).toBe(new Intl.RelativeTimeFormat("en", { style: "narrow" }).format(-1, "hour"));
-    expect(fmtRel(now - 3600_000, now)).not.toBe(chinese);
+    expect(formatRelativeShort(now - 3600_000, now)).toBe("1 hr ago");
+    expect(formatRelativeShort(now - 3600_000, now)).not.toBe(chinese);
   });
 
   it("localizes citation chrome while preserving the recorded evidence", () => {
     setLocale("en");
     expect(sourceIdentity(source).title).toBe("Tool output");
-    expect(sourceTypeName("information")).toBe("Information library");
+    expect(sourceTypeName("information")).toBe("Library");
     const english = sourcePreview(source, "18.179.119.184:80");
     expect(english.location).toBe("Page 6 (output marker)");
     setLocale("zh-CN");

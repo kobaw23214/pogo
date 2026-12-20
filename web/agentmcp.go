@@ -18,8 +18,7 @@ import (
 // MCP credential, policy, submit limiter, wait slots and execution budget.
 func (s *Server) handleAgentMCP(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("aid")
-	a, ok := s.mgr.studio.get(id)
-	if !ok || a.Status != "ready" || s.mcp == nil {
+	if _, ok := s.mgr.mcpServedAgent(id); !ok || s.mcp == nil {
 		http.NotFound(w, r)
 		return
 	}
@@ -51,8 +50,8 @@ func (l *mcpLayer) createSession(model, workspace string) (*Session, error) {
 	if workspace != "" {
 		return nil, errors.New("Agent MCP sessions use the Agent's own workspace")
 	}
-	a, ok := l.mgr.studio.get(l.agentID)
-	if !ok || a.Status != "ready" {
+	a, ok := l.mgr.mcpServedAgent(l.agentID)
+	if !ok {
 		return nil, ErrNotFound
 	}
 	if model != "" {
@@ -82,6 +81,20 @@ func (l *mcpLayer) createSession(model, workspace string) (*Session, error) {
 
 // An Agent MCP token is not a user's web identity. It cannot continue a web
 // conversation or another Agent's MCP conversation, even if its ID is known.
+// mcpServedAgent is Agent id as the machine channel (/mcp/agents/{id}, on the
+// operator's MCP credential) serves it: a published Agent that is not an
+// account's own assistant. That definition is published as every one is, and
+// is the host's (super_assistant.go): reached by its account and the rooms it
+// is in, never by its id alone. Here it is an id that is no Agent, at the
+// entry, when a conversation is made and on every call.
+func (m *Manager) mcpServedAgent(id string) (studioAgent, bool) {
+	a, ok := m.studio.get(id)
+	if !ok || a.Status != "ready" || m.studio.isSuper(id) {
+		return a, false
+	}
+	return a, true
+}
+
 func (l *mcpLayer) getSession(id string) (*Session, error) {
 	if l.agentID != "" {
 		b, ok := l.mgr.studio.binding(id)
@@ -111,7 +124,7 @@ func (l *mcpLayer) addAgentTools(srv *mcp.Server) {
 	// Recheck on every protocol call, including an already-initialized transport.
 	srv.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-			if a, ok := l.mgr.studio.get(l.agentID); !ok || a.Status != "ready" {
+			if _, ok := l.mgr.mcpServedAgent(l.agentID); !ok {
 				return nil, errors.New("Agent is unavailable")
 			}
 			return next(ctx, method, req)
@@ -171,12 +184,12 @@ func (l *mcpLayer) reserveAgentCall(ctx context.Context, sess *Session) (context
 	}
 	ctx, cancel := context.WithTimeout(ctx, 16*time.Minute)
 	done := make(chan struct{})
-	sess.compacting, sess.compactCancel, sess.compactDone = true, cancel, done
-	sess.lastUsed = time.Now()
+	sess.setCompactionLocked(cancel, done)
+	sess.touch()
 	return ctx, func() {
 		cancel()
 		sess.mu.Lock()
-		sess.compacting, sess.compactCancel, sess.compactDone = false, nil, nil
+		sess.setCompactionLocked(nil, nil)
 		close(done)
 		sess.mu.Unlock()
 		// Direct MCP calls use the same busy reservation as compaction and do

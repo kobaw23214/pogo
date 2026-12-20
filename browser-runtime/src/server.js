@@ -27,16 +27,6 @@ async function readJSON(request) {
   } catch { throw new HTTPError(400, 'request body must be a JSON object'); }
 }
 
-function sessionMetadata(body) {
-  if (Object.keys(body).some(key => !['client_session_id', 'profile_key'].includes(key))) throw new HTTPError(400, 'unsupported browser session metadata');
-  if (body.client_session_id === undefined && body.profile_key === undefined) return {};
-  if (typeof body.client_session_id !== 'string' || !/^[A-Za-z0-9_-]{1,160}$/.test(body.client_session_id) ||
-    typeof body.profile_key !== 'string' || !/^[a-f0-9]{64}$/.test(body.profile_key)) {
-    throw new HTTPError(400, 'browser session metadata requires client_session_id and a SHA-256 profile_key');
-  }
-  return { clientSessionId: body.client_session_id, profileKey: body.profile_key };
-}
-
 export async function createWorker({ token, browser, mediaConfig = mediaConfiguration(), launchRuntime = options => new WaylandRuntime(options.mediaConfig, options).start(), sessionFactory, allowBrowserLaunch = true, isConnected, actionTimeout, settleMs, maxSessions = 32, maxPages = 0, idleMs = 30 * 60_000, sandbox = true, onBrowserDisconnect } = {}) {
   if (!token || typeof token !== 'string' || /[\r\n]/.test(token)) throw new Error('POGO_BROWSER_TOKEN is required');
   if (!Number.isInteger(maxSessions) || maxSessions < 1 || maxSessions > 256) throw new Error('POGO_BROWSER_MAX_SESSIONS must be 1–256');
@@ -61,7 +51,6 @@ export async function createWorker({ token, browser, mediaConfig = mediaConfigur
     sessionFactory = runtime.factory; isConnected = runtime.connected;
   }
   const sessions = new Map();
-  const sessionBindings = new Map();
   let shuttingDown = false;
   const server = http.createServer(async (request, response) => {
     const supplied = Buffer.from(request.headers.authorization ?? '');
@@ -81,16 +70,14 @@ export async function createWorker({ token, browser, mediaConfig = mediaConfigur
       if (!match) throw new HTTPError(404, 'route not found');
       const [, id, endpoint] = match;
       if (!endpoint && request.method === 'PUT') {
-        const metadata = sessionMetadata(await readJSON(request));
-        const binding = JSON.stringify(metadata);
-        if (sessions.has(id) && sessionBindings.get(id) !== binding) throw new HTTPError(409, 'browser session metadata cannot change while the session exists');
+        if (Object.keys(await readJSON(request)).length) throw new HTTPError(400, 'browser session creation expects an empty object');
         if (!sessions.has(id)) {
           if (sessions.size >= maxSessions) throw new HTTPError(429, 'browser session capacity reached');
           const creating = (async () => {
             if (sessionFactory) {
               // A managed host owns visible pages and their isolated lifecycle.
               // Never create a hidden context or fall back after a host failure.
-              const resource = await sessionFactory({ id, browser, actionTimeout, settleMs, ...metadata });
+              const resource = await sessionFactory({ id, browser, actionTimeout, settleMs });
               let session;
               try {
                 if (!resource?.context || !resource.host) throw new Error('sessionFactory must return context and host');
@@ -114,8 +101,7 @@ export async function createWorker({ token, browser, mediaConfig = mediaConfigur
             catch (error) { await context.close(); throw error; }
           })();
           sessions.set(id, creating);
-          sessionBindings.set(id, binding);
-          creating.catch(() => { if (sessions.get(id) === creating) { sessions.delete(id); sessionBindings.delete(id); } });
+          creating.catch(() => { if (sessions.get(id) === creating) sessions.delete(id); });
         }
         const session = await sessions.get(id);
         session.assertLive();
@@ -127,7 +113,7 @@ export async function createWorker({ token, browser, mediaConfig = mediaConfigur
         if (pending) {
           const session = await pending;
           await session.close();
-          if (sessions.get(id) === pending) { sessions.delete(id); sessionBindings.delete(id); }
+          if (sessions.get(id) === pending) sessions.delete(id);
         }
         json(response, 200, { ok: true });
         return;
@@ -168,33 +154,24 @@ export async function createWorker({ token, browser, mediaConfig = mediaConfigur
         else throw new HTTPError(405, 'method not allowed');
       } else if (endpoint === 'state' && request.method === 'GET') json(response, 200, session.state(selection));
       else if (endpoint === 'frame' && request.method === 'GET') {
-        if (session.host?.displayMode === 'desktop') throw new HTTPError(410, 'Open this browser in Pogo Desktop; remote human-view frames are retired');
-        const { data, version, overlay, identity, context_ref, viewed_tab } = await session.frame(selection);
+        const { data, version, pickVersion, overlay, identity, context_ref, viewed_tab } = await session.frame(selection);
         const meta = session.selectedPage({ tab_id: viewed_tab, context_ref });
         if (identity !== session.frameIdentity(meta) || version && version !== session.version(meta)) throw new HTTPError(409, 'page changed while capturing frame; request a new frame');
         // No version means display-only pixels, never a coordinate capability.
         response.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'no-store', 'X-Browser-Frame-Identity': identity,
           'X-Browser-Context-Ref': context_ref, 'X-Browser-Viewed-Tab': viewed_tab, ...(version ? { 'X-Browser-Version': version } : {}),
+          // Element selection only: names this screenshot for preview requests.
+          ...(pickVersion ? { 'X-Browser-Pick-Version': pickVersion } : {}),
           ...(overlay ? { 'X-Browser-Overlay': Buffer.from(JSON.stringify(overlay)).toString('base64url') } : {}) });
         response.end(data);
       } else if (endpoint === 'execute' && request.method === 'POST') json(response, 200, await session.execute(await readJSON(request)));
       else if (endpoint === 'tabs' && request.method === 'POST') json(response, 200, await session.manageTabs(await readJSON(request)));
       else if (endpoint === 'auth' && request.method === 'POST') json(response, 410, { ok: false, error: 'browser credential helpers have been retired; use the current browser session' });
-      else if (endpoint === 'pick' && request.method === 'POST') {
-        if (session.host?.displayMode === 'desktop') throw new HTTPError(410, 'Use the native desktop element inspector');
-        json(response, 200, await session.picker.pick(await readJSON(request)));
-      }
-      else if (endpoint === 'pick/preview' && request.method === 'POST') {
-        if (session.host?.displayMode === 'desktop') throw new HTTPError(410, 'Use the native desktop element inspector');
-        json(response, 200, await session.picker.preview(await readJSON(request)));
-      }
+      else if (endpoint === 'pick' && request.method === 'POST') json(response, 200, await session.picker.pick(await readJSON(request)));
+      else if (endpoint === 'pick/preview' && request.method === 'POST') json(response, 200, await session.picker.preview(await readJSON(request)));
       else if (endpoint === 'cancel' && request.method === 'POST') json(response, 200, await session.cancel());
       else if (endpoint === 'control' && request.method === 'POST') json(response, 200, await session.setControl(await readJSON(request)));
-      else if (endpoint === 'input' && request.method === 'POST') {
-        const input=await readJSON(request);
-        if (session.host?.displayMode === 'desktop' && !['navigate','back','dialog'].includes(input.type)) throw new HTTPError(410, 'Use native desktop input; remote human input forwarding is retired');
-        json(response, 200, await session.input(input));
-      }
+      else if (endpoint === 'input' && request.method === 'POST') json(response, 200, await session.input(await readJSON(request)));
       else throw new HTTPError(405, 'method not allowed');
     } catch (error) {
       if (!response.headersSent) json(response, error.status ?? 500, { ok: false, error: String(error.message).slice(0, 2000), ...(error.code ? { code: error.code } : {}) });
@@ -220,7 +197,6 @@ export async function createWorker({ token, browser, mediaConfig = mediaConfigur
       if (session && !session.rawAction && !session.uploads.tasks.size && session.phase === 'ready' && Date.now() - session.lastUsed > idleMs) {
         // Reserve removal before awaiting close, so no new request can revive it.
         sessions.delete(id);
-        sessionBindings.delete(id);
         await session.close().catch(() => {});
       }
     }
@@ -239,7 +215,6 @@ export async function createWorker({ token, browser, mediaConfig = mediaConfigur
       await live.close();
       await Promise.allSettled([...sessions.values()].map(async p => (await p).close()));
       sessions.clear();
-      sessionBindings.clear();
       server.closeAllConnections();
       await new Promise(resolve => server.close(resolve));
       if (ownRuntime) await runtime.close();
@@ -278,5 +253,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   process.stdout.write(`WebRTC network profile: ${mediaConfig.network}\n`);
   process.stdout.write(`WebRTC playout delay: ${mediaConfig.playoutDelay}\n`);
   process.stdout.write(`Browser runtime: Wayland / WebRTC VP8; maximum output scale: ${mediaConfig.deviceScaleFactor}\n`);
+  const trust = runtime.companyTrust;
+  if (trust?.trusted) process.stdout.write(`Company CA: ${trust.trusted} certificate(s) from init/ca trusted by the browser\n`);
+  for (const { file, reason } of trust?.skipped ?? []) process.stderr.write(`Company CA: skipped ${file}: ${reason}\n`);
+  if (trust?.warning) process.stderr.write(`Company CA: ${trust.warning}; intranet sites signed by it show a certificate error\n`);
   for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => worker.close().finally(() => runtime.close()).then(() => process.exit(0)));
 }

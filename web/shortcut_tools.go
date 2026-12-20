@@ -114,7 +114,7 @@ func shortcutToolSearchText(parts []inputref.Part) string {
 			case "skill":
 				out.WriteString(p.Name)
 			case "mcp":
-				out.WriteString(skills.MCPInputText(p.Server, p.Name))
+				out.WriteString(skills.MCPPartText(p))
 			case "office":
 				if p.Office != nil {
 					out.WriteString(p.Office.Title + " " + p.Office.Text)
@@ -238,6 +238,9 @@ func (b *shortcutToolBackend) sourceReferences(ctx context.Context, source, quer
 				case "mcp":
 					source = "mcp"
 					title = part.Server + "/" + part.Name
+					if part.WholePlugin() {
+						title = part.PluginID
+					}
 				case "shortcut":
 					title = part.Title
 				}
@@ -254,9 +257,6 @@ func (b *shortcutToolBackend) sourceReferences(ctx context.Context, source, quer
 		}
 		b.s.mu.Unlock()
 		for _, sk := range available {
-			if sk.BrowserTask && !b.m.browserAllowed(b.owner) {
-				continue
-			}
 			all = append(all, b.issue("skill", sk.Name, sk.Name, "", "", shortcutToolDigest(struct{ Name, Path string }{sk.Name, sk.Path}), "skill", []inputref.Part{{Type: "skill", Name: sk.Name}}))
 		}
 	}
@@ -287,7 +287,7 @@ func shortcutToolMessageParts(message Message) []inputref.Part {
 		case block.InputElement:
 			parts = append(parts, inputref.Part{Type: "element", Text: block.Text, Favicon: block.InputElementFavicon})
 		case block.InputMCP != nil:
-			parts = append(parts, inputref.Part{Type: "mcp", Server: block.InputMCP.Server, Name: block.InputMCP.Name})
+			parts = append(parts, inputref.Part{Type: "mcp", Server: block.InputMCP.Server, Name: block.InputMCP.Name, PluginID: block.InputMCP.PluginID})
 		case block.InputSkill != "":
 			parts = append(parts, inputref.Part{Type: "skill", Name: block.InputSkill})
 		case block.FilePath != "":

@@ -60,6 +60,18 @@ type fileConfig struct {
 	Models []modelFile `json:"models,omitempty"`
 }
 
+// WorkingWindowFloor is the largest working_window that is refused: a model
+// entry may configure any size above it.
+//
+// It is what compaction keeps free below a model's limit for the reply
+// (agent.CompactReserveFloor; a test in package agent holds the two equal).
+// At or below it there is no size left to arm compaction at, and for a model
+// that declares no window of its own "auto" resolved to manual without a word;
+// a value of 1 also put the clearing trigger at zero, which reads as off. A
+// number somebody wrote to get more reduction must not quietly get them none,
+// so the file is refused instead.
+const WorkingWindowFloor = 16_384
+
 type providerFile struct {
 	BaseURL string `json:"base_url"`
 	// KeyEnv is the *name* of an environment variable, never a credential. See
@@ -85,6 +97,17 @@ type providerFile struct {
 	// TimeoutSeconds bounds one model request. Zero preserves compatibility with
 	// older provider files and selects the client's default timeout.
 	TimeoutSeconds int64 `json:"timeout_seconds,omitempty"`
+	// StreamIdleTimeoutSeconds abandons a response that has started and then
+	// delivers no byte at all for this long (keep-alive lines count as bytes).
+	// Zero or absent selects the client's default, llm.DefaultStreamIdleTimeout.
+	// Raise it for an endpoint that stays silent longer than that while it
+	// works; see llm.Options.StreamIdleTimeout.
+	StreamIdleTimeoutSeconds int64 `json:"stream_idle_timeout_seconds,omitempty"`
+	// ResponseHeaderTimeoutSeconds abandons an attempt whose request has been
+	// sent and whose response has not begun this long after; the attempt is
+	// retried. Zero or absent selects llm.DefaultResponseHeaderTimeout. Raise
+	// it for an endpoint that answers nothing until it has finished thinking.
+	ResponseHeaderTimeoutSeconds int64 `json:"response_header_timeout_seconds,omitempty"`
 	// AllowInsecureHTTP is the explicit opt-out for the plain-http-to-a-remote-
 	// host refusal. Loopback and private-network addresses are exempt without
 	// it; a gateway on an address that is neither — reachable only over a
@@ -93,6 +116,13 @@ type providerFile struct {
 	// error message and think about it.
 	AllowInsecureHTTP bool   `json:"allow_insecure_http,omitempty"`
 	BaseURLEnv        string `json:"base_url_env,omitempty"`
+	// Placeholder marks the stand-in an installation without keys ships so
+	// that pogo starts at all: it needs a model, and a default whose key is
+	// missing is refused. Nothing is sent to it. The pages treat a model of
+	// this provider as "no model connected yet", and a run on one is refused
+	// at once instead of waiting on an address that answers nothing
+	// (docs/design/offline-readiness.md, section 4.5).
+	Placeholder bool `json:"placeholder,omitempty"`
 }
 
 type modelFile struct {
@@ -101,7 +131,14 @@ type modelFile struct {
 	Provider      string            `json:"provider"`
 	Aliases       []string          `json:"aliases,omitempty"`
 	ContextWindow int               `json:"context_window,omitempty"`
-	MaxTokens     int64             `json:"max_tokens,omitempty"`
+	// WorkingWindow optionally lowers the prompt budget for cost and latency.
+	// Omitted, it uses the full context_window, including 1M, as users expect;
+	// only an undeclared model without a configured budget falls back to 200K.
+	// W never exceeds the declared context_window. Auto compaction approaches W
+	// with bounded headroom (16K-64K below the model limit); reversible clearing
+	// starts at max(W/2, auto compaction-128K). See agent.ParseCompactSpec.
+	WorkingWindow int   `json:"working_window,omitempty"`
+	MaxTokens     int64 `json:"max_tokens,omitempty"`
 	// SubagentModel is the model a read-only subagent runs instead of this one.
 	//
 	// Read-only delegation is the case where a smaller model usually suffices —
@@ -373,8 +410,10 @@ func WarnIfInWorkingDir(dir string) string {
 //
 // Only the ones whose absence changes behaviour, and each for a stated reason:
 //
-//   - context_window drives -context-edit auto (half of it) and the browser's
-//     context gauge (fractions of it), so a missing one disables both.
+//   - context_window defaults and caps the working window and enables the
+//     browser's context gauge; losing it can hide a small model's limit.
+//   - working_window is where the two context reductions start; a missing one
+//     silently moves both back to the model's full window (or the unknown fallback).
 //   - max_tokens caps output, and zero would send no cap at all.
 //   - aliases are how the model is reachable from -model; losing them silently
 //     breaks a command line that used to work.
@@ -387,6 +426,9 @@ func lostFields(old, new Model) []string {
 	var out []string
 	if old.ContextWindow != 0 && new.ContextWindow == 0 {
 		out = append(out, "context_window")
+	}
+	if old.WorkingWindow != 0 && new.WorkingWindow == 0 {
+		out = append(out, "working_window")
 	}
 	if old.MaxTokens != 0 && new.MaxTokens == 0 {
 		out = append(out, "max_tokens")
@@ -481,7 +523,10 @@ func merge(baseProviders map[string]Provider, baseModels []Model, f fileConfig) 
 		// on one machine, a gateway in CI) without editing the file.
 		ps[name] = Provider{
 			Name: name, BaseURL: pf.BaseURL, KeyEnv: pf.KeyEnv, BaseURLEnv: pf.BaseURLEnv,
-			Headers: pf.Headers, ExtraBody: pf.ExtraBody, TimeoutSeconds: pf.TimeoutSeconds, pinnedBaseURL: pf.BaseURLEnv == "",
+			Headers: pf.Headers, ExtraBody: pf.ExtraBody, TimeoutSeconds: pf.TimeoutSeconds,
+			StreamIdleTimeoutSeconds: pf.StreamIdleTimeoutSeconds, ResponseHeaderTimeoutSeconds: pf.ResponseHeaderTimeoutSeconds,
+			Placeholder:   pf.Placeholder,
+			pinnedBaseURL: pf.BaseURLEnv == "",
 		}
 	}
 
@@ -507,13 +552,23 @@ func merge(baseProviders map[string]Provider, baseModels []Model, f fileConfig) 
 		if err := validatePrice(mf.ID, mf.Price); err != nil {
 			return nil, nil, "", "", warnings, err
 		}
+		// Zero uses the model window, or the unknown fallback. A negative value
+		// is a mistake, as is one at or below WorkingWindowFloor: see there.
+		// Above the floor nothing is refused — a small working window exercises reductions
+		// on purpose, and one too small to work in shows up at once as a session
+		// that compacts before every run.
+		if mf.WorkingWindow < 0 || (mf.WorkingWindow > 0 && mf.WorkingWindow <= WorkingWindowFloor) {
+			return nil, nil, "", "", warnings, fmt.Errorf(
+				"model %q: working_window is %d; want a token count above %d (what is kept free for the model's reply), or leave it out for the default",
+				mf.ID, mf.WorkingWindow, WorkingWindowFloor)
+		}
 		if err := mf.Compatibility.Validate(); err != nil {
 			return nil, nil, "", "", warnings, fmt.Errorf("model %q: %w", mf.ID, err)
 		}
 		m := Model{
 			Compatibility: mf.Compatibility,
 			ID:            mf.ID, Provider: mf.Provider, Aliases: mf.Aliases,
-			ContextWindow: mf.ContextWindow, MaxTokens: mf.MaxTokens,
+			ContextWindow: mf.ContextWindow, WorkingWindow: mf.WorkingWindow, MaxTokens: mf.MaxTokens,
 			SubagentModel: mf.SubagentModel, FollowupModel: mf.FollowupModel,
 			Subagent: mf.Subagent,
 			Vision:   mf.Vision,
@@ -599,6 +654,12 @@ func validateProvider(name string, p providerFile) error {
 	}
 	if p.TimeoutSeconds < 0 {
 		return fmt.Errorf("provider %q: timeout_seconds must be >= 0", name)
+	}
+	if p.StreamIdleTimeoutSeconds < 0 {
+		return fmt.Errorf("provider %q: stream_idle_timeout_seconds must be >= 0", name)
+	}
+	if p.ResponseHeaderTimeoutSeconds < 0 {
+		return fmt.Errorf("provider %q: response_header_timeout_seconds must be >= 0", name)
 	}
 	// Empty key_env is legitimate: the endpoint needs no credential. A non-empty
 	// value must be a variable *name* — deliberately not echoed on failure,

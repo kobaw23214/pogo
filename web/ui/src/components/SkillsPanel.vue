@@ -1,9 +1,11 @@
 <script setup lang="ts">
+import { vTip } from "@/components/base/tip";
 import { getLocale } from "@/i18n";
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { ElMessage } from "element-plus";
-import { ArrowLeft, ArrowDown, Close, Search, Upload, Download } from "@element-plus/icons-vue";
+import { ChevronDown, ChevronLeft, ChevronRight, Close, Download, Search, Skill, Tool, Upload } from "@/components/icons/lineIcons";
+import PgEmpty from "@/components/base/PgEmpty.vue";
 import { api, skillSampleURL } from "@/api/client";
 import type { SkillUploadResult } from "@/api/types";
 import type { AuthoredSkillSummary, SkillContent, SkillInfo, ToolCatalogEntry } from "@/api/types";
@@ -15,6 +17,8 @@ import HiText from "./tools/HiText.vue";
 import { fuzzyScore } from "@/agent/fuzzy";
 import { skillUploadState } from "@/agent/skillExecution";
 import { builtinToolDescription, builtinSkillDescription } from "@/agent/builtinToolCopy";
+import { skillDisplayName, skillSummary } from "@/agent/skillDisplay";
+import { skillToolLines, type SkillToolLine } from "@/agent/skillTools";
 import SkillExecutionNotice from "./SkillExecutionNotice.vue";
 import McpMonitorPanel from "./McpMonitorPanel.vue";
 import AuthoredSkillDialog from "./AuthoredSkillDialog.vue";
@@ -269,20 +273,37 @@ const toolFieldsOf = (tl: ToolCatalogEntry) => [
   tl.description,
 ];
 
+// A skill as people read it (ui-details 39): its display name and one line;
+// the internal name and the path are in its detail.
+const asSkill = (sk: SkillInfo) => ({ name: sk.name, description: sk.description, builtin: sk.source === "embedded" });
+const skillName = (sk: SkillInfo) => skillDisplayName(asSkill(sk));
+const skillLine = (sk: SkillInfo) => skillSummary(asSkill(sk));
+const ownFields = (sk: SkillInfo) => [sk.name, skillName(sk), skillLine(sk), builtinSkillDescription(sk.name, sk.description, sk.source === "embedded"), sk.description, sk.path, sk.source];
+/** Each skill's tools as one line of what they do: declared, and the app's own it switches on. */
+const toolLines = computed(() => new Map((skills.value ?? []).map(sk => [sk.name, skillToolLines(sk, {
+  tools: (sk.tools ?? []).map(tool => ({ ...tool, skill: sk.name })),
+  builtin: builtinTools.value,
+})])));
+const linesOf = (sk: SkillInfo): SkillToolLine[] => toolLines.value.get(sk.name) ?? [];
+/** The tools an unfolded row lists before "N more · parameters and full instructions". */
+const SHOWN_TOOLS = 5;
+
 const filteredSkills = computed(() => {
-  const list = (skills.value ?? []).filter(skill => skill.source !== "authored").sort((a, b) => a.name.localeCompare(b.name, getLocale()));
+  const list = (skills.value ?? []).filter(skill => skill.source !== "authored").sort((a, b) => skillName(a).localeCompare(skillName(b), getLocale()));
   const q = filter.value.trim();
   if (!q) return list;
   return list.filter((sk) => {
-    if (matches(q, sk.name, builtinSkillDescription(sk.name, sk.description, sk.source === "embedded"), sk.description, sk.path, sk.source)) return true;
+    if (matches(q, ...ownFields(sk))) return true;
     return (sk.tools ?? []).some((tl) => matches(q, ...toolFieldsOf(tl)));
   });
 });
+/** How many skills this Agent has on, for the line under the list. */
+const skillTotal = computed(() => (skills.value ?? []).filter(skill => skill.source !== "authored").length);
 
 const skillMatchedViaTools = (sk: SkillInfo) => {
   const q = filter.value.trim();
   if (!q) return false;
-  if (matches(q, sk.name, builtinSkillDescription(sk.name, sk.description, sk.source === "embedded"), sk.description, sk.path, sk.source)) return false;
+  if (matches(q, ...ownFields(sk))) return false;
   return (sk.tools ?? []).some((tl) => matches(q, ...toolFieldsOf(tl)));
 };
 
@@ -342,7 +363,6 @@ const serverTagline = (sv: McpServerGroup) =>
     ? `${sv.server_name}@${sv.server_version || "?"}`
     : sv.last_error || "";
 
-const toolCount = (sk: SkillInfo) => sk.tools?.length ?? 0;
 const emptySkills = computed(() => skills.value !== null && skills.value.length === 0 && authored.value.length === 0 && !authoredLoading.value && !authoredError.value);
 
 // A different Agent session is a different catalog: refetch and drop the old
@@ -531,18 +551,25 @@ watch(uploadOpen, (open) => {
          sliver of list above it would only truncate the one thing being read. -->
     <template v-if="selected">
       <header class="head">
-        <button class="ghost" :title="t('skillsPanel.back')" @click="back">
-          <el-icon><ArrowLeft /></el-icon>
+        <button class="ghost" v-tip="t('skillsPanel.back')" @click="back">
+          <el-icon><ChevronLeft /></el-icon>
         </button>
-        <span class="head-name">{{ selected.name }}</span>
-        <button v-if="!embedded" class="ghost" :title="t('common.close')" @click="emit('close')">
+        <span class="head-name">{{ skillName(selected) }}</span>
+        <button v-if="!embedded" class="ghost" v-tip="t('common.close')" @click="emit('close')">
           <el-icon><Close /></el-icon>
         </button>
       </header>
       <div class="body">
         <div v-if="detailLoading" role="status" :aria-label="t('skillsPanel.loading')" aria-busy="true"><StudioEntrySkeleton area="document" /></div>
         <div v-else-if="detailError" class="note bad">{{ t("skillsPanel.loadFailed") }}{{ detailError }} <button class="ghost" type="button" @click="openSkill(selected)">{{ t("common.retry") }}</button></div>
-        <SkillDocumentViewer v-else-if="detail" :key="`${sessionId}:${selected.name}`" :scope-key="`${sessionId}:${selected.name}`" :root-document="detail" :load-document="path => api.skillContent(selected!.name, sessionId || undefined, path)" />
+        <template v-else-if="detail">
+          <p class="detail-path" v-tip="selected.path"><code>{{ selected.name }}</code> · {{ sourceLabel(selected.source) }} · {{ selected.path }}</p>
+          <section v-if="selected.tools?.length" class="detail-tools" :aria-label="t('skillLibrary.panel.tools')">
+            <div class="section-head"><span>{{ t("skillLibrary.panel.tools") }}</span></div>
+            <ToolRow v-for="tl in selected.tools" :key="tl.wire_name" :tool="tl" q="" />
+          </section>
+          <SkillDocumentViewer :key="`${sessionId}:${selected.name}`" :scope-key="`${sessionId}:${selected.name}`" :root-document="detail" :load-document="path => api.skillContent(selected!.name, sessionId || undefined, path)" />
+        </template>
       </div>
     </template>
 
@@ -551,10 +578,10 @@ watch(uploadOpen, (open) => {
         <!-- Segmented, FilesPanel's tab shape: same content, two lenses. -->
         <div class="tabs" role="tablist" :aria-label="t('skillsPanel.views')">
           <button class="tab" role="tab" :aria-selected="view === 'skill'" :class="{ on: view === 'skill' }" data-testid="skills-introduction-tab" @click="view = 'skill'">
-            {{ t("skillsPanel.viewBySkill") }}
+            {{ t("skillsPanel.viewBySkill") }}<span v-if="skills" class="tab-count">{{ skillTotal }}</span>
           </button>
           <button class="tab" role="tab" :aria-selected="view === 'tool'" :class="{ on: view === 'tool' }" data-testid="tools-introduction-tab" @click="view = 'tool'">
-            {{ t("skillsPanel.viewByTool") }}
+            {{ t("skillsPanel.viewByTool") }}<span v-if="tools" class="tab-count">{{ tools.length + builtinTools.length }}</span>
           </button>
           <button v-if="agentId" class="tab" role="tab" :aria-selected="view === 'calls'" :class="{ on: view === 'calls' }" data-testid="skills-mcp-history-tab" @click="view = 'calls'">
             {{ t("skillsPanel.callHistory") }}
@@ -566,14 +593,14 @@ watch(uploadOpen, (open) => {
         <button
           v-if="!readOnly"
           :class="embedded ? 'upload-labeled' : 'ghost'"
-          :title="t('skillsPanel.upload.button')"
+          v-tip="t('skillsPanel.upload.button')"
           data-testid="skill-upload-open"
           @click="uploadOpen = true"
         >
           <el-icon><Upload /></el-icon>
           <span v-if="embedded">{{ t('skillsPanel.upload.manageButton') }}</span>
         </button>
-        <button v-if="!embedded" class="ghost" :title="t('common.close')" @click="emit('close')">
+        <button v-if="!embedded" class="ghost" v-tip="t('common.close')" @click="emit('close')">
           <el-icon><Close /></el-icon>
         </button>
       </header>
@@ -586,11 +613,16 @@ watch(uploadOpen, (open) => {
         <div v-if="agentId && !sessionId" class="note">{{ t("skillsPanel.sessionRequired") }}</div>
         <div v-else-if="loadError" class="note bad">{{ t("skillsPanel.loadFailed") }}{{ loadError }} <el-button size="small" text @click="reload">{{ t("mcpMonitor.retry") }}</el-button></div>
         <div v-else-if="skills === null" role="status" :aria-label="t('skillsPanel.loading')" aria-busy="true"><StudioEntrySkeleton area="sessions" /></div>
-        <div v-else-if="emptySkills && !filteredMcp.length && (view !== 'tool' || !builtinTools.length && !tools?.length)" class="note">
-          {{ view === "tool"
-            ? t(sessionId ? "skillsPanel.toolsEmptySession" : "skillsPanel.toolsEmpty")
-            : t(sessionId ? "skillsPanel.selectionEmpty" : embedded ? "skillsPanel.libraryEmpty" : "skillsPanel.empty") }}
-        </div>
+        <PgEmpty
+          v-else-if="emptySkills && !filteredMcp.length && (view !== 'tool' || !builtinTools.length && !tools?.length)"
+          flush
+          class="nothing"
+          data-testid="skills-empty"
+          :icon="view === 'tool' ? Tool : Skill"
+          :body="view === 'tool'
+            ? t(sessionId ? 'skillsPanel.toolsEmptySession' : 'skillsPanel.toolsEmpty')
+            : t(sessionId ? 'skillsPanel.selectionEmpty' : embedded ? 'skillsPanel.libraryEmpty' : 'skillsPanel.empty')"
+        />
 
         <template v-else>
           <!-- One filter for both lenses: the catalog is the same data, and
@@ -616,36 +648,37 @@ watch(uploadOpen, (open) => {
               <button v-for="item in filteredAuthored" :key="item.id" type="button" class="authored-skill-card" data-testid="authored-skill-entry" @click="openAuthored(item)"><span><strong><HiText :text="item.name" :q="filter" /></strong><span class="tag">v{{ item.version }}</span><span v-if="!item.enabled" class="tag">{{ t('skillAuthoring.draft') }}</span></span><p><HiText :text="item.description" :q="filter" /></p></button>
             </section>
             <div v-if="filterActive && !authoredLoading && !filteredSkills.length && !filteredAuthored.length" class="note">{{ t("skillsPanel.noSkillMatch") }}</div>
-            <div v-for="sk in filteredSkills" :key="sk.name" class="skill-card">
-              <div class="skill-head">
-                <button class="skill-name" :title="t('skillsPanel.openSkill')" @click="openSkill(sk)">
-                  <HiText :text="sk.name" :q="filter" />
-                  <span v-if="sk.manual_only" class="tag">{{ t("skillsPanel.manualOnly") }}</span>
+            <!-- One row per skill (ui-details 39): what it is called and what it
+                 is for. Unfolding lists what its tools do; the parameters, the
+                 path and the full SKILL.md are one step further, in its detail.
+                 A skill with no tools has nothing to unfold and opens directly. -->
+            <div v-if="filteredSkills.length" class="skill-rows">
+            <div v-for="sk in filteredSkills" :key="sk.name" class="skill-row" :class="{ open: isExpanded(sk) }">
+              <button
+                type="button"
+                class="skill-row-head"
+                :aria-expanded="linesOf(sk).length ? isExpanded(sk) : undefined"
+                @click="linesOf(sk).length ? (expanded = expanded === sk.name ? null : sk.name) : openSkill(sk)"
+              >
+                <span class="sr-text">
+                  <span class="sr-name"><HiText :text="skillName(sk)" :q="filter" /><span v-if="sk.manual_only" class="tag">{{ t("skillsPanel.manualOnly") }}</span></span>
+                  <span class="sr-desc"><HiText :text="skillLine(sk)" :q="filter" /></span>
+                </span>
+                <span class="sr-count">{{ linesOf(sk).length ? t("skillsPanel.toolCount", { n: linesOf(sk).length }) : t("skillLibrary.panel.onlyInstructions") }}</span>
+                <el-icon class="sr-caret" aria-hidden="true"><component :is="isExpanded(sk) ? ChevronDown : ChevronRight" /></el-icon>
+              </button>
+              <div v-if="isExpanded(sk)" class="sr-tools">
+                <div v-for="line in linesOf(sk).slice(0, SHOWN_TOOLS)" :key="line.name" class="sr-tool">
+                  <span class="sr-does"><HiText :text="line.does" :q="filter" /></span>
+                  <span class="sr-tag" :class="line.kind">{{ t(`skillLibrary.tags.${line.kind}`) }}</span>
+                </div>
+                <button type="button" class="sr-more" @click="openSkill(sk)">
+                  {{ linesOf(sk).length > SHOWN_TOOLS ? t("skillLibrary.panel.moreAndDetails", { count: linesOf(sk).length - SHOWN_TOOLS }, linesOf(sk).length - SHOWN_TOOLS) : t("skillLibrary.panel.details") }}
                 </button>
-                <!-- Unfolding is a second control next to the name, not the name's
-                     own click: the name opens SKILL.md, the chevron unfolds the
-                     tools — two destinations, two affordances. While the filter
-                     is on, a card that matched through its tools unfolds itself:
-                     the match is inside the fold. -->
-                <button
-                  v-if="toolCount(sk)"
-                  class="fold"
-                  :class="{ open: isExpanded(sk) }"
-                  :title="t('skillsPanel.toolCount', { n: toolCount(sk) })"
-                  @click="expanded = expanded === sk.name ? null : sk.name"
-                >
-                  {{ t("skillsPanel.toolCount", { n: toolCount(sk) }) }}
-                  <el-icon class="caret"><ArrowDown /></el-icon>
-                </button>
-              </div>
-              <div class="skill-desc"><HiText :text="builtinSkillDescription(sk.name, sk.description, sk.source === 'embedded')" :q="filter" /></div>
-              <div class="skill-source" :title="sk.path">
-                <HiText :text="sourceLabel(sk.source) + ' · ' + sk.path" :q="filter" />
-              </div>
-              <div v-if="isExpanded(sk)" class="tool-list">
-                <ToolRow v-for="tl in sk.tools" :key="tl.wire_name" :tool="tl" :q="filter" />
               </div>
             </div>
+            </div>
+            <p v-if="agentId && skillTotal && !filterActive" class="skill-total">{{ t("skillLibrary.panel.enabled", { count: skillTotal }, skillTotal) }}</p>
 
             <!-- MCP servers wear the same card pattern, plus the one thing a
                  skill never has: a live connection state. -->
@@ -665,7 +698,7 @@ watch(uploadOpen, (open) => {
                     @click="expandedServer = expandedServer === sv.server.name ? null : sv.server.name"
                   >
                     {{ t("skillsPanel.toolCount", { n: sv.server.tools.length }) }}
-                    <el-icon class="caret"><ArrowDown /></el-icon>
+                    <el-icon class="caret"><ChevronDown /></el-icon>
                   </button>
                 </div>
                 <div v-if="serverTagline(sv.server)" class="skill-desc">{{ serverTagline(sv.server) }}</div>
@@ -832,20 +865,31 @@ watch(uploadOpen, (open) => {
   padding: 14px 20px 24px;
 }
 
+/* The panel's head, as the files panel draws it (boards 25 and 39): 44 high,
+   pills of 28. */
+/* The head every right-side panel has (ui-details 41): 44 high, 12 from the left, 8 from the right, a
+   hairline under it, 28-square buttons. */
 .head {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 6px 8px;
+  gap: 4px;
+  height: 44px;
+  box-sizing: border-box;
+  padding: 0 8px 0 12px;
   border-bottom: 1px solid var(--el-border-color-extra-light);
   flex: 0 0 auto;
   min-width: 0;
 }
 
+.head .ghost {
+  padding: 6px;
+  font-size: 1rem;
+}
+
 .head-name {
   flex: 1 1 0;
   min-width: 0;
-  font-size: 13px;
+  font-size: 0.8125rem;
   font-weight: 600;
   color: var(--el-text-color-primary);
   overflow: hidden;
@@ -868,11 +912,11 @@ watch(uploadOpen, (open) => {
   gap: 6px;
   padding: 7px 13px;
   border: 1px solid var(--pg-solid);
-  border-radius: 8px;
+  border-radius: var(--pg-radius-control);
   background: var(--pg-solid);
   color: var(--pg-on-solid);
   font: inherit;
-  font-size: 12.5px;
+  font-size: var(--pg-font-aux);
   font-weight: 600;
   cursor: pointer;
   box-shadow: var(--el-box-shadow-lighter);
@@ -884,18 +928,20 @@ watch(uploadOpen, (open) => {
   }
 
   .el-icon {
-    font-size: 13.5px;
+    font-size: var(--pg-font-ui);
   }
 }
 
 .tab {
+  height: 28px;
   border: 0;
   background: transparent;
-  padding: 5px 10px;
-  border-radius: 7px;
+  padding: 0 10px;
+  border-radius: var(--pg-radius-control);
   font: inherit;
-  font-size: 12px;
-  color: var(--el-text-color-secondary);
+  font-size: var(--pg-font-aux);
+  line-height: var(--pg-line-aux);
+  color: var(--el-text-color-regular);
   cursor: pointer;
   transition:
     background var(--pg-transition),
@@ -907,9 +953,9 @@ watch(uploadOpen, (open) => {
   }
 
   &.on {
-    background: var(--el-fill-color-dark);
+    background: var(--el-fill-color);
     color: var(--el-text-color-primary);
-    font-weight: 600;
+    font-weight: 500;
   }
 }
 
@@ -923,12 +969,17 @@ watch(uploadOpen, (open) => {
   gap: 8px;
 }
 
+/* The body keeps 10 from the panel's edge; the empty place is 16 from it, as in every panel. */
+.nothing {
+  margin: 12px 6px 16px;
+}
+
 .note {
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--el-text-color-secondary);
 
   &.bad {
-    color: var(--el-color-danger);
+    color: var(--pg-danger-text);
   }
 }
 
@@ -938,7 +989,7 @@ watch(uploadOpen, (open) => {
   gap: 4px;
   padding: 10px 12px;
   border: 1px solid var(--el-border-color-lighter);
-  border-radius: 8px;
+  border-radius: var(--pg-radius-control);
   background: var(--el-bg-color);
 }
 
@@ -959,7 +1010,7 @@ watch(uploadOpen, (open) => {
   background: transparent;
   padding: 0;
   font: inherit;
-  font-size: 13px;
+  font-size: 0.8125rem;
   font-weight: 600;
   color: var(--el-color-primary-dark-2);
   cursor: pointer;
@@ -978,7 +1029,7 @@ watch(uploadOpen, (open) => {
   border-radius: 4px;
   background: var(--el-fill-color-dark);
   color: var(--el-text-color-secondary);
-  font-size: 10.5px;
+  font-size: var(--pg-font-note);
   font-weight: 400;
 }
 
@@ -990,9 +1041,9 @@ watch(uploadOpen, (open) => {
   border: 0;
   background: transparent;
   padding: 2px 6px;
-  border-radius: 6px;
+  border-radius: var(--pg-radius-tag);
   font: inherit;
-  font-size: 11px;
+  font-size: var(--pg-font-note);
   color: var(--el-text-color-secondary);
   cursor: pointer;
 
@@ -1002,8 +1053,8 @@ watch(uploadOpen, (open) => {
   }
 
   .caret {
-    font-size: 11px;
-    transition: transform 0.15s ease;
+    font-size: var(--pg-font-note);
+    transition: transform var(--pg-dur-fast) var(--pg-ease);
   }
 
   &.open .caret {
@@ -1012,7 +1063,7 @@ watch(uploadOpen, (open) => {
 }
 
 .skill-desc {
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--el-text-color-regular);
   display: -webkit-box;
   -webkit-line-clamp: 2;
@@ -1021,7 +1072,7 @@ watch(uploadOpen, (open) => {
 }
 
 .skill-source {
-  font-size: 11px;
+  font-size: var(--pg-font-note);
   color: var(--el-text-color-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1045,7 +1096,7 @@ watch(uploadOpen, (open) => {
   justify-content: space-between;
   gap: 8px;
   margin: 10px 2px -2px;
-  font-size: 11px;
+  font-size: var(--pg-font-note);
   font-weight: 600;
   letter-spacing: 0.04em;
   color: var(--el-text-color-secondary);
@@ -1063,7 +1114,7 @@ watch(uploadOpen, (open) => {
 .server-name {
   flex: 1 1 0;
   min-width: 0;
-  font-size: 13px;
+  font-size: 0.8125rem;
   font-weight: 600;
   color: var(--el-text-color-primary);
   overflow: hidden;
@@ -1086,27 +1137,21 @@ watch(uploadOpen, (open) => {
 
   &.connected {
     background: var(--el-color-success-light-9);
-    color: var(--el-color-success);
+    color: var(--pg-success-text);
   }
 
   &.connecting {
     background: var(--el-color-warning-light-9);
-    color: var(--el-color-warning);
+    color: var(--pg-warning-text);
 
     .s-dot {
-      animation: mcp-pulse 1.6s ease-in-out infinite;
+      animation: var(--pg-breathe);
     }
   }
 
   &.disconnected {
     background: var(--el-color-danger-light-9);
-    color: var(--el-color-danger);
-  }
-}
-
-@keyframes mcp-pulse {
-  50% {
-    opacity: 0.3;
+    color: var(--pg-danger-text);
   }
 }
 
@@ -1125,7 +1170,7 @@ watch(uploadOpen, (open) => {
   align-items: center;
   gap: 7px;
   padding: 6px 2px 0;
-  font-size: 12px;
+  font-size: 0.75rem;
   min-width: 0;
 
   .s-dot {
@@ -1137,7 +1182,7 @@ watch(uploadOpen, (open) => {
 
     &.connecting {
       background: var(--el-color-warning);
-      animation: mcp-pulse 1.6s ease-in-out infinite;
+      animation: var(--pg-breathe);
     }
 
     &.disconnected {
@@ -1160,7 +1205,7 @@ watch(uploadOpen, (open) => {
   .gcount {
     margin-left: auto;
     flex: 0 0 auto;
-    font-size: 11px;
+    font-size: var(--pg-font-note);
     color: var(--el-text-color-placeholder);
   }
 }
@@ -1172,13 +1217,13 @@ watch(uploadOpen, (open) => {
 .mcp-error,
 .mcp-stale {
   margin: 0 2px;
-  font-size: 11px;
+  font-size: var(--pg-font-note);
   line-height: 1.6;
   word-break: break-all;
 }
 
 .mcp-error {
-  color: var(--el-color-danger);
+  color: var(--pg-danger-text);
 }
 
 .mcp-stale {
@@ -1191,12 +1236,12 @@ watch(uploadOpen, (open) => {
   gap: 6px;
   padding: 4px 8px;
   border: 1px solid var(--el-border-color-lighter);
-  border-radius: 7px;
+  border-radius: var(--pg-radius-control);
   background: var(--el-fill-color-blank);
 }
 
 .filter-icon {
-  font-size: 13px;
+  font-size: 0.8125rem;
   color: var(--el-text-color-secondary);
 }
 
@@ -1206,7 +1251,7 @@ watch(uploadOpen, (open) => {
   border: 0;
   background: transparent;
   font: inherit;
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--el-text-color-primary);
   outline: none;
 
@@ -1220,8 +1265,8 @@ watch(uploadOpen, (open) => {
   border: 0;
   background: transparent;
   padding: 5px;
-  border-radius: 7px;
-  font-size: 14px;
+  border-radius: var(--pg-radius-control);
+  font-size: 0.875rem;
   color: var(--el-text-color-secondary);
   cursor: pointer;
   transition:
@@ -1243,13 +1288,13 @@ watch(uploadOpen, (open) => {
     display: flex;
     flex-direction: column;
     gap: 12px;
-    font-size: 12.5px;
+    font-size: var(--pg-font-aux);
   }
 
   .su-structure-title {
     margin: 0 0 6px;
     font-weight: 600;
-    font-size: 12.5px;
+    font-size: var(--pg-font-aux);
     color: var(--el-text-color-primary);
   }
 
@@ -1257,10 +1302,10 @@ watch(uploadOpen, (open) => {
     margin: 0 0 8px;
     padding: 10px 12px;
     border: 1px solid var(--el-border-color-lighter);
-    border-radius: 8px;
+    border-radius: var(--pg-radius-control);
     background: var(--el-fill-color-light);
     font-family: var(--pg-mono, monospace);
-    font-size: 11.5px;
+    font-size: var(--pg-font-note);
     line-height: 1.6;
     color: var(--el-text-color-regular);
     overflow-x: auto;
@@ -1270,7 +1315,7 @@ watch(uploadOpen, (open) => {
     margin: 0;
     padding-left: 18px;
     color: var(--el-text-color-secondary);
-    font-size: 11.5px;
+    font-size: var(--pg-font-note);
     line-height: 1.7;
   }
 
@@ -1287,7 +1332,7 @@ watch(uploadOpen, (open) => {
     gap: 2px;
     padding: 22px 16px;
     border: 1.5px dashed var(--el-border-color);
-    border-radius: 10px;
+    border-radius: var(--pg-radius-card);
     background: var(--el-fill-color-lighter);
     cursor: pointer;
     text-align: center;
@@ -1313,26 +1358,26 @@ watch(uploadOpen, (open) => {
   }
 
   .su-drop-ico {
-    font-size: 26px;
+    font-size: 1.625rem;
     color: var(--el-text-color-secondary);
     margin-bottom: 4px;
   }
 
   .su-drop:hover .su-drop-ico,
   .su-drop.active .su-drop-ico {
-    color: var(--el-color-primary);
+    color: var(--pg-accent-text);
   }
 
   .su-drop-main {
     margin: 0;
-    font-size: 13px;
+    font-size: 0.8125rem;
     font-weight: 600;
     color: var(--el-text-color-primary);
   }
 
   .su-drop-sub {
     margin: 0;
-    font-size: 12px;
+    font-size: 0.75rem;
     color: var(--el-text-color-secondary);
   }
 
@@ -1342,7 +1387,7 @@ watch(uploadOpen, (open) => {
     gap: 10px;
     position: relative;
     height: 28px;
-    border-radius: 999px;
+    border-radius: var(--pg-radius-full);
     background: var(--el-fill-color-light);
     padding-right: 6px;
   }
@@ -1352,10 +1397,10 @@ watch(uploadOpen, (open) => {
     left: 0;
     top: 0;
     bottom: 0;
-    border-radius: 999px;
+    border-radius: var(--pg-radius-full);
     background: var(--pg-accent-wash);
     box-shadow: inset 0 0 0 1px var(--pg-accent-line);
-    transition: width 0.2s ease;
+    transition: width var(--pg-dur-mid) var(--pg-ease);
     min-width: 0;
   }
 
@@ -1363,7 +1408,7 @@ watch(uploadOpen, (open) => {
     position: relative;
     flex: 1;
     text-align: center;
-    font-size: 12px;
+    font-size: 0.75rem;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
     color: var(--el-text-color-primary);
@@ -1374,8 +1419,8 @@ watch(uploadOpen, (open) => {
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    font-size: 12px;
-    color: var(--el-color-primary);
+    font-size: 0.75rem;
+    color: var(--pg-accent-text);
     text-decoration: none;
 
     &:hover {
@@ -1388,17 +1433,17 @@ watch(uploadOpen, (open) => {
   }
 
   .su-error {
-    color: var(--el-color-danger);
-    font-size: 12px;
+    color: var(--pg-danger-text);
+    font-size: 0.75rem;
     word-break: break-all;
   }
 
   .su-done {
     color: var(--el-text-color-regular);
-    font-size: 12px;
+    font-size: 0.75rem;
 
     &.pending {
-      color: var(--el-color-warning);
+      color: var(--pg-warning-text);
     }
 
     .su-path {
@@ -1406,7 +1451,7 @@ watch(uploadOpen, (open) => {
       margin-top: 2px;
       color: var(--el-text-color-secondary);
       font-family: var(--pg-mono, monospace);
-      font-size: 11px;
+      font-size: var(--pg-font-note);
       word-break: break-all;
     }
   }
@@ -1415,15 +1460,54 @@ watch(uploadOpen, (open) => {
     margin: 6px 0 0;
     padding-left: 16px;
     color: var(--el-text-color-secondary);
-    font-size: 11px;
+    font-size: var(--pg-font-note);
   }
 }
 </style>
 
 <style scoped>
-.tool-policy-pending{margin:0 0 14px;padding:9px 11px;border-radius:8px;background:var(--el-color-primary-light-9);color:var(--el-color-primary);font-size:12px;line-height:1.6}.native-tools{margin-bottom:20px}.native-tool-row{padding:11px 0;border-bottom:1px solid var(--el-border-color-lighter)}.native-tool-row>div{display:flex;align-items:center;flex-wrap:wrap;gap:7px}.native-tool-row strong{font-size:12px;font-weight:550}.native-tool-row p{margin:5px 0 0;color:var(--el-text-color-secondary);font-size:12px;line-height:1.65;overflow-wrap:anywhere}
+.tool-policy-pending{margin:0 0 14px;padding:9px 11px;border-radius:var(--pg-radius-control);background:var(--el-color-primary-light-9);color:var(--pg-accent-text);font-size:0.75rem;line-height:1.6}.native-tools{margin-bottom:20px}.native-tool-row{padding:11px 0;border-bottom:1px solid var(--el-border-color-lighter)}.native-tool-row>div{display:flex;align-items:center;flex-wrap:wrap;gap:7px}.native-tool-row strong{font-size:0.75rem;font-weight:550}.native-tool-row p{margin:5px 0 0;color:var(--el-text-color-secondary);font-size:0.75rem;line-height:1.65;overflow-wrap:anywhere}
 </style>
 
 <style scoped>
-.authored-skills{margin-bottom:20px}.authored-skill-card{display:block;width:100%;text-align:left;padding:13px 15px;border:1px solid var(--el-border-color-lighter);border-radius:10px;background:var(--el-bg-color);color:var(--el-text-color-primary);font:inherit;cursor:pointer;margin-bottom:8px}.authored-skill-card:hover{border-color:var(--el-color-primary);background:var(--el-fill-color-light)}.authored-skill-card:focus-visible{outline:2px solid var(--el-color-primary);outline-offset:2px}.authored-skill-card>span{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.authored-skill-card strong{font-size:14px;overflow-wrap:anywhere}.authored-skill-card p{font-size:12px;line-height:1.7;color:var(--el-text-color-secondary);margin:6px 0 0;overflow-wrap:anywhere}.authored-empty{font-size:12px;line-height:1.8;padding:10px 0!important}
+.authored-skills{margin-bottom:20px}.authored-skill-card{display:block;width:100%;text-align:left;padding:13px 15px;border:1px solid var(--el-border-color-lighter);border-radius:var(--pg-radius-card);background:var(--el-bg-color);color:var(--el-text-color-primary);font:inherit;cursor:pointer;margin-bottom:8px}.authored-skill-card:hover{border-color:var(--el-color-primary);background:var(--el-fill-color-light)}.authored-skill-card:focus-visible{outline:2px solid var(--el-color-primary);outline-offset:2px}.authored-skill-card>span{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.authored-skill-card strong{font-size:0.875rem;overflow-wrap:anywhere}.authored-skill-card p{font-size:0.75rem;line-height:1.7;color:var(--el-text-color-secondary);margin:6px 0 0;overflow-wrap:anywhere}.authored-empty{font-size:0.75rem;line-height:1.8;padding:10px 0!important}
+</style>
+
+<style scoped>
+/* ui-details 39: one row per skill, 64 high; unfolded, one 32-high line per tool. */
+/* The rows run edge to edge under hairlines; the body's 10 of padding is theirs to take back. */
+.skill-rows { margin: 0 -10px; border-bottom: 1px solid var(--el-border-color-extra-light); }
+.skill-row { border-top: 1px solid var(--el-border-color-extra-light); }
+.skill-row-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 63px;
+  padding: 0 12px 0 16px;
+  border: 0;
+  background: transparent;
+  color: var(--el-text-color-primary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.skill-row-head:hover { background: var(--pg-chrome-hover); }
+.sr-text { display: flex; flex: 1; flex-direction: column; gap: 2px; min-width: 0; }
+.sr-name { display: flex; align-items: center; gap: 6px; font-size: var(--pg-font-ui); line-height: var(--pg-line-ui); font-weight: 500; }
+.sr-desc { overflow: hidden; color: var(--el-text-color-secondary); font-size: var(--pg-font-note); line-height: var(--pg-line-note); text-overflow: ellipsis; white-space: nowrap; }
+.sr-count { flex: none; color: var(--el-text-color-secondary); font-size: var(--pg-font-note); line-height: var(--pg-line-note); }
+.sr-caret { flex: none; font-size: 1rem; }
+.sr-tools { padding: 0 16px 10px 28px; }
+.sr-tool { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 32px; font-size: var(--pg-font-aux); }
+.sr-does { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sr-tag { flex: none; color: var(--el-text-color-secondary); font-size: var(--pg-font-note); }
+.sr-tag.changes, .sr-tag.runsCode { color: var(--pg-warning-text); }
+.sr-more { margin-top: 4px; padding: 0; border: 0; background: none; color: var(--el-text-color-primary); font: inherit; font-size: var(--pg-font-note); text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+.skill-total { margin: 12px 6px 0; color: var(--el-text-color-secondary); font-size: var(--pg-font-note); line-height: var(--pg-line-note); }
+/* On the selected tab's fill (one step lighter since board 39's head) the secondary grey holds 4.5:1 on Paper and on Graphite. */
+.tab-count { margin-left: 6px; color: var(--el-text-color-secondary); font-size: var(--pg-font-note); line-height: var(--pg-line-note); font-weight: 400; }
+.detail-path { flex: none; margin: 0 0 12px; overflow: hidden; color: var(--el-text-color-secondary); font-size: var(--pg-font-note); text-overflow: ellipsis; white-space: nowrap; }
+.detail-path code { font-family: var(--pg-mono); }
+.detail-tools { flex: none; margin-bottom: 16px; }
 </style>

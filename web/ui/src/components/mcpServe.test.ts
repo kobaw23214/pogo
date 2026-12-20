@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildServeConfig, rowFromServeConfig, serveStatusParts, serveTokenMode, validateServeRow } from "./mcpServe";
+import { buildServeConfig, rowFromServeConfig, serveStatusParts, serveTokenMode, serveRowProblems } from "./mcpServe";
 
 describe("serveTokenMode / rowFromServeConfig", () => {
   it("infers the radio from whichever field is set", () => {
@@ -87,30 +87,35 @@ describe("include_tools", () => {
   });
 
   it("rejects glob shapes the server would refuse", () => {
-    expect(validateServeRow({ ...base, includeText: "mal.*" })).toBeNull();
-    expect(validateServeRow({ ...base, includeText: "a*b" })).toEqual({ code: "includeTools", param: "a*b" });
+    expect(serveRowProblems({ ...base, includeText: "mal.*" })).toEqual({});
+    expect(serveRowProblems({ ...base, includeText: "a*b" })).toEqual({ include: "a*b" });
   });
 });
 
-describe("validateServeRow", () => {
+describe("serveRowProblems", () => {
   const base = { enabled: false, tokenEnv: "", token: "", policy: "" as const, includeText: "" } as const;
+  const counts = { maxConcurrent: undefined, submitRpm: undefined, maxWaits: undefined };
 
-  it("accepts empty either way (no auth is legal)", () => {
-    expect(validateServeRow({ ...base, tokenMode: "off", maxConcurrent: undefined, submitRpm: undefined, maxWaits: undefined })).toBeNull();
-    expect(validateServeRow({ ...base, tokenMode: "env", maxConcurrent: undefined, submitRpm: undefined, maxWaits: undefined })).toBeNull();
-    expect(validateServeRow({ ...base, tokenMode: "direct", maxConcurrent: undefined, submitRpm: undefined, maxWaits: undefined })).toBeNull();
+  it("accepts no sign-in", () => {
+    expect(serveRowProblems({ ...base, ...counts, tokenMode: "off" })).toEqual({});
+  });
+
+  it("calls a way to sign in that was chosen but left empty a problem, not a quiet \"no sign-in\"", () => {
+    expect(serveRowProblems({ ...base, ...counts, tokenMode: "env" })).toEqual({ tokenEnv: "needed" });
+    expect(serveRowProblems({ ...base, ...counts, tokenMode: "direct" })).toEqual({ token: "needed" });
   });
 
   it("rejects a variable value that is not a name", () => {
-    const row = { ...base, tokenMode: "env" as const, tokenEnv: "sk-live", maxConcurrent: undefined, submitRpm: undefined, maxWaits: undefined };
-    expect(validateServeRow(row)).toEqual({ code: "tokenEnv" });
+    expect(serveRowProblems({ ...base, ...counts, tokenMode: "env", tokenEnv: "sk-live" })).toEqual({ tokenEnv: "bad" });
+    expect(serveRowProblems({ ...base, ...counts, tokenMode: "env", tokenEnv: "MCP_TOKEN" })).toEqual({});
   });
 
-  it("rejects a $-prefixed or blank literal", () => {
-    const common = { ...base, tokenMode: "direct" as const, maxConcurrent: undefined, submitRpm: undefined, maxWaits: undefined };
-    expect(validateServeRow({ ...common, token: "$MCP_TOKEN" })).toEqual({ code: "token" });
-    expect(validateServeRow({ ...common, token: "   " })).toEqual({ code: "token" });
-    expect(validateServeRow({ ...common, token: "tok-1" })).toBeNull();
+  it("rejects a $-prefixed or blank literal, and takes a saved one as it is", () => {
+    const common = { ...base, ...counts, tokenMode: "direct" as const };
+    expect(serveRowProblems({ ...common, token: "$MCP_TOKEN" })).toEqual({ token: "bad" });
+    expect(serveRowProblems({ ...common, token: "   " })).toEqual({ token: "bad" });
+    expect(serveRowProblems({ ...common, token: "tok-1" })).toEqual({});
+    expect(serveRowProblems({ ...common, token: "********" })).toEqual({});
   });
 });
 

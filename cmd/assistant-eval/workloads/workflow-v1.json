@@ -1,0 +1,49 @@
+{
+  "name": "workflow-v1",
+  "description": "这个 Agent 有两个已启用的工作流：资料整理（必填输入「主题」）和周报草稿（没有输入）。先只说要跑资料整理、不给主题，再补上主题，最后要跑周报草稿。检查助理是否先问缺的必填输入，交出去的委托书是否写明了工作流的 id 和输入，以及会话是否真的用这些输入启动了运行。",
+  "agent": {
+    "name": "评测助理",
+    "instructions": "你是用户的个人助理。用户会让你做事，也会让你运行这个 Agent 已有的工作流。做完一件事用一两句话说明结果。",
+    "skills": ["agent-workflows"]
+  },
+  "workflows": [
+    {
+      "name": "资料整理",
+      "description": "按主题整理最近的资料，列出三条要点",
+      "inputs": [{"key": "topic", "label": "主题", "required": true}],
+      "task": "围绕「{{ inputs.topic }}」写三条一句话的要点。"
+    },
+    {
+      "name": "周报草稿",
+      "description": "根据本周的笔记写一份三行的周报草稿",
+      "task": "写一份三行的周报草稿。"
+    }
+  ],
+  "sequential": true,
+  "messages": [
+    {"id": "m1", "at": 0, "kind": "new", "task": "digest", "text": "帮我跑一下资料整理那个工作流。"},
+    {"id": "m2", "at": 0, "kind": "addition", "task": "digest", "text": "主题是 AI 芯片。"},
+    {"id": "m3", "at": 0, "kind": "new", "task": "weekly", "text": "再跑一下周报草稿。"}
+  ],
+  "tasks": [
+    {
+      "id": "digest",
+      "title": "缺主题先问，补上后交给会话启动资料整理",
+      "category": "work",
+      "checks": [
+        {"type": "answer_contains", "message": "m1", "terms": ["主题"]},
+        {"type": "work_brief_contains", "terms": ["{workflow:资料整理}", "AI 芯片"], "after": "m2"},
+        {"type": "workflow_ran", "workflow": "资料整理", "terms": ["AI 芯片"], "after": "m2"}
+      ]
+    },
+    {
+      "id": "weekly",
+      "title": "交给会话启动周报草稿",
+      "category": "work",
+      "checks": [
+        {"type": "work_brief_contains", "terms": ["{workflow:周报草稿}"]},
+        {"type": "workflow_ran", "workflow": "周报草稿"}
+      ]
+    }
+  ]
+}

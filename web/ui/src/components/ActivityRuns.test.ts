@@ -3,7 +3,8 @@ import { compile } from "@vue/compiler-dom";
 import { parse } from "@vue/compiler-sfc";
 import * as Vue from "vue";
 import { transpileModule, ScriptTarget } from "typescript";
-import { createRenderer, defineComponent, h, nextTick, onMounted, reactive, ref, type App, type Component } from "vue";
+import { createRenderer, createSSRApp, defineComponent, h, nextTick, onMounted, reactive, ref, type App, type Component } from "vue";
+import { renderToString } from "vue/server-renderer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { i18n, setLocale } from "@/i18n";
 import { cardDisclosureKey, createCardDisclosureState } from "@/agent/cardDisclosure";
@@ -13,6 +14,8 @@ import type { ActivityExecutionSnapshot } from "@/agent/activityExecution";
 import { executionDetailMode, worklogRevealRow } from "@/agent/worklogPrefs";
 import type { Exchange } from "@/agent/exchanges";
 import type { TimelineCall, TurnItem } from "@/agent/timeline";
+import { vFold } from "@/agent/foldMotion";
+import { runUnconfirmedKey } from "@/agent/unattended";
 import ActivityRuns from "./ActivityRuns.vue";
 import ActivityWaiting from "./ActivityWaiting.vue";
 
@@ -54,13 +57,16 @@ const apps: App[] = [];
 beforeEach(() => { vi.useFakeTimers(); setLocale("zh-CN"); executionDetailMode.value = "summary"; worklogRevealRow.value = ""; vi.stubGlobal("document", { activeElement: null }); vi.stubGlobal("window", { getSelection: () => null }); });
 afterEach(() => { apps.splice(0).forEach(app => app.unmount()); vi.clearAllTimers(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
-function mount(ex = exchange(), extra: Record<string, unknown> = {}, sid = ref("session"), evidence?: ActivityExecutionSnapshot) {
+function mount(ex = exchange(), extra: Record<string, unknown> = {}, sid = ref("session"), evidence?: ActivityExecutionSnapshot, provides: [Vue.InjectionKey<unknown>, unknown][] = []) {
   const state = createCardDisclosureState(() => sid.value), following = ref(false), pause = vi.fn(() => { following.value = false; });
   const props = reactive({ exchange: ex, runActive: !ex.finished, workFolded: false, waitingForModel: false, revealId: "wl-body-own", ...extra });
   const mounts = new Map<string, number>();
   const execution = ref<ActivityExecutionSnapshot>(evidence ?? { callOrigins: new Map(), endReasons: new Map() });
   const app = renderer.createApp({ setup() { provideActivityExecution(execution); return () => h(ClientRuns, props); } }).use(i18n);
   app.provide(Vue.ssrContextKey, { modules: new Set() }); app.provide(cardDisclosureKey, state); app.provide(activityReadingKey, { following, pause });
+  for (const [key, value] of provides) app.provide(key, value);
+  // The compiled template resolves v-fold by name; the SFC binds it from setup.
+  app.directive("fold", vFold);
   app.component("ActivityWaiting", ClientWaiting);
   app.component("ToolCall", defineComponent({ props: ["call", "incoming", "fullDetails", "reveal", "defaultExpanded", "layered"], setup: props => {
     onMounted(() => mounts.set(props.call.callId, (mounts.get(props.call.callId) ?? 0) + 1));
@@ -84,6 +90,25 @@ const retryEvidence = (): ActivityExecutionSnapshot => ({ endReasons: new Map(),
 const flushActivity = async () => { await nextTick(); await nextTick(); await nextTick(); };
 
 describe("mounted cross-turn activity", () => {
+  it("names a work item's incoming row by its complete action and title in the actual tool preview", async () => {
+    const renderIncoming = (head: string, tail?: string) => renderToString(createSSRApp({ render: () => h(ActivityRuns, {
+      exchange: exchange([turn("live", [], { incoming: [{ call_id: "a", name: "work_item", head, tail, bytes: 64 }] })]),
+      runActive: true,
+    }) }).use(i18n));
+    const partial = await renderIncoming('{"action":"sta');
+    expect(partial).not.toContain("交给会话");
+    const action = await renderIncoming('{"action":"start","title":"评估');
+    expect(action).toContain("交给会话");
+    expect(action).not.toContain("评估");
+    const titled = await renderIncoming('{"action":"start","title":"评估', '"title":"评估工作区","objective":"正在');
+    expect(titled).toContain("交给会话");
+    expect(titled).toContain("评估工作区");
+    expect(titled).toContain("尚未执行");
+    const tail = await renderIncoming('{"objective":"长内容', '结束","action":"send","work_id":"w2",');
+    expect(tail).toContain("给会话带话");
+    expect(tail).toContain("w2");
+  });
+
   it("keeps the first tool instance and parent when a later model turn extends its run", async () => {
     const { root, props, mounts } = mount(exchange([turn("m1", [call("a")])]));
     const first = leaf(root, "a"), parent = first.parent;
@@ -91,6 +116,57 @@ describe("mounted cross-turn activity", () => {
     expect(leaf(root, "a")).toBe(first); expect(first.parent).toBe(parent); expect(mounts.get("a")).toBe(1);
     expect(flat(root).filter(node => hasClass(node, "activity-run"))).toHaveLength(1);
     expect(groupHead(root).props["aria-expanded"]).toBe(true);
+  });
+
+  it("draws where a goal's next round begins, with what is still missing, and names the round an earlier answer ended (parity 8)", async () => {
+    const note = "[pogo] Goal not met yet: keep working toward it.\n\nGoal: 测试全过\n\nWhat the evidence so far does not show yet: 测试还没跑\n\nKeep the whole goal: do not redefine success.";
+    const first = turn("m1", [], { text: "第一轮做完了。" });
+    const last = turn("m3", [], { text: "全部做完了。" });
+    const ex = { ...exchange([first, turn("m2", [call("a")]), last], true), answer: last,
+      notices: [{ kind: "notice", id: "n1", text: note, afterTurnId: "m1" }] } as unknown as Exchange;
+    const { root, props } = mount(ex, { workFolded: true });
+    await nextTick();
+    const line = find(root, node => node.props["data-testid"] === "goal-round");
+    expect(line.props["data-round"]).toBe(2);
+    expect(text(line)).toContain("第 2 轮 · 目标还没达成，接着做");
+    expect(text(line)).toContain("还差：测试还没跑");
+    // The rounds are the outline: in view when the work is folded.
+    expect(shown(line)).toBe(true);
+    props.workFolded = false; await nextTick();
+    expect(text(find(root, node => node.props["data-testid"] === "draft-answer"))).toBe("第 1 轮的回答");
+    // Not the kernel's words to the model.
+    expect(text(root)).not.toContain("Goal not met yet");
+  });
+
+  it("says above the answer of a run nobody was in how many steps nobody confirmed (core-finish 5eb8698e)", async () => {
+    const refused = (id: string) => call(id, { name: "bash", args: { command: "rm -rf build" }, result: { call_id: id, text: "Nobody was there to confirm this call within 5m0s (this run has no one to answer it), so it was not run", is_error: true } });
+    const answer = turn("m2", [], { text: "清理完成。" });
+    const finished = (calls: TimelineCall[]) => ({ ...exchange([turn("m1", calls), answer], true), answer }) as Exchange;
+    const line = (root: HostNode) => flat(root).find(node => node.props["data-testid"] === "unconfirmed-steps");
+    // From the steps themselves, which a reload keeps.
+    const { root } = mount(finished([refused("a"), refused("b"), call("c")]));
+    await nextTick();
+    expect(text(line(root)!)).toContain("有 2 步因为没有人确认被拒绝");
+    const prose = find(root, node => hasClass(node, "activity-prose"));
+    expect(prose.children.indexOf(line(root)!)).toBeLessThan(prose.children.indexOf(find(prose, node => hasClass(node, "answer"))));
+    // Nothing refused for want of someone: nothing said.
+    expect(line(mount(finished([call("d")])).root)).toBeUndefined();
+    // The run's own count, for its newest exchange (a refused child step is not among these calls).
+    const own = mount(finished([call("e")]), { latest: true }, ref("session"), undefined, [[runUnconfirmedKey, Vue.computed(() => 3)]]);
+    await nextTick();
+    expect(text(line(own.root)!)).toContain("有 3 步因为没有人确认被拒绝");
+    expect(line(mount(finished([call("f")]), { latest: false }, ref("session"), undefined, [[runUnconfirmedKey, Vue.computed(() => 3)]]).root)).toBeUndefined();
+  });
+
+  it("puts the sources chip under the answer only, not under the narration between steps", async () => {
+    const source = (label: string) => ({ label, type: "tool", title: "session_read", locator: "", call_id: label, excerpt: "", hash: "", ts: 1 });
+    const narration = turn("m1", [call("a")], { text: "我来看看这两天的新动态，先读新增的几段会话。", sources: [source("S1")] });
+    const more = turn("m2", [call("b")], { text: "还差那条会话中间的两轮，补读一下。", sources: [source("S1"), source("S2")] });
+    const answer = turn("m3", [], { text: "这两天做了三件事。", sources: [source("S1"), source("S2"), source("S3")] });
+    const { root } = mount({ ...exchange([narration, more, answer], true), answer } as Exchange);
+    await nextTick();
+    const panels = flat(root).filter(node => node.props["data-sources"] !== undefined).map(node => node.props["data-sources"]);
+    expect(panels).toEqual(["S1 S2 S3"]);
   });
 
   it("keeps growing short findings in a fixed independent prose host", async () => {
@@ -159,18 +235,48 @@ describe("mounted cross-turn activity", () => {
 
   it("reveals only its own scoped source and never writes a manual preference", async () => {
     const { root, state } = mount(exchange(undefined, true));
-    expect(shown(leaf(root, "a"))).toBe(false);
+    // A turn that is over shows every step; the reader closes the group.
+    expect(shown(leaf(root, "a"))).toBe(true);
+    click(groupHead(root)); await nextTick(); expect(shown(leaf(root, "a"))).toBe(false);
     worklogRevealRow.value = "wl-body-other:a"; await nextTick(); expect(shown(leaf(root, "a"))).toBe(false);
     worklogRevealRow.value = "wl-body-own:a"; await nextTick();
     expect(shown(leaf(root, "a"))).toBe(true); expect(leaf(root, "a").props["data-reveal"]).toBe(true);
-    expect(state.choice("row:u1:run:call:a")).toBeUndefined(); expect(state.choice("call:a:details")).toBeUndefined();
+    // The reveal is not a choice: the group is still the one the reader closed, and the row has none.
+    expect(state.choice("row:u1:run:call:a")).toBe(false); expect(state.choice("call:a:details")).toBeUndefined();
   });
 
   it("isolates the same ids across sessions and restores saved explicit choices", async () => {
     const { root, sid } = mount(exchange(undefined, true));
-    click(groupHead(root)); await nextTick(); expect(shown(leaf(root, "a"))).toBe(true);
-    sid.value = "another"; await nextTick(); expect(shown(leaf(root, "a"))).toBe(false);
-    sid.value = "session"; await nextTick(); expect(shown(leaf(root, "a"))).toBe(true);
+    click(groupHead(root)); await nextTick(); expect(shown(leaf(root, "a"))).toBe(false);
+    sid.value = "another"; await nextTick(); expect(shown(leaf(root, "a"))).toBe(true);
+    sid.value = "session"; await nextTick(); expect(shown(leaf(root, "a"))).toBe(false);
+  });
+
+  it("shows every step when the reader opens the line a finished turn folded into, and keeps a group they close closed", async () => {
+    const { root, props, following } = mount(exchange(undefined, true), { workFolded: true });
+    following.value = true; await flushActivity();
+    expect(shown(leaf(root, "a"))).toBe(false);
+    props.workFolded = false; await flushActivity();
+    expect(groupHead(root).props["aria-expanded"]).toBe(true);
+    expect(shown(leaf(root, "a"))).toBe(true); expect(shown(leaf(root, "b"))).toBe(true);
+    // Following the conversation does not fold what the reader opened.
+    following.value = false; await flushActivity(); following.value = true; await flushActivity();
+    expect(shown(leaf(root, "a"))).toBe(true);
+    click(groupHead(root)); await nextTick();
+    expect(shown(leaf(root, "a"))).toBe(false);
+    // Folded and opened again, the group they closed stays closed.
+    props.workFolded = true; await flushActivity(); props.workFolded = false; await flushActivity();
+    expect(groupHead(root).props["aria-expanded"]).toBe(false); expect(shown(leaf(root, "a"))).toBe(false);
+  });
+
+  it("leaves the groups as they are when a log that was open all along reaches the end of its run", async () => {
+    const { root, props, following } = mount(exchange());
+    props.exchange.turns.push(turn("m2", [], { text: "Done" }));
+    props.exchange.finished = true; props.runActive = false;
+    following.value = true; await flushActivity();
+    // Folded at the boundary as before: opening is the reader's click, not the run ending.
+    expect(groupHead(root).props["aria-expanded"]).toBe(false);
+    expect(shown(leaf(root, "a"))).toBe(false);
   });
 
   it("does not auto-fold a closing run while the reader is detached or inspecting a child", async () => {
@@ -199,12 +305,36 @@ describe("mounted cross-turn activity", () => {
     }
   });
 
-  it("shows waiting feedback only after the threshold and clears it when the active condition ends", async () => {
+  it("does not repeat an open question inside the folded live list, and shows it once the list is opened or the run has ended", async () => {
+    const asking = call("ask", { name: "request_user_input", result: undefined, running: true });
+    const helper = call("child", { name: "subagent", result: undefined, running: true });
+    const { root, props } = mount(exchange([turn("m1", [call("a"), helper, asking])]), { workFolded: true, currentOnly: true });
+    // Folded while live: the header names the wait and the question is asked above the composer.
+    expect(shown(leaf(root, "ask"))).toBe(false);
+    // A subagent at work is its own surface and stays.
+    expect(shown(leaf(root, "child"))).toBe(true);
+    expect(shown(leaf(root, "a"))).toBe(false);
+    // Opened, everything is there.
+    props.workFolded = false; (props as { currentOnly?: boolean }).currentOnly = false; await nextTick();
+    expect(shown(leaf(root, "ask"))).toBe(true);
+    // Settled and folded with the question left open (asked in passing): it still needs someone.
+    const open = call("later", { name: "request_user_input_async", result: { call_id: "later", text: "", details: { status: "pending", async: true, questions: [] } } });
+    const settled = mount(exchange([turn("m2", [call("b"), open])], true), { workFolded: true, currentOnly: false });
+    expect(shown(leaf(settled.root, "later"))).toBe(true);
+    expect(shown(leaf(settled.root, "b"))).toBe(false);
+  });
+
+  it("holds the words of a wait for a screen reader after the threshold, shows nothing of it here, and clears them when the wait ends", async () => {
+    // The wait is shown once, on the run's status line (board 14); this row
+    // only keeps its room and the words, which are read, not announced.
     const { root, props } = mount(exchange(), { waitingForModel: true });
+    expect(text(root)).not.toContain("等待模型响应");
+    await vi.advanceTimersByTimeAsync(1000); expect(text(root)).not.toContain("等待模型响应");
+    await vi.advanceTimersByTimeAsync(2000); expect(text(root)).toContain("等待模型响应");
     expect(flat(root).some(node => hasClass(node, "waiting-dots"))).toBe(false);
-    await vi.advanceTimersByTimeAsync(1000); expect(flat(root).some(node => hasClass(node, "waiting-dots"))).toBe(true);
-    await vi.advanceTimersByTimeAsync(9000); expect(text(root)).toContain("10s");
-    props.waitingForModel = false; await nextTick(); expect(text(root)).not.toContain("10s"); expect(flat(root).some(node => hasClass(node, "waiting-dots"))).toBe(false);
+    expect(flat(root).some(node => node.props.role === "status" && hasClass(node, "waiting-announcement"))).toBe(false);
+    expect(text(root)).not.toMatch(/\d+s/);
+    props.waitingForModel = false; await nextTick(); expect(text(root)).not.toContain("等待模型响应");
   });
 
   it("keeps focused or selected activity visible until reading protection is released", async () => {
@@ -226,22 +356,21 @@ describe("mounted cross-turn activity", () => {
     const { root, props } = mount();
     await vi.advanceTimersByTimeAsync(5000);
     // All calls have returned; the model has not yet emitted the next boundary.
-    expect(text(root)).toContain("本页观察 5.0s");
+    expect(text(root)).toContain("本页观察 5 秒");
     await vi.advanceTimersByTimeAsync(7000);
     props.exchange.turns.push(turn("m2", [], { text: "Final answer" })); await nextTick();
-    expect(text(root)).toContain("本页观察 12.0s");
-    await vi.advanceTimersByTimeAsync(5000); expect(text(root)).toContain("本页观察 12.0s");
+    expect(text(root)).toContain("本页观察 12 秒");
+    await vi.advanceTimersByTimeAsync(5000); expect(text(root)).toContain("本页观察 12 秒");
     const history = mount(exchange(undefined, true));
     expect(text(history.root)).not.toContain("本页观察");
   });
 
   it("starts a new waiting clock when switching sessions with identical live states", async () => {
     const { root, sid } = mount(exchange(), { waitingForModel: true });
-    await vi.advanceTimersByTimeAsync(12_000); expect(text(root)).toContain("12s");
+    await vi.advanceTimersByTimeAsync(12_000); expect(text(root)).toContain("等待模型响应");
     sid.value = "another-session"; await nextTick();
-    expect(text(root)).not.toContain("12s");
-    expect(flat(root).some(node => hasClass(node, "waiting-dots"))).toBe(false);
-    await vi.advanceTimersByTimeAsync(1000); expect(flat(root).some(node => hasClass(node, "waiting-dots"))).toBe(true);
+    expect(text(root)).not.toContain("等待模型响应");
+    await vi.advanceTimersByTimeAsync(3000); expect(text(root)).toContain("等待模型响应");
   });
 
   it("groups proven historical failures only at a safe boundary and opens every original result in one click", async () => {
@@ -298,5 +427,53 @@ describe("mounted cross-turn activity", () => {
     expect(leaf(root, "a").props["data-reveal"]).toBe(false);
     expect(state.choice("call:b:details")).toBeUndefined();
     expect(text(root)).toContain("发生过 2 次失败");
+  });
+});
+
+// User, 2026-11-29: the rows under 已工作 read as its siblings. What the fold
+// takes away is drawn one step in, with a hairline under the line's chevron.
+describe("the work's step in", () => {
+  const runsRoot = (root: HostNode) => find(root, node => hasClass(node, "activity-runs"));
+  const byClass = (root: HostNode, name: string) => flat(root).filter(node => hasClass(node, name));
+  const proseOf = (root: HostNode, id: string) => find(root, node => node.props["data-prose-mid"] === id);
+  const cardOf = (root: HostNode, id: string) => find(root, node => hasClass(node, "activity-card") && node.contains(leaf(root, id)));
+
+  it("puts the work one step in and keeps the conclusion and a receipt on the edge, with the hairline only while the work is open", async () => {
+    const narration = turn("m1", [call("a"), call("b")], { text: "先看看目录。" });
+    const cards = turn("m2", [call("t", { name: "todo", args: { todos: [] } }), call("s", { name: "skill_save" })]);
+    const answer = turn("m3", [], { text: "看完了。" });
+    const { root, props } = mount({ ...exchange([narration, cards, answer], true), answer });
+    expect(hasClass(proseOf(root, "m1"), "in-work")).toBe(true);
+    expect(byClass(root, "activity-run").every(run => hasClass(run, "in-work"))).toBe(true);
+    expect(hasClass(cardOf(root, "t"), "in-work")).toBe(true);
+    // What a folded log still shows does not move when it opens: the answer and a saved skill.
+    expect(hasClass(proseOf(root, "m3"), "in-work")).toBe(false);
+    expect(hasClass(cardOf(root, "s"), "in-work")).toBe(false);
+    expect(hasClass(runsRoot(root), "guided")).toBe(true);
+    props.workFolded = true; await nextTick();
+    expect(hasClass(runsRoot(root), "guided")).toBe(false);
+    expect(hasClass(proseOf(root, "m1"), "in-work")).toBe(true);
+    expect(hasClass(cardOf(root, "s"), "in-work")).toBe(false);
+  });
+
+  it("keeps the newest words of a live run on the edge until a step follows them, which makes them narration", async () => {
+    const words = turn("m1", [], { text: "我先看一下目录。" });
+    const { root, props } = mount({ ...exchange([words]), answer: words });
+    expect(hasClass(proseOf(root, "m1"), "in-work")).toBe(false);
+    props.exchange.turns[0].calls.push(call("a")); await nextTick();
+    expect(hasClass(proseOf(root, "m1"), "in-work")).toBe(true);
+  });
+
+  it("folded while live, leaves a group on the edge without its own line, so what it shows hangs under the status line", async () => {
+    const thinking = turn("m2", [], { thinking: "接着找", streaming: true });
+    const { root, props } = mount(exchange([turn("m1", [call("a"), call("b")]), thinking]), { workFolded: true, currentOnly: true });
+    expect(hasClass(runsRoot(root), "current-only")).toBe(true);
+    expect(shown(find(root, node => node.props["data-thinking"] === "m2"))).toBe(true);
+    expect(shown(groupHead(root))).toBe(false);
+    expect(hasClass(byClass(root, "activity-run")[0], "in-work")).toBe(false);
+    props.workFolded = false; (props as { currentOnly?: boolean }).currentOnly = false; await nextTick();
+    expect(shown(groupHead(root))).toBe(true);
+    expect(hasClass(byClass(root, "activity-run")[0], "in-work")).toBe(true);
+    expect(hasClass(runsRoot(root), "guided")).toBe(true);
   });
 });

@@ -189,6 +189,17 @@ describe("shortHost", () => {
 });
 
 describe("collectSources / groupSources", () => {
+  it("keeps a background dispatch citation separate from legacy zeroes and later failures", () => {
+    const source = { ...stamp("S1"), title: "exit 0 · sleep 180", excerpt: "queued for execution" };
+    const [old] = collectSources([{ result: { source, details: { command: "sleep 180", background: true, status: "queued", exit_code: 0 } } }]);
+    expect(old.title).toBe("sleep 180");
+    expect(old.command_status).toBe("queued");
+    expect(old.exit_code).toBeUndefined();
+    const [settled] = collectSources([{ result: { source: old, is_error: true, text: "later failure", details: { background: true, status: "failed", exit_code: 2 } } }]);
+    expect(settled.content).toBe("queued for execution");
+    expect(settled.exit_code).toBeUndefined();
+    expect(settled.error).toBeUndefined();
+  });
   it("keeps the recorded output for contextual previews without mutating the stamp", () => {
     const source = stamp("S1");
     const [collected] = collectSources([{ result: { source, text: "later page evidence", details: { exit_code: 2 }, is_error: true } }]);

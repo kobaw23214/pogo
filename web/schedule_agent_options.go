@@ -20,6 +20,12 @@ func (b *scheduleJobBody) normalizeAgentRunOptions(old *schedule.Job) error {
 	if old != nil {
 		if b.TurnLimitMode == nil {
 			turns = old.TurnLimitMode
+			continuing := b.ContinueSession != nil && *b.ContinueSession || b.ContinueSession == nil && old.ContinueSessionID != ""
+			if continuing && b.MaxTurns == 0 {
+				// The continuation editor omits the task's hidden execution
+				// settings. Keep a saved finite cap valid for later edits.
+				b.MaxTurns = old.MaxTurns
+			}
 		}
 		if b.ApprovalMode == nil {
 			approval = old.ApprovalMode

@@ -110,3 +110,69 @@ func TestRunnerRPCPreservesStructuredFailuresWithoutInternalLeaks(t *testing.T) 
 		t.Fatal("internal error exposed", err)
 	}
 }
+
+type capabilityTestRunner struct {
+	rpcTestRunner
+	capabilities Capabilities
+}
+
+func (r *capabilityTestRunner) Capabilities(context.Context) (Capabilities, error) {
+	return r.capabilities, r.err
+}
+
+func TestRunnerRPCCapabilitiesRoundTrip(t *testing.T) {
+	token := strings.Repeat("d", 32)
+	backend := &capabilityTestRunner{capabilities: Capabilities{
+		Profiles: []ProfileInfo{
+			{Profile: "java-web", Version: "17", Run: true, RunCommands: []string{"java"}, DefaultStart: []string{"java", "-jar", "{{ARTIFACT}}"}, DefaultEnv: map[string]string{"A": "b"}, PortEnv: []string{"SERVER_PORT"}, DefaultPids: 384},
+			{Profile: "go-web", Version: "1.26", Reason: "no run image is configured"},
+		},
+		Features: []string{FeatureLoopbackNetwork}, WebsitePool: "10.213.0.0/16",
+	}}
+	server := httptest.NewServer(NewRunnerRPCHandler(backend, token))
+	defer server.Close()
+	client, _ := NewRunnerRPCClient(server.URL, token)
+	got, err := client.Capabilities(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a, b := mustJSON(t, got), mustJSON(t, backend.capabilities); a != b {
+		t.Fatalf("capabilities changed on the wire:\n%s\n%s", a, b)
+	}
+	req, _ := http.NewRequest("POST", server.URL+"/v1/runner/capabilities", strings.NewReader("{}"))
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 401 {
+		t.Fatalf("unauthenticated capabilities: %d", res.StatusCode)
+	}
+	backend.err = errors.New("docker socket path")
+	var typed *Error
+	if _, err = client.Capabilities(context.Background()); !errors.As(err, &typed) || typed.Code != "RUNNER_UNAVAILABLE" || strings.Contains(err.Error(), "socket") {
+		t.Fatal(err)
+	}
+}
+
+// The main process tells an older runner from a newer one by this answer.
+func TestRunnerRPCWithoutCapabilitiesAnswersLikeAnOlderRunner(t *testing.T) {
+	token := strings.Repeat("e", 32)
+	server := httptest.NewServer(NewRunnerRPCHandler(&rpcTestRunner{}, token))
+	defer server.Close()
+	req, _ := http.NewRequest("POST", server.URL+"/v1/runner/capabilities", strings.NewReader("{}"))
+	req.Header.Set("Authorization", "Bearer "+token)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 404 {
+		t.Fatalf("status %d", res.StatusCode)
+	}
+	client, _ := NewRunnerRPCClient(server.URL, token)
+	var typed *Error
+	if _, err := client.Capabilities(context.Background()); !errors.As(err, &typed) || typed.Code != "NOT_FOUND" {
+		t.Fatal(err)
+	}
+}

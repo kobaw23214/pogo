@@ -136,7 +136,7 @@ func runAndDrain(t *testing.T, a *Agent, prompt string) {
 func TestMCPViewEagerBelowThreshold(t *testing.T) {
 	caller := &viewCaller{}
 	reg := viewRegistry(t, synthCatalog(t, caller, 5))
-	a := New(Config{Client: &viewClient{}, Registry: reg, SystemPrompt: "s"})
+	a := newWithEvidence(Config{Client: &viewClient{}, Registry: reg, SystemPrompt: "s"})
 	if a.mcpDeferred {
 		t.Fatal("small catalog deferred")
 	}
@@ -154,7 +154,7 @@ func TestMCPViewEagerBelowThreshold(t *testing.T) {
 func TestMCPViewDeferredInitialBounds(t *testing.T) {
 	caller := &viewCaller{}
 	reg := viewRegistry(t, synthCatalog(t, caller, 80))
-	a := New(Config{Client: &viewClient{}, Registry: reg, SystemPrompt: "s"})
+	a := newWithEvidence(Config{Client: &viewClient{}, Registry: reg, SystemPrompt: "s"})
 	if !a.mcpDeferred {
 		t.Fatal("large catalog stayed eager")
 	}
@@ -204,7 +204,7 @@ func TestMCPViewByteThresholdDefers(t *testing.T) {
 		t.Fatal(err)
 	}
 	reg := viewRegistry(t, []tools.Tool{mt})
-	a := New(Config{Client: &viewClient{}, Registry: reg, SystemPrompt: "s"})
+	a := newWithEvidence(Config{Client: &viewClient{}, Registry: reg, SystemPrompt: "s"})
 	if !a.mcpDeferred {
 		t.Fatal("single oversized schema stayed eager")
 	}
@@ -220,7 +220,7 @@ func TestMCPViewHelperCollisionFailsOpen(t *testing.T) {
 	own := &fakeTool{name: tools.MCPDescribeName, mode: tools.Parallel}
 	all := append([]tools.Tool{own}, catalog...)
 	reg := tools.NewRegistry(all...)
-	a := New(Config{Client: &viewClient{}, Registry: reg, SystemPrompt: "s"})
+	a := newWithEvidence(Config{Client: &viewClient{}, Registry: reg, SystemPrompt: "s"})
 	if a.mcpDeferred {
 		t.Fatal("shadowed helper did not fail open to eager visibility")
 	}
@@ -228,7 +228,7 @@ func TestMCPViewHelperCollisionFailsOpen(t *testing.T) {
 		t.Fatal("fail-open view lost a tool")
 	}
 	// NewRegistry alone never installs the helper: same fail-open.
-	a2 := New(Config{Client: &viewClient{}, Registry: tools.NewRegistry(catalog...), SystemPrompt: "s"})
+	a2 := newWithEvidence(Config{Client: &viewClient{}, Registry: tools.NewRegistry(catalog...), SystemPrompt: "s"})
 	if a2.mcpDeferred {
 		t.Fatal("missing helper did not fail open to eager visibility")
 	}
@@ -245,7 +245,7 @@ func TestMCPViewDetailSelectsForNextRequest(t *testing.T) {
 		toolUseResp("c1", tools.MCPDescribeName, `{"tool":"mcp_synthetic_op-059"}`),
 		toolUseResp("c2", "mcp_synthetic_op-059", `{"query":"late item"}`),
 	}}
-	a := New(Config{Client: client, Registry: reg, SystemPrompt: "s"})
+	a := newWithEvidence(Config{Client: client, Registry: reg, SystemPrompt: "s"})
 	runAndDrain(t, a, "go")
 
 	if schemaNames(client.requestSchemas(0))["mcp_synthetic_op-059"] {
@@ -279,7 +279,7 @@ func TestMCPViewNonActivatingDescribeCalls(t *testing.T) {
 		// Failed detail: unknown tool, selects nothing.
 		toolUseResp("c2", tools.MCPDescribeName, `{"tool":"mcp_synthetic_op-999"}`),
 	}}
-	a := New(Config{Client: client, Registry: reg, SystemPrompt: "s"})
+	a := newWithEvidence(Config{Client: client, Registry: reg, SystemPrompt: "s"})
 	runAndDrain(t, a, "go")
 	if len(a.mcpSelected) != 0 {
 		t.Fatalf("failed/index calls selected: %v", a.mcpSelected)
@@ -292,7 +292,7 @@ func TestMCPViewNonActivatingDescribeCalls(t *testing.T) {
 	client2 := &viewClient{responses: []llm.Response{
 		toolUseResp("c1", tools.MCPDescribeName, `{"tool":"mcp_synthetic_op-010"}`),
 	}}
-	a2 := New(Config{Client: client2, Registry: reg, SystemPrompt: "s", Gate: gateFunc(func(GateRequest) GateDecision {
+	a2 := newWithEvidence(Config{Client: client2, Registry: reg, SystemPrompt: "s", Gate: gateFunc(func(GateRequest) GateDecision {
 		return Deny("no")
 	})})
 	runAndDrain(t, a2, "go")
@@ -316,7 +316,7 @@ func TestMCPViewGateRewriteSelectsActualResult(t *testing.T) {
 		}
 		return Allow
 	})
-	a := New(Config{Client: client, Registry: reg, SystemPrompt: "s", Gate: gate})
+	a := newWithEvidence(Config{Client: client, Registry: reg, SystemPrompt: "s", Gate: gate})
 	runAndDrain(t, a, "go")
 	if len(a.mcpSelected) != 1 || a.mcpSelected[0].name != "mcp_synthetic_op-002" {
 		t.Fatalf("rewrite not honored: %v", a.mcpSelected)

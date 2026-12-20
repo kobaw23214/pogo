@@ -41,6 +41,8 @@ func (s *Server) initObservability() error {
 	}
 	if s.otlp != nil {
 		opts.Sink = s.otlp
+		// A run's own spans go to the same collector (run_trace.go).
+		s.mgr.SetSpanRecorder(s.otlp)
 	}
 	runtime, err := observability.Open(opts)
 	if err != nil {

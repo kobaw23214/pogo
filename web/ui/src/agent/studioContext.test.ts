@@ -80,6 +80,15 @@ describe("chooseBootSession", () => {
     expect(chooseBootSession(list, null, "other-agent-session")).toBe("s-1");
   });
 
+  it("opens a group conversation only from a link, never from memory or as the first row", () => {
+    const room: SessionInfo = { ...sess("room"), room: { id: "r1", members: 2, my_role: "member", workspace: "", participation: "mention" } };
+    const withRoom = [room, ...list];
+    expect(chooseBootSession(withRoom, "room", "s-2")).toBe("room");
+    expect(chooseBootSession(withRoom, null, "room")).toBe("s-1");
+    expect(chooseBootSession(withRoom, null, null)).toBe("s-1");
+    expect(chooseBootSession([room], null, "room")).toBeNull();
+  });
+
   it("returns null on an empty list so the caller creates a session", () => {
     expect(chooseBootSession([], "x", "y")).toBeNull();
   });

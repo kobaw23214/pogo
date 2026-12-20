@@ -35,7 +35,7 @@ func TestContextEditKeepsAnOverflowingRunAlive(t *testing.T) {
 	c.onStream = func(int) {}
 	client := &windowedClient{fake: c, window: window, onOverflow: func() { overflows++ }}
 
-	a := New(Config{
+	a := newWithEvidence(Config{
 		Client:   client,
 		Registry: tools.NewRegistry(fat),
 		MaxTurns: 30,
@@ -79,7 +79,7 @@ func TestWithoutContextEditTheSameRunStillDies(t *testing.T) {
 	}}
 	client := &windowedClient{fake: &fakeClient{}, window: window}
 
-	a := New(Config{Client: client, Registry: tools.NewRegistry(fat), MaxTurns: 30})
+	a := newWithEvidence(Config{Client: client, Registry: tools.NewRegistry(fat), MaxTurns: 30})
 	events := drain(a.Run(context.Background(), "read the same file over and over"))
 	end := events[len(events)-1]
 	if end.Err == nil {
@@ -101,7 +101,7 @@ func TestContextEditLeavesTheTranscriptWhole(t *testing.T) {
 	c := &fakeClient{responses: []llm.Response{
 		toolCalls("read"), toolCalls("read"), toolCalls("read"), toolCalls("read"),
 	}}
-	a := New(Config{
+	a := newWithEvidence(Config{
 		Client: c, Registry: tools.NewRegistry(fat), MaxTurns: 10,
 		ContextEdit: ContextEditConfig{Trigger: 1, Keep: 1, ClearAtLeast: 1},
 	})
@@ -134,7 +134,7 @@ func TestContextEditLeavesTheTranscriptWhole(t *testing.T) {
 // measurements than the headroom below the trigger, so a trigger reading only the
 // last measured count would sail past the window on the turn that filled it.
 func TestPromptTokensCountsWhatArrivedSinceTheLastMeasurement(t *testing.T) {
-	a := New(Config{
+	a := newWithEvidence(Config{
 		Client: &fakeClient{}, Registry: tools.NewRegistry(),
 		ContextEdit: ContextEditConfig{Trigger: 1},
 	})
@@ -157,7 +157,7 @@ func TestPromptTokensCountsWhatArrivedSinceTheLastMeasurement(t *testing.T) {
 // must fall back to estimating the whole history rather than reporting whatever the
 // previous run last measured.
 func TestPromptTokensResetsOnSetMessages(t *testing.T) {
-	a := New(Config{
+	a := newWithEvidence(Config{
 		Client: &fakeClient{}, Registry: tools.NewRegistry(),
 		ContextEdit: ContextEditConfig{Trigger: 1},
 	})
@@ -176,7 +176,7 @@ func TestPromptTokensResetsOnSetMessages(t *testing.T) {
 // Nothing walks the history when clearing, compaction and output budgeting are
 // all disabled.
 func TestPromptTokensIsFreeWhenDisabled(t *testing.T) {
-	a := New(Config{Client: &fakeClient{}, Registry: tools.NewRegistry(), ToolOutputBudget: ToolOutputBudgetConfig{Disabled: true}})
+	a := newWithEvidence(Config{Client: &fakeClient{}, Registry: tools.NewRegistry(), ToolOutputBudget: ToolOutputBudgetConfig{Disabled: true}})
 	a.messages = []llm.Message{llm.UserText(strings.Repeat("q", 100_000))}
 	if got := a.promptTokens(); got != 0 {
 		t.Errorf("promptTokens = %d with clearing disabled, want 0", got)
@@ -254,7 +254,7 @@ func TestAgentReportsWhatClearingTookOutOfTheLastPrompt(t *testing.T) {
 		StopReason: llm.StopEndTurn,
 		Usage:      llm.Usage{Input: 12_345},
 	}}}
-	a := New(Config{
+	a := newWithEvidence(Config{
 		Client:      client,
 		Registry:    tools.Default(t.TempDir()),
 		ContextEdit: ContextEditConfig{Trigger: 10_000, Keep: 2, ClearAtLeast: 1},
@@ -296,7 +296,7 @@ func TestClearedFromPromptDescribesOnlyTheLastPrompt(t *testing.T) {
 	client := &fakeClient{responses: []llm.Response{
 		toolCalls("read"), toolCalls("read"), toolCalls("read"),
 	}}
-	a := New(Config{
+	a := newWithEvidence(Config{
 		Client: client, Registry: tools.NewRegistry(fat), MaxTurns: 10,
 		ContextEdit: ContextEditConfig{Trigger: 10_000, Keep: 1, ClearAtLeast: 1},
 	})
@@ -328,7 +328,7 @@ func TestClearedFromPromptDescribesOnlyTheLastPrompt(t *testing.T) {
 // With clearing off the number must stay zero, so an ordinary session's calibration
 // is the raw ratio and not silently corrected by a stale value.
 func TestClearedFromPromptStaysZeroWithoutClearing(t *testing.T) {
-	a := New(Config{Client: &fakeClient{}, Registry: tools.Default(t.TempDir())})
+	a := newWithEvidence(Config{Client: &fakeClient{}, Registry: tools.Default(t.TempDir())})
 	drain(a.Run(context.Background(), "hello"))
 	if got := a.ClearedFromPrompt(); got != 0 {
 		t.Errorf("ClearedFromPrompt = %d with clearing disabled, want 0", got)
@@ -391,7 +391,7 @@ func TestAnOverflowRejectionDoesNotKillTheRun(t *testing.T) {
 	}
 
 	client := &overflowingClient{limitTokens: 30_000}
-	a := New(Config{Client: client, Registry: tools.Default(t.TempDir())})
+	a := newWithEvidence(Config{Client: client, Registry: tools.Default(t.TempDir())})
 	a.SetMessages(msgs)
 
 	events := drain(a.Run(context.Background(), "carry on"))
@@ -423,7 +423,7 @@ func TestAnUnfixableOverflowStillFails(t *testing.T) {
 	// One enormous user message: no tool results, so clearing has no candidates.
 	huge := llm.UserText(strings.Repeat("y", 4*50_000))
 	client := &overflowingClient{limitTokens: 1_000}
-	a := New(Config{Client: client, Registry: tools.Default(t.TempDir())})
+	a := newWithEvidence(Config{Client: client, Registry: tools.Default(t.TempDir())})
 	a.SetMessages([]llm.Message{huge})
 
 	events := drain(a.Run(context.Background(), "go"))
@@ -453,7 +453,7 @@ func TestOverflowRecoveryNeverDiscardsUserText(t *testing.T) {
 		llm.UserText(strings.Repeat("z", 4*40_000)),
 	}
 	client := &overflowingClient{limitTokens: 1_000}
-	a := New(Config{Client: client, Registry: tools.Default(t.TempDir())})
+	a := newWithEvidence(Config{Client: client, Registry: tools.Default(t.TempDir())})
 	a.SetMessages(msgs)
 
 	drain(a.Run(context.Background(), "go"))
@@ -495,7 +495,7 @@ func TestAForcedPassKeepsTheNewestResult(t *testing.T) {
 		)
 	}
 
-	a := New(Config{Client: &fakeClient{}, Registry: tools.Default(t.TempDir())})
+	a := newWithEvidence(Config{Client: &fakeClient{}, Registry: tools.Default(t.TempDir())})
 	a.SetMessages(msgs)
 
 	prompt, ok := a.forceClear()
@@ -540,7 +540,7 @@ func TestAForcedPassIgnoresWhetherTheTriggerWouldHaveFired(t *testing.T) {
 	}
 	// Clearing is switched off entirely for this session, which is the case that
 	// matters: the provider's rejection has to override the policy, not consult it.
-	a := New(Config{Client: &fakeClient{}, Registry: tools.Default(t.TempDir())})
+	a := newWithEvidence(Config{Client: &fakeClient{}, Registry: tools.Default(t.TempDir())})
 	a.SetMessages(msgs)
 	if a.contextEdit.Trigger != 0 {
 		t.Fatalf("this test needs clearing disabled, got trigger %d", a.contextEdit.Trigger)
@@ -572,7 +572,7 @@ func TestAForcedPassStillHonoursTheExclusionList(t *testing.T) {
 
 	// Every result in this history comes from the excluded tool, so a forced pass
 	// has nothing it is allowed to touch.
-	a := New(Config{
+	a := newWithEvidence(Config{
 		Client: &fakeClient{}, Registry: tools.Default(t.TempDir()),
 		ContextEdit: ContextEditConfig{Trigger: 1_000, ExcludeTools: []string{"read"}},
 	})
@@ -584,7 +584,7 @@ func TestAForcedPassStillHonoursTheExclusionList(t *testing.T) {
 
 	// And the same history without the exclusion is clearable, so the assertion
 	// above is about the exclusion and not about the history being too small.
-	b := New(Config{
+	b := newWithEvidence(Config{
 		Client: &fakeClient{}, Registry: tools.Default(t.TempDir()),
 		ContextEdit: ContextEditConfig{Trigger: 1_000},
 	})

@@ -79,12 +79,6 @@ func (r *taskRunRuntime) awExecuteCodeProgress(ctx context.Context, run af.Run, 
 		st.Status, st.Summary, st.FinishedAt = status, message, time.Now().UnixMilli()
 		return st, status, message
 	}
-	interrupted := func() string {
-		if r.ctx != nil && r.ctx.Err() != nil {
-			return af.Interrupted
-		}
-		return af.Cancelled
-	}
 	var inputs json.RawMessage
 	var err error
 	if run.NodeTest != nil {
@@ -111,14 +105,14 @@ func (r *taskRunRuntime) awExecuteCodeProgress(ctx context.Context, run af.Run, 
 	}
 	for attempt := 1; attempt <= retries+1; attempt++ {
 		if ctx.Err() != nil {
-			return fail(interrupted(), "代码执行已停止")
+			return fail(awExecutionStopped(ctx, r))
 		}
 		if status, e := r.awCodeAttemptPermission(ctx, run); e != nil {
 			return fail(status, e.Error())
 		}
 		release, e := awAcquireExecutionSlot(ctx)
 		if e != nil {
-			return fail(interrupted(), "等待代码执行名额时已停止")
+			return fail(awExecutionStopped(ctx, r))
 		}
 		if status, e := r.awCodeAttemptPermission(ctx, run); e != nil {
 			release()
@@ -155,7 +149,7 @@ func (r *taskRunRuntime) awExecuteCodeProgress(ctx context.Context, run af.Run, 
 			return st, "", ""
 		}
 		if ctx.Err() != nil {
-			return fail(interrupted(), executeErr.Error())
+			return fail(awExecutionStopped(ctx, r))
 		}
 		// Cancellation, missing isolation and persistence errors are never retried
 		// or hidden behind a configured business fallback.
@@ -170,7 +164,7 @@ func (r *taskRunRuntime) awExecuteCodeProgress(ctx context.Context, run af.Run, 
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				return fail(interrupted(), "代码重试已停止")
+				return fail(awExecutionStopped(ctx, r))
 			case <-timer.C:
 			}
 			continue
@@ -195,7 +189,8 @@ func awCloneStepReceipt(value af.StepRun) af.StepRun {
 
 func (r *taskRunRuntime) awCodeAttemptPermission(ctx context.Context, requested af.Run) (string, error) {
 	if ctx.Err() != nil {
-		return awRepeatStopStatus(ctx, r), ctx.Err()
+		status, message := awExecutionStopped(ctx, r)
+		return status, errors.New(message)
 	}
 	db, err := r.m.taskRuns.database(false)
 	if err != nil || db == nil {
@@ -227,14 +222,17 @@ func (r *taskRunRuntime) executeAgentWorkflowNodeTest(ctx context.Context, db *t
 		if err != nil {
 			return taskqueue.Outcome{Status: taskqueue.Interrupted, Error: "单节点试跑结果无法保存；未自动重跑"}
 		}
-		return awGraphOutcome(current)
+		return awExecutionOutcome(ctx, current)
 	}
 	current, ok := r.m.studio.get(run.AgentID)
 	r.m.mu.Lock()
 	valid := r.m.scheduleOwnerValid
 	r.m.mu.Unlock()
-	if !ok || current.Status != "ready" || valid == nil || !valid(snap.Owner) || !r.m.studioNativeSelected(current, "agent_workflow_run") || r.m.agentWorkflowFingerprint(current, snap.Owner) != run.AgentFingerprint {
+	if !ok || current.Status != "ready" || valid == nil || !valid(snap.Owner) || !r.m.studioNativeSelected(current, "agent_workflow_run") {
 		return settle(af.Interrupted, "当前账号、Agent配置或执行权限已变化")
+	}
+	if err := r.m.checkAgentWorkflowFingerprint(current, snap.Owner, &run); err != nil {
+		return settle(af.Interrupted, err.Error())
 	}
 	if run.CancelRequested || ctx.Err() != nil {
 		return settle(af.Cancelled, "单节点试跑已取消")

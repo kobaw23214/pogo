@@ -2,10 +2,12 @@ package web
 
 import (
 	"context"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -79,6 +81,24 @@ func startTerminal(cwd string, cols, rows int) (*Terminal, error) {
 	return startTerminalWithScope(cwd, cols, rows, nil)
 }
 
+//go:embed terminal.bashrc
+var terminalBashRC string
+
+// Pass a read-only startup script inside the terminal boundary. The scope's
+// HOME can be the workspace, so never create or replace a dotfile there.
+// exec keeps the PTY's process group and the interactive shell's exit code.
+func terminalCommand(shell string) *exec.Cmd {
+	if filepath.Base(shell) != "bash" || os.Getenv("NO_COLOR") != "" {
+		return exec.Command(shell)
+	}
+	// The short bootstrap ignores BASH_ENV. The interactive Bash starts
+	// normally and the script loads the user's own .bashrc, if present.
+	return exec.Command(shell, "-p", "-c", `
+		[[ -d /dev/fd ]] || exec "$0" -i
+		exec "$0" --rcfile <(printf '%s\n' "$1") -i
+	`, shell, terminalBashRC)
+}
+
 func startTerminalWithScope(cwd string, cols, rows int, scope *tools.CommandScope) (*Terminal, error) {
 	shell := os.Getenv("SHELL")
 	if shell == "" {
@@ -99,7 +119,7 @@ func startTerminalWithScope(cwd string, cols, rows int, scope *tools.CommandScop
 	if rows <= 0 {
 		rows = 24
 	}
-	cmd := exec.Command(shell)
+	cmd := terminalCommand(shell)
 	cmd.Dir = cwd
 	cmd.Env = append(os.Environ(), "TERM=xterm-256color", "COLORTERM=truecolor")
 	if scope != nil {

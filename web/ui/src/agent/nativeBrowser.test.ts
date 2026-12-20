@@ -49,15 +49,9 @@ describe("read-only native element picks", () => {
     expect(selected.block).toContain("frame_url: https://embedded.example/");
     expect(nativeElementPick({ ...pick, version: "frame-2" })!.key).not.toBe(selected.key);
   });
-  it("labels native DOM/accessibility evidence without claiming full visible text or form values", () => {
-    const native = { ...pick, observation_scope: "native-dom-accessibility" as const };
-    const frame = { version: pick.version, tab_id: pick.tab_id, viewport };
-    expect(nativePickMatches(native, frame)).toBe(true);
-    const selected = nativeElementPick(native)!;
-    expect(selected.block).toContain("observation_scope: native-dom-accessibility");
-    expect(selected.block).toContain("accessible role/name/description and element geometry only");
-    expect(selected.block).toContain("not complete visible page text. Form values were not read.");
-    expect(nativePickMatches({ ...native, observation_scope: "full-page" } as unknown as NativeBrowserPick, frame)).toBe(false);
+  it("rejects picks declaring an unsupported observation scope", () => {
+    const unsupported = { ...pick, observation_scope: "full-page" };
+    expect(nativePickMatches(unsupported, frame)).toBe(false);
   });
 });
 describe("native browser frame coordinates", () => {

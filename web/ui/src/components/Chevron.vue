@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { CaretRight } from "@element-plus/icons-vue";
+import { CaretRight } from "@/components/icons/lineIcons";
 
 /**
  * The fold affordance, shared by every expandable row: one filled caret that
@@ -18,8 +18,8 @@ defineProps<{ open?: boolean }>();
 <style scoped lang="scss">
 .chevron {
   flex: 0 0 auto;
-  font-size: 14px;
-  transition: transform 0.18s cubic-bezier(0.2, 0, 0, 1);
+  font-size: 0.875rem;
+  transition: transform var(--pg-dur-mid) var(--pg-ease);
 }
 
 .chevron.open {

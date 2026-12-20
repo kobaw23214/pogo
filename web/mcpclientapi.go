@@ -1,7 +1,7 @@
 package web
 
-// MCP client configuration API: GET/PUT /api/mcp, GET /api/mcp/status and
-// POST /api/mcp/probe — the editing surface for mcp.json, the file that
+// MCP client configuration API: GET/PUT /api/mcp, GET /api/mcp/status and /api/mcp/tools,
+// POST /api/mcp/probe and POST /api/mcp/reconnect — the editing surface for mcp.json, the file that
 // connects this agent to *other* MCP servers (mcpclient/). Not to be confused
 // with the bare /mcp route, which is the opposite direction: other agents
 // connecting to this one.
@@ -17,9 +17,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strings"
 
 	"github.com/yosukeno/pogo/mcpclient"
 )
@@ -121,9 +124,13 @@ func (s *Server) mcpSnapshot() mcpView {
 	v := mcpView{Path: s.mcpPath(), Status: s.mcpStatus()}
 	c, err := mcpclient.Load(v.Path)
 	if err != nil {
-		v.LoadError = err.Error()
+		// A file that fails validation says why by quoting the entry at
+		// fault, and the quote can be an address with a token in it.
+		v.LoadError = mcpSecrets(storedMCP(v.Path)).Apply(err.Error())
 	} else {
-		v.Config = c
+		// A view is for a browser: saved tokens and the like go out as their
+		// stand-in (secretmask.go).
+		v.Config = maskMCP(c)
 	}
 	if s.mcp != nil {
 		st := s.mcp.serveState()
@@ -155,6 +162,89 @@ func (s *Server) handleMCPClientStatus(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"status": s.mcpStatus()})
 }
 
+// The editor's connection rows describe the shared pool. Using the caller's
+// session catalog here could select or even create an account-specific pool.
+func (s *Server) handleMCPClientTools(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	name := strings.TrimSpace(q.Get("name"))
+	if err != nil || len(q) != 1 || len(q["name"]) != 1 || name == "" {
+		writeErr(w, http.StatusBadRequest, errors.New("expected a single MCP connection name"))
+		return
+	}
+	if pool := s.mgr.mcpPool; pool != nil {
+		if catalogs := pool.Catalogs(map[string]bool{name: true}); len(catalogs) == 1 {
+			entry := mcpServerEntryOf(catalogs[0])
+			for i, t := range entry.Tools {
+				entry.Tools[i].InputSchema = mcpDisplaySchema(t.InputSchema)
+			}
+			// Include the freshness flag even when false, keeping /api/tools'
+			// existing omission of that value intact.
+			writeJSON(w, http.StatusOK, struct {
+				mcpServerEntry
+				CatalogStale bool `json:"catalog_stale"`
+			}{entry, entry.CatalogStale})
+			return
+		}
+	}
+	writeErr(w, http.StatusNotFound, errors.New("MCP connection not found"))
+}
+
+// mcpDisplaySchema keeps just the fields shown by the connection inspector.
+// Tool-supplied defaults, examples, enum values and nested schemas can contain
+// private data. The full schema stays available to existing tool consumers.
+func mcpDisplaySchema(schema map[string]any) map[string]any {
+	properties := map[string]any{}
+	raw, _ := schema["properties"].(map[string]any)
+	for name, value := range raw {
+		param, _ := value.(map[string]any)
+		fields := map[string]any{}
+		if typ := mcpDisplayType(param["type"]); typ != nil {
+			fields["type"] = typ
+		}
+		if desc, ok := param["description"].(string); ok {
+			fields["description"] = desc
+		}
+		properties[name] = fields
+	}
+	out := map[string]any{"properties": properties}
+	if typ := mcpDisplayType(schema["type"]); typ != nil {
+		out["type"] = typ
+	}
+	if list, ok := schema["required"].([]any); ok {
+		names := make([]string, 0, len(list))
+		for _, item := range list {
+			if name, ok := item.(string); ok && properties[name] != nil {
+				names = append(names, name)
+			}
+		}
+		out["required"] = names
+	}
+	return out
+}
+
+func mcpDisplayType(value any) any {
+	valid := func(v any) bool {
+		switch v {
+		case "null", "boolean", "object", "array", "number", "integer", "string":
+			return true
+		}
+		return false
+	}
+	if valid(value) {
+		return value
+	}
+	if list, ok := value.([]any); ok && len(list) > 0 {
+		for _, v := range list {
+			if !valid(v) {
+				return nil
+			}
+		}
+		return list
+	}
+	return nil
+}
+
 // handleSaveMCPClient replaces mcp.json wholesale. Decoding is strict for the
 // same reason the file load is — this file names commands to run and hosts to
 // call, so an unknown field is a misspelling the user believes is in effect
@@ -174,12 +264,28 @@ func (s *Server) handleSaveMCPClient(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid mcp.json: %w", err))
 		return
 	}
-	if err := c.Validate(); err != nil {
+	// What came in as a stand-in for a saved secret gets the saved value back
+	// before validation; a stand-in with nothing saved behind it is an error
+	// rather than a token of eight asterisks.
+	if err := restoreMCP(&c, storedMCP(s.mcpPath())); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	// From here on c holds the real values, and a message about it may quote
+	// one (a URL that fails validation is quoted whole).
+	secrets := mcpSecrets(c)
+	if err := c.Validate(); err != nil {
+		writeErr(w, http.StatusBadRequest, errors.New(secrets.Apply(err.Error())))
+		return
+	}
+	if s.events != nil {
+		if err := s.events.prepareSourceEdit(); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, errors.New("MCP 事件授权暂不可读取"))
+			return
+		}
+	}
 	if err := mcpclient.Save(s.mcpPath(), c); err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		writeErr(w, http.StatusInternalServerError, errors.New(secrets.Apply(err.Error())))
 		return
 	}
 	// The conns Reconcile spawns derive their lifetime from this context, so
@@ -189,6 +295,7 @@ func (s *Server) handleSaveMCPClient(w http.ResponseWriter, r *http.Request) {
 	// ReconcileMCP fans the new base out to the shared pool and every
 	// per-account pool, so an editor save reaches all owners at once.
 	s.mgr.ReconcileMCP(context.Background(), c)
+
 	// The server section hot-applies: enabled, token and policy take effect
 	// on the next request; the caps are construction-fixed, and serveState
 	// flags their drift as restart_required (see mcpserve.go).
@@ -203,6 +310,12 @@ func (s *Server) handleSaveMCPClient(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.opts.Logger != nil {
 		s.opts.Logger.Printf("mcp client configuration updated (%d servers)", len(c.Servers))
+	}
+	if s.events != nil {
+		if err := s.events.reconcileSources(); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, errors.New("MCP 配置已保存，事件来源授权等待重新核对"))
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, s.mcpSnapshot())
 }
@@ -226,12 +339,62 @@ func (s *Server) handleMCPClientProbe(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid server entry: %w", err))
 		return
 	}
+	// Testing an entry that is already saved: the form holds its secrets as
+	// stand-ins, and ?name= says which saved entry they belong to. A new entry
+	// has no name to give and must carry real values.
+	name := strings.TrimSpace(r.URL.Query().Get("name"))
+	label := name
+	if label == "" {
+		label = "probe"
+	}
+	if err := restoreMCPServer(label, &sc, storedMCP(s.mcpPath()).Servers[name]); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
 	probeCfg := mcpclient.Config{Servers: map[string]*mcpclient.ServerConfig{"probe": &sc}}
 	if err := probeCfg.Validate(); err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+		writeErr(w, http.StatusBadRequest, errors.New(mcpSecrets(probeCfg).Apply(err.Error())))
 		return
 	}
 	// r.Context() is right here, unlike in PUT: a probe is request-scoped,
 	// and a client that hung up has no use for the answer.
 	writeJSON(w, http.StatusOK, mcpclient.Probe(r.Context(), "probe", &sc, nil))
+}
+
+// handleMCPClientReconnect redials one configured server now instead of at
+// the end of its backoff — the editor's "retry" beside a server that is not
+// connected. Body: {"name": "..."}. It answers at once with the status list,
+// where the server now reads "connecting"; how the attempt went is the next
+// status read's to say. A name the pool holds no connection for — disabled,
+// or not in the file — is a 404: there is nothing to retry.
+func (s *Server) handleMCPClientReconnect(w http.ResponseWriter, r *http.Request) {
+	rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<16))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	var body struct {
+		Name string `json:"name"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(rawBody))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid JSON body: %w", err))
+		return
+	}
+	name := strings.TrimSpace(body.Name)
+	if name == "" {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("name is required"))
+		return
+	}
+	// Not the request's context, for the reason handleSaveMCPClient gives: the
+	// connection outlives the response that asked for it.
+	if !s.mgr.ReconnectMCP(context.Background(), name) {
+		writeErr(w, http.StatusNotFound, fmt.Errorf("no MCP connection named %q: it is disabled or not configured", name))
+		return
+	}
+	if s.opts.Logger != nil {
+		s.opts.Logger.Printf("mcp client reconnect requested (%s)", name)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": s.mcpStatus()})
 }

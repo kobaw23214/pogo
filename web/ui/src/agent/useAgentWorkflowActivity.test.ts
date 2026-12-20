@@ -47,6 +47,21 @@ describe('workflow activity subscription lifetime', () => {
     expect(result.connection.value).toBe('denied'); expect(result.snapshot.value).toBeNull();
     await vi.advanceTimersByTimeAsync(6000); expect(fetch).toHaveBeenCalledTimes(1);
   });
+  it('opens the stream of a run that ended again once the same run comes back to life', async () => {
+    vi.useFakeTimers(); const fetch = vi.fn().mockImplementation(() => Promise.resolve(response())); vi.stubGlobal('fetch', fetch);
+    const props = reactive({ agentId: 'agent-a', workflowId: 'flow-a', runId: 'run-a', visible: true, authEpoch: 0, revival: 0 });
+    const scope = effectScope(); scopes.push(scope);
+    const result = scope.run(() => useAgentWorkflowActivity(() => props))!;
+    await flush();
+    const failed = { agent_id: 'agent-a', workflow_id: 'flow-a', run_id: 'run-a', status: 'failed', updated_at: 100, nodes: [{ step_id: 'left', status: 'failed', phase: 'thinking', observed: true, turn: 2, updated_at: 100 }] };
+    streams[0]!.enqueue(new TextEncoder().encode(`event: snapshot\ndata: ${JSON.stringify(failed)}\n\n`)); streams[0]!.close(); await flush();
+    expect(result.connection.value).toBe('ended');
+    await vi.advanceTimersByTimeAsync(6000); await flush(); expect(fetch).toHaveBeenCalledTimes(1);
+    // "Continue from where it stopped": the same run is going again.
+    props.revival = 1; await flush();
+    expect(fetch).toHaveBeenCalledTimes(2); expect(result.connection.value).toBe('connecting'); expect(result.snapshot.value).toBeNull();
+    send(1); await flush(); expect(result.connection.value).toBe('live');
+  });
   it('times out a handshake that never returns headers and retries without staying stuck', async () => {
     vi.useFakeTimers();
     const fetch = vi.fn().mockImplementation((_url: string, options: RequestInit) => new Promise<Response>((_resolve, reject) => {

@@ -3,26 +3,37 @@
 package inputref
 
 type Part struct {
-	Type       string          `json:"type"`
-	Text       string          `json:"text,omitempty"`
-	Name       string          `json:"name,omitempty"`
-	Server     string          `json:"server,omitempty"`
-	Path       string          `json:"path,omitempty"`
-	AsFile     bool            `json:"as_file,omitempty"`
-	Favicon    string          `json:"favicon,omitempty"`
-	ShortcutID string          `json:"shortcut_id,omitempty"`
-	Title      string          `json:"title,omitempty"`
-	Icon       string          `json:"icon,omitempty"`
-	Language   string          `json:"language,omitempty"`
-	Parts      []Part          `json:"parts,omitempty"`
-	Office     *OfficeSnapshot `json:"office,omitempty"`
+	Type         string          `json:"type"`
+	Text         string          `json:"text,omitempty"`
+	Name         string          `json:"name,omitempty"`
+	Server       string          `json:"server,omitempty"`
+	PluginID     string          `json:"plugin_id,omitempty"`
+	Path         string          `json:"path,omitempty"`
+	AttachmentID string          `json:"attachment_id,omitempty"`
+	AsFile       bool            `json:"as_file,omitempty"`
+	Favicon      string          `json:"favicon,omitempty"`
+	ShortcutID   string          `json:"shortcut_id,omitempty"`
+	Title        string          `json:"title,omitempty"`
+	Icon         string          `json:"icon,omitempty"`
+	Language     string          `json:"language,omitempty"`
+	Parts        []Part          `json:"parts,omitempty"`
+	Office       *OfficeSnapshot `json:"office,omitempty"`
 }
 
-// MCPReference identifies a user-selected method, never a capability grant or
-// an executable call. The live session resolves this pair independently.
+// WholePlugin is an explicit request to let the model choose a method.
+// A missing or revoked named method never becomes a package selection.
+func (p Part) WholePlugin() bool {
+	return p.Type == "mcp" && p.PluginID != "" && p.Name == ""
+}
+
+// MCPReference identifies a user-selected method or DSH package, never a
+// capability grant or an executable call. Only a package may omit Name. If
+// PluginID is present, the live session must match the original package,
+// including on replay and hand-off.
 type MCPReference struct {
-	Server string `json:"server"`
-	Name   string `json:"name"`
+	Server   string `json:"server"`
+	Name     string `json:"name"`
+	PluginID string `json:"plugin_id,omitempty"`
 }
 
 type OfficeLocator struct {

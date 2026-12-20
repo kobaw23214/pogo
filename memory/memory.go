@@ -71,17 +71,16 @@
 //   - The listing carries each file's age, so a note nobody has touched in months is
 //     visible as such rather than reading exactly like one written this morning.
 //
-// What is deliberately *not* here: a size cap on writes. Capping would mean the write
-// tool has to know which paths are memory, and that is the layering skills was careful
-// to avoid — the loop and the path guard do not know skills exist. The exposure is
-// bounded by mechanisms already in place instead: read truncates at 2000 lines / 50KB,
-// and the listing below is capped, so neither a large file nor a large number of them
-// can grow the prompt without bound. Stated as a known gap rather than a solved
-// problem.
+// The host enforces a per-Agent budget during distillation, consolidation, page
+// saves and periodic checks. Old automatic notes are kept in bounded history before
+// being trimmed; manual notes and preferences are protected. The write tools still
+// do not know which paths are memory. Read truncation and the bounded listing also
+// keep a large file or directory from growing the prompt without bound.
 package memory
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -114,6 +113,77 @@ type Options struct {
 type Store struct {
 	// dirs are the enabled roots in precedence order, user first.
 	dirs []dir
+	// describe, when set, gives the one-line summary the listing shows for a
+	// note (dir is the root, rel the note's path in it), or "" for none. The
+	// host sets it to summaries a person reviewed: the directory is writable
+	// by every session, so its own text is not trusted into every prompt.
+	describe func(dir, rel string) string
+	// preference marks host-verified preference notes. They remain readable,
+	// but are counted separately from the ordinary notes on the memory page.
+	preference func(dir, rel string) bool
+	// outside marks notes written by a run that had read content from outside
+	// the conversation and not checked since (Note.ExternalInput): the listing
+	// says so beside them.
+	outside func(dir, rel string) bool
+}
+
+// WithDescriptions returns a copy of the Store whose listing carries the
+// summaries describe gives. The receiver is not mutated.
+func (s *Store) WithDescriptions(describe func(dir, rel string) string) *Store {
+	if s == nil {
+		return nil
+	}
+	out := *s
+	out.dirs = append([]dir(nil), s.dirs...)
+	out.describe = describe
+	return &out
+}
+
+// WithPreferences labels the host's active, verified preference notes without
+// trusting a file name or its writable frontmatter to make that claim.
+func (s *Store) WithPreferences(preference func(dir, rel string) bool) *Store {
+	if s == nil {
+		return nil
+	}
+	out := *s
+	out.dirs = append([]dir(nil), s.dirs...)
+	out.preference = preference
+	return &out
+}
+
+// WithOutside returns a copy of the Store whose listing marks the notes
+// outside reports as written after outside content and not checked since.
+// The receiver is not mutated.
+func (s *Store) WithOutside(outside func(dir, rel string) bool) *Store {
+	if s == nil {
+		return nil
+	}
+	out := *s
+	out.dirs = append([]dir(nil), s.dirs...)
+	out.outside = outside
+	return &out
+}
+
+// Refresh lists the same configured roots again without creating directories
+// or adding another scope. A failed root loses its old listing: stale paths must
+// not survive a deletion or a directory that is no longer safe to open.
+func (s *Store) Refresh() (*Store, []string) {
+	if s == nil {
+		return nil, nil
+	}
+	out := *s
+	out.dirs = make([]dir, 0, len(s.dirs))
+	var diags []string
+	for _, d := range s.dirs {
+		unlock := LockNoteRoot(d.path)
+		files, err := listForScope(d.path, d.scope)
+		unlock()
+		if err != nil {
+			diags = append(diags, fmt.Sprintf("memory: cannot list %s: %v", d.path, err))
+		}
+		out.dirs = append(out.dirs, dir{path: d.path, scope: d.scope, label: d.label, files: files})
+	}
+	return &out, diags
 }
 
 // The scope names the layer a directory belongs to, so the listing can say
@@ -121,15 +191,22 @@ type Store struct {
 // carry different weight, and a model deciding whether to trust one should be
 // told which it is reading. ScopeAgent is the web server's per-Agent layer:
 // one directory per Agent definition, shared by that Agent's sessions.
+// ScopeGlobal is another conversation's memory that this one may read and not
+// change: another Agent's, or that of the account's conversations without an
+// Agent, listed only where the account lets its Agents read each other's
+// memory (WithGlobal).
 const (
 	ScopeUser    = "user"
 	ScopeProject = "project"
 	ScopeAgent   = "agent"
+	ScopeGlobal  = "global"
 )
 
 type dir struct {
 	path  string
 	scope string
+	// label says whose memory a ScopeGlobal directory is, for the listing.
+	label string
 	files []file
 }
 
@@ -192,11 +269,11 @@ func LoadAgent(workspace string) (*Store, []string) {
 // the same rule checkpointing follows: the failure mode is "unavailable",
 // never "blocked".
 func (s *Store) add(path, scope string, diags *[]string) {
-	if err := os.MkdirAll(path, 0o700); err != nil {
+	if err := MakeDir(path); err != nil {
 		*diags = append(*diags, fmt.Sprintf("memory: %s is unusable, continuing without it: %v", path, err))
 		return
 	}
-	files, err := list(path)
+	files, err := listForScope(path, scope)
 	if err != nil {
 		*diags = append(*diags, fmt.Sprintf("memory: cannot list %s: %v", path, err))
 		return
@@ -208,12 +285,29 @@ func (s *Store) add(path, scope string, diags *[]string) {
 // others', so a session can carry more than one layer at once — an Agent's own
 // notes ahead of the owner-wide ones. The receiver is not mutated.
 func (s *Store) Combine(others ...*Store) *Store {
-	out := &Store{dirs: append([]dir(nil), s.dirs...)}
+	out := &Store{dirs: append([]dir(nil), s.dirs...), describe: s.describe, preference: s.preference}
 	for _, o := range others {
 		if o == nil {
 			continue
 		}
 		out.dirs = append(out.dirs, o.dirs...)
+	}
+	return out
+}
+
+// Where returns a Store with only the directories keep accepts, in the same
+// order. The receiver is not mutated. It is how a host that holds a
+// conversation to one account's workspace leaves out a directory that no
+// longer is inside it (web: Manager.heldMemory).
+func (s *Store) Where(keep func(dir string) bool) *Store {
+	if s == nil {
+		return nil
+	}
+	out := &Store{describe: s.describe, preference: s.preference}
+	for _, d := range s.dirs {
+		if keep(d.path) {
+			out.dirs = append(out.dirs, d)
+		}
 	}
 	return out
 }
@@ -238,15 +332,60 @@ func ProjectDir(cwd string) string { return filepath.Join(cwd, ".pogo", DirName)
 // The same slice goes to tools.Options.WriteRoots, which grants it to write and edit
 // as well as the read-only four. That is the one difference from skills.Roots, and it
 // is the whole point of the package.
+//
+// Another conversation's memory (ScopeGlobal) is never among them: it is read,
+// never written, from here.
 func (s *Store) Roots() []string {
 	if s == nil {
 		return nil
 	}
 	out := make([]string, 0, len(s.dirs))
 	for _, d := range s.dirs {
+		if d.scope == ScopeGlobal {
+			continue
+		}
 		out = append(out, d.path)
 	}
 	return out
+}
+
+// GlobalDir is another conversation's memory directory, and whose it is in
+// words for the listing: another Agent's, or the account's conversations
+// without one.
+type GlobalDir struct {
+	Path  string
+	Label string
+}
+
+// WithGlobal returns a copy of the Store with other conversations' memory
+// appended after its own, for reading (ScopeGlobal): the listing an Agent
+// gets where its account lets Agents read each other's memory. A directory
+// that is not there, or is a symbolic link, is passed over rather than made:
+// it is somebody else's, and what is not there has nothing to read.
+func (s *Store) WithGlobal(dirs []GlobalDir) (*Store, []string) {
+	out := &Store{}
+	if s != nil {
+		*out = *s
+		out.dirs = append([]dir(nil), s.dirs...)
+	}
+	var diags []string
+	for _, g := range dirs {
+		if g.Path == "" || !filepath.IsAbs(g.Path) {
+			continue
+		}
+		if info, err := os.Lstat(g.Path); err != nil || !info.IsDir() {
+			continue
+		}
+		unlock := LockNoteRoot(g.Path)
+		files, err := listForScope(g.Path, ScopeGlobal)
+		unlock()
+		if err != nil {
+			diags = append(diags, fmt.Sprintf("memory: cannot list %s: %v", g.Path, err))
+			continue
+		}
+		out.dirs = append(out.dirs, dir{path: g.Path, scope: ScopeGlobal, label: g.Label, files: files})
+	}
+	return out, diags
 }
 
 // Dirs are the enabled directories, for -memory to report.
@@ -289,6 +428,26 @@ func (s *Store) Count() int {
 // the prompt listing, which is a summary and not an index.
 const maxListDepth = 2
 
+// The web Agent index and its management page describe the same readable notes:
+// top-level managed Markdown notes, excluding links, invalid types and oversized
+// files. Another conversation's memory read from here is listed the same way.
+// The CLI's user/project layers retain their established two-level view.
+func listForScope(root, scope string) ([]file, error) {
+	if scope != ScopeAgent && scope != ScopeGlobal {
+		return list(root)
+	}
+	notes, err := ListNotes(root)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]file, 0, len(notes))
+	for _, n := range notes {
+		out = append(out, file{rel: n.Path, size: n.SizeBytes, mtime: n.Modified})
+	}
+	sortFiles(out)
+	return out, nil
+}
+
 // maxListFiles and maxListBytes bound the listing, which is in *every* prompt.
 //
 // Two limits rather than one because they fail differently: a hundred tiny notes and
@@ -297,7 +456,11 @@ const maxListDepth = 2
 // count — "and 40 more" is short, honest, and tells the model to ls if it cares.
 const (
 	maxListFiles = 40
-	maxListBytes = 4096
+	// 6 KiB since the listing can carry a reviewed one-line summary per note:
+	// a summary is what lets a model pick the note to read without opening
+	// every file (Anthropic's agent memory work keeps a small index in every
+	// session for the same reason).
+	maxListBytes = 6144
 )
 
 // list walks a memory directory, newest first.
@@ -306,16 +469,20 @@ const (
 // truncation, and a note written today is more likely to matter than one from six
 // months ago. It is also the order that makes the age column worth having.
 func list(root string) ([]file, error) {
+	handle, err := OpenDir(root)
+	if err != nil {
+		return nil, err
+	}
+	defer handle.Close()
 	var out []file
-	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+	// Walked beneath the directory's handle (OpenDir), as filepath.WalkDir
+	// walks a path: links are reported, never followed.
+	err = fs.WalkDir(handle.FS(), ".", func(slashed string, d fs.DirEntry, err error) error {
 		if err != nil {
 			// A single unreadable entry must not lose the rest of the listing.
 			return nil
 		}
-		rel, relErr := filepath.Rel(root, path)
-		if relErr != nil {
-			return nil
-		}
+		rel := filepath.FromSlash(slashed)
 		if rel == "." {
 			return nil
 		}
@@ -341,6 +508,11 @@ func list(root string) ([]file, error) {
 	if err != nil {
 		return nil, err
 	}
+	sortFiles(out)
+	return out, nil
+}
+
+func sortFiles(out []file) {
 	sort.Slice(out, func(i, j int) bool {
 		if !out[i].mtime.Equal(out[j].mtime) {
 			return out[i].mtime.After(out[j].mtime)
@@ -350,7 +522,6 @@ func list(root string) ([]file, error) {
 		// order would invalidate the cache on every turn for no reason.
 		return out[i].rel < out[j].rel
 	})
-	return out, nil
 }
 
 // humanSize formats a byte count the way Anthropic's memory view does, so the two
@@ -392,4 +563,31 @@ func age(mtime, now time.Time) string {
 	default:
 		return fmt.Sprintf("%dy", int(d.Hours()/24/365))
 	}
+}
+
+// OpenDir opens a memory directory: every read and write of its notes goes
+// through the handle it returns. MakeDir creates one. By path, unless the host
+// replaces them: the web host opens a directory beneath the handle of the
+// account workspace that holds it, so that one swapped for a link after the
+// host checked it leads nowhere outside (web: memoryDirs).
+var (
+	OpenDir = os.OpenRoot
+	MakeDir = func(dir string) error { return os.MkdirAll(dir, 0o700) }
+)
+
+// readDir is os.ReadDir through OpenDir.
+func readDir(dir string) ([]os.DirEntry, error) {
+	handle, err := OpenDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer handle.Close()
+	f, err := handle.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	entries, err := f.ReadDir(-1)
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	return entries, err
 }

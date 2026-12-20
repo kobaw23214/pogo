@@ -11,8 +11,8 @@ const { t } = useI18n();
 </template>
 
 <style scoped>
-.shortcut-language-select { display:inline-flex; align-items:center; gap:7px; min-width:0; color:var(--el-text-color-secondary); font-size:11px; }
-select { max-width:180px; min-height:30px; border:1px solid var(--el-border-color-light); border-radius:7px; padding:3px 23px 3px 8px; background:var(--el-bg-color); color:var(--el-text-color-primary); font:inherit; font-size:12px; cursor:pointer; }
+.shortcut-language-select { display:inline-flex; align-items:center; gap:7px; min-width:0; color:var(--el-text-color-secondary); font-size:var(--pg-font-note); }
+select { max-width:180px; min-height:30px; border:1px solid var(--el-border-color-light); border-radius:var(--pg-radius-control); padding:3px 23px 3px 8px; background:var(--el-bg-color); color:var(--el-text-color-primary); font:inherit; font-size:0.75rem; cursor:pointer; }
 select:focus-visible { outline:2px solid var(--el-color-primary); outline-offset:2px; }
 select:disabled { cursor:not-allowed; opacity:.5; }
 </style>

@@ -69,7 +69,7 @@ export function installLinkNavigationPolicy() {
   }, true);
 }
 
-// Existing Electron/CDP pages can predate scoped registration. Future frames
+// Existing CDP pages can predate scoped registration. Future frames
 // receive the same idempotent init script; existing frames get it now.
 export async function installLinkNavigationOnPage(page) {
   await page.addInitScript(installLinkNavigationPolicy);

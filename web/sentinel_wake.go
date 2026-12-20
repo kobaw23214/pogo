@@ -244,7 +244,7 @@ func (s *Session) startSentinelWake(input sentinelWakeInput, parents ...context.
 	if len(parents) > 0 {
 		parent = parents[0]
 	}
-	_, err = s.startPreparedInput(prompt, nil, nil, "", "", mcpobserve.Metadata{TaskID: input.BatchID}, "", parent, func() error { return b.admission("preparing") }, func(run *activeRun) {
+	_, err = s.startPreparedInput(prompt, nil, nil, "", "", mcpobserve.Metadata{TaskID: input.BatchID}, "", parent, func() error { return b.admission("preparing") }, nil, func(run *activeRun) {
 		b.run = run
 		run.wake = b
 		run.observe = b.observe

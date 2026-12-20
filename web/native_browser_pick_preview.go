@@ -27,7 +27,21 @@ type nativeBrowserPickPreviewResult struct {
 	} `json:"element"`
 	PreviewToken string `json:"preview_token,omitempty"`
 	ExpiresInMS  *int64 `json:"expires_in_ms,omitempty"`
+	// When the displayed screenshot no longer holds at this point, the worker
+	// captures and certifies a newer one there. The element, rectangle and
+	// preview token then belong to this frame, never to the request's.
+	Frame *nativeBrowserPickPreviewFrame `json:"frame,omitempty"`
 }
+
+type nativeBrowserPickPreviewFrame struct {
+	Version  string `json:"version"`
+	Identity string `json:"identity"`
+	JPEG     []byte `json:"jpeg"`
+}
+
+// A preview without a frame stays small; one with a frame carries a JPEG
+// bounded like the worker's own capture (12 MiB, base64 in JSON).
+const nativePickPreviewLimit, nativePickPreviewFrameLimit = 8 << 10, 17 << 20
 
 func validNativePickPreviewInput(input nativeBrowserPickInput) bool {
 	return validNativePickInput(input) && len(input.PreviewToken) == 0
@@ -35,11 +49,22 @@ func validNativePickPreviewInput(input nativeBrowserPickInput) bool {
 
 func decodeNativeBrowserPickPreview(raw []byte, input nativeBrowserPickInput) (*nativeBrowserPickPreviewResult, error) {
 	invalid := errors.New("invalid or stale browser element preview")
-	if len(raw) > 8<<10 || !validNativePickPreviewInput(input) {
+	if len(raw) > nativePickPreviewFrameLimit || !validNativePickPreviewInput(input) {
 		return nil, invalid
 	}
 	var result nativeBrowserPickPreviewResult
-	if json.Unmarshal(raw, &result) != nil || result.ContextRef != input.ContextRef || result.TabID != input.TabID || result.Version != input.Version {
+	if json.Unmarshal(raw, &result) != nil || result.ContextRef != input.ContextRef || result.TabID != input.TabID {
+		return nil, invalid
+	}
+	// Without a frame the reply belongs to the requested screenshot; with one
+	// it names the certified screenshot, so a client that cannot show it sees
+	// a different version and draws nothing.
+	if frame := result.Frame; frame == nil {
+		if result.Version != input.Version || len(raw) > nativePickPreviewLimit {
+			return nil, invalid
+		}
+	} else if result.Element == nil || frame.Version == "" || len(frame.Version) > 256 || frame.Version == input.Version || result.Version != frame.Version || !validNativeFrameIdentity(frame.Identity) ||
+		len(frame.JPEG) < 3 || len(frame.JPEG) > 12<<20 || frame.JPEG[0] != 0xff || frame.JPEG[1] != 0xd8 || frame.JPEG[2] != 0xff {
 		return nil, invalid
 	}
 	w, h := result.Viewport.Width, result.Viewport.Height

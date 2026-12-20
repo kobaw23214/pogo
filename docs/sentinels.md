@@ -11,33 +11,9 @@
 
 两种方式共用持久事件队列和 Agent 唤醒机制。脚本不必自己实现模型 API、消息队列、轮询调度或聊天保活。
 
-## Agent 工具
+## 已有哨兵的运行与兼容接口
 
-### `background_task`：创建后交还对话
-
-模型可以通过同一个入口创建、查看、暂停、恢复或删除当前账号与 Agent 的后台任务。
-固定时间或周期执行使用 `source=schedule`，按现有定时队列处理；脚本观察来源并按条件产生事件使用
-`source=sentinel`，复用下述哨兵运行器。该工具是单独可选权限，选择 `watch` 不会自动增加定时任务管理授权。
-
-例如“每两分钟执行一次，十分钟后停止”保存为间隔 120 秒及宿主计算的绝对截止时间：
-
-```json
-{"action":"create","source":"schedule","title":"测试目录统计","task":"统计当前工作区测试目录的文件数量，返回本次结果。","kind":"every","every_seconds":120,"timezone":"Asia/Shanghai","stop_after_seconds":600,"enabled":true}
-```
-
-`task` 描述每次触发要完成的一次工作，周期与寿命由宿主字段控制。首轮在登记后一个完整间隔执行；
-到期时刻本身不再新启动，因此这个例子通常在 120、240、360、480 秒触发，并不隐含立即执行一次。
-`expires_at` 和 `stop_after_seconds` 二选一，最终均保存绝对时间。重启、暂停再恢复和排队不能重置期限。
-启动仍需用户授权；没有明确授权时创建为暂停状态。
-
-返回 `background_handoff.registered=true` 只证明登记成功。Agent 应汇报任务编号、是否启用、下一次执行
-和到期时间，随后结束当前创建委托，或继续用户另行要求的前台工作。不应使用前台 sleep、反复查状态
-或 Todo“等待十分钟”来覆盖整个后台周期；也不能把登记成功说成未来执行与业务目标已经完成。
-这项说明随实际任务工具视图发送，没有任务工具的会话不会增加相关提示。
-
-期限控制后续工作接纳；已发生的外部操作不会回滚，已保存结果不会删除。普通定时任务已经开始的一次
-执行仍有自己的取消与超时控制。哨兵到期会停止采集和新的模型唤醒，取消正在运行的采集/唤醒，并保留
-已提交状态、结果和需要核查的中断批次。旧的无期限定义保持原样，不会从对话文字猜测并自动迁移期限。
+以下接口和协议用于理解旧定义、运行记录和宿主分发的事件。普通 Web 会话中的后台命令通过 [Bash](background-tasks.md) 启动。
 
 ### `watch`
 
@@ -266,18 +242,10 @@ print(json.dumps({
 
 ## 真实模型验收
 
-`web/sentinel_live_test.go` 包含显式启用的真实模型验收。它使用独立的 Manager、Agent、会话和数据目录，调用配置中已有模型；不会修改模型配置或访问现有业务会话。默认测试会跳过这些用例。
-
-在具备 Python、bubblewrap 及对应沙箱权限的隔离 Linux 环境中，设置 `POGO_SENTINEL_LIVE=1`、`POGO_CONFIG` 和模型所需的凭据环境变量，再执行：
+已有哨兵的验收使用隔离的 Manager、Agent、会话和数据目录。Linux 环境需有 Python 和 bubblewrap。设置 `POGO_SENTINEL_LIVE=1`、`POGO_CONFIG` 及模型凭据后，可运行：
 
 ```sh
-go test ./web -run '^TestSentinelLive(Poll|Stream|Composite)$' -v -timeout 30m
+go test ./web -run '^TestSentinelLive(HostStream|ReportEvidenceContract)$' -v -timeout 30m
 ```
 
-可用 `POGO_SENTINEL_LIVE_MODEL` 指定已有模型别名，用 `POGO_SENTINEL_LIVE_OUT` 指定脱敏证据目录。测试会发出真实模型请求，有调用次数、Token 准入阈值和运行时限；Token 阈值不是精确费用或严格总量上限。不要将生产数据目录挂入测试环境。
-
-这些用例用一个任意 TCP 协议作为受控来源，由模型自行编写脚本；它不是产品中的来源适配器。验收检查暂停授权、静默期间持续采集且无模型调用、条件触发、持久报告收据、重复投递、流断线续接和前次上下文。首次结果、修复后重试与验收预算中断必须分别记录。
-
-`TestSentinelLiveHostStream` 是另一个对照用例：测试人员提供已知脚本，独立验证真实流式传输与真实模型唤醒。它通过不代表模型自主编写流式脚本已通过。工具链检查之外仍需核对报告的事实与推断，不能把事件中出现的字段声称为已经独立复核。
-
-`TestSentinelLiveReportEvidenceContract` 只使用受控观察和真实模型，核验报告回执并保存语义审核材料，覆盖部分样本的 0、异构结构、明确分类规则、明细缺失和指令形状的来源文本。它不注册来源脚本，也不证明自主编写或采集通过；真实模型文字仍须独立审核，不能以执行成功代替语义正确。
+`TestSentinelLiveHostStream` 使用已知脚本检查事件采集与模型唤醒。`TestSentinelLiveReportEvidenceContract` 通过受控观察检查报告依据和任务收据。可用 `POGO_SENTINEL_LIVE_MODEL` 指定模型别名，用 `POGO_SENTINEL_LIVE_OUT` 指定脱敏证据目录。

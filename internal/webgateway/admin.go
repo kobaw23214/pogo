@@ -200,10 +200,22 @@ func (s *AdminServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		result, err := s.router.Open(ctx, request.Record)
 		s.mu.Unlock()
 		adminReply(w, result, err)
+	case "publish_preview":
+		address, err := s.router.PublishPreview(ctx, request.Record.PreviewID, request.Record)
+		s.mu.Unlock()
+		adminReply(w, address, err)
+	case "unpublish_preview":
+		err := s.router.UnpublishPreview(ctx, request.Record.PreviewID)
+		s.mu.Unlock()
+		adminReply(w, nil, err)
 	case "close_grant":
 		err := s.router.CloseGrant(ctx, request.Record, request.GrantID)
 		s.mu.Unlock()
 		adminReply(w, nil, err)
+	case "capabilities":
+		s.mu.Unlock()
+		result, err := s.router.Capabilities(ctx)
+		adminReply(w, result, err)
 	default:
 		s.mu.Unlock()
 		adminReply(w, nil, webservice.Fail("INVALID_REQUEST", "unknown control action"))
@@ -252,6 +264,7 @@ type AdminClient struct {
 }
 
 var _ webservice.Gateway = (*AdminClient)(nil)
+var _ webservice.CapabilityGateway = (*AdminClient)(nil)
 
 // LifecycleURLs advertises lease-scoped stable addresses on this control API.
 func (*AdminClient) LifecycleURLs() bool { return true }
@@ -271,7 +284,8 @@ func (c *AdminClient) raw(ctx context.Context, action string, record webservice.
 	if c.initErr != nil {
 		return c.initErr
 	}
-	request := adminRequest{Action: action, ClientID: c.id, Record: record, GrantID: grantID}
+	// An older gateway refuses what it does not know of a record.
+	request := adminRequest{Action: action, ClientID: c.id, Record: webservice.GatewayRecord(record), GrantID: grantID}
 	body, err := json.Marshal(request)
 	if err != nil {
 		return err
@@ -375,6 +389,16 @@ func (c *AdminClient) Open(ctx context.Context, r webservice.Record) (webservice
 }
 func (c *AdminClient) CloseGrant(ctx context.Context, r webservice.Record, id string) error {
 	return c.call(ctx, "close_grant", r, id, nil)
+}
+
+// Capabilities asks the running gateway what it guarantees. A gateway that does
+// not know the question refuses it with INVALID_REQUEST and changes nothing.
+func (c *AdminClient) Capabilities(ctx context.Context) (webservice.GatewayCapabilities, error) {
+	var capabilities webservice.GatewayCapabilities
+	if err := c.call(ctx, "capabilities", webservice.Record{}, "", &capabilities); err != nil {
+		return webservice.GatewayCapabilities{}, err
+	}
+	return capabilities, nil
 }
 func (c *AdminClient) Close() error {
 	c.mu.Lock()

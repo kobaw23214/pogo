@@ -4,7 +4,7 @@ import net from 'node:net';
 import {mkdtemp,rm,writeFile} from 'node:fs/promises';
 import {randomBytes} from 'node:crypto';
 import {pathToFileURL,fileURLToPath} from 'node:url';
-const {chromium}=await import(pathToFileURL(process.env.POGO_STREAM_PLAYWRIGHT??'/Users/wangy/Documents/DiscoverAgent/pogo/browser-runtime/node_modules/playwright/index.mjs').href);
+const {chromium}=await import((process.env.POGO_STREAM_PLAYWRIGHT ? pathToFileURL(process.env.POGO_STREAM_PLAYWRIGHT).href : 'playwright'));
 process.umask(0o077);
 const dir=await mkdtemp('/tmp/pogo-stream-decoded-'),token=randomBytes(32).toString('hex'),sessionToken=randomBytes(32).toString('hex');
 let child,ctl,frames,browser,timer;let stderr='';

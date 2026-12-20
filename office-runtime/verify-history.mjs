@@ -12,7 +12,7 @@ const repo = path.resolve(runtimeRoot, '../..');
 const seed = path.resolve(process.env.OFFICE_HISTORY_SEED || path.join(repo, '.localagent/checks/onlyoffice-prototype-20261012'));
 const dataRoot = path.resolve(process.env.OFFICE_HISTORY_DATA || path.join(repo, `.localagent/checks/onlyoffice-history-${crypto.randomUUID()}`));
 const output = path.join(dataRoot, 'verification');
-const pw = await import(process.env.OFFICE_LAB_PLAYWRIGHT || '/Users/wangy/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright/index.mjs');
+const pw = await import(process.env.OFFICE_LAB_PLAYWRIGHT || 'playwright');
 await fs.mkdir(path.join(dataRoot, 'fixtures'), { recursive: true });
 await fs.mkdir(path.join(dataRoot, 'vendor'), { recursive: true });
 await fs.mkdir(output, { recursive: true });

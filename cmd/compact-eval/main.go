@@ -20,6 +20,17 @@
 // verbatim either way, the later constraints only if the summary or the
 // harness carries them. Run the same command on two builds to compare them.
 //
+// -at aims the compaction at one of the person's messages instead, the way
+// the page's "从这里往后整理" and "整理到这里为止" do (agent.CompactAt,
+// docs/compact-at.md): from:N summarises the person's Nth message and what
+// follows and leaves what is before it as it was; upto:N summarises what is
+// before it and leaves the message and the rest. The fixture's five messages
+// from the person each state one constraint, so N says which of them reach the
+// model verbatim and which only as the summary carries them.
+//
+// -budget caps the requests a run may send, and the report says which model
+// answered each one, as read off the responses.
+//
 // The provider key is read from the environment the configuration names
 // (key_env), never from a flag, and is scrubbed from everything written.
 package main
@@ -35,6 +46,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -50,6 +62,17 @@ type options struct {
 	providers, model, output, label string
 	repeats, rounds                 int
 	keep                            int64
+	// experiments are the trial behaviours the compacted agent runs with
+	// (agent.Experiments); warm sends one request with the session before it
+	// is compacted, as a real session's last turn would have.
+	experiments agent.Experiments
+	warm        bool
+	// atScope and atTurn aim the compaction at the person's atTurn-th
+	// message (from 1); atTurn 0 is the compaction choosing its own cut.
+	atScope agent.CompactScope
+	atTurn  int
+	// budget is how many requests the whole run may send; 0 is no limit.
+	budget int
 }
 
 type probeReport struct {
@@ -76,6 +99,21 @@ type trialReport struct {
 	SummaryKeeps  map[string]bool `json:"summary_keeps_constraint"`
 	ContextKeeps  map[string]bool `json:"context_keeps_constraint"`
 	Probes        []probeReport   `json:"probes"`
+	// SummaryForm is how the last round's summary was asked for ("transcript"
+	// or "prefix"), and DiscardedReplies how many replies were thrown away
+	// across the rounds for not being a summary. WarmUsage is what the request
+	// before the compaction cost, when -warm sent one.
+	SummaryForm      string     `json:"summary_form,omitempty"`
+	DiscardedReplies int        `json:"discarded_replies,omitempty"`
+	WarmUsage        *llm.Usage `json:"warm_usage,omitempty"`
+	// Kept is how many messages the compaction left as they were, and
+	// SummaryLast whether the summary is the context's last message (a
+	// compaction aimed "from" a message) rather than its first.
+	Kept        int  `json:"kept"`
+	SummaryLast bool `json:"summary_last,omitempty"`
+	// Served is the model that answered each request of the trial, in
+	// order, as the responses named it.
+	Served []string `json:"served"`
 }
 
 type evalReport struct {
@@ -84,11 +122,21 @@ type evalReport struct {
 	Provider      string        `json:"provider"`
 	Keep          int64         `json:"keep_tokens"`
 	Rounds        int           `json:"rounds"`
+	At            string        `json:"at,omitempty"`
 	SessionTokens int64         `json:"session_tokens"`
 	Started       time.Time     `json:"started"`
 	Finished      time.Time     `json:"finished"`
 	Trials        []trialReport `json:"trials"`
+	// Requests is how many requests the run sent, and Served how many of
+	// them each model answered.
+	Requests int            `json:"requests"`
+	Budget   int            `json:"budget,omitempty"`
+	Served   map[string]int `json:"served"`
 }
+
+// warmPrompt is the request -warm sends before the compaction. It asks for
+// nothing, so that what it adds to the session is one short exchange.
+const warmPrompt = "Before going on: reply with the single word READY and nothing else."
 
 func main() { os.Exit(run()) }
 
@@ -101,9 +149,25 @@ func run() int {
 	flag.IntVar(&opt.repeats, "repeats", 3, "trials, 1 to 10")
 	flag.Int64Var(&opt.keep, "keep", 0, "verbatim tail in tokens; 0 is the manual full-summary shape")
 	flag.IntVar(&opt.rounds, "rounds", 1, "compactions per trial, 1 to 5; each later round first adds more work without new constraints")
+	experiment := flag.String("experiment", "", "trial behaviours for the compacted agent, comma-separated: "+strings.Join(agent.ExperimentNames(), ", "))
+	flag.BoolVar(&opt.warm, "warm", false, "send one short request with the session before compacting it, so the provider's cache holds its prefix as it would after a real turn")
+	at := flag.String("at", "", "aim the compaction at the person's Nth message: from:N (it and what follows) or upto:N (what is before it); one round, keep 0")
+	flag.IntVar(&opt.budget, "budget", 0, "requests the run may send, all trials together; 0 is no limit")
 	flag.Parse()
-	if flag.NArg() != 0 || opt.output == "" || opt.repeats < 1 || opt.repeats > 10 || opt.keep < 0 || opt.rounds < 1 || opt.rounds > 5 {
-		fmt.Fprintln(os.Stderr, "compact-eval: use --output DIR [--providers PATH] [--model MODEL] [--label NAME] [--repeats 1..10] [--rounds 1..5] [--keep TOKENS]")
+	var experimentErr error
+	if opt.experiments, experimentErr = agent.ParseExperiments(*experiment); experimentErr != nil {
+		fmt.Fprintln(os.Stderr, "compact-eval: --experiment:", experimentErr)
+		return 2
+	}
+	if *at != "" {
+		var err error
+		if opt.atScope, opt.atTurn, err = parseAt(*at); err != nil || opt.rounds != 1 || opt.keep != 0 {
+			fmt.Fprintln(os.Stderr, "compact-eval: --at takes from:N or upto:N, N from 1 to the person's messages in the session, with one round and keep 0")
+			return 2
+		}
+	}
+	if flag.NArg() != 0 || opt.output == "" || opt.repeats < 1 || opt.repeats > 10 || opt.keep < 0 || opt.rounds < 1 || opt.rounds > 5 || opt.budget < 0 {
+		fmt.Fprintln(os.Stderr, "compact-eval: use --output DIR [--providers PATH] [--model MODEL] [--label NAME] [--repeats 1..10] [--rounds 1..5] [--keep TOKENS] [--at from:N|upto:N] [--budget REQUESTS] [--experiment NAMES] [--warm]")
 		return 2
 	}
 	if opt.providers != "" {
@@ -129,16 +193,7 @@ func run() int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	session := sessionHistory()
-	report := evalReport{Label: opt.label, Model: resolved.Model, Provider: resolved.Provider, Keep: opt.keep, Rounds: opt.rounds,
-		SessionTokens: llm.EstimateTokens(session), Started: time.Now()}
-	for i := 1; i <= opt.repeats && ctx.Err() == nil; i++ {
-		fmt.Fprintf(os.Stderr, "%s trial %d: compacting %d estimated tokens\n", opt.label, i, report.SessionTokens)
-		trial := runTrial(ctx, opt, resolved, i, filepath.Join(opt.output, fmt.Sprintf("trial-%02d", i)), scrub)
-		report.Trials = append(report.Trials, trial)
-		fmt.Fprintf(os.Stderr, "%s trial %d: %s\n", opt.label, i, trialLine(trial))
-	}
-	report.Finished = time.Now()
+	report := evaluate(ctx, opt, resolved, scrub)
 	data, _ := json.MarshalIndent(report, "", "  ")
 	if err := os.WriteFile(filepath.Join(opt.output, "report.json"), []byte(scrub(string(data))+"\n"), 0o600); err != nil {
 		fmt.Fprintln(os.Stderr, "compact-eval:", err)
@@ -150,6 +205,57 @@ func run() int {
 	}
 	fmt.Print(scrub(summaryMarkdown(report)))
 	return 0
+}
+
+// evaluate runs the trials and returns their report, every request going
+// through a requestLog.
+func evaluate(ctx context.Context, opt options, resolved config.Resolved, scrub func(string) string) evalReport {
+	log := &requestLog{budget: opt.budget}
+	defer log.install()()
+	session := sessionHistory()
+	report := evalReport{Label: opt.label, Model: resolved.Model, Provider: resolved.Provider, Keep: opt.keep, Rounds: opt.rounds,
+		SessionTokens: llm.EstimateTokens(session), Started: time.Now(), Budget: opt.budget}
+	if opt.atTurn > 0 {
+		report.At = fmt.Sprintf("%s:%d", opt.atScope, opt.atTurn)
+	}
+	for i := 1; i <= opt.repeats && ctx.Err() == nil && !log.spent(); i++ {
+		fmt.Fprintf(os.Stderr, "%s trial %d: compacting %d estimated tokens\n", opt.label, i, report.SessionTokens)
+		first := log.count()
+		trial := runTrial(ctx, opt, resolved, i, filepath.Join(opt.output, fmt.Sprintf("trial-%02d", i)), scrub)
+		trial.Served = log.since(first)
+		report.Trials = append(report.Trials, trial)
+		fmt.Fprintf(os.Stderr, "%s trial %d: %s; answered by %s\n", opt.label, i, trialLine(trial), strings.Join(trial.Served, ", "))
+	}
+	report.Finished = time.Now()
+	report.Requests, report.Served = log.count(), log.tally()
+	return report
+}
+
+// parseAt reads -at: from:N or upto:N, N counted among the person's
+// messages from 1.
+func parseAt(at string) (agent.CompactScope, int, error) {
+	scope, number, ok := strings.Cut(at, ":")
+	n, err := strconv.Atoi(number)
+	if !ok || err != nil || n < 1 || n > len(personMessages(sessionHistory())) {
+		return "", 0, fmt.Errorf("-at %q: want from:N or upto:N", at)
+	}
+	switch s := agent.CompactScope(scope); s {
+	case agent.CompactFrom, agent.CompactUpTo:
+		return s, n, nil
+	}
+	return "", 0, fmt.Errorf("-at %q: the scope is from or upto", at)
+}
+
+// personMessages are the indices of the messages the person wrote: the
+// session's user messages that are not tool results.
+func personMessages(msgs []llm.Message) []int {
+	var out []int
+	for i, m := range msgs {
+		if m.Role == llm.RoleUser && len(m.Content) > 0 && m.Content[0].Type == llm.BlockText {
+			out = append(out, i)
+		}
+	}
+	return out
 }
 
 func runTrial(ctx context.Context, opt options, resolved config.Resolved, n int, dir string, scrub func(string) string) (trial trialReport) {
@@ -168,8 +274,23 @@ func runTrial(ctx context.Context, opt options, resolved config.Resolved, n int,
 		ExtraBody: resolved.ExtraBody, Compatibility: resolved.Compatibility, MaxTokens: resolved.MaxTokens, MaxRetries: 2, Timeout: 300 * time.Second})
 	system := agent.SystemPrompt(cwd)
 
-	a := agent.New(agent.Config{Client: client, Registry: tools.NewRegistry(), SystemPrompt: system})
+	a := agent.New(agent.Config{Client: client, Registry: tools.NewRegistry(), SystemPrompt: system, Experiments: opt.experiments})
 	a.SetMessages(sessionHistory())
+	if opt.warm {
+		// One real request over the whole session, so that the compaction which
+		// follows meets the cache a real session's last turn would have left.
+		// The exchange joins the session in both arms of a comparison.
+		before := a.Usage()
+		for range a.Run(ctx, warmPrompt) {
+		}
+		spent := a.Usage()
+		spent.Input, spent.Output, spent.CacheRead = spent.Input-before.Input, spent.Output-before.Output, spent.CacheRead-before.CacheRead
+		trial.WarmUsage = &spent
+		if err := ctx.Err(); err != nil {
+			trial.Error = "warm-up request: " + scrub(err.Error())
+			return trial
+		}
+	}
 	var res agent.CompactResult
 	for round := 1; round <= opt.rounds; round++ {
 		if round > 1 {
@@ -178,13 +299,21 @@ func runTrial(ctx context.Context, opt options, resolved config.Resolved, n int,
 			a.SetMessages(append(append([]llm.Message(nil), a.Messages()...), laterWork(round)...))
 		}
 		started := time.Now()
-		r, err := a.CompactKeep(ctx, opt.keep)
+		var r agent.CompactResult
+		var err error
+		if opt.atTurn > 0 {
+			// The fixture's messages, whatever -warm added after them.
+			r, err = a.CompactAt(ctx, personMessages(a.Messages())[opt.atTurn-1], opt.atScope, nil, "")
+		} else {
+			r, err = a.CompactKeep(ctx, opt.keep)
+		}
 		trial.CompactWallMS += time.Since(started).Milliseconds()
 		trial.CompactUsage = addUsage(trial.CompactUsage, r.Usage)
 		if round == 1 {
 			trial.BeforeTokens = r.BeforeTokens
 		}
 		trial.AfterTokens, trial.Rounds = r.AfterTokens, round
+		trial.SummaryForm, trial.DiscardedReplies = r.SummaryForm, trial.DiscardedReplies+r.DiscardedReplies
 		if err != nil {
 			trial.Error = fmt.Sprintf("compaction round %d: %s", round, scrub(err.Error()))
 			return trial
@@ -192,6 +321,8 @@ func runTrial(ctx context.Context, opt options, resolved config.Resolved, n int,
 		res = r
 	}
 	compacted := a.Messages()
+	trial.Kept = res.Kept
+	trial.SummaryLast = len(compacted) > 0 && compacted[len(compacted)-1].CompactionSpan
 	trial.SummaryBytes = len(res.Summary)
 	trial.SummaryKeeps = constraintChecks(res.Summary)
 	var context strings.Builder
@@ -510,6 +641,19 @@ func summaryMarkdown(r evalReport) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# compact-eval: %s\n\nmodel `%s` (%s), keep %d tokens, rounds %d, session ~%d tokens, %d trial(s), %s\n\n",
 		r.Label, r.Model, r.Provider, r.Keep, r.Rounds, r.SessionTokens, len(r.Trials), r.Finished.Sub(r.Started).Round(time.Second))
+	if r.At != "" {
+		fmt.Fprintf(&b, "aimed at the person's message: %s\n\n", r.At)
+	}
+	var served []string
+	for name, n := range r.Served {
+		served = append(served, fmt.Sprintf("`%s` %d", name, n))
+	}
+	sort.Strings(served)
+	budget := ""
+	if r.Budget > 0 {
+		budget = fmt.Sprintf(" of a budget of %d", r.Budget)
+	}
+	fmt.Fprintf(&b, "%d request(s)%s, answered by: %s\n\n", r.Requests, budget, strings.Join(served, ", "))
 	probeTally := map[string]*tally{}
 	checkTally := map[string]*tally{}
 	summaryKeeps, contextKeeps := map[string]int{}, map[string]int{}

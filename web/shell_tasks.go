@@ -32,7 +32,7 @@ func (s *Session) initShellJobs(ctx context.Context) {
 		return
 	}
 	runner, err := tools.NewShellJobRunner(ctx, s.mgr.shellJobStoreDir(s.ID, s.owner), tools.ShellJobHooks{
-		OnStart: s.onShellStart, OnOutput: s.onShellOutput, OnComplete: s.onShellComplete,
+		OnQueued: s.onShellStart, OnStart: s.onShellStart, OnOutput: s.onShellOutput, OnComplete: s.onShellComplete,
 	}, tools.ShellJobOptions{Scheduler: s.mgr.shellScheduler, Owner: sessionResultOwnerKey(s.owner), Session: s.ID})
 	if err != nil {
 		s.hub.Publish(Event{Type: EvError, Error: "后台命令暂不可用，命令将继续以前台方式执行：" + err.Error()})
@@ -82,14 +82,12 @@ func (h *Hub) seedShellJobs(records []tools.ShellJobRecord) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for _, record := range records {
-		if record.Background {
-			h.foldShellTaskLocked(record)
-		}
+		h.foldShellTaskLocked(record)
 	}
 }
 
 func (h *Hub) foldShellTaskLocked(record tools.ShellJobRecord) {
-	if record.TaskID == "" {
+	if !record.Background || record.TaskID == "" {
 		return
 	}
 	if h.shellTasks == nil {
@@ -98,7 +96,7 @@ func (h *Hub) foldShellTaskLocked(record tools.ShellJobRecord) {
 	if previous, ok := h.shellTasks[record.TaskID]; ok {
 		// A final callback may overtake a coalesced output callback. Never let
 		// that older snapshot resurrect a command that already reached a terminal state.
-		if previous.Revision > record.Revision || (previous.Status != "running" && record.Status == "running") {
+		if previous.Revision >= record.Revision || (!previous.Active() && record.Active()) {
 			return
 		}
 	}
@@ -112,7 +110,7 @@ func (h *Hub) foldShellTaskLocked(record tools.ShellJobRecord) {
 		oldestID := ""
 		var oldest int64
 		for id, task := range h.shellTasks {
-			if task.Status == "running" {
+			if task.Active() {
 				continue
 			}
 			if oldestID == "" || task.StartedAt < oldest || (task.StartedAt == oldest && id < oldestID) {
@@ -142,11 +140,7 @@ func (s *Server) handleShellTasks(w http.ResponseWriter, r *http.Request) {
 	}
 	tasks := []tools.ShellJobRecord{}
 	if sess.shellJobs != nil {
-		for _, record := range sess.shellJobs.List(activeOnly) {
-			if record.Background {
-				tasks = append(tasks, record)
-			}
-		}
+		tasks = sess.shellJobs.List(activeOnly)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"tasks": tasks})
 }

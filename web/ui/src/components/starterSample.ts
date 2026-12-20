@@ -37,7 +37,7 @@ export const starterSample: Starters = {
         "对样本库里的 toy_dropper 做 Ghidra 反编译，分析关键函数的功能意图。只做静态分析，绝不执行样本。说明哪些结论直接来自伪 C 代码，哪些属于推测。",
     },
     {
-      icon: "wand",
+      icon: "fingerprint",
       title: "为 stealer 生成 Yara 规则",
       label: "yarGen + 人工复核",
       prompt:

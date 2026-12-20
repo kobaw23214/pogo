@@ -146,6 +146,22 @@ func TestUnknownSchedulesAreCountedNotGuessed(t *testing.T) {
 	}
 }
 
+func TestContextToolsAndDesktopScheduling(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode callMode
+	}{
+		{tools.MemorySearchName, modeParallel},
+		{tools.WorkspaceInfoName, modeParallel},
+		{tools.ComputerName, modeSequential},
+		{tools.DSHPluginsName, modeSequential},
+	} {
+		if mode, _ := classify(tc.name, json.RawMessage(`{}`)); mode != tc.mode {
+			t.Errorf("%s scheduled as %d, want %d", tc.name, mode, tc.mode)
+		}
+	}
+}
+
 // Every native tool needs an instance here, so that its schedule is read from the
 // tool itself. A tool added to the catalog without one would be reported as unknown —
 // honestly, but uselessly — so this fails instead.
@@ -273,6 +289,29 @@ func TestWebServiceScheduleUsesValidatedActionArguments(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mode, readOnly := classify(tools.WebServiceName, json.RawMessage(tc.input))
+			if mode != tc.want || readOnly {
+				t.Fatalf("schedule=%v readOnly=%t; want %v and false", mode, readOnly, tc.want)
+			}
+		})
+	}
+}
+
+// shell_task's list and output are the parallel reads shell_tasks and
+// shell_output were; stop, and a call that does not validate, run alone.
+func TestShellTaskScheduleFollowsItsAction(t *testing.T) {
+	for _, tc := range []struct {
+		name, input string
+		want        callMode
+	}{
+		{"list", `{"action":"list"}`, modeParallel},
+		{"output", `{"action":"output","task_id":"shell_one","limit":1024}`, modeParallel},
+		{"stop", `{"action":"stop","task_id":"shell_one"}`, modeSequential},
+		{"unknown action", `{"action":"rerun","task_id":"shell_one"}`, modeSequential},
+		{"no action", `{"task_id":"shell_one"}`, modeSequential},
+		{"malformed", `{`, modeSequential},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mode, readOnly := classify(tools.ShellTaskName, json.RawMessage(tc.input))
 			if mode != tc.want || readOnly {
 				t.Fatalf("schedule=%v readOnly=%t; want %v and false", mode, readOnly, tc.want)
 			}

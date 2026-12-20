@@ -134,6 +134,26 @@ func SandboxOverride() string {
 	return ""
 }
 
+// sandboxModeChildEnv gives a child process (a subagent) the mode in effect
+// here. The override is this process's state, not its environment, so a
+// child left alone would follow POGO_SANDBOX: where no conversation boundary
+// decides for it (macOS, POGO_SANDBOX_SCOPE=shared), a mode switched in the
+// settings would then govern the conversation's own commands and not its
+// subagents'.
+func sandboxModeChildEnv(env []string) []string {
+	mode := SandboxOverride()
+	if mode == "" {
+		return env
+	}
+	out := make([]string, 0, len(env)+1)
+	for _, entry := range env {
+		if !strings.HasPrefix(entry, EnvSandbox+"=") {
+			out = append(out, entry)
+		}
+	}
+	return append(out, EnvSandbox+"="+mode)
+}
+
 // applyOverride resolves the effective policy: the runtime override wins over
 // the deployment's env when one is installed. Probe results (Bwrap, Proc,
 // Unavailable) are untouched — they are facts about the machine, not the
@@ -343,6 +363,17 @@ func (p SandboxPolicy) RefusalError() error {
 // overrides win over the process's values, for the ones the sandbox decides
 // rather than inherits (HOME and TMPDIR when the policy relocates them).
 func sandboxEnv(pass []string, overrides map[string]string) []string {
+	// What every command gets so that looking does not write (commandReadEnv),
+	// unless the caller decided the same variable itself.
+	withRead := make(map[string]string, len(overrides)+1)
+	for _, entry := range commandReadEnv() {
+		name, value, _ := strings.Cut(entry, "=")
+		withRead[name] = value
+	}
+	for name, value := range overrides {
+		withRead[name] = value
+	}
+	overrides = withRead
 	keep := make(map[string]bool, len(pass))
 	for _, n := range pass {
 		if !isHostControlSecretEnv(n) {
@@ -674,8 +705,38 @@ func findGitDirs(root string, maxDepth int) []string {
 		}
 		if d.Name() == ".git" {
 			out = append(out, p)
+			out = append(out, moduleGitDirs(filepath.Join(p, "modules"), 4)...)
 			// A repository's metadata is never a place to look for more
-			// repositories, and it is the largest tree in any checkout.
+			// repositories, and it is the largest tree in any checkout. The one
+			// exception is its modules directory, walked just above: a
+			// submodule's git directory lives there, hooks and config included.
+			return filepath.SkipDir
+		}
+		return nil
+	})
+	return out
+}
+
+// moduleGitDirs finds the git directories of submodules under a repository's
+// modules directory: any directory holding a HEAD file. Nested submodules sit
+// in the module's own modules directory, hence the depth.
+func moduleGitDirs(modules string, maxDepth int) []string {
+	var out []string
+	_ = filepath.WalkDir(modules, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || !d.IsDir() || p == modules {
+			return nil
+		}
+		rel, err := filepath.Rel(modules, p)
+		if err != nil || strings.Count(filepath.ToSlash(rel), "/")+1 > maxDepth {
+			return filepath.SkipDir
+		}
+		if info, err := os.Lstat(filepath.Join(p, "HEAD")); err == nil && info.Mode().IsRegular() {
+			out = append(out, p)
+		}
+		// Inside a git directory only its own modules directory can hold
+		// another one.
+		switch d.Name() {
+		case "objects", "refs", "logs", "hooks", "info", "lfs":
 			return filepath.SkipDir
 		}
 		return nil

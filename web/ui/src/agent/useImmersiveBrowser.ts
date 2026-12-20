@@ -105,13 +105,15 @@ export function useImmersiveBrowser(main: Ref<HTMLElement | null>, onManualExit?
     top: `${rect.value.y + (window.visualViewport?.offsetTop ?? 0)}px`,
     width: `${rect.value.width}px`, height: `${rect.value.height}px`,
   } : undefined);
-  function enter() {
+  function enter({ startMinimized = false } = {}) {
     if (intendedActive) return;
     intendedActive = true;
     focusSequence++;
     trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     motion.run(() => {
-      minimized.value = false;
+      minimized.value = startMinimized;
+      chatVisible.value = !startMinimized;
+      restoreVisible.value = startMinimized;
       active.value = true;
       fit();
     }, "entering");

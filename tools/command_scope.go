@@ -23,6 +23,15 @@ type CommandScope struct {
 	ReadRoots   []string
 	Network     bool
 	Interactive bool
+	// Limits, when set, are what the command may take of the machine: the
+	// supervisor is bound in and started first (command_limits.go). Set by
+	// the callers that run a model's commands; a person's terminal has none.
+	Limits CommandLimits
+	// Egress is the host path of the egress proxy's socket
+	// (EgressProxySocket). Set, and Network false, the boundary reaches the
+	// outside only through that proxy, which connects to the hosts on its
+	// allowlist and never to a non-public address (egress_proxy.go).
+	Egress string
 	// ReadOnlyRoots are trusted data directories exposed without write access.
 	// Unlike ReadRoots they are not skill bundles. A transform may expose the
 	// source workspace read-only while its Cwd is a writable staging directory.
@@ -42,6 +51,98 @@ type CommandScope struct {
 	// ProtectedFilesFunc supplies live host registry facts without scanning the
 	// workspace. It supplements, rather than replaces, manifest protection.
 	ProtectedFilesFunc func() ([]string, error)
+	// Home, when set, is a host directory bound writable at its own path and
+	// used as HOME and for the XDG directories, so tool caches and dot files
+	// persist between commands without landing in the workspace. Unset, HOME
+	// is the workspace (a room's arrangement).
+	Home string
+	// Tmp, when set, is a host directory bound writable at /tmp, so a file left
+	// there survives into the next command. Unset, /tmp is a fresh tmpfs per
+	// command.
+	Tmp string
+	// WideCwd and Wide widen the writable root while Wide reports true: the
+	// account workspace that holds Cwd, for a conversation in full access,
+	// where the file tools reach it too. Commands still start in Cwd.
+	WideCwd string
+	Wide    func() bool `json:"-"`
+	// SpillToHost keeps long command output in the session's own spill
+	// directory instead of a file in the workspace.
+	SpillToHost bool
+	// CanEscalate lets a command ask, through bash's escalate argument, to
+	// run with the network and with the account workspace (WideCwd) writable.
+	// Approval follows the conversation's policy (web/policy.go). Other
+	// accounts and the server's own files stay outside even then.
+	CanEscalate bool
+	// Pinned are directories inside the workspace that the host trusts by
+	// their path after the command is gone (the memory directories the next
+	// conversation's file tools are handed as writable roots). A command must
+	// not be able to put something else under such a path: each is mounted
+	// at its own path, and so is every directory between the workspace and
+	// it, and a mount point can be neither renamed nor removed. What is in
+	// them stays as writable as the workspace. One that is missing, is a
+	// symbolic link or lies behind one cannot be held this way and is left
+	// as it is (scopedPinnedDirs). PinnedFunc, when set, supplies the list
+	// afresh for each command.
+	Pinned     []string
+	PinnedFunc func() []string `json:"-"`
+	// Fence keeps commands out of other conversations' memory, as the file
+	// tools are kept out (MemoryFence), asked afresh for each command: a
+	// hidden directory is an empty read-only one inside the boundary, a
+	// read-only one is mounted read-only. Only real directories inside the
+	// workspace are held this way (scopedPinnedDirs); what is outside it is
+	// not in the boundary to begin with. A command may not start inside a
+	// hidden directory.
+	Fence func() MemoryFence `json:"-"`
+}
+
+// maxPinnedDirs bounds how many directories one command pins: each is an
+// argument to bubblewrap, with its parents.
+const maxPinnedDirs = 256
+
+var errPinnedDirLimit = fmt.Errorf("command refused: more than %d protected directories in this workspace. Select a narrower workspace", maxPinnedDirs)
+
+func (s *CommandScope) pinnedDirs() []string {
+	if s.PinnedFunc != nil {
+		return s.PinnedFunc()
+	}
+	return s.Pinned
+}
+
+// scopedPinnedDirs keeps, of the directories a scope asks to pin, those a
+// command could replace and a mount can hold: strictly inside the writable
+// root, there now, and a real directory with nothing but real directories
+// between the root and it. A symbolic link cannot be pinned: mounting over
+// one holds what it points at, not the name, and what it points at outside
+// the workspace is not in the boundary to begin with. Count only actual
+// mounts: a narrow workspace need not mount any of its siblings. A partial
+// list would silently leave some of the workspace unprotected.
+func scopedPinnedDirs(root string, dirs []string) ([]string, error) {
+	seen := map[string]bool{}
+	var out []string
+	for _, given := range dirs {
+		if !filepath.IsAbs(given) || strings.ContainsRune(given, 0) {
+			continue
+		}
+		dir := filepath.Clean(given)
+		if dir == root || !scopeWithin(root, dir) || seen[dir] {
+			continue
+		}
+		held := true
+		for p := dir; p != root; p = filepath.Dir(p) {
+			if info, err := os.Lstat(p); err != nil || !info.IsDir() {
+				held = false
+				break
+			}
+		}
+		if held {
+			if len(out) == maxPinnedDirs {
+				return nil, errPinnedDirLimit
+			}
+			seen[dir] = true
+			out = append(out, dir)
+		}
+	}
+	return out, nil
 }
 
 // EnvCommandProtectionManifest is set only by a trusted Web host when spawning
@@ -59,16 +160,26 @@ type CommandProtectionManifest struct {
 var ErrScopedCommandUnavailable = errors.New("per-session command isolation requires Linux and working bubblewrap with private PID/proc namespaces")
 
 type commandScopeSpec struct {
-	cwd, workdir      string
-	readRoots         []string
-	readOnlyRoots     []string
-	protectedFiles    []string
-	protectedParents  []string
-	privateRoots      []string
+	cwd, workdir     string
+	readRoots        []string
+	readOnlyRoots    []string
+	protectedFiles   []string
+	protectedParents []string
+	privateRoots     []string
+	// metadata are the workspace's repository hooks and configuration and
+	// its instruction files, bound read-only over the writable workspace.
+	metadata          []string
+	home, tmp         string
 	readOnlyWorkspace bool
 	network           bool
 	interactive       bool
-	env               []string
+	// egress: behind the egress proxy; the command's proxy variables and
+	// the bridge's socket are set after the environment is filtered.
+	egress bool
+	env    []string
+	// fenceHidden and fenceReadOnly are CommandScope.Fence's directories
+	// inside the workspace: masked, and mounted read-only.
+	fenceHidden, fenceReadOnly []string
 }
 
 type scopeBind struct{ source, target string }
@@ -121,21 +232,31 @@ func normalizedCommandScope(scope *CommandScope, workdir string) (commandScopeSp
 	if scope == nil {
 		return out, errors.New("command scope is required")
 	}
-	root, err := scopedCanonicalDir(scope.Cwd)
+	base, err := scopedCanonicalDir(scope.Cwd)
 	if err != nil {
 		return out, err
 	}
-	if scopedReservedRoot(root) {
+	if scopedReservedRoot(base) {
 		return out, errors.New("runtime or system directory cannot be a session workspace")
 	}
-	if home, err := os.UserHomeDir(); err == nil && filepath.Clean(home) == root {
+	if home, err := os.UserHomeDir(); err == nil && filepath.Clean(home) == base {
 		return out, errors.New("host home cannot be a session workspace")
+	}
+	root := base
+	if scope.WideCwd != "" && scope.Wide != nil && scope.Wide() {
+		// The widened root holds the workspace and is held to the same
+		// rules; one that fails them leaves the narrow root in place.
+		if wide, err := scopedCanonicalDir(scope.WideCwd); err == nil && !scopedReservedRoot(wide) && scopeWithin(wide, base) {
+			if home, err := os.UserHomeDir(); err != nil || (filepath.Clean(home) != wide && !scopeWithin(wide, filepath.Clean(home))) {
+				root = wide
+			}
+		}
 	}
 	dir := workdir
 	if dir == "" {
-		dir = root
+		dir = base
 	} else if !filepath.IsAbs(dir) {
-		dir = filepath.Join(root, dir)
+		dir = filepath.Join(base, dir)
 	}
 	if !scopeWithin(root, filepath.Clean(dir)) {
 		return out, errors.New("command workdir is outside the session workspace")
@@ -146,6 +267,23 @@ func normalizedCommandScope(scope *CommandScope, workdir string) (commandScopeSp
 	}
 	out = commandScopeSpec{cwd: root, workdir: dir, network: scope.Network, interactive: scope.Interactive}
 	out.readOnlyWorkspace = scope.ReadOnlyWorkspace
+	for _, private := range []struct {
+		given string
+		dest  *string
+		what  string
+	}{{scope.Home, &out.home, "home"}, {scope.Tmp, &out.tmp, "temporary directory"}} {
+		if private.given == "" {
+			continue
+		}
+		dir, err := scopedCanonicalDir(private.given)
+		if err != nil || scopedReservedRoot(dir) || scopeWithin(dir, root) || scopeWithin(root, dir) {
+			return out, fmt.Errorf("the session's private %s must be its own directory outside the workspace", private.what)
+		}
+		if home, err := os.UserHomeDir(); err == nil && scopeWithin(dir, filepath.Clean(home)) {
+			return out, fmt.Errorf("the session's private %s cannot contain the host home", private.what)
+		}
+		*private.dest = dir
+	}
 	for _, given := range scope.ReadOnlyRoots {
 		shared, err := scopedCanonicalDir(given)
 		if err != nil || scopedReservedRoot(shared) {
@@ -183,8 +321,12 @@ func normalizedCommandScope(scope *CommandScope, workdir string) (commandScopeSp
 		if err != nil {
 			return out, errors.New("shared built-in skill directory must be canonical")
 		}
-		for _, component := range strings.Split(filepath.ToSlash(shared), "/") {
-			if component == ".pogo" || component == "transcripts" || component == "workspaces" {
+		components := strings.Split(filepath.ToSlash(shared), "/")
+		for i, component := range components {
+			// .pogo/skills/<name> is a skill the operator installed; the rest of
+			// .pogo is agent state.
+			installed := component == ".pogo" && i+1 < len(components) && components[i+1] == "skills"
+			if (component == ".pogo" && !installed) || component == "transcripts" || component == "workspaces" {
 				return out, errors.New("private agent state cannot be a shared skill directory")
 			}
 		}
@@ -202,13 +344,48 @@ func normalizedCommandScope(scope *CommandScope, workdir string) (commandScopeSp
 		}
 		out.readRoots = append(out.readRoots, shared)
 	}
+	// Other conversations' memory (CommandScope.Fence).
+	if scope.Fence != nil {
+		fence := scope.Fence().canonical()
+		out.fenceHidden, err = scopedPinnedDirs(root, fence.Hidden)
+		if err != nil {
+			return out, err
+		}
+		out.fenceReadOnly, err = scopedPinnedDirs(root, fence.ReadOnly)
+		if err != nil {
+			return out, err
+		}
+		if len(out.fenceHidden)+len(out.fenceReadOnly) > maxPinnedDirs {
+			return out, errPinnedDirLimit
+		}
+		for _, hidden := range fence.Hidden {
+			if scopeWithin(hidden, dir) {
+				return out, errors.New("command workdir is inside another conversation's memory directory")
+			}
+		}
+	}
 	// Private roots add write protection to an existing grant; they are not
 	// new read grants. In particular a global SessionDir from a manifest must
 	// never expose other conversations to a private CommandScope.
 	out.privateRoots = scopedVisiblePrivateRoots(out)
+	if !out.readOnlyWorkspace {
+		meta, err := scopedWorkspaceMetadata(root, dir)
+		if err != nil {
+			return out, err
+		}
+		out.metadata = meta
+	}
 	parentSet := map[string]bool{}
 	for _, parent := range out.protectedParents {
 		parentSet[parent] = true
+	}
+	// Pin every directory between the workspace and a protected entry: a
+	// mount point cannot be renamed, so `mv .git elsewhere` cannot carry the
+	// read-only hooks away and leave a writable copy in their place.
+	for _, entry := range out.metadata {
+		for parent := filepath.Dir(entry); parent != root && scopeWithin(root, parent); parent = filepath.Dir(parent) {
+			parentSet[parent] = true
+		}
 	}
 	for _, private := range out.privateRoots {
 		if scopeWithin(root, private) {
@@ -217,11 +394,90 @@ func normalizedCommandScope(scope *CommandScope, workdir string) (commandScopeSp
 			}
 		}
 	}
+	// What the scope asks to pin (CommandScope.Pinned) is held the same way,
+	// the directory itself included. A read-only workspace needs none.
+	if !out.readOnlyWorkspace {
+		pinned, err := scopedPinnedDirs(root, scope.pinnedDirs())
+		if err != nil {
+			return out, err
+		}
+		for _, dir := range pinned {
+			for p := dir; p != root && scopeWithin(root, p); p = filepath.Dir(p) {
+				parentSet[p] = true
+			}
+		}
+	}
 	out.protectedParents = nil
 	for parent := range parentSet {
 		out.protectedParents = append(out.protectedParents, parent)
 	}
 	sortProtectionParents(out.protectedParents)
+	return out, nil
+}
+
+// scopedWorkspaceMetadata lists what a command in the workspace must not
+// change because something outside the command runs it or reads it later: the
+// hooks and configuration of every repository within three levels of the
+// workspace and of the workdir (submodules' included), and the instruction
+// files the host reads into the next conversation's prompt. It is the same
+// list the generic sandbox protects (sandboxDenyPaths), with two additions
+// that list cannot make: a repository without a hooks directory gets an empty
+// one first, so a command cannot create it, and hooks or configuration that
+// are a symbolic link stop the command, since binding over a link would
+// protect whatever it points at instead.
+//
+// Scanned per command: a repository the previous command created is one whose
+// hooks the next could poison.
+func scopedWorkspaceMetadata(root, workdir string) ([]string, error) {
+	gitDirs := findGitDirs(root, 3)
+	if workdir != root {
+		gitDirs = append(gitDirs, findGitDirs(workdir, 3)...)
+	}
+	seen := map[string]bool{}
+	var out []string
+	add := func(p string, linkIsError bool) error {
+		if seen[p] {
+			return nil
+		}
+		info, err := os.Lstat(p)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return errors.New("repository metadata is unavailable")
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			if !linkIsError {
+				return nil
+			}
+			rel, _ := filepath.Rel(root, p)
+			return fmt.Errorf("%s is a symbolic link; commands do not run while a repository's hooks or configuration point somewhere else", filepath.ToSlash(rel))
+		}
+		seen[p] = true
+		out = append(out, p)
+		return nil
+	}
+	for _, dir := range []string{root, workdir} {
+		for _, f := range promptFiles {
+			if err := add(filepath.Join(dir, f), false); err != nil {
+				return nil, err
+			}
+		}
+	}
+	for _, g := range gitDirs {
+		hooks := filepath.Join(g, "hooks")
+		if _, err := os.Lstat(hooks); errors.Is(err, os.ErrNotExist) {
+			if head, err := os.Lstat(filepath.Join(g, "HEAD")); err == nil && head.Mode().IsRegular() {
+				_ = os.Mkdir(hooks, 0o755)
+			}
+		}
+		for _, name := range []string{"hooks", "config", "config.worktree"} {
+			if err := add(filepath.Join(g, name), true); err != nil {
+				return nil, err
+			}
+		}
+	}
+	sort.Strings(out)
 	return out, nil
 }
 
@@ -356,24 +612,43 @@ func normalizeProtectedFiles(spec *commandScopeSpec, paths []string) error {
 // Apply the same environment to the bwrap launcher and the inner command.
 // PATH/HOME/XDG/TMP are fixed, so shell startup and Python cannot load global
 // user settings or inherited injection variables. No process-global mutation.
-func scopedEnvironment(env []string, cwd string) []string {
+func scopedEnvironment(env []string, home string) []string {
 	values := map[string]string{
-		"PATH": scopedCommandPath, "HOME": cwd, "TMPDIR": "/tmp", "TMP": "/tmp", "TEMP": "/tmp",
-		"XDG_CONFIG_HOME": path.Join(filepath.ToSlash(cwd), ".config"),
-		"XDG_CACHE_HOME":  path.Join(filepath.ToSlash(cwd), ".cache"),
-		"XDG_DATA_HOME":   path.Join(filepath.ToSlash(cwd), ".local/share"),
-		"XDG_STATE_HOME":  path.Join(filepath.ToSlash(cwd), ".local/state"),
+		"PATH": scopedCommandPath, "HOME": home, "TMPDIR": "/tmp", "TMP": "/tmp", "TEMP": "/tmp",
+		"XDG_CONFIG_HOME": path.Join(filepath.ToSlash(home), ".config"),
+		"XDG_CACHE_HOME":  path.Join(filepath.ToSlash(home), ".cache"),
+		"XDG_DATA_HOME":   path.Join(filepath.ToSlash(home), ".local/share"),
+		"XDG_STATE_HOME":  path.Join(filepath.ToSlash(home), ".local/state"),
 		"XDG_RUNTIME_DIR": "/run/user", "LANG": "C.UTF-8", "TERM": "xterm-256color",
 		"USER": "pogo", "LOGNAME": "pogo", "SHELL": "/bin/bash", "PYTHONDONTWRITEBYTECODE": "1",
 	}
+	for _, entry := range commandReadEnv() {
+		name, value, _ := strings.Cut(entry, "=")
+		values[name] = value
+	}
+	// The deployment's own tool chains name their variables in
+	// POGO_SANDBOX_ENV (JAVA_HOME, CAPA_RULES); they pass here as they do
+	// into the generic sandbox. Never anything this function sets itself.
+	extra := map[string]bool{}
+	for _, name := range strings.Split(os.Getenv(EnvSandboxEnvPass), ",") {
+		if name = strings.TrimSpace(name); name != "" {
+			extra[name] = true
+		}
+	}
 	for _, entry := range env {
 		name, value, ok := strings.Cut(entry, "=")
-		if !ok || len(value) > 256 || strings.ContainsAny(value, "\x00\r\n") {
+		if !ok || strings.ContainsAny(value, "\x00\r\n") {
 			continue
 		}
-		switch name {
-		case "LANG", "LC_ALL", "LC_CTYPE", "TERM", "COLORTERM", "TZ":
-			values[name] = value
+		switch {
+		case name == "LANG" || name == "LC_ALL" || name == "LC_CTYPE" || name == "TERM" || name == "COLORTERM" || name == "TZ":
+			if len(value) <= 256 {
+				values[name] = value
+			}
+		case extra[name] && len(value) <= 4096:
+			if _, fixed := values[name]; !fixed {
+				values[name] = value
+			}
 		}
 	}
 	names := make([]string, 0, len(values))
@@ -399,7 +674,13 @@ func scopedBwrapArgs(spec commandScopeSpec, binds []scopeBind, argv []string) []
 	if !spec.network {
 		a = append(a, "--unshare-net")
 	}
-	a = append(a, "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run", "--dir", "/run/user")
+	a = append(a, "--dev", "/dev", "--proc", "/proc")
+	if spec.tmp != "" {
+		a = append(a, "--bind", spec.tmp, "/tmp")
+	} else {
+		a = append(a, "--tmpfs", "/tmp")
+	}
+	a = append(a, "--tmpfs", "/run", "--dir", "/run/user")
 	parents := func(target string) {
 		var dirs []string
 		for p := path.Dir(target); p != "/" && p != "."; p = path.Dir(p) {
@@ -433,11 +714,31 @@ func scopedBwrapArgs(spec commandScopeSpec, binds []scopeBind, argv []string) []
 	for _, file := range spec.protectedFiles {
 		a = append(a, "--ro-bind", file, file)
 	}
+	for _, entry := range spec.metadata {
+		a = append(a, "--ro-bind", entry, entry)
+	}
 	for _, private := range scopedVisiblePrivateRoots(spec) {
 		parents(private)
 		a = append(a, "--ro-bind", private, private)
 	}
-	for _, entry := range scopedEnvironment(spec.env, spec.cwd) {
+	// Other conversations' memory: an empty directory that cannot be written
+	// in, or the notes read-only (CommandScope.Fence). Each is a mount point
+	// afterwards, so it can be neither removed nor renamed.
+	for _, hidden := range spec.fenceHidden {
+		a = append(a, "--tmpfs", hidden, "--remount-ro", hidden)
+	}
+	for _, shared := range spec.fenceReadOnly {
+		a = append(a, "--ro-bind", shared, shared)
+	}
+	if spec.home != "" {
+		parents(spec.home)
+		a = append(a, "--bind", spec.home, spec.home)
+	}
+	environment := scopedEnvironment(spec.env, spec.homeDir())
+	if spec.egress {
+		environment = append(environment, egressEnvironment()...)
+	}
+	for _, entry := range environment {
 		name, value, _ := strings.Cut(entry, "=")
 		a = append(a, "--setenv", name, value)
 	}
@@ -446,3 +747,183 @@ func scopedBwrapArgs(spec commandScopeSpec, binds []scopeBind, argv []string) []
 }
 
 func scopeError(err error) error { return fmt.Errorf("session command isolation: %w", err) }
+
+// commandReadEnv is what every command the bash tool runs gets on top of its
+// environment, so that looking does not write. GIT_OPTIONAL_LOCKS=0: without
+// it git status rewrites .git/index to refresh its cache of file times, as a
+// side effect of reporting — a file changed by a command the read-only table
+// passes, and a lock taken in a repository the user may be working in at the
+// same moment. Git's own name for the case is "processes running in the
+// background".
+func commandReadEnv() []string { return []string{"GIT_OPTIONAL_LOCKS=0"} }
+
+// scopeSystemFiles are the entries of /etc a boundary shows, read-only, when
+// the host has them. None of them holds an account, a key or a credential.
+// All but two are the same on every installation of the distribution. The
+// two that are this deployment's own are hosts and resolv.conf: in a
+// container they carry the names of the services beside it and the address
+// of its DNS server. Names cannot be looked up without them, and a command
+// with the network on reaches those addresses anyway, so showing them adds
+// nothing it could not find; with the network off they are names it cannot
+// reach. What the entries are for:
+//
+//   - the loader and name lookups: ld.so.cache, nsswitch.conf, hosts,
+//     resolv.conf, gai.conf, services, protocols;
+//   - time: localtime, timezone (the zone data is under /usr);
+//   - TLS: ssl/certs, ssl/openssl.cnf;
+//   - which system this is: os-release, debian_version, lsb-release —
+//     installers and scripts choose packages and binaries by them;
+//   - alternatives: on Debian and Ubuntu awk, which, nc and pager are links
+//     through /etc/alternatives, and do not exist without it;
+//   - fonts, mime.types, and inputrc (the terminal's key bindings).
+//
+// /etc/passwd and /etc/group are not here: a boundary gets a one-line
+// stand-in for each (scopePasswdGroup).
+var scopeSystemFiles = []string{
+	"/etc/ld.so.cache", "/etc/nsswitch.conf", "/etc/hosts", "/etc/resolv.conf", "/etc/gai.conf",
+	"/etc/services", "/etc/protocols",
+	"/etc/localtime", "/etc/timezone",
+	"/etc/ssl/certs", "/etc/ssl/openssl.cnf",
+	"/etc/os-release", "/etc/debian_version", "/etc/lsb-release",
+	"/etc/alternatives",
+	"/etc/fonts", "/etc/mime.types", "/etc/inputrc",
+}
+
+// scopePasswdGroup is what a boundary shows as /etc/passwd and /etc/group:
+// one line each, for the user its commands run as — under the name USER
+// carries inside (pogo), with the boundary's home, so a program that asks the
+// account database for the home directory gets the same answer as $HOME.
+// None of the host's accounts. (Files that root owns outside show as the
+// overflow id inside a user namespace, so a line for root would name
+// nothing.)
+func scopePasswdGroup(uid, gid int, home string) (passwd, group string) {
+	name := "pogo"
+	if uid == 0 {
+		name = "root"
+	}
+	return fmt.Sprintf("%s:x:%d:%d::%s:/bin/bash\n", name, uid, gid, home), fmt.Sprintf("%s:x:%d:\n", name, gid)
+}
+
+// homeDir is HOME inside the scope: the private home, or the workspace.
+func (s commandScopeSpec) homeDir() string {
+	if s.home != "" {
+		return s.home
+	}
+	return s.cwd
+}
+
+// EnvCommandScope carries a conversation's command scope to its subagent
+// processes. Set only by the parent when it spawns a child, like
+// EnvCommandProtectionManifest; a top-level process ignores it.
+const EnvCommandScope = "POGO_COMMAND_SCOPE"
+
+type commandScopeWire struct {
+	Cwd           string   `json:"cwd"`
+	ReadRoots     []string `json:"read_roots,omitempty"`
+	ReadOnlyRoots []string `json:"read_only_roots,omitempty"`
+	Network       bool     `json:"network,omitempty"`
+	Home          string   `json:"home,omitempty"`
+	Tmp           string   `json:"tmp,omitempty"`
+	SpillToHost   bool     `json:"spill_to_host,omitempty"`
+	Egress        string   `json:"egress,omitempty"`
+	Pinned        []string `json:"pinned,omitempty"`
+	// MemoryFence is CommandScope.Fence as it stood when the child started.
+	MemoryFence *MemoryFence `json:"memory_fence,omitempty"`
+}
+
+// CommandScopeEnv encodes a scope for EnvCommandScope. The widening for full
+// access is not carried: a child's commands keep the conversation's own
+// workspace.
+func CommandScopeEnv(scope *CommandScope) string {
+	if scope == nil {
+		return ""
+	}
+	raw, _ := json.Marshal(commandScopeWire{
+		Cwd: scope.Cwd, ReadRoots: scope.ReadRoots, ReadOnlyRoots: scope.ReadOnlyRoots, Network: scope.Network,
+		Home: scope.Home, Tmp: scope.Tmp, SpillToHost: scope.SpillToHost, Egress: scope.Egress,
+		// As the list stands now: the function does not travel.
+		Pinned:      scope.pinnedDirs(),
+		MemoryFence: scope.fenceSnapshot(),
+	})
+	return string(raw)
+}
+
+// NoCommandScope is the scope of a conversation that may run no commands at
+// all: a host that owes its conversations a boundary and cannot build one
+// (web/room_shell.go). Nothing can be wrapped in it. A registry built with it
+// has no shell and none of the commands a skill's manifest declares, and it
+// travels to subagent processes like any scope, so theirs have none either.
+// Each call returns its own value: callers set fields on the scope they hold.
+func NoCommandScope() *CommandScope { return &CommandScope{} }
+
+// Refuses reports a scope no command can run in: NoCommandScope, or one that
+// did not survive the trip to a subagent process
+// (CommandScopeFromEnvironment).
+func (s *CommandScope) Refuses() bool { return s != nil && strings.TrimSpace(s.Cwd) == "" }
+
+// CommandScopeFromEnvironment is the scope a subagent's parent handed it, or
+// nil when there is none. A value that does not decode yields a scope that
+// refuses every command rather than none at all: a child that was meant to be
+// confined must not fall back to the generic sandbox.
+func CommandScopeFromEnvironment() *CommandScope {
+	raw := os.Getenv(EnvCommandScope)
+	if raw == "" {
+		return nil
+	}
+	var w commandScopeWire
+	if err := json.Unmarshal([]byte(raw), &w); err != nil || w.Cwd == "" {
+		return &CommandScope{}
+	}
+	scope := &CommandScope{Cwd: w.Cwd, ReadRoots: w.ReadRoots, ReadOnlyRoots: w.ReadOnlyRoots, Network: w.Network,
+		Home: w.Home, Tmp: w.Tmp, SpillToHost: w.SpillToHost, Egress: w.Egress, Pinned: w.Pinned}
+	if w.MemoryFence != nil {
+		fence := *w.MemoryFence
+		scope.Fence = func() MemoryFence { return fence }
+	}
+	return scope
+}
+
+// fenceSnapshot is the scope's memory fence now, for a child's environment;
+// nil when there is none.
+func (s *CommandScope) fenceSnapshot() *MemoryFence {
+	if s == nil || s.Fence == nil {
+		return nil
+	}
+	fence := s.Fence().canonical()
+	if fence.empty() {
+		return nil
+	}
+	return &fence
+}
+
+// EnvSandboxSystemDirs names extra program directories a deployment installs
+// outside /usr (an analysis suite under /opt), os.PathListSeparator
+// separated. The per-session boundary mounts them read-only like /usr; a
+// declared tool or command that needs one fails without it.
+const EnvSandboxSystemDirs = "POGO_SANDBOX_SYSTEM_DIRS"
+
+// ScopeSystemDirs are the EnvSandboxSystemDirs entries the boundary accepts:
+// absolute existing directories, not the root, and neither holding nor inside
+// the host home.
+func ScopeSystemDirs() []string {
+	home, _ := os.UserHomeDir()
+	var out []string
+	for _, dir := range filepath.SplitList(os.Getenv(EnvSandboxSystemDirs)) {
+		dir = strings.TrimSpace(dir)
+		if dir == "" || !filepath.IsAbs(dir) {
+			continue
+		}
+		dir = filepath.Clean(dir)
+		if filepath.Dir(dir) == dir {
+			continue
+		}
+		if home != "" && (scopeWithin(dir, filepath.Clean(home)) || scopeWithin(filepath.Clean(home), dir)) {
+			continue
+		}
+		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+			continue
+		}
+		out = append(out, dir)
+	}
+	return out
+}

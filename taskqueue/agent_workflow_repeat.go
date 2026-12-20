@@ -3,6 +3,7 @@ package taskqueue
 import (
 	"bytes"
 	"encoding/json"
+	"slices"
 
 	af "github.com/yosukeno/pogo/agentworkflow"
 )
@@ -192,6 +193,17 @@ func awValidRepeatReceipt(step af.Step, st af.StepRun) bool {
 
 func awValidReceiptTransition(run af.Run, index int, before, after af.StepRun) bool {
 	if !awFrozenAttemptPrefix(before.Attempts, after.Attempts) {
+		return false
+	}
+	// What a resume left (AWResume) is the resume's to write. The conversation
+	// a graph node is to go on in is only ever taken up, and a node that
+	// starts takes up that one and no other.
+	if before.Resumed != after.Resumed || !slices.Equal(before.EarlierSessionIDs, after.EarlierSessionIDs) ||
+		after.ResumeSessionID != "" && after.ResumeSessionID != before.ResumeSessionID {
+		return false
+	}
+	if before.ResumeSessionID != "" && after.Status == af.Running && before.Status != af.Running &&
+		(after.SessionID != before.ResumeSessionID || after.ResumeSessionID != "") {
 		return false
 	}
 	if before.Repeat != nil {

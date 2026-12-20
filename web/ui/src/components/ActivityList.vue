@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { vTip } from "@/components/base/tip";
+import { computed, inject, provide, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import ThinkingBlock from "./ThinkingBlock.vue";
 import ActivityRuns from "./ActivityRuns.vue";
@@ -13,12 +14,13 @@ import WorkLogGlyph from "./WorkLogGlyph.vue";
 import Chevron from "./Chevron.vue";
 import { activityCallNeedsAttention, activityDisclosureKey, buildActivityProjection, legacyActivityRowId, type ActivityToolGroup } from "@/agent/activityProjection";
 import { useCardDisclosureState } from "@/agent/cardDisclosure";
-import { answerReviewNoticeText, showAnswerReviewNotice } from "@/agent/answerReview";
+import { citedPlaces } from "@/agent/citeSummary";
+import { callsById, sourceCallKey } from "@/agent/sourceCalls";
 import { summarizeArgs, type TimelineCall, type TurnItem } from "@/agent/timeline";
 import { toolCallState } from "@/agent/toolPresentation";
 import { worklogRevealRow } from "@/agent/worklogPrefs";
 import { executionDetailMode } from "@/agent/worklogPrefs";
-import { isIndependentActivityCall } from "@/agent/activityRuns";
+import { isIndependentActivityCall, isVisibleActivityNotice, noticeText } from "@/agent/activityRuns";
 import type { Exchange } from "@/agent/exchanges";
 import type { OpenFileTarget, OpenSheetRequest } from "./dockSheets";
 
@@ -28,7 +30,6 @@ const props = defineProps<{
   workFolded?: boolean;
   skills?: { name: string; path: string }[];
   cwd?: string;
-  todoPinned?: boolean;
   serverOffset?: number | null;
   revealId?: string;
   /** The main timeline drops the per-turn label and rail; standalone TurnCard
@@ -37,6 +38,10 @@ const props = defineProps<{
   plainTurns?: boolean;
   layered?: boolean;
   waitingForModel?: boolean;
+  /** See ActivityRuns: folded while live, only what the header cannot carry stays. */
+  currentOnly?: boolean;
+  /** See ActivityRuns: the conversation's newest exchange. */
+  latest?: boolean;
 }>();
 const emit = defineEmits<{
   suggest: [string];
@@ -45,6 +50,12 @@ const emit = defineEmits<{
   "open-sheet": [OpenSheetRequest];
   "open-file": [OpenFileTarget];
 }>();
+// A tool source under the answer says what its call read (agent/sourceCalls.ts):
+// this exchange's calls first, then the conversation's, for a source an earlier
+// exchange read.
+const outerSourceCalls = inject(sourceCallKey, undefined);
+const exchangeCalls = computed(() => callsById(props.exchange.turns));
+provide(sourceCallKey, (callId: string) => exchangeCalls.value.get(callId) ?? outerSourceCalls?.(callId));
 
 const { t } = useI18n();
 const disclosure = useCardDisclosureState();
@@ -116,16 +127,16 @@ watch(worklogRevealRow, revealRow);
 </script>
 
 <template>
-  <ActivityRuns v-if="layered" :exchange="exchange" :run-active="runActive" :work-folded="workFolded"
-    :skills="skills" :cwd="cwd" :todo-pinned="todoPinned" :server-offset="serverOffset" :reveal-id="revealId" :waiting-for-model="waitingForModel"
+  <ActivityRuns v-if="layered" :exchange="exchange" :run-active="runActive" :work-folded="workFolded" :current-only="currentOnly" :latest="latest"
+    :skills="skills" :cwd="cwd" :server-offset="serverOffset" :reveal-id="revealId" :waiting-for-model="waitingForModel"
     @suggest="emit('suggest', $event)" @decide="emit('decide', $event)" @freeze="emit('freeze', $event)"
     @thaw="emit('thaw', $event)" @open-sheet="emit('open-sheet', $event)" @open-file="emit('open-file', $event)" />
   <div v-else class="activity-list">
     <template v-for="node in nodes" :key="node.id">
       <SteeringMessage v-if="node.kind === 'steering'" :message="node.message" @open-file="emit('open-file', $event)" />
-      <div v-else-if="node.kind === 'notice' && showAnswerReviewNotice(node.notice.text, exchange.turns)" v-show="!workFolded" class="activity-notice" :data-mid="node.notice.id">{{ answerReviewNoticeText(node.notice.text) }}</div>
+      <div v-else-if="node.kind === 'notice' && isVisibleActivityNotice(node.notice, exchange.turns)" v-show="!workFolded" class="activity-notice" :data-mid="node.notice.id">{{ noticeText(node.notice.text) }}</div>
       <div v-else-if="node.kind === 'turn'" v-show="visibleTurn(node.turn)" class="turn activity-turn" :class="{ streaming: node.turn.streaming, plain: plainTurns, folded: workFolded }" :data-mid="node.turn.id">
-        <AnswerReviewStatus v-if="node.turn.answerReview" v-show="visibleProse(node.turn) || node.turn.answerReview.state === 'running'" :review="node.turn.answerReview" :server-offset="serverOffset" />
+        <AnswerReviewStatus v-if="node.turn.answerReview" v-show="visibleProse(node.turn) || node.turn.answerReview.state === 'running'" :review="node.turn.answerReview" :server-offset="serverOffset" :cited="citedPlaces(node.turn.text, node.turn.sources)" />
         <div v-if="!plainTurns" v-show="!workFolded" class="head turn-head">
           <span class="index">{{ t('turnCard.turnIndex', { n: node.turn.index }) }}</span>
           <span v-if="node.turn.streaming" class="live">{{ t('turnCard.streaming') }}</span>
@@ -137,7 +148,7 @@ watch(worklogRevealRow, revealRow);
              the narration ("let me check the file:") goes above the calls it
              introduces. Sources belong to the text they annotate. -->
         <AnswerText v-if="node.turn.text" v-show="visibleProse(node.turn)" :source="node.turn.text" :streaming="node.turn.streaming" :sources="node.turn.sources" />
-        <SourcesPanel v-if="node.turn.text && node.turn.sources?.length" v-show="visibleProse(node.turn)" :sources="node.turn.sources" :text="node.turn.text" />
+        <SourcesPanel v-if="node.turn.text && node.turn.sources?.length && exchange.answer?.id === node.turn.id" v-show="visibleProse(node.turn)" :sources="node.turn.sources" :text="node.turn.text" />
         <div
           v-for="group in node.groups"
           :key="group.id"
@@ -151,12 +162,14 @@ watch(worklogRevealRow, revealRow);
           <button v-if="grouped(group)" type="button" class="activity-group-head" :aria-expanded="isGroupOpen(group)" :aria-controls="`${group.id}:calls`" @click="setGroupOpen(group, !isGroupOpen(group))">
             <span class="group-glyph"><WorkLogGlyph kind="explore" /></span>
             <span class="group-name">{{ t('activityGroup.title', { n: group.calls.length }) }}</span>
-            <span v-if="summary(group).target" class="group-target" :title="summary(group).target">{{ summary(group).target }}</span>
+            <span v-if="summary(group).target" class="group-target" v-tip="summary(group).target">{{ summary(group).target }}</span>
+            <!-- Read where they stand, not announced: a run is said once by the
+                 page, not once per group of steps (ui-details 46). -->
             <span class="group-statuses">
-              <span v-if="summary(group).running" class="group-status running" role="status">{{ t('activityGroup.running', { n: summary(group).running }) }}</span>
-              <span v-if="summary(group).gate" class="group-status gate" role="status">{{ t('activityGroup.gate', { n: summary(group).gate }) }}</span>
-              <span v-if="summary(group).error" class="group-status error" role="status">{{ t('activityGroup.error', { n: summary(group).error }) }}</span>
-              <span v-if="summary(group).orphaned" class="group-status incomplete" role="status">{{ t('activityGroup.incomplete', { n: summary(group).orphaned }) }}</span>
+              <span v-if="summary(group).running" class="group-status running">{{ t('activityGroup.running', { n: summary(group).running }) }}</span>
+              <span v-if="summary(group).gate" class="group-status gate">{{ t('activityGroup.gate', { n: summary(group).gate }) }}</span>
+              <span v-if="summary(group).error" class="group-status error">{{ t('activityGroup.error', { n: summary(group).error }) }}</span>
+              <span v-if="summary(group).orphaned" class="group-status incomplete">{{ t('activityGroup.incomplete', { n: summary(group).orphaned }) }}</span>
             </span>
             <Chevron class="group-chevron" :open="isGroupOpen(group)" />
           </button>
@@ -171,7 +184,6 @@ watch(worklogRevealRow, revealRow);
               :run-active="runActive"
               :skills="skills"
               :cwd="cwd"
-              :todo-pinned="todoPinned"
               :server-offset="serverOffset"
               @suggest="emit('suggest', $event)"
               @decide="emit('decide', $event)"
@@ -193,21 +205,21 @@ watch(worklogRevealRow, revealRow);
 .activity-turn.streaming { border-left-color: var(--el-color-primary); }
 .activity-turn.plain { border-left: 0; padding: 0; margin: 8px 0; }
 .activity-turn.folded { border-left: 0; padding: 0; margin: 12px 0 0; }
-.turn-head { display: flex; align-items: center; gap: 8px; color: var(--el-text-color-secondary); font-size: 11px; font-variant-numeric: tabular-nums; }
-.live { color: var(--el-color-primary); }
+.turn-head { display: flex; align-items: center; gap: 8px; color: var(--el-text-color-secondary); font-size: var(--pg-font-note); font-variant-numeric: tabular-nums; }
+.live { color: var(--pg-accent-text); }
 .activity-group { min-width: 0; }
 .activity-group.grouped { margin: 7px 0; border-left: 1px solid var(--el-border-color-lighter); padding-left: 9px; }
-.activity-group-head { display: flex; flex-wrap: wrap; gap: 7px; align-items: baseline; width: 100%; min-width: 0; padding: 4px 3px; border: 0; border-radius: 5px; background: transparent; color: var(--el-text-color-primary); text-align: left; font-size: 12px; cursor: pointer; }
+.activity-group-head { display: flex; flex-wrap: wrap; gap: 7px; align-items: baseline; width: 100%; min-width: 0; padding: 4px 3px; border: 0; border-radius: var(--pg-radius-tag); background: transparent; color: var(--el-text-color-primary); text-align: left; font-size: 0.75rem; cursor: pointer; }
 .activity-group-head:hover { background: var(--el-fill-color-light); }
 .activity-group-head:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: 2px; }
 .group-glyph { width: 14px; height: 14px; flex: 0 0 14px; align-self: center; color: var(--el-text-color-secondary); }
 .group-name { flex: 0 0 auto; font-weight: 600; }
 .group-target { min-width: 0; flex: 1 1 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--el-text-color-secondary); font-family: var(--pg-mono); }
 .group-chevron { flex: 0 0 auto; margin-left: auto; align-self: center; color: var(--el-text-color-secondary); }
-.group-statuses { display: flex; flex-wrap: wrap; gap: 5px; font-size: 11px; }
-.group-status.running { color: var(--el-color-primary); }
-.group-status.gate { color: var(--el-color-warning); }
-.group-status.error, .group-status.incomplete { color: var(--el-color-danger); }
+.group-statuses { display: flex; flex-wrap: wrap; gap: 5px; font-size: var(--pg-font-note); }
+.group-status.running { color: var(--pg-accent-text); }
+.group-status.gate { color: var(--pg-warning-text); }
+.group-status.error, .group-status.incomplete { color: var(--pg-danger-text); }
 .group-calls { min-width: 0; }
-.activity-notice { margin: 8px 0; color: var(--el-text-color-secondary); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.activity-notice { margin: 8px 0; color: var(--el-text-color-secondary); font-size: 0.75rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 </style>

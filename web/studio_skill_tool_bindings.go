@@ -26,8 +26,11 @@ func selectedNativeSkill(selection *[]string, catalog map[string]skills.Skill, n
 func nativeBindingNames(in []string) ([]string, error) {
 	out := []string{}
 	for _, name := range in {
+		if name == "background-tasks" {
+			continue // Stored by earlier editors. It grants no conversation tools.
+		}
 		if !slices.Contains(tools.SkillBindingNames(), name) {
-			return nil, fmt.Errorf("未知的内置 Skill 工具关联：%s", name)
+			return nil, fmt.Errorf("未知的内置技能工具关联：%s", name)
 		}
 		if !slices.Contains(out, name) {
 			out = append(out, name)
@@ -37,12 +40,8 @@ func nativeBindingNames(in []string) ([]string, error) {
 	return out, nil
 }
 
-func nativeBindingTools(name string) []string {
-	return append(tools.SkillBindingTools(name), tools.SkillBindingLegacyTools(name)...)
-}
-
 func sameNativeBindingGrants(a, b *[]string, name string) bool {
-	for _, tool := range nativeBindingTools(name) {
+	for _, tool := range tools.SkillBindingTools(name) {
 		if tools.BuiltinSelected(a, tool) != tools.BuiltinSelected(b, tool) {
 			return false
 		}
@@ -54,14 +53,16 @@ func explicitNativeSelection(selection *[]string, keepLegacy bool) []string {
 	if selection != nil {
 		return slices.Clone(*selection)
 	}
+	// What a nil selection grants: the catalog without the opt-in tools, so
+	// writing it out grants nothing new.
 	out := []string{}
 	for _, info := range tools.BuiltinCatalog() {
-		out = append(out, info.Name)
+		if !info.OptIn {
+			out = append(out, info.Name)
+		}
 	}
 	if keepLegacy {
-		for _, name := range tools.SkillBindingNames() {
-			out = append(out, tools.SkillBindingLegacyTools(name)...)
-		}
+		out = append(out, tools.LegacyBackgroundPermissions()...)
 	}
 	return out
 }
@@ -70,6 +71,26 @@ func explicitNativeSelection(selection *[]string, keepLegacy bool) []string {
 // native grants until its operator deliberately changes/adopts a Skill group.
 // Never migrate old automatically checked Skill names into new executable rights.
 func (m *Manager) normalizeStudioSkillTools(in *studioInput, previous *studioAgent) error {
+	// A legacy grant can continue authorizing an already registered sentinel.
+	// Accept old editors and snapshots without giving new Agents these grants,
+	// or translating any of them into bash access.
+	if in.Tools != nil || previous != nil && previous.Tools != nil {
+		selected := explicitNativeSelection(in.Tools, in.Tools == nil)
+		legacy := tools.LegacyBackgroundPermissions()
+		selected = slices.DeleteFunc(selected, func(name string) bool {
+			return slices.Contains(legacy, name) &&
+				(previous == nil || !tools.BuiltinSelected(previous.Tools, name))
+		})
+		// A legacy picker materializes inherited visible tools on the first
+		// edit. Keep its hidden historical grants on that transition only.
+		// An empty list revokes every grant; a client naming legacy grants
+		// explicitly supplies the complete selection.
+		if previous != nil && previous.Tools == nil && len(selected) > 0 &&
+			!slices.ContainsFunc(selected, func(name string) bool { return slices.Contains(legacy, name) }) {
+			selected = append(selected, legacy...)
+		}
+		in.Tools = &selected
+	}
 	catalog := m.skillCatalogIDs()
 	requested, err := nativeBindingNames(in.SkillToolBindings)
 	if err != nil {
@@ -90,22 +111,11 @@ func (m *Manager) normalizeStudioSkillTools(in *studioInput, previous *studioAge
 		managed = append(managed, old...)
 		for _, name := range tools.SkillBindingNames() {
 			changed := selectedNativeSkill(previous.Skills, catalog, name) != selectedNativeSkill(in.Skills, catalog, name)
-			// A legacy nil tool list included hidden aliases. Materializing the
-			// modern picker during an unrelated edit must retain those old grants.
-			if previous.Tools == nil && in.Tools != nil && !changed && !slices.Contains(managed, name) {
-				kept := slices.Clone(*in.Tools)
-				for _, legacy := range tools.SkillBindingLegacyTools(name) {
-					if !slices.Contains(kept, legacy) {
-						kept = append(kept, legacy)
-					}
-				}
-				in.Tools = &kept
-			}
 			if changed {
 				managed = append(managed, name)
 			}
 			if !slices.Contains(managed, name) && !sameNativeBindingGrants(previous.Tools, in.Tools, name) {
-				return fmt.Errorf("%s 的关联工具需通过对应 Skill 启用或停用，不能单独修改", name)
+				return fmt.Errorf("%s 的关联工具需通过对应技能启用或停用，不能单独修改", name)
 			}
 		}
 	}
@@ -113,8 +123,15 @@ func (m *Manager) normalizeStudioSkillTools(in *studioInput, previous *studioAge
 	if err != nil {
 		return err
 	}
+	// The retired binding is part of old workflow seals. Round-trip it on
+	// existing definitions, without adding it to new definitions.
+	savedBindings := slices.Clone(managed)
+	if previous != nil && slices.Contains(previous.SkillToolBindings, "background-tasks") {
+		savedBindings = append(savedBindings, "background-tasks")
+		slices.Sort(savedBindings)
+	}
 	if len(managed) == 0 {
-		in.SkillToolBindings = nil
+		in.SkillToolBindings = savedBindings
 		return nil
 	}
 	selected := explicitNativeSelection(in.Tools, previous != nil)
@@ -125,11 +142,11 @@ func (m *Manager) normalizeStudioSkillTools(in *studioInput, previous *studioAge
 		if selectedNativeSkill(in.Skills, catalog, name) && !slices.Contains(requested, name) {
 			for _, tool := range tools.SkillBindingTools(name) {
 				if !tools.BuiltinSelected(in.Tools, tool) {
-					return fmt.Errorf("%s 将关联启用 %s；请刷新 Agent 配置页面并确认该 Skill 的关联工具后保存", name, tool)
+					return fmt.Errorf("%s 将关联启用 %s；请刷新 Agent 配置页面并确认该技能的关联工具后保存", name, tool)
 				}
 			}
 		}
-		group := nativeBindingTools(name)
+		group := tools.SkillBindingTools(name)
 		selected = slices.DeleteFunc(selected, func(tool string) bool { return slices.Contains(group, tool) })
 		if selectedNativeSkill(in.Skills, catalog, name) {
 			selected = append(selected, tools.SkillBindingTools(name)...)
@@ -140,7 +157,7 @@ func (m *Manager) normalizeStudioSkillTools(in *studioInput, previous *studioAge
 		return err
 	}
 	in.Tools = &selected
-	in.SkillToolBindings = managed
+	in.SkillToolBindings = savedBindings
 	return nil
 }
 
@@ -152,11 +169,10 @@ func studioBoundNativeSelection(a studioAgent, catalog map[string]skills.Skill) 
 	}
 	selected := explicitNativeSelection(a.Tools, true)
 	for _, name := range a.SkillToolBindings {
-		group := nativeBindingTools(name)
-		ready := selectedNativeSkill(a.Skills, catalog, name)
-		selected = slices.DeleteFunc(selected, func(tool string) bool {
-			return slices.Contains(group, tool) && (!ready || !slices.Contains(tools.SkillBindingTools(name), tool))
-		})
+		group := tools.SkillBindingTools(name)
+		if !selectedNativeSkill(a.Skills, catalog, name) {
+			selected = slices.DeleteFunc(selected, func(tool string) bool { return slices.Contains(group, tool) })
+		}
 	}
 	return &selected
 }
@@ -181,12 +197,6 @@ func (b studioBinding) effectiveNativeAgent() studioAgent {
 func nativeToolsForSkill(sk skills.Skill) []string {
 	if trustedNativeSkill(sk) {
 		return tools.SkillBindingTools(sk.Name)
-	}
-	return nil
-}
-func legacyNativeToolsForSkill(sk skills.Skill) []string {
-	if trustedNativeSkill(sk) {
-		return tools.SkillBindingLegacyTools(sk.Name)
 	}
 	return nil
 }

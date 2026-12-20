@@ -6,20 +6,23 @@ import { buildExchanges } from "./exchanges";
 import { projectTaskSessionSnapshot, reduceTaskSessionEvent } from "./taskSessionSnapshot";
 import { createTaskContextUsageReader } from './taskContextUsage';
 
-const host = vi.hoisted(() => ({ session: vi.fn(), fetch: vi.fn() }));
-vi.mock("@/api/client", () => ({ api: { session: host.session }, authHeaders: () => ({ Authorization: "Bearer test" }), streamURL: (id: string) => `/api/sessions/${id}/stream` }));
-import { useTaskSessionStream, type TaskSessionStreamScope } from "./useTaskSessionStream";
+const host = vi.hoisted(() => ({ session: vi.fn(), identity: vi.fn(), full: vi.fn(), fetch: vi.fn(), views: [] as Array<string | undefined> }));
+vi.mock("@/api/client", () => ({ api: { session: host.session, sessionIdentity: host.identity, sessionFull: host.full }, authHeaders: () => ({ Authorization: "Bearer test" }),
+  streamURL: (id: string, from?: number, epoch?: string, view?: string) => { host.views.push(view); return `/api/sessions/${id}/stream${from === undefined ? "" : `?from=${from}${epoch ? `&epoch=${epoch}` : ""}`}`; } }));
+import { matchesScope, useTaskSessionStream, type TaskSessionStreamScope } from "./useTaskSessionStream";
 
 const scopes: ReturnType<typeof effectScope>[] = [];
 const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
 const event = (seq: number, type: AgentEvent["type"], fields: Partial<AgentEvent> = {}): AgentEvent => ({ seq, type, ts: 1000 + seq, ...fields });
 const snapshot = (fields: Partial<Snapshot> = {}): Snapshot => ({ seq: 10, messages: [], results: {}, live: emptyLive(), run: { active: false }, policy: { mode: "standard" }, usage: { input: 0, output: 0 }, context_tokens: 0, ...fields });
-const identity = (sid = "node-one", value = snapshot()) => ({ session_id: sid, agent_workflow: { owner_id: "owner-a", agent_id: "agent-a", workflow_id: "flow-one", run_id: "workflow-run" }, snapshot: value });
+const identity = (sid = "node-one") => ({ session_id: sid, agent_workflow: { owner_id: "owner-a", agent_id: "agent-a", workflow_id: "flow-one", run_id: "workflow-run" } });
 function channel() {
   let controller!: ReadableStreamDefaultController<Uint8Array>;
   const body = new ReadableStream<Uint8Array>({ start(value) { controller = value; } });
   return { response: new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } }),
     send(value: AgentEvent) { controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(value)}\n\n`)); },
+    /** The server's keepalive comment, every 20s. */
+    ping() { controller.enqueue(new TextEncoder().encode(":\n\n")); },
     close() { controller.close(); }, fail() { controller.error(new Error("lost")); } };
 }
 function mount(fields: Partial<TaskSessionStreamScope> = {}) {
@@ -27,9 +30,13 @@ function mount(fields: Partial<TaskSessionStreamScope> = {}) {
   const scope = effectScope(); scopes.push(scope);
   return { props, stream: scope.run(() => useTaskSessionStream(() => props))!, scope };
 }
+const page = { visibilityState: "visible" as DocumentVisibilityState };
+function show(state: DocumentVisibilityState) { page.visibilityState = state; (globalThis.document as unknown as EventTarget).dispatchEvent(new Event("visibilitychange")); }
 beforeEach(() => {
   vi.useFakeTimers(); vi.stubGlobal("window", new EventTarget()); vi.stubGlobal("fetch", host.fetch);
-  host.session.mockReset().mockImplementation((sid: string) => Promise.resolve(identity(sid)));
+  page.visibilityState = "visible";
+  const doc = new EventTarget(); Object.defineProperty(doc, "visibilityState", { get: () => page.visibilityState }); vi.stubGlobal("document", doc);
+  host.session.mockReset(); host.full.mockReset(); host.views.length = 0; host.identity.mockReset().mockImplementation((sid: string) => Promise.resolve(identity(sid)));
   host.fetch.mockReset();
 });
 afterEach(() => { for (const scope of scopes.splice(0)) scope.stop(); vi.clearAllTimers(); vi.useRealTimers(); vi.unstubAllGlobals(); });
@@ -41,7 +48,6 @@ describe("read-only task session stream", () => {
       { id: 'old-answer', role: 'assistant', content: [{ type: 'text', text: 'prior' }] },
       { id: 'current', role: 'user', run_id: 'engine-b', content: [{ type: 'text', text: 'b'.repeat(40) }] },
     ] });
-    host.session.mockResolvedValue(identity('node-one', value));
     const first = channel(), second = channel(); host.fetch.mockResolvedValueOnce(first.response).mockResolvedValueOnce(second.response);
     const { props, stream } = mount({ activeRunId: 'engine-b' }); await flush();
     first.send(event(10, 'snapshot', { snapshot: value })); await flush();
@@ -55,10 +61,12 @@ describe("read-only task session stream", () => {
     expect(stream.contextSnapshot.value).toBeNull();
   });
 
-  it("verifies scope before subscribing and folds multiple turns, live tools and gate decisions without waiting for completion", async () => {
+  it("checks identity without the transcript, then takes the transcript once from the stream and folds multiple turns, live tools and gate decisions", async () => {
     const wire = channel(); host.fetch.mockResolvedValue(wire.response);
     const { stream } = mount(); expect(host.fetch).not.toHaveBeenCalled(); await flush();
-    expect(host.session).toHaveBeenCalledWith("node-one", expect.any(AbortSignal));
+    expect(host.identity).toHaveBeenCalledWith("node-one", expect.any(AbortSignal));
+    // The transcript is never asked for on its own: the stream's snapshot is the only copy.
+    expect(host.session).not.toHaveBeenCalled();
     expect(host.fetch).toHaveBeenCalledWith("/api/sessions/node-one/stream", expect.objectContaining({ headers: { Authorization: "Bearer test" } }));
     expect(stream.canDecide.value).toBe(false);
     wire.send(event(10, "snapshot", { snapshot: snapshot() }));
@@ -90,58 +98,99 @@ describe("read-only task session stream", () => {
     expect(buildExchanges(buildTimeline(stream.snapshot.value!.messages, stream.snapshot.value!.results, stream.snapshot.value!.live), false)[0]?.answer?.text).toBe("报告完成");
   });
 
-  it("revalidates after outages, disables approvals, and requests a new snapshot rather than replaying partial deltas", async () => {
-    const first = channel(), second = channel(); host.fetch.mockResolvedValueOnce(first.response).mockResolvedValueOnce(second.response);
+  it("rechecks identity after an outage, holds approvals while down, and resumes from the last event like the session page", async () => {
+    const first = channel(), second = channel(), third = channel();
+    host.fetch.mockResolvedValueOnce(first.response).mockResolvedValueOnce(second.response).mockResolvedValueOnce(third.response);
     const { stream } = mount(); await flush();
-    first.send(event(10, "snapshot", { snapshot: snapshot({ live: { ...emptyLive(), active: true, text: "旧片段" }, run: { active: true } }) })); await flush();
+    first.send(event(10, "snapshot", { snapshot: snapshot({ stream_instance: "instance-aaaaaaaaaaaa", live: { ...emptyLive(), active: true, text: "旧片段" }, run: { active: true } }) })); await flush();
     expect(stream.canDecide.value).toBe(true); first.fail(); await flush();
     expect(stream.connection.value).toBe("reconnecting"); expect(stream.canDecide.value).toBe(false); expect(stream.verifiedSession.value).toBeNull();
-    host.session.mockResolvedValueOnce(identity("node-one", snapshot({ seq: 30, live: { ...emptyLive(), active: true, text: "恢复快照" }, run: { active: true } })));
+    // What was on screen stays there through the outage.
+    expect(stream.snapshot.value?.live.text).toBe("旧片段");
     await vi.advanceTimersByTimeAsync(500); await flush();
-    expect(host.session).toHaveBeenCalledTimes(2); expect(stream.canDecide.value).toBe(false);
-    expect(host.fetch.mock.calls.every(([url]) => url === "/api/sessions/node-one/stream")).toBe(true);
-    second.send(event(31, "token", { text: "不可应用的早到增量" })); await flush();
-    expect(stream.snapshot.value?.live.text).toBe("恢复快照");
-    second.send(event(32, "snapshot", { snapshot: snapshot({ seq: 32, live: { ...emptyLive(), active: true, text: "完整当前内容" }, run: { active: true } }) }));
-    second.send(event(33, "token", { text: "，继续" })); second.send(event(33, "token", { text: "不能重复" })); await flush();
+    expect(host.identity).toHaveBeenCalledTimes(2); expect(host.session).not.toHaveBeenCalled();
+    expect(host.fetch.mock.calls[1]![0]).toBe("/api/sessions/node-one/stream?from=10&epoch=instance-aaaaaaaaaaaa");
+    expect(stream.connection.value).toBe("live"); expect(stream.canDecide.value).toBe(true);
+    // The server replays what was missed; anything already seen is not applied twice.
+    second.send(event(10, "token", { text: "重复" })); second.send(event(11, "token", { text: "，继续" })); await flush();
+    expect(stream.snapshot.value?.live.text).toBe("旧片段，继续");
+    // When it cannot replay, the resumed stream starts with a snapshot instead.
+    second.fail(); await flush(); await vi.advanceTimersByTimeAsync(500); await flush();
+    expect(host.fetch.mock.calls[2]![0]).toBe("/api/sessions/node-one/stream?from=11&epoch=instance-aaaaaaaaaaaa");
+    third.send(event(40, "snapshot", { snapshot: snapshot({ seq: 40, stream_instance: "instance-bbbbbbbbbbbb", live: { ...emptyLive(), active: true, text: "完整当前内容" }, run: { active: true } }) }));
+    third.send(event(41, "token", { text: "，继续" })); await flush();
     expect(stream.snapshot.value?.live.text).toBe("完整当前内容，继续"); expect(stream.canDecide.value).toBe(true);
   });
 
+  it("takes a new snapshot after a rewind instead of resuming", async () => {
+    const first = channel(), second = channel(); host.fetch.mockResolvedValueOnce(first.response).mockResolvedValueOnce(second.response);
+    const { stream } = mount(); await flush();
+    first.send(event(10, "snapshot", { snapshot: snapshot({ stream_instance: "instance-aaaaaaaaaaaa", messages: [{ id: "gone", role: "assistant", content: [{ type: "text", text: "abandoned" }] }] }) })); await flush();
+    first.send(event(11, "rewound", {})); await flush();
+    expect(host.fetch.mock.calls[1]![0]).toBe("/api/sessions/node-one/stream");
+    second.send(event(12, "snapshot", { snapshot: snapshot({ seq: 12 }) })); await flush();
+    expect(stream.snapshot.value?.messages).toEqual([]); expect(stream.connection.value).toBe("live");
+  });
+
   it("rejects foreign records before opening a stream and clears a revoked record on reconnect", async () => {
-    host.session.mockResolvedValueOnce({ ...identity(), agent_workflow: { ...identity().agent_workflow, agent_id: "agent-b" } });
+    host.identity.mockResolvedValueOnce({ ...identity(), agent_workflow: { ...identity().agent_workflow, agent_id: "agent-b" } });
     const bad = mount(); await flush(); expect(host.fetch).not.toHaveBeenCalled();
     expect(bad.stream.error.value).toBe("scopeChanged"); expect(bad.stream.snapshot.value).toBeNull(); bad.scope.stop();
     const wire = channel(); host.fetch.mockResolvedValue(wire.response); const { stream } = mount(); await flush();
     wire.send(event(10, "snapshot", { snapshot: snapshot({ messages: [{ id: "private", role: "assistant", content: [{ type: "text", text: "private" }] }] }) })); await flush();
     wire.close(); await flush();
-    host.session.mockRejectedValueOnce(Object.assign(new Error("Denied"), { status: 403 }));
+    host.identity.mockRejectedValueOnce(Object.assign(new Error("Denied"), { status: 403 }));
     await vi.advanceTimersByTimeAsync(500); await flush();
     expect(stream.connection.value).toBe("error"); expect(stream.snapshot.value).toBeNull(); expect(stream.canDecide.value).toBe(false);
-    const attempts = host.session.mock.calls.length; await vi.advanceTimersByTimeAsync(60000); expect(host.session).toHaveBeenCalledTimes(attempts);
+    const attempts = host.identity.mock.calls.length; await vi.advanceTimersByTimeAsync(60000); expect(host.identity).toHaveBeenCalledTimes(attempts);
   });
 
   it("aborts old node/session reads on selection, hiding and authentication changes", async () => {
     let resolve!: (value: ReturnType<typeof identity>) => void;
-    host.session.mockReturnValueOnce(new Promise<ReturnType<typeof identity>>(done => { resolve = done; }));
+    host.identity.mockReturnValueOnce(new Promise<ReturnType<typeof identity>>(done => { resolve = done; }));
     const wire = channel(); host.fetch.mockResolvedValue(wire.response);
-    const { props, stream } = mount(); const oldSignal = host.session.mock.calls[0]![1] as AbortSignal;
+    const { props, stream } = mount(); const oldSignal = host.identity.mock.calls[0]![1] as AbortSignal;
     props.sessionId = "node-two"; await flush(); expect(oldSignal.aborted).toBe(true);
-    resolve(identity("node-one", snapshot({ messages: [{ id: "old", role: "assistant", content: [{ type: "text", text: "old private" }] }] }))); await flush();
-    expect(host.fetch).toHaveBeenCalledTimes(1); expect(stream.verifiedSession.value).toBe("node-two"); expect(stream.snapshot.value?.messages).toEqual([]);
+    resolve(identity("node-one")); await flush();
+    expect(host.fetch).toHaveBeenCalledTimes(1); expect(host.fetch.mock.calls[0]![0]).toBe("/api/sessions/node-two/stream");
     wire.send(event(10, "snapshot", { snapshot: snapshot() })); await flush();
+    expect(stream.verifiedSession.value).toBe("node-two"); expect(stream.snapshot.value?.messages).toEqual([]);
     const signal = host.fetch.mock.calls[0]![1].signal as AbortSignal;
     props.visible = false; expect(signal.aborted).toBe(true); expect(stream.snapshot.value).toBeNull(); expect(stream.canDecide.value).toBe(false);
     props.visible = true; const next = channel(); host.fetch.mockResolvedValue(next.response); await flush();
-    const before = host.session.mock.calls.length; window.dispatchEvent(new Event("pogo:auth-changed")); await flush();
-    expect(host.session.mock.calls.length).toBe(before + 1); expect(stream.canDecide.value).toBe(false);
+    const before = host.identity.mock.calls.length; window.dispatchEvent(new Event("pogo:auth-changed")); await flush();
+    expect(host.identity.mock.calls.length).toBe(before + 1); expect(stream.canDecide.value).toBe(false);
   });
 
   it("continues to support authenticated background task sessions", async () => {
-    host.session.mockResolvedValue({ session_id: "task-one", background_task: { source: "schedule", task_id: "schedule:job-one", source_id: "job-one", agent_id: "agent-a" }, snapshot: snapshot() });
+    host.identity.mockResolvedValue({ session_id: "task-one", background_task: { source: "schedule", task_id: "schedule:job-one", source_id: "job-one", agent_id: "agent-a" } });
     const wire = channel(); host.fetch.mockResolvedValue(wire.response);
     const { stream } = mount({ sessionId: "task-one", workflowId: undefined, workflowRunId: undefined }); await flush();
     wire.send(event(10, "snapshot", { snapshot: snapshot() })); await flush();
     expect(stream.verifiedSession.value).toBe("task-one"); expect(stream.connection.value).toBe("live");
+  });
+
+  it("follows an ordinary conversation of the Agent for the assistant window, and nothing else in that scope", async () => {
+    host.identity.mockResolvedValue({ session_id: "talk-one" });
+    const wire = channel(); host.fetch.mockResolvedValue(wire.response);
+    const { stream } = mount({ sessionId: "talk-one", workflowId: undefined, workflowRunId: undefined, conversation: true }); await flush();
+    wire.send(event(10, "snapshot", { snapshot: snapshot() })); await flush();
+    expect(stream.verifiedSession.value).toBe("talk-one"); expect(stream.connection.value).toBe("live");
+    // A conversation is what it is for good: no rechecks while it stays open.
+    const checks = host.identity.mock.calls.length;
+    for (let i = 0; i < 3; i++) { await vi.advanceTimersByTimeAsync(20000); wire.ping(); await flush(); }
+    expect(host.identity).toHaveBeenCalledTimes(checks);
+    expect(stream.connection.value).toBe("live");
+    // Without the conversation scope the same session is refused.
+    const plain = mount({ sessionId: "talk-one", workflowId: undefined, workflowRunId: undefined }); await flush();
+    expect(plain.stream.connection.value).toBe("error");
+    // A scheduled task, a workflow node or a sentinel is never a conversation.
+    const scope = { agentId: "agent-a", sessionId: "talk-one", visible: true, conversation: true };
+    expect(matchesScope({ session_id: "talk-one" }, scope)).toBe(true);
+    expect(matchesScope({ session_id: "other" }, scope)).toBe(false);
+    expect(matchesScope({ session_id: "talk-one", background_task: { source: "schedule", task_id: "schedule:j", source_id: "j", agent_id: "agent-a" } } as never, scope)).toBe(false);
+    expect(matchesScope({ session_id: "talk-one", agent_workflow: { owner_id: "o", agent_id: "agent-a", workflow_id: "f", run_id: "r" } }, scope)).toBe(false);
+    expect(matchesScope({ session_id: "talk-one", sentinel: { watch_id: "w", agent_id: "agent-a" } }, scope)).toBe(false);
   });
 
   it("rechecks long-lived permissions without overwriting live deltas and closes when access is revoked", async () => {
@@ -150,13 +199,62 @@ describe("read-only task session stream", () => {
     wire.send(event(10, "snapshot", { snapshot: snapshot() }));
     wire.send(event(11, "run_start", { run_id: "engine-one" }));
     wire.send(event(12, "token", { text: "最新实时内容" })); await flush();
-    host.session.mockResolvedValueOnce(identity("node-one", snapshot({ seq: 1 })));
     await vi.advanceTimersByTimeAsync(15000); await flush();
-    expect(host.session).toHaveBeenCalledTimes(2); expect(stream.snapshot.value?.live.text).toBe("最新实时内容"); expect(stream.canDecide.value).toBe(true);
-    host.session.mockRejectedValueOnce(Object.assign(new Error("Denied"), { status: 403 }));
+    expect(host.identity).toHaveBeenCalledTimes(2); expect(host.session).not.toHaveBeenCalled();
+    expect(stream.snapshot.value?.live.text).toBe("最新实时内容"); expect(stream.canDecide.value).toBe(true);
+    host.identity.mockRejectedValueOnce(Object.assign(new Error("Denied"), { status: 403 }));
     await vi.advanceTimersByTimeAsync(15000); await flush();
     expect(stream.connection.value).toBe("error"); expect(stream.verifiedSession.value).toBeNull(); expect(stream.snapshot.value).toBeNull(); expect(stream.canDecide.value).toBe(false);
     expect((host.fetch.mock.calls[0]![1].signal as AbortSignal).aborted).toBe(true);
+  });
+
+  it("asks for the lite view and brings back what it shortened into the same state", async () => {
+    const wire = channel(); host.fetch.mockResolvedValue(wire.response);
+    host.identity.mockImplementation((sid: string) => Promise.resolve({ session_id: sid }));
+    host.full.mockResolvedValue({
+      results: { c1: { call_id: "c1", name: "read", text: "the whole output" } },
+      messages: [{ id: "m1", role: "assistant", content: [{ type: "thinking", text: "the whole thought" }, { type: "tool_use", id: "c1", name: "read", input: {} }] }],
+    });
+    const { stream } = mount({ sessionId: "talk-one", workflowId: undefined, workflowRunId: undefined, conversation: true }); await flush();
+    expect(host.views).toEqual(["lite"]);
+    wire.send(event(10, "snapshot", { snapshot: snapshot({
+      messages: [{ id: "m1", role: "assistant", content: [{ type: "thinking", text: "the who" }, { type: "tool_use", id: "c1", name: "read", input: {} }] }],
+      results: { c1: { call_id: "c1", name: "read", text: "the opening" } },
+      clipped: { results: { c1: 16 }, thinking: { m1: 17 } },
+    }) })); await flush();
+    expect(stream.fullContent.resultClipped("c1")).toBe(true); expect(stream.fullContent.thinkingClipped("m1")).toBe(true);
+    await stream.fullContent.complete({ calls: ["c1"], messages: ["m1"] });
+    expect(host.full).toHaveBeenCalledWith("talk-one", { calls: ["c1"], messages: ["m1"] });
+    expect(stream.snapshot.value?.results.c1?.text).toBe("the whole output");
+    expect(stream.snapshot.value?.messages[0]?.content[0]).toMatchObject({ type: "thinking", text: "the whole thought" });
+    expect(stream.fullContent.resultClipped("c1")).toBe(false); expect(stream.snapshot.value?.clipped).toBeUndefined();
+  });
+
+  it("lets go of its connection while the tab is out of sight and resumes, without a flash, when it is back", async () => {
+    const first = channel(), second = channel(); host.fetch.mockResolvedValueOnce(first.response).mockResolvedValueOnce(second.response);
+    host.identity.mockImplementation((sid: string) => Promise.resolve({ session_id: sid }));
+    const { stream } = mount({ sessionId: "talk-one", workflowId: undefined, workflowRunId: undefined, conversation: true }); await flush();
+    first.send(event(10, "snapshot", { snapshot: snapshot({ stream_instance: "instance-aaaaaaaaaaaa", messages: [{ id: "a", role: "assistant", content: [{ type: "text", text: "kept" }] }] }) })); await flush();
+    const held = host.fetch.mock.calls[0]![1].signal as AbortSignal;
+    // A short look elsewhere keeps the stream.
+    show("hidden"); await vi.advanceTimersByTimeAsync(5000); show("visible"); await flush();
+    expect(held.aborted).toBe(false);
+    show("hidden"); await vi.advanceTimersByTimeAsync(10000); await flush();
+    expect(held.aborted).toBe(true); expect(host.fetch).toHaveBeenCalledTimes(1);
+    expect(stream.snapshot.value?.messages.map(m => m.id)).toEqual(["a"]); expect(stream.canDecide.value).toBe(false);
+    show("visible"); await flush();
+    expect(stream.connection.value).toBe("live");
+    expect(host.fetch.mock.calls[1]![0]).toBe("/api/sessions/talk-one/stream?from=10&epoch=instance-aaaaaaaaaaaa");
+    expect(stream.canDecide.value).toBe(true);
+  });
+});
+
+describe("live requests in a group conversation", () => {
+  it("keep who asked, as a snapshot does", () => {
+    const value = reduceTaskSessionEvent(snapshot(), event(11, "user_message", { message_id: "u1", text: "@bob的Agent 看看", author: { id: "u_a", name: "alice" } }));
+    expect(value?.messages[0]).toMatchObject({ id: "u1", role: "user", author: { name: "alice" } });
+    const run = reduceTaskSessionEvent(value, event(12, "run_start", { run_id: "r1", author: { id: "u_a", name: "alice" } }));
+    expect(run?.run).toMatchObject({ active: true, driver: { name: "alice" } });
   });
 });
 

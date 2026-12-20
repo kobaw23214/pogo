@@ -84,14 +84,17 @@ func (*ShortcutMove) Description() string {
 	return "Move 1-512 private shortcuts/folders to one private parent; empty parent_id means root. Moving a folder preserves descendants. The host rejects cycles, mixed invalid targets and read-only sources atomically. Requires expected_revision and a stable request_id for identical retries."
 }
 func (*ShortcutDelete) Description() string {
-	return "Delete 1-512 explicitly selected private shortcuts/folders. Nonempty folders require recursive:true; descendants are then removed together. Source folders, Information Repository originals and Quick Cards remain read-only. Requires current expected_revision and a stable request_id; a conflict or invalid target never partially deletes."
+	return "Delete 1-512 explicitly selected private shortcuts/folders by ids. Nonempty folders require recursive:true; descendants are then removed together. Source folders, Information Repository originals and Quick Cards remain read-only. Requires the current expected_revision from shortcut_query action=list and a request_id, reused only to retry the identical call; a conflict or invalid target never partially deletes."
 }
 func (*ShortcutMerge) Description() string {
 	return "Preview exact duplicate private cards in the same folder by default; no changes are made. The host compares the full ordered snapshots, never titles alone. To apply, pass apply:true, the returned plan_id, its expected_revision and a request_id. Stale plans fail without deleting. Preview is read-only; applying removes only the plan's duplicate roots, preserving the chosen survivor and source originals."
 }
 
 func managementProps(extra map[string]any) map[string]any {
-	p := map[string]any{"request_id": prop("string", "1-160 letters/digits/underscore/hyphen; reuse only for identical retries"), "expected_revision": prop("integer", "Current whole-library revision from shortcut_query action=list; conflicts require rereading")}
+	// Named, not described: what they are is in each tool's description, and a
+	// refused one is told its format (validateManagementMutation). These two
+	// were 230 bytes in each of the declarations that carry them.
+	p := map[string]any{"request_id": map[string]any{"type": "string"}, "expected_revision": map[string]any{"type": "integer"}}
 	for k, v := range extra {
 		p[k] = v
 	}
@@ -110,16 +113,16 @@ func (*ShortcutFolderRename) InputSchema() map[string]any {
 	return shortcutObject([]string{"request_id", "expected_revision", "id", "name"}, managementProps(map[string]any{"id": prop("string", "Existing private folder ID"), "name": prop("string", "New folder name, maximum 120 characters")}))
 }
 func managementIDsSchema() map[string]any {
-	return map[string]any{"type": "array", "items": prop("string", "Private shortcut or folder ID"), "minItems": 1, "maxItems": shortcutManagementMaxIDs}
+	return map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "minItems": 1, "maxItems": shortcutManagementMaxIDs}
 }
 func (*ShortcutMove) InputSchema() map[string]any {
 	return shortcutObject([]string{"request_id", "expected_revision", "ids", "parent_id"}, managementProps(map[string]any{"ids": managementIDsSchema(), "parent_id": prop("string", "Target private folder ID or empty string for root")}))
 }
 func (*ShortcutDelete) InputSchema() map[string]any {
-	return shortcutObject([]string{"request_id", "expected_revision", "ids"}, managementProps(map[string]any{"ids": managementIDsSchema(), "recursive": prop("boolean", "Default false; true explicitly deletes folder descendants")}))
+	return shortcutObject([]string{"request_id", "expected_revision", "ids"}, managementProps(map[string]any{"ids": managementIDsSchema(), "recursive": map[string]any{"type": "boolean"}}))
 }
 func (*ShortcutMerge) InputSchema() map[string]any {
-	return shortcutObject(nil, managementProps(map[string]any{"apply": prop("boolean", "Default false: preview only; true applies the exact host-issued plan"), "plan_id": prop("string", "Required for apply: opaque plan ID returned by preview")}))
+	return shortcutObject(nil, managementProps(map[string]any{"apply": map[string]any{"type": "boolean"}, "plan_id": map[string]any{"type": "string"}}))
 }
 
 func shortcutManagementBackendAvailable(b ShortcutManagementBackend) bool {
@@ -197,13 +200,13 @@ func shortcutManagementText(s string, max int) bool {
 }
 func validateManagementMutation(r shortcuts.MutationRequest) error {
 	if !shortcutManagementID(r.RequestID) || r.ExpectedRevision < 0 || r.ExpectedRevision >= shortcutManagementMaxRevision {
-		return errors.New("invalid shortcut request_id or expected_revision")
+		return errors.New("invalid shortcut request_id or expected_revision: request_id is 1-160 letters, digits, underscores or hyphens, reused only to retry the identical call; expected_revision is the current whole-library revision from shortcut_query action=list")
 	}
 	return nil
 }
 func validateManagementIDs(ids []string) error {
 	if len(ids) < 1 || len(ids) > shortcutManagementMaxIDs {
-		return errors.New("expected 1-512 private IDs")
+		return errors.New("expected 1-512 private IDs in ids")
 	}
 	seen := map[string]bool{}
 	for _, id := range ids {
@@ -278,7 +281,7 @@ func (t *ShortcutFolderCreate) Execute(ctx context.Context, raw json.RawMessage)
 		return Result{}, err
 	}
 	if !shortcutManagementText(a.Name, 120) || !shortcutManagementParent(a.ParentID) {
-		return Result{}, errors.New("invalid private folder name or parent")
+		return Result{}, errors.New("invalid private folder name or parent: a name is not empty, at most 120 characters and has no control characters; parent_id is a private folder ID, omitted for the root")
 	}
 	v, err := t.Backend.FolderCreate(ctx, a)
 	if err != nil {
@@ -305,7 +308,7 @@ func (t *ShortcutFolderRename) Execute(ctx context.Context, raw json.RawMessage)
 		return Result{}, err
 	}
 	if !shortcutManagementID(a.ID) || !shortcutManagementText(a.Name, 120) {
-		return Result{}, errors.New("invalid private folder ID or name")
+		return Result{}, errors.New("invalid private folder ID or name: a name is not empty, at most 120 characters and has no control characters")
 	}
 	v, err := t.Backend.FolderRename(ctx, a)
 	if err != nil {
@@ -352,7 +355,7 @@ func (t *ShortcutUpdate) Execute(ctx context.Context, raw json.RawMessage) (Resu
 		probe.Language = *a.Language
 	}
 	if !skills.ValidInputShortcut(probe) {
-		return Result{}, errors.New("invalid shortcut title, icon or highlighting language")
+		return Result{}, errors.New("invalid shortcut metadata: " + skills.ShortcutFieldProblem(probe.Title, probe.Icon, probe.Language))
 	}
 	v, err := t.Backend.Update(ctx, a)
 	if err != nil {

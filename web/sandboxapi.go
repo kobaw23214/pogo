@@ -37,11 +37,17 @@ type sandboxView struct {
 	Proc bool `json:"proc"`
 	// Net reports whether the sandbox allows network (POGO_SANDBOX_NET=1).
 	Net bool `json:"net"`
+	// Isolation is how ordinary conversations' commands are kept apart on
+	// this host: "session", "shared", "none" or "no_commands"
+	// (room_shell.go); empty off Linux. IsolationReason says why when they
+	// are not.
+	Isolation       string `json:"isolation,omitempty"`
+	IsolationReason string `json:"isolation_reason,omitempty"`
 }
 
 func (s *Server) sandboxSnapshot() sandboxView {
 	p := tools.InitSandbox()
-	return sandboxView{
+	view := sandboxView{
 		EnvMode:     tools.SandboxPolicyFromEnv().Mode,
 		Override:    tools.SandboxOverride(),
 		Effective:   p.Mode,
@@ -50,6 +56,10 @@ func (s *Server) sandboxSnapshot() sandboxView {
 		Proc:        p.Proc,
 		Net:         p.Net,
 	}
+	if s.mgr != nil {
+		view.Isolation, view.IsolationReason = s.mgr.isolationState()
+	}
+	return view
 }
 
 func (s *Server) handleGetSandbox(w http.ResponseWriter, _ *http.Request) {
@@ -68,6 +78,8 @@ func (s *Server) handlePutSandbox(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	s.prefsMu.Lock()
+	defer s.prefsMu.Unlock()
 	if err := tools.SetSandboxOverride(body.Mode); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return

@@ -176,7 +176,7 @@ func (r *sentinelRuntime) authorized(s sentinel.Spec) (*identity.Scope, error) {
 	if !ok || a.Status != "ready" {
 		return nil, errors.New("哨兵所属 Agent 已暂停或删除")
 	}
-	if !sentinelToolsSelected(a.Tools) {
+	if !r.m.legacySentinelEnabled(a) {
 		return nil, errors.New("Agent 的哨兵工具权限已撤销")
 	}
 	if err := r.m.validateSentinelWorkspace(s.Workspace); err != nil {

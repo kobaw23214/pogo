@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
@@ -43,6 +44,14 @@ import (
 const keepalive = 20 * time.Second
 
 type ServerOptions struct {
+	// For a Docker port published exclusively on host loopback. Both the
+	// NAT peer and the original loopback authority must match exactly.
+	ComputerLocalPeer string
+	ComputerLocalHost string
+	// Optional, independent of the login rate-limit proxy list. Only the
+	// exact private Pogo gateway may relay a listed HTTP authority.
+	ComputerGatewayPeer  string
+	ComputerGatewayHosts map[string]bool
 	// TLSConfig enables an HTTPS and TURN/TLS listener on the same web port.
 	// Nil retains ordinary HTTP and TURN/TCP for local deployments.
 	TLSConfig *tls.Config
@@ -52,6 +61,9 @@ type ServerOptions struct {
 	// Token is required on every request, including the SSE stream. Empty means
 	// no authentication, which the caller must only allow for a loopback bind.
 	Token string
+	// AgentDeleteKeySHA256 is the digest of the operator's deletion key.
+	// A zero digest disables manual Agent deletion.
+	AgentDeleteKeySHA256 [32]byte
 	// DevProxy points the non-API routes at a vite dev server during development.
 	DevProxy string
 	// Panels are external web applications shown as dock sheets (-web-panel,
@@ -75,6 +87,10 @@ type ServerOptions struct {
 	PanelAutoRegister bool
 	// AllowedOrigins are extra browser origins accepted besides same-origin.
 	AllowedOrigins []string
+	// TrustedProxies are the reverse proxies whose X-Forwarded-For the login
+	// lockout believes (POGO_TRUSTED_PROXIES; trusted_proxies.go). Empty, the
+	// default, counts each connection's own address.
+	TrustedProxies []netip.Prefix
 	// UsersFile enables password login when set: the login page replaces the
 	// token gate, accounts live in this JSON file (see web/auth.go), and each
 	// account gets its own session space — the one switch that turns the
@@ -93,6 +109,9 @@ type ServerOptions struct {
 	// in-memory shares that do not survive a restart — fine for tests, wrong
 	// for a deployment, so serve.go always sets it.
 	SharesStore string
+	// RoomsStore persists group conversations and their members (web/rooms.go).
+	// Empty means in-memory rooms, for tests; serve.go always sets it.
+	RoomsStore string
 	// MCPClientStore is where the MCP *client* configuration lives (mcp.json —
 	// the external servers this agent connects to, edited through /api/mcp;
 	// see mcpclient/). Empty falls back to mcpclient.Path(), the same default
@@ -123,9 +142,11 @@ type ServerOptions struct {
 //
 // A panel runs in the page's origin — register only backends you trust with the
 // token that page already holds, the same bar -skill clears by rewriting the
-// system prompt. Panel content is served without the token for the same reason
-// the page and its assets are: it is content, not operations. A backend with
-// mutations must do its own auth.
+// system prompt. Without accounts, panel content is served without the token
+// for the same reason the page and its assets are: it is content, not
+// operations. Where accounts exist it is for people signed in (panel_signin.go):
+// the proxy reaches the server's network. Either way Pogo's own credentials
+// are never forwarded, so a backend with mutations must do its own auth.
 type Panel struct {
 	Name      string `json:"name"`                 // shown in the sheet rail; no "/" or "="
 	URL       string `json:"url"`                  // absolute http(s) backend
@@ -156,7 +177,24 @@ func validatePanel(p Panel) error {
 }
 
 type Server struct {
-	htmlPreviewStreamCounts    map[string]int
+	computerTasks    sync.Map // one-use selection tickets, never serialized
+	diveDisplays     diveDisplays
+	computerPreviews sync.Map // *computerViewer to context.CancelFunc, no frames or credentials
+	computerLog      computerActivityLog
+	events           *mcpEventRuntime
+	// prefsMu serializes every read-modify-write of prefs.json, and the
+	// wholesale save, with the live value each one sets: two settings saved
+	// at once must not lose one of them, nor leave the process and the file
+	// saying different things.
+	prefsMu         sync.Mutex
+	projectGitLocks [32]sync.RWMutex
+	// webhooks sends an account's notifications to its own webhook while no
+	// page of theirs would (notify_webhook.go).
+	webhooks                *webhookNotifier
+	htmlPreviewStreamCounts map[string]int
+	// agentPreviewKey signs what lets an Agent's native browser into a
+	// preview; a restart forgets it (web_workspace_preview_agent.go).
+	agentPreviewKey            []byte
 	htmlPreviewMu              sync.Mutex
 	htmlPreviews               map[string]*htmlPreviewCapability
 	htmlPreviewClosed          bool
@@ -216,6 +254,14 @@ type Server struct {
 	// shares is the shared-answer snapshot store (web/share.go). Never nil:
 	// NewServer fills it even without a path, so handlers need no guard.
 	shares *shareStore
+	// rooms holds group conversations' membership (web/rooms.go).
+	rooms *roomStore
+	// activity pushes per-account nudges (web/activity_stream.go).
+	activity activityBroker
+	// auto times rooms whose Agent may speak up unasked (web/room_auto.go).
+	auto roomAutoSpeaker
+	// purges are the Agents being deleted (web/agent_purge.go).
+	purges agentPurges
 }
 
 func NewServer(mgr *Manager, opts ServerOptions) (*Server, error) {
@@ -239,6 +285,10 @@ func NewServer(mgr *Manager, opts ServerOptions) (*Server, error) {
 		// The memory-distillation switch lives in the same file; sessions read
 		// it live at a run's end, so applying it here only sets the baseline.
 		mgr.SetMemoryAuto(p.MemoryAuto)
+		mgr.SetMemoryConsolidate(p.MemoryConsolidate)
+		// The workflow time limit too: read when each execution starts.
+		mgr.SetWorkflowTimeLimit(p.WorkflowTimeLimitMinutes)
+		mgr.setAssistantMaxRunning(p.AssistantMaxRunning)
 	}
 	ready := false
 	defer func() {
@@ -251,19 +301,65 @@ func NewServer(mgr *Manager, opts ServerOptions) (*Server, error) {
 		return nil, err
 	}
 	s.auth = auth
+	// A line's quota window going past the warning line is told to this
+	// server's administrators (usage_api.go); set once the accounts are known.
+	mgr.usage.setNotify(s.usageAlert)
 	if err := s.initOffice(); err != nil {
 		return nil, err
 	}
+	// Read each time a server asks for input on the shared pool: accounts can
+	// be added at runtime, and a users table can arrive after startup.
+	mgr.SetMCPAccountCount(s.mcpPeople)
 	// users.json accounts may carry their own MCP client credentials
 	// ("mcp_tokens"): arm the per-owner pools the moment the store exists.
 	if auth.Enabled() {
 		mgr.SetMCPUserTokens(auth.allMcpTokens)
 	}
+	// Sessions tell their room's members when something happened there. Set
+	// whatever the accounts say now: a users file can arrive later, and with
+	// no rooms the hook finds nobody to tell.
+	mgr.roomNudge = s.nudgeRoom
+	mgr.personalAssistantOperator = s.operatorScope
+	// And an account's own conversations tell its pages when they start or
+	// stop running or waiting, over the same stream.
+	mgr.sessionNudge = s.nudgeOwner
+	// And, while no page of theirs would say it, their own webhook (notify_webhook.go).
+	// Its addresses live beside the conversations, outside every workspace.
+	s.webhooks = newWebhookNotifier(&fileWebhookStore{dir: filepath.Join(mgr.cfg.SessionDir, ".notify")})
+	s.webhooks.stream = func(key string) bool { return s.activity.has("owner\x00" + key) }
+	s.webhooks.generic = s.webhookGenericAllowed
+	s.webhooks.facts = mgr.webhookFacts
+	mgr.sessionWebhook = s.webhooks.observe
+	// A further Agent's conversation shares the room's log and ledger, which
+	// live beside the room's first conversation (room_agents.go).
+	mgr.roomPrimary = func(sid string) (string, bool) {
+		rec, ok := s.roomOf(sid)
+		return rec.SessionID, ok
+	}
+	// A member's own Agent goes by its member's name in the room
+	// (room_member_agents.go).
+	mgr.roomAgentLabel = s.roomAgentLabel
+	// Every Agent in a room can look at the room it is in (room_tool.go).
+	mgr.roomTool = s.roomToolBackend
+	mgr.projectGitTool = s.projectGitBackend
+	mgr.dshSettingsTool = s.dshSettingsFor
 	shares, err := newShareStore(opts.SharesStore)
 	if err != nil {
 		return nil, err
 	}
 	s.shares = shares
+	// A conversation's shares go with it, whichever path deletes it.
+	mgr.afterSessionDelete = func(id string) {
+		if err := shares.removeSessions([]string{id}); err != nil {
+			fmt.Fprintf(os.Stderr, "shares: remove deleted conversation %s's shares: %v\n", id, err)
+		}
+	}
+	rooms, err := newRoomStore(opts.RoomsStore)
+	if err != nil {
+		return nil, err
+	}
+	s.rooms = rooms
+	s.purges.log = newAgentPurgeLog(mgr.cfg.SessionDir)
 	if err := mgr.finishStudioShareReset(shares); err != nil {
 		return nil, fmt.Errorf("remove legacy Skill shares: %w", err)
 	}
@@ -322,27 +418,67 @@ func NewServer(mgr *Manager, opts ServerOptions) (*Server, error) {
 	s.loadPanelStore()
 	s.routes()
 	s.registerAgentWorkflowRoutes()
+	s.registerMCPEventRoutes(s.mux)
 	ready = true
 	// Arm scheduled Agent work only after Office and per-account MCP setup.
 	mgr.mu.Lock()
-	mgr.scheduleOwnerValid = func(owner *identity.Scope) bool {
-		if !s.multiuser() {
-			return owner == nil
-		}
-		if owner == nil || !owner.Valid() {
-			return false
-		}
-		auth.mu.RLock()
-		defer auth.mu.RUnlock()
-		for _, rec := range auth.users {
-			if identity.LocalScope(rec.Username) == *owner {
-				return true
-			}
-		}
+	mgr.scheduleOwnerValid = s.accountUsable
+	s.events = newMCPEventRuntime(s)
+	mgr.eventRuntime = s.events
+	mgr.mu.Unlock()
+	go s.events.loop()
+	// Deletions of Agents a stop of the server interrupted go on.
+	go s.resumeAgentPurges()
+	return s, nil
+}
+
+// accountUsable reports whether owned work — schedules, background tasks,
+// internal workflows and the reads behind their panels — may act for owner:
+// without accounts only the unowned space; with accounts, an account the
+// users file holds, or the default admin the deployment's own key signs in
+// as (authenticate). That admin is the admin by name (isAdmin) and its name
+// cannot be taken by a new account, so its space is live for as long as the
+// key is set, also when the file has no "admin" row (walkthrough #28: the
+// conversation page's workflow status read was refused with "当前账号不可用").
+func (s *Server) accountUsable(owner *identity.Scope) bool {
+	if !s.multiuser() {
+		return owner == nil
+	}
+	if owner == nil || !owner.Valid() {
 		return false
 	}
-	mgr.mu.Unlock()
-	return s, nil
+	if s.opts.Token != "" && *owner == identity.LocalScope(bootstrapUser) {
+		return true
+	}
+	s.auth.mu.RLock()
+	defer s.auth.mu.RUnlock()
+	for _, rec := range s.auth.users {
+		if identity.LocalScope(rec.Username) == *owner {
+			return true
+		}
+	}
+	return false
+}
+
+// operatorScope checks the current local operator grant for a session owner.
+func (s *Server) operatorScope(owner *identity.Scope) bool {
+	if !s.multiuser() {
+		return owner == nil
+	}
+	if owner == nil || !owner.Valid() || owner.IsRoom() {
+		return false
+	}
+	if s.opts.Token != "" && *owner == identity.LocalScope(bootstrapUser) {
+		return true
+	}
+	s.auth.mu.RLock()
+	defer s.auth.mu.RUnlock()
+	for _, account := range s.auth.users {
+		if (account.Admin || account.Username == bootstrapUser) && identity.LocalScope(account.Username) == *owner {
+			return true
+		}
+	}
+	return false
 }
 
 // newPanelProxy strips the /panels/<name> prefix and forwards to the backend,
@@ -363,10 +499,16 @@ func newPanelProxy(p Panel) *httputil.ReverseProxy {
 			pr.SetURL(target) // joins target's base path with Out's path
 			pr.Out.Host = target.Host
 		},
+		// A backend cannot set Pogo's sign-in or panel cookie (panel_signin.go).
+		ModifyResponse: func(res *http.Response) error {
+			dropAppSetCookies(res.Header)
+			return nil
+		},
 	}
 }
 
 func (s *Server) routes() {
+	s.computerRoutes()
 	s.officeRoutes()
 	s.nativeBrowserRoutes()
 	s.browserBookmarkRoutes()
@@ -374,6 +516,12 @@ func (s *Server) routes() {
 	s.informationRoutes()
 	s.uiIconRoutes()
 	s.studioRoutes()
+	s.assistantRoutes()
+	s.roomRoutes()
+	s.avatarRoutes()
+	s.notifyWebhookRoutes()
+	s.superRoutes()
+	s.webDependencyRoutes()
 	// Auth surface first: status is what the SPA's gate branch reads before it
 	// knows anything else about the deployment.
 	s.mux.HandleFunc("GET /api/auth/status", s.handleLoginStatus)
@@ -385,8 +533,17 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/models", s.handleModels)
 	// 账号清单（"账户与安全"面板）：管理员专属，与运维配置同一门槛。
 	s.mux.HandleFunc("GET /api/accounts", s.admin(s.handleListAccounts))
+	// 建号：同一面板的"新建账号"；管理员专属。新账号是普通用户，带它自己的
+	// 访问密钥（对方在登录页的"访问密钥"一栏输入它）。
+	s.mux.HandleFunc("POST /api/accounts", s.admin(s.handleCreateAccount))
 	// 删号：同一面板的操作列；同样是管理员专属，且服务端拒绝删管理员行。
 	s.mux.HandleFunc("DELETE /api/accounts/{username}", s.admin(s.handleDeleteAccount))
+	// The usage page (usage_api.go): anyone reads their own usage, an
+	// administrator everyone's; only an administrator sets line quotas.
+	s.mux.HandleFunc("GET /api/usage", s.handleUsage)
+	s.mux.HandleFunc("GET /api/usage/lines", s.handleUsageLines)
+	s.mux.HandleFunc("GET /api/usage/activity", s.admin(s.handleUsageActivity))
+	s.mux.HandleFunc("PUT /api/usage/quotas", s.admin(s.handleUsageQuotas))
 	// Session attachments: uploaded into the session's own workspace under
 	// uploads/ (web/attachments.go), served back by the files endpoints like
 	// any other workspace file. The GET lists them — the session-files
@@ -398,7 +555,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("DELETE /api/sessions/{sid}/html-previews/{previewID}", s.handleDeleteHTMLPreview)
 	s.mux.HandleFunc("GET /api/html-previews/{capability}/{asset...}", s.handleHTMLPreviewAsset)
 	s.mux.HandleFunc("OPTIONS /api/html-previews/{capability}/{asset...}", s.handleHTMLPreviewAsset)
-	s.mux.HandleFunc("POST /api/sessions/{sid}/starter-assets", s.admin(s.handleStarterAssetsSave))
+	// Saving starter assets edits starter cards: the Agent's owner for an
+	// Agent conversation, the operator otherwise (handleStarterAssetsSave).
+	s.mux.HandleFunc("POST /api/sessions/{sid}/starter-assets", s.handleStarterAssetsSave)
 	s.mux.HandleFunc("POST /api/sessions/{sid}/starter-assets/resolve", s.handleStarterAssetsResolve)
 	// The allowlist the composer's door check, the picker's accept attribute
 	// and saveAttachment all read — one list, fetched rather than hardcoded,
@@ -407,13 +566,18 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("PUT /api/attachments/policy", s.admin(s.handlePutAttachmentPolicy))
 	s.mux.HandleFunc("GET /api/skills", s.handleSkills)
 	s.authoredSkillRoutes()
+	s.pluginRoutes()
 	s.webServiceRoutes()
+	s.webUnitRoutes()
 	s.mux.HandleFunc("GET /api/tools", s.handleTools)
 	s.mux.HandleFunc("GET /api/skills/content", s.handleSkillContent)
 	s.mux.HandleFunc("POST /api/skills/upload", s.admin(s.handleSkillUpload))
 	s.mux.HandleFunc("POST /api/skills/upload/resolve", s.admin(s.handleSkillUploadResolve))
 	s.mux.HandleFunc("GET /api/skills/sample", s.handleSkillSample)
+	s.mux.HandleFunc("GET /api/runtime/environment", s.admin(s.handleRuntimeEnvironment))
+	s.mux.HandleFunc("POST /api/runtime/environment/refresh", s.admin(s.handleRuntimeEnvironment))
 	s.mux.HandleFunc("GET /api/config", s.admin(s.handleGetConfig))
+	s.mux.HandleFunc("GET /api/config/key-env", s.admin(s.handleKeyEnv))
 	s.mux.HandleFunc("PUT /api/config", s.admin(s.handleSaveConfig))
 	s.mux.HandleFunc("POST /api/config/probe", s.admin(s.handleProbeConfig))
 	s.mux.HandleFunc("POST /api/config/probe-metadata", s.admin(s.handleProbeMetadata))
@@ -425,6 +589,10 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("PUT /api/prefs", s.admin(s.handleSavePrefs))
 	s.mux.HandleFunc("PUT /api/max-turns", s.admin(s.handlePutMaxTurns))
 	s.mux.HandleFunc("PUT /api/memory-auto", s.admin(s.handlePutMemoryAuto))
+	s.mux.HandleFunc("GET /api/workflow-settings", s.handleGetWorkflowSettings)
+	s.mux.HandleFunc("PUT /api/workflow-settings", s.admin(s.handlePutWorkflowSettings))
+	s.mux.HandleFunc("GET /api/assistant-settings", s.handleGetAssistantSettings)
+	s.mux.HandleFunc("PUT /api/assistant-settings", s.admin(s.handlePutAssistantSettings))
 	s.memoryManagementRoutes()
 	// The MCP *client* editor (mcp.json — connecting to other servers). Under
 	// /api so the token + Origin middleware covers it like every other
@@ -434,7 +602,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/mcp", s.admin(s.handleGetMCPClient))
 	s.mux.HandleFunc("PUT /api/mcp", s.admin(s.handleSaveMCPClient))
 	s.mux.HandleFunc("GET /api/mcp/status", s.admin(s.handleMCPClientStatus))
+	s.mux.HandleFunc("GET /api/mcp/tools", s.admin(s.handleMCPClientTools))
 	s.mux.HandleFunc("POST /api/mcp/probe", s.admin(s.handleMCPClientProbe))
+	s.mux.HandleFunc("POST /api/mcp/reconnect", s.admin(s.handleMCPClientReconnect))
 	s.mux.HandleFunc("GET /api/sandbox", s.handleGetSandbox)
 	s.mux.HandleFunc("PUT /api/sandbox", s.admin(s.handlePutSandbox))
 	s.mux.HandleFunc("POST /api/prefs/prune-spill", s.admin(s.handlePruneSpill))
@@ -442,13 +612,16 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("PUT /api/starters", s.admin(s.handleSaveStarters))
 	s.registerScheduleRoutes()
 	s.registerTaskCenterRoutes()
+	s.registerTaskInboxRoutes()
 	s.registerSentinelSessionRoutes()
 	s.mux.HandleFunc("GET /api/panels", s.handlePanels)
 	s.mux.HandleFunc("POST /api/panels", s.admin(s.handlePanelRegister))
 	s.mux.HandleFunc("DELETE /api/panels/{name}", s.admin(s.handlePanelDelete))
-	// Panel proxy: content, not operations, so like the page itself it is not
-	// token-gated (see the Panel doc). Bare /panels/<name> redirects to the
-	// trailing slash so relative links inside resolve under the prefix.
+	// Panel proxy: content, not operations, so without accounts it is not
+	// token-gated, like the page itself; where accounts exist withToken asks
+	// for a sign-in (see the Panel doc and panel_signin.go). Bare
+	// /panels/<name> redirects to the trailing slash so relative links inside
+	// resolve under the prefix.
 	s.mux.Handle("/panels/{name}/", http.HandlerFunc(s.handlePanel))
 	s.mux.Handle("/panels/{name}", http.HandlerFunc(s.handlePanelRedirect))
 	// "GET /api/sessions/sample" is a literal and so wins over the {sid}
@@ -457,6 +630,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/sessions/sample", s.handleSessionSample)
 	// Like sample above, a literal that wins over the {sid} patterns below.
 	s.mux.HandleFunc("GET /api/sessions/activity", s.handleSessionsActivity)
+	s.mux.HandleFunc("GET /api/sessions/runs", s.handleSessionRuns) // session_runs.go
 	s.mux.HandleFunc("GET /api/sessions/search", s.handleSearchSessions)
 	s.mux.HandleFunc("GET /api/sessions", s.handleListSessions)
 	s.mux.HandleFunc("POST /api/sessions", s.handleCreateSession)
@@ -465,37 +639,57 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/sessions/{sid}/transcript", s.handleTranscript)
 	s.mux.HandleFunc("GET /api/sessions/{sid}/subagents/{agentID}/transcript", s.handleSubagentTranscript)
 	s.mux.HandleFunc("GET /api/sessions/{sid}/shell-tasks", s.handleShellTasks)
+	s.mux.HandleFunc("GET /api/sessions/{sid}/context", s.handleSessionContext) // context_usage.go
+	s.mux.HandleFunc("GET /api/sessions/{sid}/context/detail", s.handleSessionContextDetail)
 	s.mux.HandleFunc("GET /api/sessions/{sid}/shell-tasks/{taskID}/output", s.handleShellTaskOutput)
 	s.mux.HandleFunc("POST /api/sessions/{sid}/shell-tasks/{taskID}/stop", s.handleShellTaskStop)
 	s.mux.HandleFunc("GET /api/sessions/{sid}/export", s.handleSessionExport)
 	// The Markdown reading copy of the same session the JSON export backs up.
 	// Its own literal path, so the dot never lands inside a {sid} match.
 	s.mux.HandleFunc("GET /api/sessions/{sid}/export.md", s.handleSessionExportMarkdown)
-	// Shared answers (web/share.go): create is owner-only, view is the one
-	// public API path (see withToken). Links live until the shares file says
-	// otherwise — there is no revoke endpoint.
+	// Shared answers (web/share.go): create, list and take back are the
+	// owner's, view is the one public API path (see withToken). A link lives
+	// until its owner takes it back or its conversation or maker is deleted.
 	s.mux.HandleFunc("POST /api/sessions/{sid}/share", s.handleShareCreate)
+	s.mux.HandleFunc("GET /api/sessions/{sid}/shares", s.handleShareList)
+	s.mux.HandleFunc("DELETE /api/sessions/{sid}/shares/{id}", s.handleShareRevoke)
+	s.mux.HandleFunc("POST /api/sessions/{sid}/copy", s.handleSessionCopy) // session_copy.go
 	s.mux.HandleFunc("GET /api/share/{id}", s.handleShareView)
 	s.mux.HandleFunc("PATCH /api/sessions/{sid}", s.handleUpdateSession)
 	s.mux.HandleFunc("DELETE /api/sessions/{sid}", s.handleDeleteSession)
 	s.mux.HandleFunc("POST /api/sessions/{sid}/messages", s.handleMessages)
 	s.mux.HandleFunc("GET /api/sessions/{sid}/stream", s.handleStream)
+	s.mux.HandleFunc("GET /api/sessions/{sid}/full", s.handleSessionFull)
 	s.mux.HandleFunc("GET /api/sessions/{sid}/terminal", s.handleTerminal)
 	s.mux.HandleFunc("POST /api/sessions/{sid}/control", s.handleControl)
+	// A question about the conversation that is not part of it (side_question.go).
+	s.mux.HandleFunc("POST /api/sessions/{sid}/side-question", s.handleSideQuestion)
+	// A chart, diagram, formula or data table of an answer that does not draw,
+	// written again by a model once the answer is complete (diagram_repair.go).
+	s.mux.HandleFunc("POST /api/sessions/{sid}/diagram-repair", s.handleDiagramRepair)
+	// A review of the conversation's changes, asked for by hand (code_review.go).
+	s.mux.HandleFunc("GET /api/sessions/{sid}/code-review", s.handleCodeReview)
+	s.mux.HandleFunc("POST /api/sessions/{sid}/code-review", s.handleCodeReview)
+	s.mux.HandleFunc("DELETE /api/sessions/{sid}/code-review", s.handleCodeReview)
+	s.mux.HandleFunc("POST /api/sessions/{sid}/code-review/findings/{fid}", s.handleCodeReviewFinding)
 	s.mux.HandleFunc("GET /api/sessions/{sid}/memory", s.handleMemory)
 	s.mux.HandleFunc("PUT /api/sessions/{sid}/memory", s.handleMemory)
 	s.mux.HandleFunc("DELETE /api/sessions/{sid}/memory", s.handleMemory)
-	s.mux.HandleFunc("GET /api/files", s.handleFiles)
-	s.mux.HandleFunc("GET /api/files/content", s.handleFileContent)
-	s.mux.HandleFunc("PUT /api/files/content", s.handleFileSave)
-	s.mux.HandleFunc("POST /api/files/mkdir", s.handleFileMkdir)
-	s.mux.HandleFunc("POST /api/files/rename", s.handleFileRename)
-	s.mux.HandleFunc("DELETE /api/files", s.handleFileDelete)
-	s.mux.HandleFunc("GET /api/files/index", s.handleFileIndex)
-	s.mux.HandleFunc("GET /api/files/render", s.handleFileRender)
-	s.mux.HandleFunc("GET /api/workspace/changes", s.handleWorkspaceChanges)
-	s.mux.HandleFunc("GET /api/workspace/diff", s.handleWorkspaceDiff)
-	s.mux.HandleFunc("POST /api/workspace/journal/clear", s.handleWorkspaceJournalClear)
+	s.mux.HandleFunc("GET /api/files", s.roomGate(s.handleFiles))
+	s.mux.HandleFunc("GET /api/files/content", s.roomGate(s.handleFileContent))
+	s.mux.HandleFunc("PUT /api/files/content", s.roomGate(s.handleFileSave))
+	s.mux.HandleFunc("POST /api/files/mkdir", s.roomGate(s.handleFileMkdir))
+	s.mux.HandleFunc("POST /api/files/upload", s.roomGate(s.handleFileUpload))
+	s.mux.HandleFunc("POST /api/files/rename", s.roomGate(s.handleFileRename))
+	s.mux.HandleFunc("DELETE /api/files", s.roomGate(s.handleFileDelete))
+	s.mux.HandleFunc("GET /api/files/index", s.roomGate(s.handleFileIndex))
+	s.mux.HandleFunc("GET /api/files/render", s.roomGate(s.handleFileRender))
+	s.mux.HandleFunc("GET /api/workspace/changes", s.roomGate(s.handleWorkspaceChanges))
+	s.registerProjectGit()
+	s.mgr.reviewReserved = s.projectGitReserved
+	s.mux.HandleFunc("GET /api/sessions/{sid}/turn-changes", s.handleTurnChanges)
+	s.mux.HandleFunc("GET /api/workspace/diff", s.roomGate(s.handleWorkspaceDiff))
+	s.mux.HandleFunc("POST /api/workspace/journal/clear", s.roomGate(s.handleWorkspaceJournalClear))
 	// The MCP endpoints. Both handlers police their own methods; everything
 	// else about access (token, Origin) is the middleware stack below, exactly
 	// as for /api — an ungated MCP endpoint would be the same remote shell an
@@ -567,7 +761,7 @@ func sessionlessGETCompatibility(next http.Handler) http.Handler {
 // working directory — so an unauthenticated instance is remote code execution as
 // a service.
 func (s *Server) Handler() http.Handler {
-	return s.withReleaseMaintenance(s.withOrigin(s.withToken(s.guardStudioSessions(s.mux))))
+	return s.withReleaseMaintenance(s.withOrigin(s.withToken(s.guardStudioSessions(s.guardRoomViewers(s.mux)))))
 }
 
 func (s *Server) withToken(next http.Handler) http.Handler {
@@ -663,6 +857,39 @@ func (s *Server) withToken(next http.Handler) http.Handler {
 				return
 			}
 			next.ServeHTTP(w, r)
+			return
+		}
+		// The panel proxy reaches backends on the server's network: where
+		// accounts exist, only for someone signed in, on any of the ordinary
+		// channels or the panel cookie (panel_signin.go). One answer for
+		// every /panels/ path, so it says nothing of which names exist.
+		if isPanelPath(r.URL.Path) && s.multiuser() {
+			id, ok := s.panelCaller(r)
+			if !ok {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), requestIdentityKey, &id)))
+			return
+		}
+		// An Agent's native browser has no account: its cookie lets it into
+		// one preview, and the handler asks about that one alone.
+		if isAgentPreviewEntry(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if isWorkspacePreviewCheck(r) {
+			if grant, ok := s.agentPreviewCookie(r); ok {
+				next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), agentPreviewGrantKey{}, grant)))
+				return
+			}
+			id, ok := s.workspacePreviewCaller(r)
+			if !ok {
+				w.Header().Set("Cache-Control", "no-store")
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), requestIdentityKey, &id)))
 			return
 		}
 		// Only the API is gated. The page and its bundle are not: a browser
@@ -937,6 +1164,7 @@ func (s *Server) Serve(ctx context.Context, addr string) error {
 
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	type model struct {
+		SeesImages    bool     `json:"sees_images,omitempty"`
 		ID            string   `json:"id"`
 		Provider      string   `json:"provider"`
 		Aliases       []string `json:"aliases,omitempty"`
@@ -951,15 +1179,20 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		// browser something is wrong but not what to do, and unlike the terminal it
 		// cannot print a hint of its own.
 		KeyEnv string `json:"key_env,omitempty"`
+		// Placeholder marks a model of the stand-in provider an installation
+		// without keys ships (config.Provider.Placeholder). It is reported as
+		// not configured; this says why, so a page can say "no model is
+		// connected yet" rather than "a key is missing".
+		Placeholder bool `json:"placeholder,omitempty"`
 	}
 	out := make([]model, 0, len(config.Catalog()))
 	for _, m := range config.Catalog() {
 		e := model{
-			ID: m.ID, Provider: m.Provider, Aliases: m.Aliases,
+			ID: m.ID, Provider: m.Provider, Aliases: m.Aliases, SeesImages: m.SeesImages(),
 			ContextWindow: m.ContextWindow, Configured: config.Configured(m.Provider),
-			SubagentModel: m.SubagentModel,
+			SubagentModel: m.SubagentModel, Placeholder: config.Placeholder(m.Provider),
 		}
-		if !e.Configured {
+		if !e.Configured && !e.Placeholder {
 			e.KeyEnv = config.KeyEnv(m.Provider)
 		}
 		out = append(out, e)
@@ -992,6 +1225,10 @@ func (s *Server) handlePanels(w http.ResponseWriter, r *http.Request) {
 		out = append(out, panel{Name: p.Name, Path: "/panels/" + p.Name + "/", Entry: panelEntryPath(p), ProxyMode: panelMode(p)})
 	}
 	s.panelMu.RUnlock()
+	// A page signed in with a key loads this at boot; the panel cookie is how
+	// its panel frames are signed in (panel_signin.go).
+	s.grantPanelsOnKey(w, r)
+	s.grantWorkspacePreviewOnKey(w, r)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"panels": out,
 		// The pane reads this before deciding a cross-origin navigate may
@@ -1009,7 +1246,7 @@ func (s *Server) handlePanel(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	proxy.ServeHTTP(w, r)
+	proxy.ServeHTTP(w, s.panelRequest(r))
 }
 
 func (s *Server) handlePanelRedirect(w http.ResponseWriter, r *http.Request) {
@@ -1069,9 +1306,6 @@ func (s *Server) handleSkills(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]skill, 0, len(list))
 	for _, sk := range list {
-		if sk.BrowserTask && !s.browserAllowedRequest(r) {
-			continue
-		}
 		out = append(out, skill{
 			Name: sk.Name, Aliases: sk.Aliases, Description: sk.Description, Path: sk.Path,
 			Dir: sk.Dir, Source: sk.Source, ManualOnly: sk.DisableModelInvocation,
@@ -1105,11 +1339,18 @@ func (s *Server) handleTools(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		catalog = s.sessionSynthCatalog(bound)
+		if s.roomWithoutShell(sid) {
+			// No commands in this conversation, so none a skill declares
+			// either (tools.NoCommandScope); the host's document editor,
+			// listed with them, stays.
+			catalog = slices.DeleteFunc(catalog, func(info tools.SynthInfo) bool { return info.WireName != tools.OfficeToolName })
+		}
 		if binding, ok := s.mgr.studio.binding(sid); ok {
 			builtin = tools.BuiltinRuntimeCatalog()
 			state, _ := s.mgr.effectiveStudioTools(sid, binding)
+			noShell := s.roomWithoutShell(sid)
 			builtin = slices.DeleteFunc(builtin, func(info tools.BuiltinInfo) bool {
-				return !slices.Contains(state.Tools, info.Name) || (info.Name == "browser" && !s.browserAllowedRequest(r))
+				return !slices.Contains(state.Tools, info.Name) || (noShell && isShellTool(info.Name))
 			})
 		}
 		mcpOnly, err = s.sessionMCPOnly(r, sid)
@@ -1188,6 +1429,23 @@ func mcpEntryOf(t *tools.MCPTool) mcpToolEntry {
 	return entry
 }
 
+// mcpServerEntryOf projects only display metadata and tool declarations.
+// Connection diagnostics stay with the surfaces that already show them.
+func mcpServerEntryOf(c mcpclient.ServerCatalog) mcpServerEntry {
+	entry := mcpServerEntry{
+		Name:          c.Status.Name,
+		State:         c.Status.State,
+		ServerName:    c.Status.ServerName,
+		ServerVersion: c.Status.ServerVersion,
+		CatalogStale:  c.Status.CatalogStale,
+		Tools:         make([]mcpToolEntry, 0, len(c.Tools)),
+	}
+	for _, t := range c.Tools {
+		entry.Tools = append(entry.Tools, mcpEntryOf(t))
+	}
+	return entry
+}
+
 // mcpServerEntries renders the pool projection for this request: the owner's
 // pool (shared when the account carries no overrides), narrowed to the
 // conversation's server selection. An empty set means an empty array — the
@@ -1200,18 +1458,8 @@ func (s *Server) mcpServerEntries(r *http.Request, only map[string]bool) []mcpSe
 	catalogs := s.mgr.MCPCatalogs(owner, only)
 	out := make([]mcpServerEntry, 0, len(catalogs))
 	for _, c := range catalogs {
-		entry := mcpServerEntry{
-			Name:          c.Status.Name,
-			State:         c.Status.State,
-			ServerName:    c.Status.ServerName,
-			ServerVersion: c.Status.ServerVersion,
-			LastError:     c.Status.LastError,
-			CatalogStale:  c.Status.CatalogStale,
-			Tools:         []mcpToolEntry{},
-		}
-		for _, t := range c.Tools {
-			entry.Tools = append(entry.Tools, mcpEntryOf(t))
-		}
+		entry := mcpServerEntryOf(c)
+		entry.LastError = c.Status.LastError
 		out = append(out, entry)
 	}
 	return out
@@ -1335,6 +1583,12 @@ func (s *Server) handleStarters(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
+	// In pages when the request asks for one (session_pages.go). Without a
+	// limit or a cursor the answer below is what it always was.
+	if q := r.URL.Query(); q.Has("limit") || q.Has("cursor") {
+		s.listSessionPage(w, r)
+		return
+	}
 	list, err := s.mgr.List()
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
@@ -1367,7 +1621,11 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		if info.Title == "" {
 			info.Title = liveTitles[info.ID]
 		}
-		out = append(out, sessionSummary{Info: info, Busy: busy[info.ID]})
+		row := s.mgr.resumeRow(info)
+		s.withRunState(&row, busy)
+		row.Room = s.roomRow(r, &row.Info)
+		withoutServerPath(&row.Info)
+		out = append(out, row)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"sessions": out,
@@ -1378,10 +1636,64 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 // ownedSet is the caller's catalog answer for list-shaped endpoints; nil in
 // single-user mode, where nothing is filtered.
 func (s *Server) ownedSet(r *http.Request) map[string]bool {
+	return s.callerSet(r, s.mgr.OwnedIDs)
+}
+
+// everyOwnedSet is ownedSet without the cap of the catalog's list, for a
+// search over all of the caller's conversations (Manager.EveryOwnedID).
+func (s *Server) everyOwnedSet(r *http.Request) map[string]bool {
+	return s.callerSet(r, s.mgr.EveryOwnedID)
+}
+
+// callerSet is the caller's own conversations, as ownedIDs reads them from
+// the catalog, and their rooms' conversations; nil in single-user mode.
+func (s *Server) callerSet(r *http.Request, ownedIDs func(identity.Scope) map[string]bool) map[string]bool {
 	if scope, ok := s.ownerScope(r); ok {
-		return s.mgr.OwnedIDs(scope)
+		owned := ownedIDs(scope)
+		if old, err := s.hasOldEventAccount(scope); err != nil {
+			return map[string]bool{}
+		} else if old {
+			for id := range owned {
+				if !s.eventSessionVisible(scope, id) {
+					delete(owned, id)
+				}
+			}
+		}
+		// The rooms the caller is in list beside their own conversations.
+		if s.rooms != nil && owned != nil {
+			for _, rec := range s.rooms.forUser(callerName(r)) {
+				for _, sid := range rec.sessionIDs() {
+					owned[sid] = true
+				}
+			}
+		}
+		return owned
+	}
+	if s.multiuser() {
+		// Accounts are on and the request names none: nothing is theirs, as
+		// ownsSession answers. (withToken turns such a request away before
+		// any handler; this is the answer should one ever arrive.)
+		return map[string]bool{}
 	}
 	return nil
+}
+
+// callerHas is callerSet's answer for one conversation, without the cap of
+// the catalog's list: an Agent's page lists every one of the caller's
+// conversations with it, and a run in an old one shows on its row like any
+// other. For the few ids of a poll (the runs in flight, the ids a page asks
+// about), where reading every id the caller owns would cost more than asking
+// about these.
+func (s *Server) callerHas(r *http.Request, id string) bool {
+	return !s.multiuser() || s.ownsSession(r, id)
+}
+
+// reaches is ownsSession's answer for one row of a list, read from owned
+// (everyOwnedSet, asked once for the whole list) in place of a catalog query
+// per row. A nil owned is a server without accounts, where every
+// conversation is the caller's.
+func reaches(owned map[string]bool, id string) bool {
+	return !isBrowserAuthoringID(id) && (owned == nil || owned[id])
 }
 
 // sessionSummary is the sidebar's view of a session: the on-disk Info plus the
@@ -1389,38 +1701,142 @@ func (s *Server) ownedSet(r *http.Request) map[string]bool {
 type sessionSummary struct {
 	session.Info
 	Busy bool `json:"busy,omitempty"`
+	// ResumeAt is when the conversation goes on by itself after a provider's
+	// usage limit, Unix milliseconds (resume_later.go); absent when it does
+	// not.
+	ResumeAt int64 `json:"resume_at,omitempty"`
+	// ResumeKind is the limit that plan waits on (RunLimit.Kind: "usage" for
+	// a used-up allowance), so the sidebar says what the conversation's own
+	// card says.
+	ResumeKind string `json:"resume_kind,omitempty"`
+	// Waiting marks a run in flight held up by a decision only a person can
+	// make, as the activity poll's "waiting" says: on the list too, so the
+	// sidebar's first drawing already puts those rows first and counts them.
+	Waiting bool `json:"waiting,omitempty"`
+	// Unconfirmed marks a conversation that is not running and stopped at a
+	// step waiting for confirmation (the run info's end_reason "unconfirmed",
+	// endUnconfirmed): the sidebar says so on its row and lists it among the
+	// ones waiting for the person, as the conversation's page does.
+	Unconfirmed bool `json:"unconfirmed,omitempty"`
+	// Room marks a group conversation, with the caller's role in it.
+	Room *roomBrief `json:"room,omitempty"`
 }
+
+// withRunState fills in what a list row says about runs: whether one is in
+// flight and whether it waits on a person (from memory), and, when none is,
+// whether the last one stopped at a step waiting for confirmation (a small
+// file beside the transcript, there only while one is on record).
+func (s *Server) withRunState(row *sessionSummary, busy map[string]bool) {
+	row.Busy = busy[row.ID]
+	if sess := s.mgr.loadedSession(row.ID); sess != nil {
+		row.Waiting = sess.Hub().waitingForPerson.Load()
+	}
+	if row.Busy || row.Waiting {
+		return
+	}
+	row.Unconfirmed = session.WaitingAtConfirmation(row.Path)
+}
+
+// withoutServerPath drops what a list row or a search hit carries for the
+// server's own use before it goes to a page: where the transcript lies on the
+// server's disk. No page reads it, and it told an ordinary account the
+// server's directories (the 11-16 walkthrough's N2). Called after the row's
+// last use of it here (withRunState). The workspace (cwd) stays: the page
+// works a row's folder out from it, against the list's cwd.
+func withoutServerPath(info *session.Info) { info.Path = "" }
 
 // handleSessionsActivity serves the cheap poll behind the sidebar's working
 // indicators: just the ids with a run in flight, straight from memory. The
 // full list re-reads every transcript off disk, which a poll firing every few
 // seconds from every open tab has no business doing.
 func (s *Server) handleSessionsActivity(w http.ResponseWriter, r *http.Request) {
-	busy := s.mgr.BusyIDs()
-	infos := make([]session.Info, 0, len(busy))
-	for id := range busy {
-		infos = append(infos, session.Info{ID: id})
+	// Only a page in sight asks (useBoot.ts): the account is looking, so its
+	// webhook stays quiet (notify_webhook.go).
+	s.webhooks.sawPage(sessionResultOwnerKey(s.assistantOwner(r)))
+	active := s.mgr.sessionActivity()
+	infos := make([]session.Info, 0, len(active))
+	for _, row := range active {
+		infos = append(infos, row.Info)
 	}
 	workers, err := s.mgr.backgroundWorkerSet(infos)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	owned := s.ownedSet(r)
-	ids := make([]string, 0, len(busy))
-	for id := range busy {
-		if workers[id] != "" {
+	ids, waiting := make([]string, 0, len(active)), make([]string, 0)
+	for _, row := range active {
+		if workers[row.ID] != "" || !s.callerHas(r, row.ID) {
 			continue
 		}
-		if owned != nil && !owned[id] {
-			continue // somebody else's run is not this sidebar's indicator
+		if row.Busy {
+			ids = append(ids, row.ID)
 		}
-		ids = append(ids, id)
+		if row.Waiting {
+			waiting = append(waiting, row.ID)
+		}
 	}
-	// Sorted, so a poll that changes nothing produces the same bytes — diffs
-	// and tests stay quiet.
 	sort.Strings(ids)
-	writeJSON(w, http.StatusOK, map[string]any{"busy": ids})
+	sort.Strings(waiting)
+	out := map[string]any{"busy": ids}
+	if len(waiting) > 0 {
+		out["waiting"] = waiting
+	}
+	if rooms := s.roomActivity(r); len(rooms) > 0 {
+		out["rooms"] = rooms
+	}
+	// Conversations that go on by themselves at a time, after a provider's
+	// usage limit: the sidebar says when (resume_later.go).
+	// The limit each waits on beside it, as the rows carry it (resume_kind).
+	if plans := s.mgr.resumePlans(); len(plans) > 0 {
+		resuming := map[string]int64{}
+		kinds := map[string]string{}
+		for id, plan := range plans {
+			if s.callerHas(r, id) {
+				resuming[id] = plan.At
+				if plan.Kind != "" {
+					kinds[id] = plan.Kind
+				}
+			}
+		}
+		if len(resuming) > 0 {
+			out["resuming"] = resuming
+		}
+		if len(kinds) > 0 {
+			out["resume_kinds"] = kinds
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// A background child's gate can outlive the session's foreground run.
+func (m *Manager) sessionActivity() []sessionSummary {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var active []sessionSummary
+	for id, sess := range m.sessions {
+		busy, waiting := sess.busyForList.Load(), sess.Hub().waitingForPerson.Load()
+		if busy || waiting {
+			active = append(active, sessionSummary{Info: session.Info{ID: id}, Busy: busy, Waiting: waiting})
+		}
+	}
+	return active
+}
+
+// waitingOnPerson reports whether a run is held up by a person: a
+// confirmation it asked for, or a question that stops it. A question asked in
+// passing (async) does not stop the run, so it does not count.
+func waitingOnPerson(live Live) bool {
+	return blockingRequestCount(live) > 0
+}
+
+func blockingRequestCount(live Live) int {
+	count := len(live.PendingGates)
+	for _, q := range live.PendingUserInputs {
+		if !q.Async {
+			count++
+		}
+	}
+	return count
 }
 
 // handleSearchSessions answers "which session was that" across every saved
@@ -1436,7 +1852,24 @@ func (s *Server) handleSearchSessions(w http.ResponseWriter, r *http.Request) {
 	if v, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && v > 0 && v <= 100 {
 		limit = v
 	}
-	hits, err := s.mgr.Search(q, limit)
+	// With accounts, the caller's own conversations (and the rooms they are
+	// in) are the scope of the query itself, ranked and limited among
+	// themselves: another account's must not even take a place in the
+	// ranking (Manager.SearchWithin). Every one of them, not the newest 200
+	// the sidebar lists (ownedSet): an older conversation is what a search
+	// is for.
+	owned := s.everyOwnedSet(r)
+	var hits []session.Hit
+	var err error
+	if owned != nil {
+		hits, err = s.mgr.SearchWithin(q, owned, limit)
+	} else {
+		hits, err = s.mgr.Search(q, limit)
+	}
+	if errors.Is(err, session.ErrSearchQueryTooLong) {
+		writeSearchQueryTooLong(w, err)
+		return
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -1444,9 +1877,9 @@ func (s *Server) handleSearchSessions(w http.ResponseWriter, r *http.Request) {
 	if hits == nil {
 		hits = []session.Hit{}
 	}
-	// The index searches the whole directory; the catalog decides whose hits
-	// these are allowed to be.
-	if owned := s.ownedSet(r); owned != nil {
+	// Said again after the query: whatever the index returns, only the
+	// caller's own leave here.
+	if owned != nil {
 		kept := hits[:0]
 		for _, h := range hits {
 			if owned[h.ID] {
@@ -1455,14 +1888,30 @@ func (s *Server) handleSearchSessions(w http.ResponseWriter, r *http.Request) {
 		}
 		hits = kept
 	}
+	// A hit also says where it is: which Agent the conversation is with, as
+	// the paged list says it (sessionAgents), and whether it is a group
+	// conversation. The Agents page's search is across Agents and needs both
+	// to name the Agent beside a hit and to open it on the right page.
 	type result struct {
 		session.Hit
-		Busy bool `json:"busy,omitempty"`
+		Busy      bool                 `json:"busy,omitempty"`
+		AgentID   string               `json:"agent_id,omitempty"`
+		Assistant *studioAssistantRole `json:"assistant,omitempty"`
+		Room      *roomBrief           `json:"room,omitempty"`
 	}
-	busy := s.mgr.BusyIDs()
+	busy, titles := s.mgr.BusyIDs(), s.mgr.LiveTitles()
+	agentOf := s.sessionAgents(r)
 	out := make([]result, 0, len(hits))
 	for _, h := range hits {
-		out = append(out, result{Hit: h, Busy: busy[h.ID]})
+		// As in the lists: a title still empty on disk takes the live one.
+		if h.Title == "" {
+			h.Title = titles[h.ID]
+		}
+		row := result{Hit: h, Busy: busy[h.ID]}
+		row.Room = s.roomRow(r, &row.Info)
+		row.AgentID, row.Assistant = agentOf(h.ID)
+		withoutServerPath(&row.Info)
+		out = append(out, row)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"hits": out, "q": q})
 }
@@ -1509,10 +1958,16 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	snap := sess.Hub().Snapshot()
-	value := map[string]any{
-		"session_id": sess.ID,
-		"snapshot":   snap,
+	value := map[string]any{"session_id": sess.ID}
+	// ?snapshot=0 asks only who the session is (task, workflow node, sentinel
+	// or plain conversation). A view that takes its transcript from the stream
+	// checks identity this way instead of downloading the transcript twice.
+	if r.URL.Query().Get("snapshot") != "0" {
+		snap := sess.Hub().Snapshot()
+		if liteRequested(r) {
+			snap = liteSnapshot(snap)
+		}
+		value["snapshot"] = snap
 	}
 	if identity, err := s.mgr.sentinelIdentity(sess.ID); err != nil {
 		writeErr(w, 500, err)
@@ -1566,6 +2021,7 @@ func (s *Server) handleTranscript(w http.ResponseWriter, r *http.Request) {
 	}
 	hub := NewHub()
 	hub.Seed(store.TimedMessages(""))
+	s.mgr.restoreDiveHistory(hub, id)
 	hub.SetCompactions(store.Compactions(""))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"session_id": id,
@@ -1581,7 +2037,38 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	if s.rejectSentinelID(w, r.PathValue("sid")) {
 		return
 	}
+	if s.roomRefuses(w, r, r.PathValue("sid"), "删除群聊", roomRoleOwner) {
+		return
+	}
+	room, isRoom := s.roomOf(r.PathValue("sid"))
+	if isRoom && r.PathValue("sid") != room.SessionID && room.memberOfConversation(r.PathValue("sid")) != "" {
+		// A member's own Agent stays as long as its member does; dissolving
+		// the room is deleting its first conversation.
+		writeErr(w, http.StatusBadRequest, errors.New("成员自己的 Agent 跟着成员，不能单独删除；要解散群聊请从群聊本身操作"))
+		return
+	}
+	if isRoom && r.PathValue("sid") != room.SessionID {
+		// A further Agent's conversation: deleting it takes that Agent out of
+		// the room, which stays (room_agents.go).
+		if _, status, err := s.removeRoomAgent(room, room.agentOf(r.PathValue("sid")), callerName(r)); err != nil {
+			writeErr(w, status, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if isRoom {
+		for _, sid := range room.sessionIDs()[1:] {
+			if sess := s.mgr.loadedSession(sid); sess != nil && sess.Active() {
+				writeErr(w, http.StatusConflict, errors.New("群里还有 Agent 在工作，等它做完再解散群聊"))
+				return
+			}
+		}
+	}
 	err := s.mgr.Delete(r.PathValue("sid"))
+	if err == nil && isRoom {
+		_ = s.dissolveRoomRest(room)
+	}
 	var officeErr *officeError
 	if errors.As(err, &officeErr) {
 		officeHTTPError(w, err)
@@ -1599,19 +2086,42 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// dissolveRoomRest is what dissolving a room does once its first
+// conversation is deleted: the room's other Agents' conversations go with
+// it, the members' own included, then the membership that reached them, and
+// the members are told. A conversation already gone is skipped; what could
+// not be deleted is logged and returned.
+func (s *Server) dissolveRoomRest(room roomRecord) error {
+	var failed error
+	for _, sid := range room.sessionIDs()[1:] {
+		if derr := s.mgr.Delete(sid); derr != nil && !errors.Is(derr, ErrNotFound) {
+			fmt.Fprintf(os.Stderr, "rooms: delete %s's conversation %s: %v\n", room.ID, sid, derr)
+			failed = errors.Join(failed, derr)
+		}
+	}
+	// The conversation is gone; the membership that reached it goes too.
+	if rerr := s.rooms.remove(room.ID); rerr != nil {
+		fmt.Fprintf(os.Stderr, "rooms: remove %s after deleting its conversation: %v\n", room.ID, rerr)
+		failed = errors.Join(failed, rerr)
+	}
+	s.nudgeRoomMembers(room, nudgeRemoved)
+	return failed
+}
+
 // handleUpdateSession applies sidebar edits (pin, rename). Pointers in the
 // body, so a request can change one field without having to know the other.
 func (s *Server) handleUpdateSession(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Title  *string `json:"title"`
-		Pinned *bool   `json:"pinned"`
+		Title    *string `json:"title"`
+		Pinned   *bool   `json:"pinned"`
+		Archived *bool   `json:"archived"`
 	}
 	if err := decodeBody(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	if body.Title == nil && body.Pinned == nil {
-		writeErr(w, http.StatusBadRequest, errors.New("nothing to update: pass title and/or pinned"))
+	if body.Title == nil && body.Pinned == nil && body.Archived == nil {
+		writeErr(w, http.StatusBadRequest, errors.New("nothing to update: pass title, pinned and/or archived"))
 		return
 	}
 	if body.Title != nil {
@@ -1625,7 +2135,66 @@ func (s *Server) handleUpdateSession(w http.ResponseWriter, r *http.Request) {
 	if s.rejectSentinelID(w, r.PathValue("sid")) {
 		return
 	}
-	err := s.mgr.UpdateInfo(r.PathValue("sid"), body.Title, body.Pinned)
+	// In a group conversation a pin and the archive are the caller's own and a
+	// rename is the owner's: the room's title is everyone's, the sidebar is not.
+	if rec, role := s.roomRole(r, r.PathValue("sid")); role != "" {
+		if body.Title != nil && role != roomRoleOwner {
+			writeErr(w, http.StatusForbidden, errors.New("群聊中只有群主可以改名"))
+			return
+		}
+		if body.Pinned != nil || body.Archived != nil {
+			me, pinned, archived := callerName(r), body.Pinned, body.Archived
+			if _, err := s.rooms.update(rec.ID, func(x *roomRecord) error {
+				for i := range x.Members {
+					if x.Members[i].Username != me {
+						continue
+					}
+					if pinned != nil {
+						x.Members[i].Pinned = *pinned
+					}
+					if archived != nil {
+						x.Members[i].Archived = *archived
+					}
+				}
+				return nil
+			}); err != nil {
+				writeErr(w, http.StatusInternalServerError, err)
+				return
+			}
+			body.Pinned, body.Archived = nil, nil
+		}
+		if body.Title != nil {
+			title, err := cleanRoomTitle(*body.Title)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, err)
+				return
+			}
+			next, err := s.rooms.update(rec.ID, func(x *roomRecord) error { x.Title = title; return nil })
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err)
+				return
+			}
+			s.nudgeRoomMembers(next, nudgeRenamed)
+			body.Title = &title
+			// The room's other Agents' conversations carry the same title.
+			for _, sid := range next.sessionIDs() {
+				if sid != r.PathValue("sid") {
+					_ = s.mgr.UpdateInfo(sid, &title, nil)
+				}
+			}
+		}
+		if body.Title == nil {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+	}
+	var err error
+	if body.Title != nil || body.Pinned != nil {
+		err = s.mgr.UpdateInfo(r.PathValue("sid"), body.Title, body.Pinned)
+	}
+	if err == nil && body.Archived != nil {
+		err = s.mgr.SetArchived(r.PathValue("sid"), *body.Archived)
+	}
 	switch {
 	case errors.Is(err, ErrNotFound):
 		writeErr(w, http.StatusNotFound, err)
@@ -1655,6 +2224,17 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		// user_message event so it can replace the placeholder. Opaque and
 		// capped: it reconciles a live fold, it is never stored.
 		ClientID string `json:"client_id"`
+		// Group conversations: whether this message is for the Agent, and
+		// the members it @mentions.
+		ToAgent  *bool    `json:"to_agent"`
+		Mentions []string `json:"mentions"`
+		// Lend: the sender lends their own MCP credentials to this request
+		// (room_lend.go).
+		Lend bool `json:"lend"`
+		// Retry: the page's "retry" after a failed run sends its words (the
+		// model reads them as any message) marked as a retry, so it is drawn
+		// as one, not as the person speaking (Runner.StartRetryAs).
+		Retry bool `json:"retry"`
 	}
 	if err := decodeBody(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -1662,6 +2242,43 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(body.ClientID) > 64 {
 		body.ClientID = body.ClientID[:64]
+	}
+	// A room that sends the Agent only what @s it keeps everything else as
+	// chat between members: a room-log line, no run, nothing in the
+	// transcript. The Agent sees those lines when it is next asked.
+	if _, role := s.roomRole(r, sess.ID); role == roomRoleViewer {
+		// guardRoomViewers has already refused this; a message is the one
+		// thing a viewer must never get through, so it is said here as well.
+		writeErr(w, http.StatusForbidden, errRoomViewer)
+		return
+	}
+	if rec, role := s.roomRole(r, sess.ID); role != "" && rec.participation() != roomParticipationEvery && (body.ToAgent == nil || !*body.ToAgent) {
+		s.postMemberMessage(w, r, sess, rec, body.Prompt, body.Attachments, body.Parts, body.Mentions)
+		return
+	}
+	// From here the message is work for the Agent. A member's own Agent
+	// takes it only from whom its member allows (room_mention.go).
+	if rec, role := s.roomRole(r, sess.ID); role != "" && !rec.mayAsk(callerName(r), sess.ID) {
+		writeErr(w, http.StatusForbidden, errRoomAgentClosed(rec.memberOfConversation(sess.ID)))
+		return
+	}
+	// A room whose monthly budget is spent takes no more of it
+	// (room_audit.go).
+	if s.roomBudgetRefuses(w, sess) {
+		return
+	}
+	// A member lending their own MCP credentials to this request, in a room
+	// (room_lend.go). The run this message starts takes the offer up.
+	if body.Lend {
+		rec, isRoom := s.roomOf(sess.ID)
+		if !isRoom {
+			writeErr(w, http.StatusBadRequest, errors.New("只有群聊里可以借出个人授权"))
+			return
+		}
+		if err := s.armRoomLend(r, sess, rec); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
 	}
 	parts, inputErr := canonicalMCPInput(body.Prompt, body.Attachments, body.Parts, body.InputLayout)
 	if inputErr != nil {
@@ -1675,6 +2292,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body.Attachments = files
+	pageText := webServiceInputText(prompt, body.Parts)
 	if prompt == "" && len(body.Attachments) == 0 && body.Parts == nil {
 		writeErr(w, http.StatusBadRequest, errors.New("prompt is empty"))
 		return
@@ -1711,20 +2329,14 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if name, extra, ok := skills.ParseCommand(skillPrompt); ok && !hasSkillAtoms {
-		// A Studio conversation expands only the skills its pinned selection
-		// granted (invocationSkills was captured with them at creation);
-		// anything else answers as unknown rather than reaching the file.
-		available := s.mgr.Skills()
-		if sess.studioID != "" {
-			available = sess.invocationSkills
-		}
-		sk, found := skills.Find(available, name)
-		if !found {
-			writeErr(w, http.StatusBadRequest, fmt.Errorf("no skill named %q", name))
+		pageText = "" // A slash skill expands to instructions from the host.
+		sk, found, err := sess.resolveSlashSkill(r.Context(), name)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
-		if sk.BrowserTask && !s.mgr.browserAllowed(sess.owner) {
-			writeBrowserDeviceNotBound(w, http.StatusForbidden)
+		if !found {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("no skill named %q", name))
 			return
 		}
 		// A browser-task skill opens the browser gate for the run this message
@@ -1755,12 +2367,69 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		observed = source
 	}
 
-	runID, err := sess.StartParts(prompt, body.Attachments, body.Parts, body.InputLayout, body.ClientID, observed)
-	if body.Parts != nil && errors.Is(err, errMessageInputInvalid) {
+	var computer *computerTask
+	var automatic *autoComputer
+	if tickets := r.Header.Values("X-Pogo-Computer"); len(tickets) > 0 {
+		if len(tickets) != 1 || body.Retry || body.Lend || !sess.computerEligible {
+			writeErr(w, 403, errors.New("invalid computer run"))
+			return
+		}
+		computer = s.taskFor(w, r, tickets[0])
+		if computer == nil {
+			return
+		}
+		// Only direct user text is a desktop goal. Never share a
+		// shortcut expansion, attachment or host-loaded skill as a goal.
+		if computer.realtimeSelected() && (len(body.Attachments) > 0 || strings.TrimSpace(pageText) == "" || !plainDesktopParts(body.Parts)) {
+			computer.stop()
+			writeErr(w, 400, errors.New("a realtime computer task requires a direct text instruction"))
+			return
+		}
+		if !computer.consume(sess) {
+			writeErr(w, 403, errors.New("computer selection has expired"))
+			return
+		}
+		// Only an unexpanded, direct user instruction can open a dedicated
+		// application menu. Device and write limits come from the existing ticket.
+		if !hasSkillAtoms && len(body.Attachments) == 0 && !computer.manualApplication(pageText) {
+			computer.stop()
+			writeErr(w, 403, errors.New("application request conflicts with computer selection"))
+			return
+		}
+	} else if !body.Retry && !body.Lend && len(body.Attachments) == 0 && !hasSkillAtoms && pageText != "" {
+		// The current direct user message is the sole source of routing
+		// intent. Never turn queued work, generated prompts or attachments
+		// into a standing desktop permission.
+		computer, automatic = s.routeComputerMessage(r, sess, pageText, body.Parts)
+	}
+	author := s.roomAuthor(r, sess.ID)
+	runID, err := sess.startPreparedInput(prompt, body.Attachments, body.Parts, body.InputLayout, body.ClientID, observed, "", nil, nil, author, func(run *activeRun) {
+		run.retry, run.pageText = body.Retry, &pageText
+		sess.finishComputerSelectionLocked(computer)
+		run.computer = computer
+	})
+	if computer != nil && err != nil {
+		computer.stop()
+	}
+	// An attachment that is not there, not a file or outside the workspace is
+	// the sender's mistake, named in the attachments list or in parts alike.
+	if errors.Is(err, errMessageInputInvalid) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	if errors.Is(err, ErrRunActive) {
+	if errors.Is(err, ErrRunActive) && author != nil && len(body.Attachments) == 0 {
+		// Two members can both see an idle room and send at once; the second
+		// must not bounce. Their message queues behind the run instead, with
+		// its author, exactly as if their page had known the room was busy.
+		item, qerr := sess.ReceivePartsAs(author, "room-"+randomID(8), prompt, body.Parts, body.InputLayout, "queued", "")
+		if qerr != nil {
+			writeErr(w, http.StatusConflict, qerr)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{"queued": true, "item": item})
+		return
+	}
+	if errors.Is(err, ErrRunActive) || errors.Is(err, ErrModelPlaceholder) {
 		writeErr(w, http.StatusConflict, err)
 		return
 	}
@@ -1768,7 +2437,12 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{"run_id": runID})
+	accepted := map[string]any{"run_id": runID}
+	if automatic != nil {
+		w.Header().Set("Cache-Control", "no-store")
+		accepted["computer"] = automatic
+	}
+	writeJSON(w, http.StatusAccepted, accepted)
 }
 
 var slashCommands = []string{
@@ -1814,8 +2488,17 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		from = n
 	}
 
-	backlog, ch, cancel := sess.Hub().Subscribe(from, r.URL.Query().Get("epoch"))
+	// In a group conversation the subscription is the caller's: it counts
+	// toward who is watching, and removing the caller from the room ends it.
+	tag := ""
+	if _, role := s.roomRole(r, sess.ID); role != "" {
+		tag = callerName(r)
+	}
+	backlog, ch, cancel := sess.Hub().SubscribeAs(tag, from, r.URL.Query().Get("epoch"))
 	defer cancel()
+	// A page is watching this conversation for as long as this stream lasts,
+	// which is what lets it be compacted when a run ends (idle_compact.go).
+	defer sess.watchPage()()
 
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
@@ -1837,7 +2520,13 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
+	// ?view=lite: snapshots arrive with the older exchanges shortened
+	// (snapshot_lite.go); everything else on the stream is unchanged.
+	lite := liteRequested(r)
 	for _, e := range backlog {
+		if lite {
+			e = liteEvent(e)
+		}
 		if !writeEvent(w, e) {
 			return
 		}
@@ -1861,6 +2550,9 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 				// behind and was dropped. Both are recoverable by reconnecting
 				// with ?from=<last seq>.
 				return
+			}
+			if lite {
+				e = liteEvent(e)
 			}
 			if !writeEvent(w, e) {
 				return
@@ -1889,6 +2581,11 @@ func writeEvent(w http.ResponseWriter, e Event) bool {
 type controlRequest struct {
 	Action string `json:"action"`
 
+	// Condition and the two budgets are goal_set's and goal_edit's (goal.go).
+	Condition  string `json:"condition"`
+	GoalRounds int    `json:"goal_rounds"`
+	GoalTokens int64  `json:"goal_tokens"`
+
 	RequestID string              `json:"request_id"`
 	Answers   map[string][]string `json:"answers"`
 
@@ -1897,9 +2594,11 @@ type controlRequest struct {
 	Args     json.RawMessage `json:"args"`
 	Reason   string          `json:"reason"`
 	Remember string          `json:"remember"`
+	// Rule is the allow rule to save with remember "rule" (policy_rules.go).
+	Rule *RuleSpec `json:"rule"`
 
 	// Mode is read by two actions, which never co-occur: set_policy's approval
-	// mode, and rewind's "chat" | "files" | "both". This struct is a flat bag
+	// mode, and rewind's "chat" | "files" | "both" | "turn" | "redo". This struct is a flat bag
 	// interpreted per action — Turns and AllowTool below are shared the same way.
 	Mode         string `json:"mode"`
 	Turns        int    `json:"turns"`
@@ -1911,8 +2610,11 @@ type controlRequest struct {
 	// Prompt carries a steering message. It goes through /control rather than
 	// /messages because it must not start a run: it only joins one already in
 	// flight, and the reply tells the client which happened.
-	Prompt        string             `json:"prompt"`
-	Instructions  string             `json:"instructions"`
+	Prompt       string `json:"prompt"`
+	Instructions string `json:"instructions"`
+	// Scope goes with message_id on a compact action aimed at a message:
+	// "from" (that message and what follows) or "upto" (what is before it).
+	Scope         string             `json:"scope"`
 	Parts         []MessageInputPart `json:"parts"`
 	InputLayout   string             `json:"input_layout"`
 	InboxID       string             `json:"id"`
@@ -1948,11 +2650,11 @@ func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
 		switch req.Action {
 		case "gate_decide", "gate_freeze", "gate_thaw":
 		default:
-			writeErr(w, 409, errors.New("内部流程执行会话仅允许处理工具审批，请在工作流面板控制运行"))
+			writeErr(w, 409, errors.New("内部流程执行会话仅允许处理工具确认，请在工作流面板控制运行"))
 			return
 		}
 		if req.Remember != "" {
-			writeErr(w, 400, errors.New("流程工具审批仅对本次调用有效"))
+			writeErr(w, 400, errors.New("流程工具确认仅对本次调用有效"))
 			return
 		}
 	}
@@ -1962,6 +2664,14 @@ func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// A group conversation decides per action who may take it (rooms.go).
+	if !s.roomControlAllowed(w, r, sess, &req) {
+		return
+	}
+	// And keeps a ledger of who did what (room_audit.go); the line is
+	// written once the action below has been accepted.
+	w, audited := s.roomAuditControl(w, r, sess, &req)
+	defer audited()
 
 	switch req.Action {
 	case "inbox_send", "inbox_steer", "inbox_edit", "inbox_withdraw":
@@ -1969,7 +2679,7 @@ func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
 		var err error
 		switch req.Action {
 		case "inbox_send":
-			item, err = sess.ReceiveParts(req.InboxID, req.Prompt, req.Parts, req.InputLayout, req.Mode, req.ExpectedRunID)
+			item, err = sess.ReceivePartsAs(s.roomAuthor(r, sess.ID), req.InboxID, req.Prompt, req.Parts, req.InputLayout, req.Mode, req.ExpectedRunID)
 		case "inbox_steer":
 			if !validInboxID(req.InboxID) || req.Revision < 1 {
 				err = errInboxInvalid
@@ -2012,10 +2722,54 @@ func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
 		// `steered: false` means there was no run to join, which is not an error:
 		// the client's next move is to send it as an ordinary message. Answering
 		// with a status code would make the normal race look like a failure.
-		writeJSON(w, http.StatusOK, map[string]any{"steered": sess.Steer(prompt)})
+		writeJSON(w, http.StatusOK, map[string]any{"steered": sess.steerText(prompt, true)})
 
+	case "retry_now":
+		// The button on the retry row: the request the run is waiting to
+		// retry goes out now (Session.RetryNow). Nothing waiting is not an
+		// error: the wait may have ended as the button was pressed.
+		writeJSON(w, http.StatusOK, map[string]any{"retried": sess.RetryNow()})
+	case "goal_set", "goal_pause", "goal_resume", "goal_edit", "goal_clear":
+		// The conversation's goal (goal.go).
+		var err error
+		budget := GoalBudget{Rounds: req.GoalRounds, Tokens: req.GoalTokens}
+		switch req.Action {
+		case "goal_set":
+			err = sess.SetGoal(s.roomAuthor(r, sess.ID), req.Condition, budget)
+		case "goal_pause":
+			err = sess.PauseGoal()
+		case "goal_resume":
+			err = sess.ResumeGoal(s.roomAuthor(r, sess.ID))
+		case "goal_edit":
+			err = sess.EditGoal(req.Condition, budget)
+		case "goal_clear":
+			err = sess.ClearGoal()
+		}
+		switch {
+		case errors.Is(err, ErrRunActive):
+			writeErr(w, http.StatusConflict, errors.New("这一轮还在跑，等它结束或停下再设目标"))
+		case err != nil:
+			writeErr(w, http.StatusBadRequest, err)
+		default:
+			writeJSON(w, http.StatusOK, map[string]any{"goal": sess.Hub().Snapshot().Goal})
+		}
+	case "cancel_resume":
+		// The page's cancel on "到点继续" (resume_later.go): the conversation
+		// stays stopped where the limit left it.
+		writeJSON(w, http.StatusOK, map[string]any{"cancelled": sess.CancelResume()})
+	case "recap_seen":
+		// The page showed the line written about the run nobody was watching
+		// (recap.go): it is taken back, here and on every other page. None
+		// standing is not an error — another tab may have said so first.
+		sess.RecapSeen()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	case "cancel":
-		writeJSON(w, http.StatusOK, map[string]any{"cancelled": sess.Cancel()})
+		cancelled := sess.Cancel()
+		if rec, role := s.roomRole(r, sess.ID); role != "" && cancelled {
+			// Anyone in a room may stop its run; everyone sees who did.
+			s.publishRoomChange(rec, callerName(r), "stopped", "")
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"cancelled": cancelled})
 
 	case "subagent_cancel":
 		// Not found rather than a bare false: a task id the registry does not
@@ -2024,6 +2778,14 @@ func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"cancelled": sess.CancelBg(req.TaskID)})
 
 	case "rewind":
+		switch RewindMode(req.Mode) {
+		case RewindTurn, RewindTurnFile, RewindRedo:
+			// A caller cannot post a file action on a turn whose private
+			// review it could not open, or write a read-only workspace.
+			if allowed, _ := s.projectGitSession(w, r); allowed == nil {
+				return
+			}
+		}
 		if req.MessageID == "" {
 			writeErr(w, http.StatusBadRequest, errors.New("message_id is required"))
 			return
@@ -2032,13 +2794,15 @@ func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
 		// was meant is the one place a helpful default would be dangerous.
 		err := sess.Rewind(req.MessageID, RewindMode(req.Mode), req.Paths)
 		switch {
+		case errors.Is(err, errTurnFileChanged):
+			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": "turn_file_changed"})
 		case errors.Is(err, ErrRunActive):
 			writeErr(w, http.StatusConflict, err)
 		case errors.Is(err, errMessageUnknown):
 			writeErr(w, http.StatusNotFound, err)
-		case errors.Is(err, errFilesUnavailable):
+		case errors.Is(err, errFilesUnavailable), errors.Is(err, errRedoUnavailable):
 			writeErr(w, http.StatusUnprocessableEntity, err)
-		case errors.Is(err, errRewindMode):
+		case errors.Is(err, errRewindMode), errors.Is(err, errTurnPaths), errors.Is(err, errRewindOutside):
 			writeErr(w, http.StatusBadRequest, err)
 		case err != nil:
 			writeErr(w, http.StatusInternalServerError, err)
@@ -2065,27 +2829,58 @@ func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
 		}
 
 	case "compact":
-		res, err := sess.CompactWithInstructions(r.Context(), req.Instructions)
+		// With a message_id the compaction is aimed at that message
+		// (compact_at.go): scope says which side of it is summarised.
+		aimed := req.MessageID != "" || req.Scope != ""
+		var res agent.CompactResult
+		var err error
+		if aimed {
+			if req.MessageID == "" || req.Scope == "" {
+				writeErr(w, http.StatusBadRequest, errors.New("message_id and scope (from or upto) go together"))
+				return
+			}
+			res, err = sess.CompactAt(r.Context(), req.MessageID, agent.CompactScope(req.Scope), req.Instructions)
+		} else {
+			res, err = sess.CompactWithInstructions(r.Context(), req.Instructions)
+		}
 		switch {
 		case errors.Is(err, ErrRunActive):
 			writeErr(w, http.StatusConflict, err)
+		case errors.Is(err, errRoomCompactAt):
+			writeErr(w, http.StatusForbidden, err)
+		case errors.Is(err, errMessageUnknown):
+			writeErr(w, http.StatusNotFound, err)
+		case errors.Is(err, agent.ErrCompactScope):
+			writeErr(w, http.StatusBadRequest, err)
+		case errors.Is(err, errMessageSummarized):
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error(), "code": "already_summarized"})
+		case errors.Is(err, agent.ErrCompactAnchor):
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error(), "code": "not_a_turn"})
 		case errors.Is(err, agent.ErrNothingToCompact), errors.Is(err, agent.ErrNotSmaller):
 			// The request was well formed and the answer is "this would not help".
 			// 422 rather than 400: nothing about the call was wrong.
-			writeErr(w, http.StatusUnprocessableEntity, err)
+			code := "not_smaller"
+			if errors.Is(err, agent.ErrNothingToCompact) {
+				code = "nothing_to_compact"
+			}
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error(), "code": code})
 		case errors.Is(err, agent.ErrEmptySummary), errors.Is(err, agent.ErrRaced):
 			writeErr(w, http.StatusConflict, err)
 		case err != nil:
 			writeErr(w, http.StatusInternalServerError, err)
 		default:
-			writeJSON(w, http.StatusOK, map[string]any{
+			out := map[string]any{
 				"compacted":     true,
 				"before":        res.Before,
 				"before_tokens": res.BeforeTokens,
 				"after_tokens":  res.AfterTokens,
 				"freed_tokens":  res.Freed(),
 				"summary":       res.Summary,
-			})
+			}
+			if aimed {
+				out["scope"], out["kept"] = req.Scope, res.Kept
+			}
+			writeJSON(w, http.StatusOK, out)
 		}
 
 	case "set_model":
@@ -2112,7 +2907,7 @@ func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, http.StatusBadRequest, errors.New(`mode must be "strict", "standard" or "auto"`))
 				return
 			}
-			writeJSON(w, http.StatusOK, sess.SetPolicy(mode, req.Turns))
+			writeJSON(w, http.StatusOK, sess.ChoosePolicy(mode, req.Turns))
 		}
 
 	case "gate_decide":
@@ -2121,7 +2916,7 @@ func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		err := sess.Gate().Decide(req.GateID, Verdict{
-			Allow: *req.Allow, Args: req.Args, Reason: req.Reason, Remember: req.Remember,
+			Allow: *req.Allow, Args: req.Args, Reason: req.Reason, Remember: req.Remember, Rule: req.Rule,
 		})
 		if err != nil {
 			writeErr(w, http.StatusConflict, err)
@@ -2129,21 +2924,36 @@ func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 
-	case "user_input_answer", "user_input_cancel":
+	case "user_input_answer", "user_input_cancel", "user_input_decline":
 		if sess.userInput == nil {
 			writeErr(w, http.StatusConflict, ErrUserInputUnavailable)
 			return
 		}
 		var duplicate bool
 		var err error
-		if req.Action == "user_input_answer" {
-			duplicate, err = sess.userInput.Answer(req.RequestID, req.Revision, req.Answers)
-		} else {
+		switch req.Action {
+		case "user_input_answer":
+			source := sess.userInput.SourceOf(req.RequestID)
+			if source != nil && source.Kind == "dsh" {
+				if !s.adminRequest(r) || !s.canManageDSH(sess) {
+					writeErr(w, http.StatusForbidden, errDSHAdmin)
+					return
+				}
+				duplicate, err = sess.userInput.answerDSH(req.RequestID, req.Revision, req.Answers)
+			} else {
+				duplicate, err = sess.userInput.Answer(req.RequestID, req.Revision, req.Answers)
+			}
+		case "user_input_decline":
+			// An MCP server's request for input, refused (mcp_elicit.go).
+			duplicate, err = sess.userInput.Decline(req.RequestID, req.Revision)
+		default:
 			duplicate, err = sess.userInput.Cancel(req.RequestID, req.Revision)
 		}
 		switch {
 		case errors.Is(err, ErrUserInputNotFound):
 			writeErr(w, http.StatusNotFound, err)
+		case errors.Is(err, ErrUserInputNotDeclinable):
+			writeErr(w, http.StatusBadRequest, err)
 		case errors.Is(err, ErrUserInputRevision), errors.Is(err, ErrUserInputResolved):
 			writeErr(w, http.StatusConflict, err)
 		case err != nil:
@@ -2226,8 +3036,14 @@ func (s *Server) ownsSession(r *http.Request, id string) bool {
 	if !ok || !validID(id) {
 		return false
 	}
-	_, err := s.mgr.cfg.Catalog.Get(r.Context(), scope, id)
-	return err == nil
+	if _, err := s.mgr.cfg.Catalog.Get(r.Context(), scope, id); err == nil {
+		old, e := s.hasOldEventAccount(scope)
+		return e == nil && (!old || s.eventSessionVisible(scope, id))
+	}
+	// A group conversation belongs to its room's scope; a member reaches it
+	// through the room, never by owning it. Which actions a member may take
+	// is the handlers' business (roomRefuses); reaching it is answered here.
+	return s.roomMemberReaches(r, id)
 }
 
 func (s *Server) session(w http.ResponseWriter, r *http.Request) (*Session, bool) {
@@ -2244,6 +3060,12 @@ func (s *Server) session(w http.ResponseWriter, r *http.Request) (*Session, bool
 	sess, err := s.mgr.Get(r.PathValue("sid"))
 	if errors.Is(err, ErrNotFound) {
 		writeErr(w, http.StatusNotFound, err)
+		return nil, false
+	}
+	if errors.Is(err, ErrWorkspaceOutside) {
+		// The caller's own conversation, in a state they can undo: said as
+		// what it is rather than as a server fault (file_access.go).
+		writeErr(w, http.StatusConflict, err)
 		return nil, false
 	}
 	if err != nil {
@@ -2263,6 +3085,14 @@ func (s *Server) handleTerminal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.rejectBackgroundTaskWrite(w, sess.ID) {
+		return
+	}
+	// A terminal is an interactive shell that no approval card sees and no
+	// author stamp records. In a room, where several people share the
+	// workspace, that is exactly the access the room's review rules exist to
+	// prevent, so the room has none.
+	if _, isRoom := s.roomOf(sess.ID); isRoom {
+		writeErr(w, http.StatusForbidden, errors.New("群聊中不提供终端"))
 		return
 	}
 	term, err := sess.Terminal()
@@ -2300,4 +3130,12 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 
 func writeErr(w http.ResponseWriter, code int, err error) {
 	writeJSON(w, code, map[string]string{"error": err.Error()})
+}
+
+// writeSearchQueryTooLong refuses a search query past the ceiling
+// (session.ErrSearchQueryTooLong) as the caller's mistake, with a code the
+// page tells apart from a failure: it says the words are too many, not that
+// search is broken.
+func writeSearchQueryTooLong(w http.ResponseWriter, err error) {
+	writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error(), "code": "search_query_too_long"})
 }

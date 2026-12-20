@@ -68,6 +68,7 @@ type Entry struct {
 	Version   int64     `json:"version"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
+	Excerpt   string    `json:"excerpt,omitempty"`
 	File      *Asset    `json:"file,omitempty"`
 	Shortcut  *Shortcut `json:"shortcut,omitempty"`
 }
@@ -326,7 +327,7 @@ func newID() (string, error) {
 	}
 	return "inf_" + hex.EncodeToString(b[:]), nil
 }
-func metadata(e Entry) Entry { e.Shortcut = nil; return e }
+func metadata(e Entry) Entry { e.Shortcut = nil; e.Excerpt = ""; return e }
 func (s *Store) readIndex(r *os.Root) (TreeView, error) {
 	if err := s.verifyScope(r); err != nil {
 		return TreeView{}, err
@@ -353,7 +354,26 @@ func (s *Store) List() (TreeView, error) {
 		return TreeView{}, e
 	}
 	defer r.Close()
-	return s.readIndex(r)
+	v, err := s.readIndex(r)
+	if err != nil {
+		return TreeView{}, err
+	}
+	for i := range v.Entries {
+		entry := &v.Entries[i]
+		switch entry.Kind {
+		case "shortcut":
+			if full, err := s.get(r, entry.ID, entry.Version); err == nil && full.Shortcut != nil {
+				entry.Excerpt = firstLineExcerpt(full.Shortcut.Content)
+			}
+		case "file":
+			// A file row without its asset record is the index's problem to
+			// report elsewhere; the listing just shows it without a preview.
+			if entry.File != nil {
+				entry.Excerpt = s.fileExcerpt(r, *entry.File)
+			}
+		}
+	}
+	return v, nil
 }
 func entryPath(id string, version int64) string {
 	return fmt.Sprintf("entries/%s/%d.json", id, version)

@@ -71,8 +71,29 @@ import (
 // 206 bytes of headroom; no additional always-registered tool was introduced.
 // The 2026-10-21 delivery/catalog/order changes reuse tool_result and shorten
 // duplicate schema prose: 25145 bytes / 13 tools, still within the same ceiling.
+//
+// These fourteen are the registry a session starts from, not what a page
+// conversation sends: the server adds its own tools to every session and an
+// Agent's selection adds more. Those shapes have their own ceilings where the
+// server can be driven, in web.TestPageSessionToolDeclarationsStayWithinBudget.
+//
+// 2026-11-13: the subagent description lost its explanations and kept its
+// rules (tools/subagent.go), 1,000 bytes; 24,015 bytes for 13 tools, and the
+// ceiling follows to 24,200. tool_result then lost 2,123 bytes (its query
+// rules ride on a refused query): 21,892, ceiling 22,100. todo then lost its
+// paragraph on background setup, which background_task's own description
+// carries: 21,608, ceiling 21,800.
+//
+// 2026-11-15: todo gained a paragraph and a clause on what a person asks to
+// have done later, 264 bytes: 21,872, ceiling 22,050. What they buy is
+// measured in docs/sota-agent-core-roadmap.md, section 8, item 15.
+//
+// 2026-12-16: with ZIP and relative-path guidance the baseline is 22,091.
+// shell_describe costs 619 bytes in the array. The Bash summary adds up
+// to 300 bytes for installed clients and Python libraries. Detailed usage
+// and versions are requested only when needed.
 func TestToolSchemasStaySmall(t *testing.T) {
-	const ceiling = 25200
+	const ceiling = 23200
 
 	schemas := browserSessionSchemas(t)
 	wire, err := llm.ToolsWireJSON(schemas)

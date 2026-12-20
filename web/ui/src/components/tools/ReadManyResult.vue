@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { vTip } from "@/components/base/tip";
 import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import CodeBlock from "../CodeBlock.vue";
@@ -69,9 +70,11 @@ function nameOf(path: string): string {
       <li v-for="(f, i) in details.files" :key="f.path" :class="{ bad: !!f.error }">
         <button class="row" :aria-expanded="open.has(i)" @click="toggle(i)">
           <Chevron class="caret" :open="open.has(i)" />
-          <span class="name" :title="f.path">{{ nameOf(f.path) }}</span>
+          <span class="name" v-tip="f.path">{{ nameOf(f.path) }}</span>
           <span class="dir">{{ f.path }}</span>
           <span v-if="f.error" class="tag bad">{{ t("readManyResult.error") }}</span>
+          <!-- A path that named a directory: its section lists the entries. -->
+          <span v-else-if="f.directory" class="tag" :class="{ warn: f.truncated }">{{ t("toolCall.items", { n: f.entries ?? 0 }) }}</span>
           <template v-else>
             <span v-if="f.truncated" class="tag warn">
               {{ t("readManyResult.shown", { shown: f.shown_lines, total: f.total_lines }) }}
@@ -85,12 +88,13 @@ function nameOf(path: string): string {
           <template v-else>
             <!-- Line numbers start at 1: readMany reads from the top of each file,
                  which is why offset is refused alongside paths. -->
-            <CodeBlock v-if="bodies[i] !== undefined" :code="bodies[i]!" :lang="langOf(f.path)" line-numbers />
+            <CodeBlock v-if="bodies[i] !== undefined" :code="bodies[i]!" :lang="f.directory ? '' : langOf(f.path)" :line-numbers="!f.directory" />
             <div v-else class="note">{{ t("readManyResult.bodyMissing") }}</div>
             <!-- Naming path rather than paths, because offset only pairs with the
-                 single-file form; the tool's own note says the same thing. -->
+                 single-file form; the tool's own note says the same thing. A
+                 directory has no lines to continue from. -->
             <button
-              v-if="f.truncated"
+              v-if="f.truncated && !f.directory"
               class="more"
               @click="emit('suggest', t('readManyResult.suggestContinue', { path: f.path, line: (f.shown_lines ?? 0) + 1 }))"
             >
@@ -107,17 +111,17 @@ function nameOf(path: string): string {
 .meta {
   display: flex;
   gap: 10px;
-  font-size: 11px;
+  font-size: var(--pg-font-note);
   color: var(--el-text-color-secondary);
   margin-bottom: 4px;
 }
 
 .warn {
-  color: var(--el-color-warning);
+  color: var(--pg-warning-text);
 }
 
 .bad {
-  color: var(--el-color-danger);
+  color: var(--pg-danger-text);
 }
 
 .files {
@@ -143,7 +147,7 @@ function nameOf(path: string): string {
   background: transparent;
   color: inherit;
   font: inherit;
-  font-size: 12px;
+  font-size: 0.75rem;
   text-align: left;
   cursor: pointer;
 
@@ -172,13 +176,13 @@ function nameOf(path: string): string {
   white-space: nowrap;
   direction: rtl;
   text-align: left;
-  font-size: 11px;
+  font-size: var(--pg-font-note);
   color: var(--el-text-color-secondary);
 }
 
 .tag {
   flex: 0 0 auto;
-  font-size: 11px;
+  font-size: var(--pg-font-note);
   font-variant-numeric: tabular-nums;
   color: var(--el-text-color-secondary);
 }
@@ -188,13 +192,13 @@ function nameOf(path: string): string {
 }
 
 .error-text {
-  font-size: 12px;
-  color: var(--el-color-danger);
+  font-size: 0.75rem;
+  color: var(--pg-danger-text);
   overflow-wrap: anywhere;
 }
 
 .note {
-  font-size: 11px;
+  font-size: var(--pg-font-note);
   color: var(--el-text-color-secondary);
 }
 
@@ -202,9 +206,9 @@ function nameOf(path: string): string {
   margin-top: 6px;
   border: 1px solid var(--el-border-color);
   background: transparent;
-  color: var(--el-color-primary);
+  color: var(--pg-accent-text);
   border-radius: 4px;
-  font-size: 11px;
+  font-size: var(--pg-font-note);
   padding: 3px 8px;
   cursor: pointer;
 }

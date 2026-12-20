@@ -109,8 +109,8 @@ func TestSkillUploadEnvCapCutsTheTransfer(t *testing.T) {
 	res := postSkillZip(t, h, bigSkillZip(t, 1))
 	body, _ := io.ReadAll(res.Body)
 	res.Body.Close()
-	if res.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "zip exceeds") {
-		t.Fatalf("capped upload: %d (%s), want 400 zip exceeds", res.StatusCode, body)
+	if res.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "技能压缩包超过") {
+		t.Fatalf("capped upload: %d (%s), want 400 size refusal", res.StatusCode, body)
 	}
 	stageRoot := filepath.Join(filepath.Dir(userDir), ".skill-uploads")
 	if entries, err := os.ReadDir(stageRoot); err != nil || len(entries) != 0 {
@@ -143,7 +143,7 @@ func TestSkillUploadRejectsBombRatio(t *testing.T) {
 	res := postSkillZip(t, h, buf.Bytes())
 	body, _ := io.ReadAll(res.Body)
 	res.Body.Close()
-	if res.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "decompresses past") {
+	if res.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "超过压缩大小") {
 		t.Fatalf("bomb: %d (%s), want 400 ratio refusal", res.StatusCode, body)
 	}
 	if _, err := os.Stat(filepath.Join(userDir, "bomb-skill")); !os.IsNotExist(err) {

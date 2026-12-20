@@ -64,13 +64,36 @@ func modelPolicyDiffers(b studioBinding, a studioAgent) bool {
 	return b.defaultModel() != a.Model || !slices.Equal(b.allowedModels(), a.allowedModels())
 }
 
-func resolveStudioModelPolicy(b studioBinding, a studioAgent, current string) (config.Resolved, error) {
+// resolveStudioModelPolicy is the model a conversation goes on with under its
+// Agent's model policy a. An Agent's owner who changes its default moves every
+// conversation with it there. An account's assistant (super) follows the
+// workspace default instead, and its conversations each keep a model they
+// were switched to (superConversationModel).
+func resolveStudioModelPolicy(b studioBinding, a studioAgent, current string, super bool) (config.Resolved, error) {
 	target := current
-	if b.defaultModel() != a.Model || !slices.Contains(a.allowedModels(), current) {
+	switch {
+	case super:
+		target = superConversationModel(b, a, current)
+	case b.defaultModel() != a.Model || !slices.Contains(a.allowedModels(), current):
 		target = a.Model
 	}
 	cfg, err := config.Resolve(target)
-	return applyStudioEffort(cfg), err
+	return applyStudioEffortFor(cfg, b.Assistant), err
+}
+
+// superConversationModel is the model a conversation of an account's
+// assistant goes on with when the assistant's models are now a: the one it is
+// on (current) when it was switched there and a still offers it; otherwise —
+// still on the default it had, or on a model taken away — the assistant's
+// default now. Whether it was switched is read from the binding alone (an
+// older binary decodes agent-studio.json strictly, so no field is added): a
+// conversation on another model than the default it was last given was
+// switched there by hand.
+func superConversationModel(b studioBinding, a studioAgent, current string) string {
+	if current != "" && current != b.defaultModel() && a.allowsModel(current) {
+		return current
+	}
+	return a.Model
 }
 
 func (s *studioStore) syncModelPolicy(id, current string) (studioBinding, config.Resolved, bool, error) {
@@ -85,7 +108,8 @@ func (s *studioStore) syncModelPolicy(id, current string) (studioBinding, config
 		return b, config.Resolved{}, false, ErrNotFound
 	}
 	models := a.allowedModels()
-	cfg, err := resolveStudioModelPolicy(b, a, current)
+	_, super := s.supers[a.ID]
+	cfg, err := resolveStudioModelPolicy(b, a, current, super)
 	if err != nil {
 		return b, cfg, false, err
 	}
@@ -123,7 +147,7 @@ func (s *Session) syncStudioModelPolicy(startingInput string) (studioModelSync, 
 		return studioModelSync{}, err
 	}
 	result := studioModelSync{Model: s.cfg.Model, Models: b.allowedModels(), Revision: b.modelRevision(), DesiredRevision: desired.Revision}
-	candidate, err := resolveStudioModelPolicy(b, desired, s.cfg.Model)
+	candidate, err := resolveStudioModelPolicy(b, desired, s.cfg.Model, s.mgr.studio.isSuper(desired.ID))
 	if err != nil {
 		return result, err
 	}
@@ -150,7 +174,8 @@ func (s *Session) syncStudioModelPolicy(startingInput string) (studioModelSync, 
 		// Other open windows must refresh the picker even when only the allowed
 		// model list changed. An unchanged sync emits nothing, avoiding a loop.
 		s.modelConfigPending = false
-		s.hub.Publish(Event{Type: EvModelChanged, Model: s.cfg.Model, Provider: s.cfg.Provider, ContextWindow: s.cfg.ContextWindow})
+		s.hub.Publish(Event{Type: EvModelChanged, Model: s.cfg.Model, Provider: s.cfg.Provider,
+			ContextWindow: s.cfg.ContextWindow, WorkingWindow: meterWorkingWindow(s.cfg.ContextWindow, s.cfg.WorkingWindow)})
 	}
 	s.setModelConfigPendingLocked(false)
 	return studioModelSync{Changed: changed, Model: s.cfg.Model, Models: slices.Clone(s.studioModels), Revision: b.modelRevision(), DesiredRevision: b.modelRevision()}, nil

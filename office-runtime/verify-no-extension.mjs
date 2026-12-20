@@ -21,7 +21,7 @@ await fs.copyFile(path.join(root, 'bridge/sdk.js'), path.join(dataRoot, 'vendor/
 const secret = (await fs.readFile(path.join(seed, 'private/docserver-jwt'), 'utf8')).trim();
 const engineURL = process.env.OFFICE_ENGINE_ORIGINAL_URL || 'http://127.0.0.1:19894';
 const lab = await createLab({ dataRoot, port: Number(process.env.OFFICE_NEGATIVE_PORT || 19890), engineURL, secret });
-const pw = await import(process.env.OFFICE_LAB_PLAYWRIGHT || '/Users/wangy/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright/index.mjs');
+const pw = await import(process.env.OFFICE_LAB_PLAYWRIGHT || 'playwright');
 const browser = await pw.chromium.launch({ executablePath: process.env.OFFICE_LAB_CHROME || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true });
 const page = await browser.newPage({ viewport: { width: 1540, height: 1050 }, serviceWorkers: 'allow' });
 const report = { suite: 'real-unmodified-engine-fail-closed', syntheticOnly: true, completed: false, engine: engineURL, checks: [] };

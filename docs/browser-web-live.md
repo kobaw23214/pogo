@@ -12,9 +12,9 @@
 
 这套恢复处理不承诺恢复已经销毁的页面 DOM、表单、滚动位置或 Cookie，也不改变现有浏览器回收策略；部署验收需单独记录。
 
-更新：2026-10-08。当前产品方向是 **Docker Web 版 Pogo**：Chromium 留在浏览器容器中，用户在普通浏览器里的 Pogo 页面查看和接管。Electron 桌面实现保留作可选实验参考，不是使用 Docker Web 的前提。
+更新：2026-10-08。当前产品方向是 **Docker Web 版 Pogo**：Chromium 留在浏览器容器中，用户在普通浏览器里的 Pogo 页面查看和接管。
 
-本文描述已部署的实时通道、逐标签控制和桌面 viewport。本机最新正式镜像为主服务 `1e3cf69e3d67` 与 worker `fff82d8cf752`；其他服务器仍需独立部署。Docker 候选、正式部署及人工体验验收分别记录，不能把此前桌面窗口的手感确认移用到这里。
+本文描述已部署的实时通道、逐标签控制和桌面 viewport。本机最新正式镜像为主服务 `1e3cf69e3d67` 与 worker `fff82d8cf752`；其他服务器仍需独立部署。Docker 候选、正式部署及人工体验验收分别记录。
 
 ## 逐标签控制与桌面 viewport（已部署）
 
@@ -39,7 +39,7 @@ Agent 沿用 `browser-use → BrowserGate → Go 会话桥 → Playwright/CDP`�
 
 每个 Pogo 会话仍有独立 BrowserContext。查看其他 Sheet 不改变 Agent 当前执行标签。浏览器容器不嵌入另一个网站代理，也不启动供人操作的第二个 Chromium；目标网站保持原始 URL、Cookie、CSP 和导航行为。
 
-主服务和浏览器 worker 两个必要容器属于同一正式部署，不代表新旧两套执行器。Electron 的 WebContentsView 不是本轮 Web 显示组件，Docker Web 不通过本机桌面 worker 执行。
+主服务和浏览器 worker 在同一部署中分别运行，网页和 Agent 共用同一浏览器会话。
 
 ## 画面与输入
 
@@ -75,11 +75,11 @@ Web 客户端先通过已认证的会话 API 申请 30 秒、单次使用的连�
 
 本地真实 Chromium 的运行时测试已验证连续画面、Unicode 文本一次插入、textarea Enter/Backspace、原生 range 控件拖动、动态 viewport、重复序号不重放、租约交还、断线释放按键、帧背压及多个观察窗口。另有释放失败与输入超时的故障注入测试。当前运行时完整测试为 207/207；正式部署验收另有下列记录，不代表所有真实网站均已验收。
 
-前端与 Go 的实现分别覆盖输入法提交去重、丢帧处理、一次性票据和鉴权代理。浏览器合成 composition 事件或 CDP 插入 Unicode，只能验证协议与组件行为；**Docker Web 下用户常用的物理中文输入法、真实鼠标长距离拖动和主观跟手性尚未由用户确认**。此前用户确认的是独立 Electron 窗口，不能作为本方案通过的证据。
+前端与 Go 的实现分别覆盖输入法提交去重、丢帧处理、一次性票据和鉴权代理。浏览器合成 composition 事件或 CDP 插入 Unicode，只能验证协议与组件行为；**Docker Web 下用户常用的物理中文输入法、真实鼠标长距离拖动和主观跟手性尚未由用户确认**。
 
 候选及正式环境的实际 Go/Studio/worker 全链路验收已通过。取消、重连和不重放约束另有运行时与组件测试；这些受控结果不替代真实网站和物理输入验证。
 
-当前尚未承诺完整远程桌面能力。上传/下载交接、远端选择复制到本机剪贴板、系统权限窗、硬件认证和各类网站验证码需要各自验证。容器重启后的登录态持久化也不能从桌面 profile 验证中推定。人工 Web 面板尚未嵌入完整 Chrome DevTools frontend；Agent 的通用 CDP 能力继续保留。
+当前尚未承诺完整远程桌面能力。上传/下载交接、远端选择复制到本机剪贴板、系统权限窗、硬件认证和各类网站验证码需要各自验证。容器重启后的登录态持久化需单独验证。人工 Web 面板尚未嵌入完整 Chrome DevTools frontend；Agent 的通用 CDP 能力继续保留。
 
 ## 本机 Docker 最新部署记录
 
@@ -97,7 +97,7 @@ Web 客户端先通过已认证的会话 API 申请 30 秒、单次使用的连�
 
 ## 历史基线部署记录
 
-2026-10-08，`localhost:19777` 已更新为主服务 `dfc39dd4e578`、浏览器 `cc783ac94b44`。仅保留正式 `pogo` 部署的 `pogo-base` 与 `pogo-pogo-browser-1`，本轮两个候选容器、三个测试卷和测试网络已删除；不依赖本机 Electron 服务。
+2026-10-08，`localhost:19777` 已更新为主服务 `dfc39dd4e578`、浏览器 `cc783ac94b44`。仅保留正式 `pogo` 部署的 `pogo-base` 与 `pogo-pogo-browser-1`，本轮两个候选容器、三个测试卷和测试网络已删除。
 
 - 正式发布的浏览器、人工接管、真实 GLM-5.3 任务及人工节点工作流四项检查通过；模型测试表单提交一次、回执一次。
 - 解除维护后，又用普通用户连接通过 12 项真实网页检查：英文输入、合成中文 composition 去重、675 ms 连续拖动、只读引用、交还控制。使用一条 WebSocket；常规输入没有 HTTP 截图轮询或按键 HTTP 请求，导航和引用各保留一次对应请求。
@@ -107,4 +107,4 @@ Web 客户端先通过已认证的会话 API 申请 30 秒、单次使用的连�
 
 本地证据：`.localagent/checks/docker-web-live-20261008/`（候选、首次失败与清理）、`.localagent/checks/docker-web-live-retry-20261008/`（正式验收、解除维护后的普通连接检查）。这些目录含私有验收材料，不纳入版本控制。正式回滚备份为 `w_deploy/backups/release-20261008-171954-ypqvqg4r`。
 
-实现入口：[运行时协议](../browser-runtime/README.md#web-live-view)、[原生浏览器运行时](native-browser-runtime.md)、[Agent 调试协议](browser-devtools.md)。桌面方案的历史证据见 [Electron 实验记录](desktop-browser-release.md)。
+实现入口：[运行时协议](../browser-runtime/README.md#web-live-view)、[原生浏览器运行时](native-browser-runtime.md)、[Agent 调试协议](browser-devtools.md)。

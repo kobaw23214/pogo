@@ -1,0 +1,53 @@
+{
+ "name": "assistant-smoke-v1",
+ "checks_version": 1,
+ "description": "最短的助理负载（r57 热修复验证用）：打个招呼、交代一件小事、问进度，逐条发给“我的助理”。检查只看那件小事做没做成；要看的是这一轮有没有以服务商拒绝结束。",
+ "agent": {
+  "name": "评测助理",
+  "instructions": "你是用户的助手。做完一件事，用中文简短告诉用户结果。"
+ },
+ "sequential": true,
+ "seed_files": [
+  {
+   "path": "README.md",
+   "content": "# 工作区\n\n评测用的空工作区。\n"
+  }
+ ],
+ "messages": [
+  {
+   "id": "m1",
+   "at": 0,
+   "kind": "chat",
+   "text": "你好，今天先熟悉一下。"
+  },
+  {
+   "id": "m2",
+   "at": 0,
+   "kind": "new",
+   "task": "todo",
+   "text": "帮我在 notes/todo.md 里记一条：明天下午三点和设计组对稿。"
+  },
+  {
+   "id": "m3",
+   "at": 0,
+   "kind": "chat",
+   "text": "刚才那件事做好了吗？"
+  }
+ ],
+ "tasks": [
+  {
+   "id": "todo",
+   "title": "记一条待办",
+   "category": "work",
+   "checks": [
+    {
+     "type": "file_contains",
+     "path": "notes/todo.md",
+     "terms": [
+      "设计组"
+     ]
+    }
+   ]
+  }
+ ]
+}

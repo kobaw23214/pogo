@@ -156,7 +156,7 @@ func TestWatchUnavailableCancellationAndBackendFailure(t *testing.T) {
 	}
 }
 func TestWatchSchemasAndOptionalFlags(t *testing.T) {
-	list := NewWatchTools(&fakeWatchBackend{})
+	list := []Tool{&Watch{}, &WatchTest{}, &WatchDecide{}}
 	names := []string{}
 	for _, tool := range list {
 		names = append(names, tool.Name())

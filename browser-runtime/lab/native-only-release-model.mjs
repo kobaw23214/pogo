@@ -1,5 +1,6 @@
 // Deployed release acceptance. This file never starts Docker or reads deployment
 // credentials itself; the caller supplies a private JSON config explicitly.
+import { readAgentDeleteKey } from '../../scripts/agent-delete-key.cjs';
 import assert from 'node:assert/strict';
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -71,11 +72,12 @@ export async function runReleaseAcceptance(config) {
   const base = webURL(config.appURL, true);
   const fixtureURL = workflowOnly ? null : webURL(config.fixtureURL), oracleURL = workflowOnly ? null : webURL(config.oracleURL);
   assert.ok(config.token || config.cookie, 'An explicitly supplied app token or cookie is required');
+  const deleteKey = workflowOnly ? undefined : readAgentDeleteKey();
   const limits = { ...LIMITS, ...config.limits };
   for (const key of Object.keys(LIMITS)) assert.ok(Number.isSafeInteger(limits[key]) && limits[key] > 0 && limits[key] <= LIMITS[key], `Invalid or excessive ${key}`);
   const request = config.fetch ?? fetch, pause = config.sleep ?? sleep;
   const owned = {}, uid = randomUUID(), name = `native-release-${uid}`;
-  const secrets = [config.token, config.cookie, config.releaseToken, ...Object.values(config.headers ?? {}), ...Object.values(config.oracleHeaders ?? {})];
+  const secrets = [config.token, deleteKey, config.cookie, config.releaseToken, ...Object.values(config.headers ?? {}), ...Object.values(config.oracleHeaders ?? {})];
   const report = { schema_version: 1, kind: 'actual-deployment-synthetic-release-acceptance', id: uid, owned_name_prefix: name, scope: workflowOnly ? 'workflow-only' : 'browser-model-and-human-workflow', app: base, started_at: new Date().toISOString(), budgets: limits, budget_boundary: 'External observed-usage monitor; an in-flight completion can exceed the cap and will fail. No automatic retry of model task, business write, or workflow approval.', model: { passed: false, ...(workflowOnly ? { skipped: true, reason: 'Explicit no-model workflow-only scope' } : {}) }, workflow: { passed: false, model_calls: 0 }, cleanup: {}, passed: false };
   await mkdir(config.output, { mode: 0o700 }); // Existing output refuses, so no earlier evidence is overwritten.
   const appHeaders = { ...(config.headers ?? {}), ...(config.releaseToken ? { "X-Pogo-Release": config.releaseToken } : {}), ...(config.token ? { Authorization: `Bearer ${config.token}` } : {}), ...(config.cookie ? { Cookie: config.cookie } : {}), Origin: base };
@@ -144,7 +146,7 @@ export async function runReleaseAcceptance(config) {
       await cleanup('session_cancelled', () => api(`/api/sessions/${enc(owned.session)}/control`, { action: 'cancel' }));
       await cleanup('session_deleted', () => api(`/api/sessions/${enc(owned.session)}`, undefined, 'DELETE'));
     }
-    if (owned.agent) await cleanup('agent_deleted', () => api(`/api/manage/agents/${enc(owned.agent)}`, undefined, 'DELETE'));
+    if (owned.agent) await cleanup('agent_deleted', () => api(`/api/manage/agents/${enc(owned.agent)}`, { credential: deleteKey }, 'DELETE'));
     if (owned.workflow && owned.run && !report.workflow.passed) await cleanup('workflow_cancelled', () => api(`/api/workflows/${enc(owned.workflow)}/runs/${enc(owned.run)}/cancel`, {}));
     if (owned.workflow) await cleanup('workflow_deleted', () => api(`/api/manage/workflows/${enc(owned.workflow)}`, undefined, 'DELETE'));
     // The product has no DELETE workflow-run route. Never claim its historical

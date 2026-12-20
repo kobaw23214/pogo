@@ -26,39 +26,124 @@ type Find struct {
 	// canonical. See tools.CanonicalRoots.
 	Roots      []string
 	FileAccess *FileAccess
+	// handles: work beneath directory handles (file_ops.go). Set by New.
+	handles bool
 }
 
 type findArgs struct {
-	Pattern string `json:"pattern" required:"true" description:"Glob pattern, e.g. '*.go' or 'cmd/*/main.go'"`
-	Path    string `json:"path,omitempty" description:"Directory to search under (relative or absolute). Defaults to the working directory"`
-	Limit   int    `json:"limit,omitempty" description:"Maximum paths to return (default 200)"`
+	Pattern       string `json:"pattern" required:"true" description:"Filename or relative glob, e.g. '*.go', 'cmd/*/main.go' or '**/deploy.sh'"`
+	Path          string `json:"path,omitempty" description:"Search directory (default working directory)"`
+	Limit         int    `json:"limit,omitempty" description:"Maximum paths (default 200)"`
+	IncludeSystem bool   `json:"include_system,omitempty"`
 }
 
 func (*Find) Name() string { return "find" }
 
 func (*Find) Description() string {
-	return fmt.Sprintf(
-		"Find files by name using a glob pattern. A pattern without '/' matches the file name alone "+
-			"(e.g. '*_test.go'); one containing '/' matches the path relative to the search directory "+
-			"(e.g. 'web/*.go'). Results are sorted, capped at %d, and .git and node_modules are skipped.",
-		DefaultFindLimit)
+	return "Find files recursively. A bare name or glob matches filenames at any depth. With '/', match relative to path: * stays in one segment and ** as a whole segment spans zero or more directories. Skips .git, node_modules and symlinks. Results are relative to the working directory when inside it." + literalPathNote
 }
 
 // ExecutionMode is Parallel: searching is read-only and cannot interfere with a
 // sibling call.
 func (*Find) ExecutionMode() ExecutionMode { return Parallel }
 
-func (*Find) InputSchema() map[string]any {
-	return object([]string{"pattern"}, map[string]any{
-		"pattern": prop("string", "Glob pattern, e.g. '*.go' or 'cmd/*/main.go'"),
-		"path":    prop("string", "Directory to search under (relative or absolute). Defaults to the working directory"),
-		"limit":   prop("number", fmt.Sprintf("Maximum paths to return (default %d)", DefaultFindLimit)),
-	})
+func (t *Find) InputSchema() map[string]any {
+	return searchSchema(object([]string{"pattern"}, map[string]any{
+		"pattern": prop("string", "Filename or relative glob, e.g. '*.go', 'cmd/*/main.go' or '**/deploy.sh'"),
+		"path":    prop("string", "Search directory (default working directory)"),
+		"limit":   prop("number", fmt.Sprintf("Maximum paths (default %d)", DefaultFindLimit)),
+	}), t.FileAccess)
 }
 
 // Schema returns the JSON schema for find tool using reflection.
-func (*Find) Schema() map[string]any {
-	return GenerateSchema(reflect.TypeOf(findArgs{}))
+func (t *Find) Schema() map[string]any {
+	return searchSchema(GenerateSchema(reflect.TypeOf(findArgs{})), t.FileAccess)
+}
+
+// A slashless pattern keeps find's recursive basename semantics. Only a
+// complete ** segment can consume separators. Other stars, character classes
+// and escapes keep filepath.Match semantics within each component.
+type findGlob []string
+
+func parseFindGlob(pattern string) (findGlob, error) {
+	if strings.TrimSpace(pattern) == "" {
+		return nil, fmt.Errorf("pattern must not be empty. Use '*' for all filenames")
+	}
+	if filepath.IsAbs(pattern) {
+		return nil, fmt.Errorf("invalid pattern %q. Put the search directory in path and use a relative pattern such as '**/deploy.sh'", pattern)
+	}
+	parts := strings.Split(filepath.ToSlash(pattern), "/")
+	for index, part := range parts {
+		if index == 0 && part == "." && len(parts) > 1 {
+			continue
+		}
+		if part == "" || part == "." || part == ".." {
+			return nil, fmt.Errorf("invalid pattern %q. Put the directory in path and use a filename or relative glob in pattern", pattern)
+		}
+		// Match can stop at the first mismatch. Validate even the chunks
+		// following a wildcard so a malformed suffix cannot look like a miss.
+		start, inClass := 0, false
+		for i := 0; i < len(part); i++ {
+			switch part[i] {
+			case '\\':
+				i++
+			case '[':
+				inClass = true
+			case ']':
+				inClass = false
+			case '*':
+				if !inClass {
+					if _, err := filepath.Match(part[start:i], ""); err != nil {
+						return nil, fmt.Errorf("invalid pattern %q: %w", pattern, err)
+					}
+					start = i + 1
+				}
+			}
+		}
+		if _, err := filepath.Match(part[start:], ""); err != nil {
+			return nil, fmt.Errorf("invalid pattern %q: %w", pattern, err)
+		}
+	}
+	// A trailing /** denotes all files below the named directory.
+	if len(parts) > 1 && parts[len(parts)-1] == "**" {
+		parts = append(parts, "*")
+	}
+	return parts, nil
+}
+
+func (g findGlob) matches(root, path, name string) bool {
+	if len(g) == 1 || (len(g) == 2 && g[0] == "**") {
+		ok, _ := filepath.Match(g[len(g)-1], name)
+		return ok
+	}
+	// ./file is rooted at the search directory, unlike bare file.
+	if g[0] == "." {
+		g = g[1:]
+	}
+	parts := strings.Split(filepath.ToSlash(relTo(root, path)), "/")
+	// Match ** as zero components first. On mismatch, extend only the
+	// most recent ** by one component. No recursive backtracking.
+	p, star, next := 0, -1, 0
+	for i := 0; i < len(parts); {
+		if p < len(g) {
+			if g[p] == "**" {
+				star, next = p, i
+				p++
+				continue
+			}
+			if ok, _ := filepath.Match(g[p], parts[i]); ok {
+				i++
+				p++
+				continue
+			}
+		}
+		if star < 0 {
+			return false
+		}
+		next++
+		i, p = next, star+1
+	}
+	return p == len(g)
 }
 
 func (t *Find) Execute(ctx context.Context, raw json.RawMessage) (Result, error) {
@@ -66,41 +151,33 @@ func (t *Find) Execute(ctx context.Context, raw json.RawMessage) (Result, error)
 	if err := unmarshal(raw, &a); err != nil {
 		return Result{}, err
 	}
-	if strings.TrimSpace(a.Pattern) == "" {
-		return Result{}, fmt.Errorf("pattern must not be empty")
-	}
-	// Reject a bad glob up front. Otherwise filepath.Match returns its error on
-	// every single entry and the search reports "no matches", which reads as "the
-	// file is not there" rather than "your pattern is malformed".
-	if _, err := filepath.Match(a.Pattern, "probe"); err != nil {
-		return Result{}, fmt.Errorf("invalid pattern %q: %w", a.Pattern, err)
+	glob, err := parseFindGlob(a.Pattern)
+	if err != nil {
+		return Result{}, err
 	}
 
 	roots, err := fileAccessRoots(t.Cwd, t.Roots, t.FileAccess)
 	if err != nil {
 		return Result{}, err
 	}
-	root, err := searchRoot(t.Cwd, a.Path, roots)
+	ops := fileOpsFor(t.handles, t.Cwd, roots, t.FileAccess)
+	defer ops.Close()
+	root, err := searchRootWith(ops, t.Cwd, a.Path, roots)
 	if err != nil {
-		return Result{}, err
+		return Result{}, projectPathError("find", t.Cwd, a.Path, err)
 	}
 	limit := a.Limit
 	if limit <= 0 {
 		limit = DefaultFindLimit
 	}
-	matchPath := strings.Contains(a.Pattern, string(filepath.Separator))
-
 	var hits []string
 	limited := false
-	visited, walkCut := walkFiles(root, func(path string, d fs.DirEntry) bool {
+	prune := workspaceSearchPruner(t.FileAccess, root, a.IncludeSystem, glob)
+	stats, err := scanFiles(ops, root, prune, func(path string, d fs.DirEntry) bool {
 		if ctx.Err() != nil {
 			return false
 		}
-		subject := d.Name()
-		if matchPath {
-			subject = relTo(root, path)
-		}
-		if ok, _ := filepath.Match(a.Pattern, subject); !ok {
+		if !glob.matches(root, path, d.Name()) {
 			return true
 		}
 		hits = append(hits, relTo(t.Cwd, path))
@@ -113,26 +190,31 @@ func (t *Find) Execute(ctx context.Context, raw json.RawMessage) (Result, error)
 	if ctx.Err() != nil {
 		return Result{}, ctx.Err()
 	}
+	if err != nil {
+		return Result{}, projectPathError("find", t.Cwd, a.Path, err)
+	}
+	return findResult(a, root, hits, stats, limited, limit), nil
+}
 
+func findResult(a findArgs, root string, hits []string, stats scanStats, limited bool, limit int) Result {
 	details := FindDetails{
 		Pattern: a.Pattern, Path: a.Path, Matches: len(hits),
-		Scanned: visited, Truncated: limited || walkCut, LimitHit: limited,
+		Scanned: stats.visited, Truncated: limited || stats.truncated || stats.skipped > 0, LimitHit: limited,
 	}
-	if len(hits) == 0 {
-		return Result{
-			Text:    fmt.Sprintf("No files matching %q (scanned %d entries)", a.Pattern, visited),
-			Details: details,
-		}, nil
-	}
-
 	sort.Strings(hits)
 	tr := TruncateHead(strings.Join(hits, "\n"))
 	out := tr.Content
-	if notes := searchNotes(limited, walkCut, tr.Truncated, limit, "paths"); notes != "" {
+	if len(hits) == 0 {
+		out = fmt.Sprintf("No files matching %q among %d entries scanned at %q. Searches skip .git, node_modules and symlinks.", a.Pattern, stats.visited, root)
+	}
+	if notes := searchNotes(limited, stats.truncated, tr.Truncated, limit, "paths"); notes != "" {
 		out += "\n\n" + notes
 	}
+	if stats.skipped > 0 {
+		out += fmt.Sprintf("\n\n[Search incomplete. Skipped %d unreadable entries (%d permission denied). Check access or narrow path.]", stats.skipped, stats.denied)
+	}
 	details.Truncated = details.Truncated || tr.Truncated
-	return Result{Text: out, Details: details}, nil
+	return Result{Text: out, Details: details}
 }
 
 // searchNotes renders the "there is more than this" footer shared by find and

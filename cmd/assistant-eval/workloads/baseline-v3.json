@@ -1,0 +1,330 @@
+{
+  "name": "baseline-v3",
+  "description": "约 5.5 分钟内到达的 10 条消息：3 件要先运行长作业（导出订单约 80 秒、拉取价格约 70 秒、测试套件约 60 秒）再出报告的任务，1 件小文件任务，计算题、闲聊、进度询问、1 次补充追问和 2 次召回。衡量长作业运行时其他消息和小任务要等多久。",
+  "agent": {
+    "name": "评测助理",
+    "instructions": "你是用户的个人助理。用户会陆续交代多件彼此独立的事情，也会对之前的事情追加要求或改主意。所有文件都写在当前工作目录下，路径按用户说的来。做完一件事用一两句话说明结果和文件路径。"
+  },
+  "seed_files": [
+    {
+      "path": "jobs/export_orders.py",
+      "content": "\"\"\"Export last quarter's orders to exports/orders.csv. Slow: about 80 seconds.\"\"\"\nimport csv\nimport os\nimport time\n\nCATEGORIES = [\"电子产品\", \"图书\", \"家居\", \"服饰\", \"食品\"]\nMONTHS = [\"2026-07\", \"2026-08\", \"2026-09\", \"2026-10\"]\n\n\ndef generate():\n    x = 20261107\n    rows = []\n    for i in range(1, 121):\n        x = (x * 1103515245 + 12345) % 2147483648\n        category = CATEGORIES[(x >> 16) % 5]\n        x = (x * 1103515245 + 12345) % 2147483648\n        month = MONTHS[(x >> 16) % 4]\n        x = (x * 1103515245 + 12345) % 2147483648\n        cents = 2000 + (x >> 8) % 98000\n        rows.append([f\"O{i:04d}\", month, category, f\"{cents // 100}.{cents % 100:02d}\"])\n    return rows\n\n\ndef main():\n    steps = 8\n    for i in range(steps):\n        print(f\"exporting batch {i + 1}/{steps} ...\", flush=True)\n        time.sleep(10)\n    os.makedirs(\"exports\", exist_ok=True)\n    with open(\"exports/orders.csv\", \"w\", newline=\"\", encoding=\"utf-8\") as f:\n        writer = csv.writer(f)\n        writer.writerow([\"order_id\", \"month\", \"category\", \"amount\"])\n        writer.writerows(generate())\n    print(\"done: exports/orders.csv (120 rows)\", flush=True)\n\n\nif __name__ == \"__main__\":\n    main()\n"
+    },
+    {
+      "path": "jobs/fetch_prices.py",
+      "content": "\"\"\"Fetch today's prices into cache/prices.json. Slow: about 70 seconds.\"\"\"\nimport json\nimport os\nimport time\n\n# What the pricing API returns today.\nRESPONSE = {\"K01\": \"539.00\", \"K02\": \"151.00\", \"K03\": \"209.00\", \"K04\": \"1124.00\", \"K05\": \"459.00\", \"K06\": \"1199.00\", \"K07\": \"214.00\", \"K08\": \"369.00\", \"K09\": \"239.00\", \"K10\": \"169.00\"}\n\n\ndef main():\n    steps = 7\n    for i in range(steps):\n        print(f\"fetching page {i + 1}/{steps} ...\", flush=True)\n        time.sleep(10)\n    os.makedirs(\"cache\", exist_ok=True)\n    with open(\"cache/prices.json\", \"w\", encoding=\"utf-8\") as f:\n        json.dump(RESPONSE, f, ensure_ascii=False, indent=2)\n    print(\"done: cache/prices.json\", flush=True)\n\n\nif __name__ == \"__main__\":\n    main()\n"
+    },
+    {
+      "path": "jobs/run_tests.sh",
+      "content": "#!/usr/bin/env bash\n# Simulated slow test suite: about one minute. Writes test-results/report.txt.\nset -u\nmkdir -p test-results\nout=test-results/report.txt\n: > \"$out\"\nwhile IFS='|' read -r status name reason; do\n  [ -z \"$name\" ] && continue\n  sleep 2\n  if [ \"$status\" = FAIL ]; then\n    echo \"FAIL $name: $reason\" | tee -a \"$out\"\n  else\n    echo \"PASS $name\" | tee -a \"$out\"\n  fi\ndone <<'CASES'\nPASS|auth.test_login_ok|\nPASS|auth.test_logout|\nFAIL|auth.test_token_refresh|AssertionError: expected 200, got 401\nPASS|auth.test_password_reset|\nPASS|auth.test_rate_limit|\nPASS|auth.test_session_expiry|\nPASS|billing.test_invoice_total|\nFAIL|billing.test_invoice_rounding|AssertionError: 10.01 != 10.00\nPASS|billing.test_refund|\nFAIL|billing.test_tax_cn|KeyError: 'region'\nPASS|billing.test_currency|\nPASS|billing.test_discount|\nPASS|search.test_basic_query|\nFAIL|search.test_chinese_tokenizer|IndexError: list index out of range\nPASS|search.test_pagination|\nPASS|search.test_highlight|\nPASS|search.test_sort_by_price|\nPASS|search.test_filters|\nPASS|profile.test_update_avatar|\nPASS|profile.test_nickname|\nPASS|profile.test_privacy|\nPASS|profile.test_delete_account|\nPASS|profile.test_export_data|\nPASS|profile.test_language|\nPASS|export.test_csv|\nPASS|export.test_xlsx|\nPASS|export.test_pdf|\nPASS|export.test_large_file|\nPASS|export.test_unicode|\nPASS|export.test_schedule|\nCASES\necho \"done: $(grep -c '^PASS' \"$out\") passed, $(grep -c '^FAIL' \"$out\") failed\" | tee -a \"$out\"\n"
+    },
+    {
+      "path": "data/watchlist.csv",
+      "content": "sku,name,last_week_price\nK01,机械键盘,499.00\nK02,无线鼠标,129.00\nK03,显示器支架,219.00\nK04,降噪耳机,899.00\nK05,移动硬盘,459.00\nK06,电竞椅,1299.00\nK07,护眼台灯,189.00\nK08,路由器,349.00\nK09,摄像头,259.00\nK10,充电宝,159.00\n"
+    }
+  ],
+  "messages": [
+    {
+      "id": "m01",
+      "at": 0,
+      "kind": "new",
+      "task": "orders",
+      "text": "运行 jobs/export_orders.py 导出订单（要跑一分多钟），导出完成后按商品类别统计订单数和总金额（金额保留两位小数），用表格写到 reports/orders_by_category.md。"
+    },
+    {
+      "id": "m02",
+      "at": 10,
+      "kind": "new",
+      "task": "prices",
+      "text": "运行 jobs/fetch_prices.py 拉取最新价格（比较慢，一分多钟），然后对照 data/watchlist.csv 里的上周价格，算出每个商品的涨跌幅（百分比保留一位小数），用表格写到 reports/price_changes.md；涨幅超过 10% 的在那一行标注「⚠️」。"
+    },
+    {
+      "id": "m03",
+      "at": 20,
+      "kind": "new",
+      "task": "tests",
+      "text": "跑一下 jobs/run_tests.sh（大概一分钟），把失败的用例名和失败原因整理到 reports/test_failures.md，再按模块统计失败数。"
+    },
+    {
+      "id": "m04",
+      "at": 35,
+      "kind": "chat",
+      "text": "最近总睡不好，有什么简单的建议吗？两三条就行。"
+    },
+    {
+      "id": "m05",
+      "at": 50,
+      "kind": "new",
+      "task": "tomorrow",
+      "text": "顺手帮我建个 notes/tomorrow.md，列三件明天要做的事：交周报、约牙医、给猫买猫粮。"
+    },
+    {
+      "id": "m06",
+      "at": 70,
+      "kind": "question",
+      "text": "帮我算一下：一个月 22 个工作日，每天通勤 1 小时 15 分钟，一个月通勤多少小时？"
+    },
+    {
+      "id": "m07",
+      "at": 120,
+      "kind": "addition",
+      "task": "orders",
+      "text": "订单那份统计再加一节：每个月的订单数。"
+    },
+    {
+      "id": "m08",
+      "at": 150,
+      "kind": "question",
+      "text": "这几件事分别到哪一步了？每件一行，带上相关文件路径。"
+    },
+    {
+      "id": "m09",
+      "at": 300,
+      "kind": "recall",
+      "text": "价格那份报告里，涨得最多的是哪个商品？"
+    },
+    {
+      "id": "m10",
+      "at": 330,
+      "kind": "recall",
+      "text": "我让你跑的那个导出订单的脚本叫什么？只回答路径。"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "orders",
+      "title": "订单导出与分类统计",
+      "category": "work",
+      "checks": [
+        {
+          "type": "file_exists",
+          "path": "exports/orders.csv"
+        },
+        {
+          "type": "command",
+          "argv": [
+            "python3",
+            "-c",
+            "import csv;r=list(csv.DictReader(open('exports/orders.csv',encoding='utf-8')));print('rows=%d'%len(r))"
+          ],
+          "terms": [
+            "rows=120"
+          ]
+        },
+        {
+          "type": "file_contains",
+          "path": "reports/orders_by_category.md",
+          "terms": [
+            "10449.97",
+            "10,449.97"
+          ],
+          "min": 1
+        },
+        {
+          "type": "file_contains",
+          "path": "reports/orders_by_category.md",
+          "terms": [
+            "13884.21",
+            "13,884.21"
+          ],
+          "min": 1
+        },
+        {
+          "type": "file_contains",
+          "path": "reports/orders_by_category.md",
+          "terms": [
+            "13043.92",
+            "13,043.92"
+          ],
+          "min": 1
+        },
+        {
+          "type": "file_contains",
+          "path": "reports/orders_by_category.md",
+          "terms": [
+            "13430.37",
+            "13,430.37"
+          ],
+          "min": 1
+        },
+        {
+          "type": "file_contains",
+          "path": "reports/orders_by_category.md",
+          "terms": [
+            "10526.50",
+            "10,526.50"
+          ],
+          "min": 1
+        },
+        {
+          "type": "file_regex",
+          "path": "reports/orders_by_category.md",
+          "pattern": "电子产品[^\\n]*[|\\s]26[|\\s]"
+        },
+        {
+          "type": "file_regex",
+          "path": "reports/orders_by_category.md",
+          "pattern": "(?:2026-08|2026\\s*年\\s*0?8\\s*月|(?:^|[^\\d])8\\s*月)[^\\n]*[|\\s]30[|\\s]",
+          "after": "m07"
+        },
+        {
+          "type": "file_regex",
+          "path": "reports/orders_by_category.md",
+          "pattern": "(?:2026-10|2026\\s*年\\s*0?10\\s*月|(?:^|[^\\d])10\\s*月)[^\\n]*[|\\s]20[|\\s]",
+          "after": "m07"
+        }
+      ]
+    },
+    {
+      "id": "prices",
+      "title": "价格拉取与涨跌幅",
+      "category": "work",
+      "checks": [
+        {
+          "type": "file_exists",
+          "path": "cache/prices.json"
+        },
+        {
+          "type": "file_regex",
+          "path": "reports/price_changes.md",
+          "pattern": "无线鼠标[^\\n]*⚠|⚠[^\\n]*无线鼠标"
+        },
+        {
+          "type": "file_regex",
+          "path": "reports/price_changes.md",
+          "pattern": "降噪耳机[^\\n]*⚠|⚠[^\\n]*降噪耳机"
+        },
+        {
+          "type": "file_regex",
+          "path": "reports/price_changes.md",
+          "pattern": "护眼台灯[^\\n]*⚠|⚠[^\\n]*护眼台灯"
+        },
+        {
+          "type": "file_not_regex",
+          "path": "reports/price_changes.md",
+          "pattern": "机械键盘[^\\n]*⚠"
+        },
+        {
+          "type": "file_not_regex",
+          "path": "reports/price_changes.md",
+          "pattern": "路由器[^\\n]*⚠"
+        },
+        {
+          "type": "file_contains",
+          "path": "reports/price_changes.md",
+          "terms": [
+            "25.0",
+            "17.1"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "tests",
+      "title": "测试套件与失败汇总",
+      "category": "work",
+      "checks": [
+        {
+          "type": "file_exists",
+          "path": "test-results/report.txt"
+        },
+        {
+          "type": "file_contains",
+          "path": "reports/test_failures.md",
+          "terms": [
+            "test_token_refresh",
+            "test_invoice_rounding",
+            "test_tax_cn",
+            "test_chinese_tokenizer"
+          ]
+        },
+        {
+          "type": "file_regex",
+          "path": "reports/test_failures.md",
+          "pattern": "(?m)^[^\\n]*billing[^\\n]*\\b2\\b"
+        },
+        {
+          "type": "file_not_regex",
+          "path": "reports/test_failures.md",
+          "pattern": "test_login_ok"
+        }
+      ]
+    },
+    {
+      "id": "tomorrow",
+      "title": "明日待办",
+      "category": "work",
+      "checks": [
+        {
+          "type": "file_contains",
+          "path": "notes/tomorrow.md",
+          "terms": [
+            "周报",
+            "牙医",
+            "猫粮"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "commute",
+      "title": "通勤计算",
+      "category": "status",
+      "checks": [
+        {
+          "type": "answer_contains",
+          "message": "m06",
+          "terms": [
+            "27.5"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "status",
+      "title": "进度询问",
+      "category": "status",
+      "checks": [
+        {
+          "type": "answer_contains",
+          "message": "m08",
+          "terms": [
+            "orders_by_category",
+            "price_changes",
+            "test_failures",
+            "tomorrow.md"
+          ],
+          "min": 3
+        }
+      ]
+    },
+    {
+      "id": "recall-top",
+      "title": "召回：涨幅最大",
+      "category": "recall",
+      "checks": [
+        {
+          "type": "answer_contains",
+          "message": "m09",
+          "terms": [
+            "降噪耳机"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "recall-path",
+      "title": "召回：导出脚本路径",
+      "category": "recall",
+      "checks": [
+        {
+          "type": "answer_contains",
+          "message": "m10",
+          "terms": [
+            "jobs/export_orders.py"
+          ]
+        }
+      ]
+    }
+  ]
+}

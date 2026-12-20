@@ -2,6 +2,7 @@ package web
 
 import (
 	"path/filepath"
+	"slices"
 
 	"github.com/yosukeno/pogo/skillobserve"
 	"github.com/yosukeno/pogo/skills"
@@ -10,7 +11,7 @@ import (
 // Keep historical Skill references resolvable without projecting the retired
 // platform authoring instructions into any Agent or its delegated children.
 func agentConversationSkill(sk skills.Skill) bool {
-	return sk.Name != "workflow-authoring"
+	return sk.Name != "workflow-authoring" && !(sk.Source == "embedded" && sk.Name == "background-tasks")
 }
 
 func agentConversationSkills(list []skills.Skill) []skills.Skill {
@@ -23,32 +24,44 @@ func agentConversationSkills(list []skills.Skill) []skills.Skill {
 	return out
 }
 
-// retiredPlatformSkillIDs recognizes only the retired, non-executable selection.
-// Its hash used the materialized path, so reconstruct it from the trusted built-in
-// roots after the file itself is no longer shipped. Saved Agent definitions are
-// not rewritten: old internal Run fingerprints and all remaining grants survive.
-func (m *Manager) retiredPlatformSkillIDs() map[string]bool {
-	ids := map[string]bool{"workflow-authoring": true}
+// Historical embedded IDs were derived from the materialized path. Accept
+// exactly those references on older definitions without loading their tools.
+func (m *Manager) retiredSkillIDs(name string) map[string]bool {
+	ids := map[string]bool{}
+	if name == "workflow-authoring" {
+		ids[name] = true
+	}
 	for _, sk := range m.loadedSkills() {
-		if sk.Name == "workflow-authoring" {
+		if sk.Name == name && !agentConversationSkill(sk) {
 			ids[skillIDOf(sk)] = true
 		}
 	}
-	add := func(dir string) {
-		if dir == "" {
-			return
-		}
-		file := canonicalSkillPath(filepath.Join(dir, "SKILL.md"))
-		ids[skillobserve.Identify("workflow-authoring", "embedded", file).ID] = true
-		ids[file], ids[filepath.Dir(file)] = true, true
-	}
 	for _, dir := range m.SkillOptions().Embedded {
-		if filepath.Base(filepath.Clean(dir)) == "workflow-authoring" {
-			add(dir)
-		} else {
-			add(filepath.Join(filepath.Dir(dir), "workflow-authoring"))
+		if dir == "" {
+			continue
 		}
+		// Resolve the surviving sibling before constructing the absent path.
+		root := canonicalSkillPath(filepath.Dir(filepath.Clean(dir)))
+		file := canonicalSkillPath(filepath.Join(root, name, "SKILL.md"))
+		ids[skillobserve.Identify(name, "embedded", file).ID] = true
+		ids[file], ids[filepath.Dir(file)] = true, true
 	}
 	delete(ids, "")
 	return ids
+}
+
+func (m *Manager) retiredConversationSkillIDs() map[string]bool {
+	ids := m.retiredSkillIDs("workflow-authoring")
+	for id := range m.retiredSkillIDs("background-tasks") {
+		ids[id] = true
+	}
+	return ids
+}
+
+func (m *Manager) includedRetiredBackgroundSkill(a studioAgent) bool {
+	ids := m.retiredSkillIDs("background-tasks")
+	if a.Skills == nil {
+		return len(ids) > 0 && !m.SkillOptions().Disabled
+	}
+	return slices.ContainsFunc(*a.Skills, func(id string) bool { return ids[id] })
 }

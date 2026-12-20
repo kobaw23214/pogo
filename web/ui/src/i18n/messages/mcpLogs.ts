@@ -96,7 +96,7 @@ export default {
           fix: "在 mcp.json 的 server 段把 enabled 改为 true，或删除该段走环境变量配置。",
         },
         auth_misconfigured: {
-          problem: "服务端鉴权配置错误：token_env 指向的环境变量不存在，服务端拒绝放行（fail-closed）。",
+          problem: "服务端鉴权配置错误：token_env 指向的环境变量不存在，服务端拒绝请求（fail-closed）。",
           fix: "检查 mcp.json server 段 token_env 命名的环境变量是否已在进程中设置。",
         },
         accept_header_missing: {

@@ -57,7 +57,7 @@ func normalizeMessageInput(prompt string, attachments []string, parts []MessageI
 			case "element":
 				text.WriteString(part.Text)
 			case "mcp":
-				text.WriteString(skills.MCPInputText(part.Server, part.Name))
+				text.WriteString(skills.MCPPartText(part))
 			case "file":
 				files = append(files, part.Path)
 			case "office":
@@ -121,16 +121,26 @@ func orderedInputBlocks(parts []MessageInputPart, files map[string][]llm.Block, 
 }
 
 func inputAttachmentKey(part MessageInputPart) string {
+	key := part.Path
 	if part.AsFile {
-		return part.Path + "\x00file"
+		key += "\x00file"
 	}
-	return part.Path
+	if part.AttachmentID != "" {
+		key += "\x00" + part.AttachmentID
+	}
+	return key
 }
 
 // prepareInputSkills resolves explicit Skill and MCP atoms. Ordinary prose and
 // observed page/file content are never scanned for executable instructions.
 func (s *Session) prepareInputSkills(parts []MessageInputPart) (map[int]llm.Block, mcpobserve.Metadata, bool, error) {
 	var observed mcpobserve.Metadata
+	if s.isAssistantRouter() {
+		if _, err := s.inputMCPMethods(parts); err != nil {
+			return nil, observed, false, err
+		}
+		return routerReferenceBlocks(parts), observed, false, nil
+	}
 	blocks := map[int]llm.Block{}
 	methods, err := s.inputMCPMethods(parts)
 	if err != nil {
@@ -144,7 +154,6 @@ func (s *Session) prepareInputSkills(parts []MessageInputPart) (map[int]llm.Bloc
 	if s.studioID != "" {
 		available = append([]skills.Skill(nil), s.invocationSkills...)
 	}
-	owner := s.owner
 	s.mu.Unlock()
 	// Resolve every reference before reading any body or granting browser use.
 	resolved := map[int]skills.Skill{}
@@ -155,9 +164,6 @@ func (s *Session) prepareInputSkills(parts []MessageInputPart) (map[int]llm.Bloc
 		sk, ok := skills.Find(available, part.Name)
 		if !ok {
 			return nil, observed, false, fmt.Errorf("%w: no skill named %q", errMessageInputInvalid, part.Name)
-		}
-		if sk.BrowserTask && !s.mgr.browserAllowed(owner) {
-			return nil, observed, false, fmt.Errorf("%w: browser device is not bound", errMessageInputInvalid)
 		}
 		resolved[index] = sk
 	}
@@ -214,23 +220,25 @@ func (s *Session) validateInputFiles(parts []MessageInputPart) error {
 // This is a read-only permission check. A typed atom can use only the live
 // catalog already selected for this session; it cannot enable another Skill.
 func (s *Session) checkInputSkillAccess(parts []MessageInputPart) error {
+	// The assistant runs no Skill or MCP method itself: it hands them on with
+	// the work they belong to, and the conversation doing it checks them
+	// (assistant_refs.go).
+	if s.isAssistantRouter() {
+		_, err := s.inputMCPMethods(parts)
+		return err
+	}
 	available := s.mgr.Skills()
 	s.mu.Lock()
 	if s.studioID != "" {
 		available = append([]skills.Skill(nil), s.invocationSkills...)
 	}
-	owner := s.owner
 	s.mu.Unlock()
 	for _, part := range flatInputParts(parts) {
 		if part.Type != "skill" {
 			continue
 		}
-		sk, ok := skills.Find(available, part.Name)
-		if !ok {
+		if _, ok := skills.Find(available, part.Name); !ok {
 			return fmt.Errorf("%w: no skill named %q", errMessageInputInvalid, part.Name)
-		}
-		if sk.BrowserTask && !s.mgr.browserAllowed(owner) {
-			return fmt.Errorf("%w: browser device is not bound", errMessageInputInvalid)
 		}
 	}
 	_, err := s.inputMCPMethods(parts)

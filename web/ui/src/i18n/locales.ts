@@ -1,6 +1,8 @@
 /** Stable locale IDs are also used in saved preferences and HTTP headers. */
 export const SUPPORTED_LOCALES = ["zh-CN", "zh-TW", "en", "ja", "ko", "de", "fr", "es"] as const;
 export type Locale = (typeof SUPPORTED_LOCALES)[number];
+/** Where the browser keeps the chosen language. */
+export const LOCALE_STORAGE_KEY = "pogo-locale";
 export const LOCALE_LABELS: Record<Locale, string> = {
   "zh-CN": "简体中文", "zh-TW": "繁體中文", en: "English", ja: "日本語",
   ko: "한국어", de: "Deutsch", fr: "Français", es: "Español",

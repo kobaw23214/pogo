@@ -4,12 +4,18 @@ import { isStudioDestination, isStudioPath, parseStudioRoute, studioAgentId, wor
 describe("Studio entry surfaces", () => {
   it("gives workspace modules their own reloadable locations", () => {
     expect(parseStudioRoute("/manage/")).toEqual({ kind: "manage", section: "agents" });
-    for (const section of ["information", "models", "mcp", "skills", "account", "settings", "memory"]) {
+    for (const section of ["information", "models", "mcp", "skills", "plugins", "computers", "account", "settings", "memory"]) {
       expect(parseStudioRoute(`/manage/${section}`)).toEqual({ kind: "manage", section });
     }
   });
 
 
+
+  it("preserves the old computer settings link, including additional query parameters", () => {
+    expect(parseStudioRoute("/manage/settings/", "?lang=en&tab=computers")).toEqual({ kind: "manage", section: "computers" });
+    expect(parseStudioRoute("/manage/settings", "?tab=notify")).toEqual({ kind: "manage", section: "settings" });
+    expect(isStudioDestination("/manage/computers")).toBe(true);
+  });
 
   it("distinguishes a managed preview from the published and embedded views", () => {
     expect(parseStudioRoute("/manage/agents/ag_1/chat", "?embed=1")).toEqual({
@@ -22,6 +28,20 @@ describe("Studio entry surfaces", () => {
       kind: "chat", agentId: "ag_1", managedChat: false, embedded: true,
     });
     expect(studioAgentId("/manage/agents/ag_1/chat")).toBe("ag_1");
+  });
+
+  it("routes workflow-only pages separately from chat, including explicit embeds", () => {
+    const list = "/a/ag_1/workflows";
+    expect(parseStudioRoute(list, "?c=s1")).toEqual({ kind: "workflows", agentId: "ag_1", embedded: false });
+    expect(parseStudioRoute(list + "/flow-2/", "?embed=1&c=s1")).toEqual({
+      kind: "workflows", agentId: "ag_1", workflowId: "flow-2", embedded: true,
+    });
+    expect(studioAgentId(list)).toBe("ag_1");
+    expect(isStudioDestination(list + "/flow-2?embed=1")).toBe(true);
+    expect(workbenchRedirect(list)).toBeNull();
+    for (const suffix of ["/flow/extra", "/%2F", "/..", "/" + "a".repeat(161)]) {
+      expect(parseStudioRoute(list + suffix)?.kind).toBe("invalid");
+    }
   });
 
   it("keeps malformed Agent and Studio links out of the generic workbench", () => {

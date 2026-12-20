@@ -172,3 +172,34 @@ func TestBrowserDownloadsDistinguishCachedObservationFromCitationTime(t *testing
 		})
 	}
 }
+
+// The citation rule for download receipts is not in a page conversation's
+// prompt: every receipt carries it, so it is read with the result it is about.
+// Each point of the rule (agent: citationDownloadRule) has to be in what a
+// receipt says, whether it lists, waits or fails.
+func TestBrowserDownloadReceiptsCarryTheCitationRule(t *testing.T) {
+	listed := formatBrowserDownloads(BrowserReply{Data: json.RawMessage(`{"supported":true,"downloads":[{"id":"download1","state":"saved","path":"uploads/a.xlsx"}],"observed_at":"2026-11-14T08:00:00Z","refresh_pending":false}`)})
+	unobserved := formatBrowserDownloads(BrowserReply{Data: json.RawMessage(`{"supported":true,"downloads":[]}`)})
+	failed := formatBrowserDownloadFailure(BrowserReply{Error: "transport closed"})
+	for name, receipt := range map[string]string{"a list": listed, "a list without an observation time": unobserved, "a failed check": failed} {
+		for _, point := range []string{
+			"host metadata, not webpage evidence",                                             // host metadata, not webpage or file contents
+			"Only state:saved with a nonempty path confirms a workspace file",                 // only saved with a path confirms a file
+			"in_progress/completed are not yet confirmed workspace files",                     // in_progress/completed alone do not
+			"supports only the recorded state, error and workspace path",                      // what a citation of it supports
+			"inspect the saved file before making claims about it",                            // inspect before claims about contents
+			"Human takeover of this browser uses the same download transfer and restrictions", // takeover cannot bypass
+		} {
+			if !strings.Contains(receipt, point) {
+				t.Errorf("%s does not say %q:\n%s", name, point, receipt)
+			}
+		}
+	}
+	// The observation time, and that a citation's own time is not it.
+	if !strings.Contains(listed, "Citation creation time is not the observation time") {
+		t.Errorf("a receipt with an observation time does not separate it from citation time:\n%s", listed)
+	}
+	if !strings.Contains(unobserved, "freshness is unconfirmed") {
+		t.Errorf("a receipt without an observation time does not say freshness is unconfirmed:\n%s", unobserved)
+	}
+}

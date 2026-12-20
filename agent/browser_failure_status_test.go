@@ -42,7 +42,7 @@ func TestBrowserExecutorStatusReachesHistoryUIAndStoredResult(t *testing.T) {
 			if !ok {
 				t.Fatal("browser fixture absent")
 			}
-			a := New(Config{Registry: registry})
+			a := newWithEvidence(Config{Registry: registry})
 			events := make(chan Event, 8)
 			args := json.RawMessage(tc.args)
 			call := llm.Block{Type: llm.BlockToolUse, ID: "browser-call", Name: "browser", Input: args}

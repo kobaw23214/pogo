@@ -38,13 +38,13 @@ describe('approval mode across reconstructed stream instances', () => {
     first.end(); await connection;
     restarted.send(snapshot(15, newInstance), { type: 'gate_request', seq: 16, ts: 16, gate_id: 'new-gate', call_id: 'new-edit', name: 'agent_workflow_edit', deadline: 1000 });
     await vi.advanceTimersByTimeAsync(500);
-    expect(fetch.mock.calls[1]?.[0]).toBe(`/api/sessions/chat-one/stream?from=10&epoch=${oldInstance}`);
+    expect(fetch.mock.calls[1]?.[0]).toBe(`/api/sessions/chat-one/stream?from=10&epoch=${oldInstance}&view=lite`);
     expect(stream.policy.value.mode).toBe('standard');
     expect(stream.live.value.pending_gates.map(item => item.gate_id)).toEqual(['new-gate']);
     restarted.end();
     incremental.send({ type: 'policy_changed', seq: 17, ts: 17, policy: { mode: 'auto' } });
     await vi.advanceTimersByTimeAsync(500);
-    expect(fetch.mock.calls[2]?.[0]).toBe(`/api/sessions/chat-one/stream?from=16&epoch=${newInstance}`);
+    expect(fetch.mock.calls[2]?.[0]).toBe(`/api/sessions/chat-one/stream?from=16&epoch=${newInstance}&view=lite`);
     expect(stream.policy.value.mode).toBe('auto');
     stream.disconnect(); incremental.end();
   });
@@ -57,11 +57,11 @@ describe('approval mode across reconstructed stream instances', () => {
     first.send(snapshot(10, oldInstance)); await vi.advanceTimersByTimeAsync(1);
     const next = stream.connect('chat-two');
     other.send(snapshot(20, newInstance)); await vi.advanceTimersByTimeAsync(1);
-    expect(fetch.mock.calls[1]?.[0]).toBe('/api/sessions/chat-two/stream');
+    expect(fetch.mock.calls[1]?.[0]).toBe('/api/sessions/chat-two/stream?view=lite');
     stream.disconnect();
     const last = stream.connect('chat-two');
     reopened.send(snapshot(20, newInstance)); await vi.advanceTimersByTimeAsync(1);
-    expect(fetch.mock.calls[2]?.[0]).toBe('/api/sessions/chat-two/stream');
+    expect(fetch.mock.calls[2]?.[0]).toBe('/api/sessions/chat-two/stream?view=lite');
     stream.disconnect(); first.end(); other.end(); reopened.end(); await Promise.all([old, next, last]);
   });
 
@@ -75,7 +75,7 @@ describe('approval mode across reconstructed stream instances', () => {
     window.dispatchEvent(new Event('pogo:auth-changed'));
     first.end(); await connection;
     changed.send(snapshot(12, newInstance)); await vi.advanceTimersByTimeAsync(500);
-    expect(fetch.mock.calls[1]?.[0]).toBe('/api/sessions/chat-one/stream?from=10');
+    expect(fetch.mock.calls[1]?.[0]).toBe('/api/sessions/chat-one/stream?from=10&view=lite');
     stream.disconnect(); changed.end();
   });
 

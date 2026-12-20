@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -95,10 +94,6 @@ func (s *Server) handleCreateBrowserAuthoring(w http.ResponseWriter, r *http.Req
 		writeErr(w, http.StatusUnauthorized, errors.New("browser authoring requires an account"))
 		return
 	}
-	if !s.mgr.browserAllowed(owner) {
-		writeBrowserDeviceNotBound(w, http.StatusForbidden)
-		return
-	}
 	if s.mgr.cfg.browser == nil {
 		writeErr(w, http.StatusServiceUnavailable, errors.New("native browser service is not configured"))
 		return
@@ -106,10 +101,8 @@ func (s *Server) handleCreateBrowserAuthoring(w http.ResponseWriter, r *http.Req
 	const entropyBytes = 24
 	id, now := browserAuthoringPrefix+randomID(entropyBytes), time.Now()
 	browser := newNativeBrowser(s.mgr.cfg.browser)
-	// This is a namespace only, not a transcript file or a created directory.
-	// The fresh random path prevents sharing a conversation's browser profile.
-	browser.bindSessionProfile(id, filepath.Join(s.mgr.cfg.SessionDir, ".browser-authoring", id), owner)
-	stub := &Session{ID: id, mgr: s.mgr, owner: owner, nativeBrowser: browser, lastUsed: now}
+	stub := &Session{ID: id, mgr: s.mgr, owner: owner, nativeBrowser: browser}
+	stub.touch()
 	operationKey := browserAuthoringOperationKey(owner, operationID)
 	entry := &browserAuthoringSession{session: stub, owner: owner, created: now, lastUsed: now, operationKey: operationKey}
 	s.browserAuthoringMu.Lock()

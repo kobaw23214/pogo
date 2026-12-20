@@ -14,6 +14,17 @@ const run=():AgentWorkflowRun=>({id:'run-a',workflow_id:'flow-a',agent_id:'agent
 interface Controller{selected:Ref<number|null>;item:Ref<AgentWorkflowRepeatItem|undefined>;artifact:Ref<string>;artifactLoading:Ref<boolean>;choose(value:AgentWorkflowRepeatItem):void;loadArtifact():Promise<void>}
 afterEach(()=>{for(const cleanup of host.cleanup.splice(0))cleanup();host.call.mockReset();});
 describe('per-item execution history',()=>{
+ it('puts each live countdown on its matching iteration attempt', async()=>{
+  const items:AgentWorkflowRepeatItem[] = [0,1,2].map(index=>({index,status:'running',input:index,session_id:'s'+index,active_run_id:'a'+index}));
+  const html = await renderToString(createSSRApp(AgentWorkflowRepeatResult,{step,run:run(),record:{step_id:'batch',status:'running',repeat:{kind:'iteration',total:3,items}},activity:{
+    step_id:'batch',status:'running',observed:true,phase:'rate_limited',updated_at:100,retry_in_seconds:8,rate_limited_items:[
+      {index:0,session_id:'s0',active_run_id:'a0',retry_in_seconds:12},
+      {index:1,session_id:'s1',active_run_id:'old-attempt',retry_in_seconds:7},
+      {index:2,session_id:'s2',active_run_id:'a2',retry_in_seconds:8},
+    ],
+  }}));
+  expect(html).toContain('agentWorkflowGraph.rateLimited 12');expect(html).toContain('agentWorkflowGraph.rateLimited 8');expect(html).not.toContain('agentWorkflowGraph.rateLimited 7');
+ });
  it('projects an unfinished running item as an unknown outcome after its parent stops without rewriting history',async()=>{
   const stopped=run();stopped.status='interrupted';const original:AgentWorkflowRepeatItem={index:0,status:'running',input:1};
   const html=await renderToString(createSSRApp(AgentWorkflowRepeatResult,{step,run:stopped,record:{step_id:'batch',status:'interrupted',repeat:{kind:'iteration',total:1,items:[original]}}}));

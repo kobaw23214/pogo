@@ -20,7 +20,16 @@ func awAcquireExecutionSlot(ctx context.Context) (func(), error) {
 	}
 	select {
 	case slots <- struct{}{}:
-		return func() { <-slots }, nil
+		b, _ := ctx.Value(awBudgetKey{}).(*awExecutionBudget)
+		if b != nil {
+			b.change(1, 0)
+		}
+		return func() {
+			if b != nil {
+				b.change(-1, 0)
+			}
+			<-slots
+		}, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}

@@ -11,6 +11,12 @@ const DefaultAnswerReviewTimeout = 5 * time.Minute
 
 type AnswerReviewStatus = llm.AnswerReviewStatus
 
+// AnswerReviewMissing is the state of a note, not of a rewrite: the answer
+// restates material its run read and cites none of it; Places says in how
+// many places. Nothing was run and nothing is running; the answer is exactly
+// what the model wrote. An interface may offer to have the citations added.
+const AnswerReviewMissing = "missing"
+
 // Keep the actual reasoning received during an optional rewrite even when its
 // proposed answer is rejected. The previous answer's reasoning already lives
 // in the preceding message; replaying it would mislabel it as this attempt.

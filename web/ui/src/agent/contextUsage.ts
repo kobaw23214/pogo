@@ -1,4 +1,4 @@
-import type { ContextMessage, Message, ToolResult } from "@/api/types";
+import type { ContextMessage, Message, RunInfo, ToolResult } from "@/api/types";
 import { createContextEstimator } from "./contextEstimate";
 
 export type ContextReadingSource = "measured" | "estimated" | "unknown";
@@ -21,6 +21,11 @@ interface ContextInput {
 }
 
 const count = (value: number) => Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0;
+
+/** All context meters share the working budget; older servers supply only L. */
+export function contextUsageWindow(run: Pick<RunInfo, "working_window" | "context_window">): number {
+  return run.working_window || run.context_window || 0;
+}
 
 /** Project the model-facing compacted history into the meter's display shapes.
  * Undefined means an ordinary session; an empty array is an actual empty prompt. */

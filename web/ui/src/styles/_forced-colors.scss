@@ -1,0 +1,77 @@
+/* Forced colours — Windows high contrast (ui-details 46).
+
+   The mode keeps text, lines and outlines and repaints them in the person's
+   own colours; it takes away every fill and every shadow. Most of the app
+   comes through as it is. What does not is whatever said something with a
+   fill or a shadow alone, and this is the one place that says it again:
+
+     - focus, where a component drew it as a glow or hid a field's own ring;
+     - the edge of a field Element draws as a shadow;
+     - what is selected, pressed, or where the page is — a nav item, a tab, a
+       segment, the conversation that is open — which was a fill;
+     - a switch, whose knob was a fill on a fill (with the switch's own rules,
+       styles/_element.scss: one place draws the switch).
+
+   Selection is marked with a line inside the control rather than with the
+   system's selected colours: a line needs nothing of what is inside the
+   control, a repainted fill would have to repaint every badge and icon in it. */
+@media (forced-colors: active) {
+  /* Focus is the ring everywhere, whatever the component wrote for it. An
+     Element field's inner input is left out: the field around it shows it;
+     and so is a heading the page put focus on by itself (styles/_a11y.scss),
+     which has no ring in any colours. */
+  :focus-visible:not(.el-input__inner):not(.el-select__input):not([data-focus-placed]) {
+    outline: 2px solid Highlight !important;
+  }
+
+  /* A field's edge, and its focus. */
+  .el-input__wrapper,
+  .el-select__wrapper,
+  .el-textarea__inner {
+    outline: 1px solid ButtonBorder;
+    outline-offset: -1px;
+  }
+
+  .el-input__wrapper.is-focus,
+  .el-select__wrapper.is-focused,
+  .el-textarea__inner:focus {
+    outline: 2px solid Highlight;
+    outline-offset: 0;
+  }
+
+  /* Selected, pressed, current: a line inside, where a fill was. Focus on the
+     same control replaces it with the ring above, which is the stronger sign. */
+  [aria-current]:not([aria-current="false"]):not(:focus-visible),
+  [aria-selected="true"]:not(:focus-visible),
+  [aria-pressed="true"]:not(:focus-visible),
+  [role="radio"][aria-checked="true"]:not(:focus-visible),
+  [role="menuitemradio"][aria-checked="true"]:not(:focus-visible) {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  /* …and that ring goes outside. A component that pulls its ring inside (a
+     segment, a row in a clipped list) would otherwise draw it exactly where
+     the chosen line was, and focusing the chosen item would change nothing. */
+  [aria-current]:not([aria-current="false"]):focus-visible,
+  [aria-selected="true"]:focus-visible,
+  [aria-pressed="true"]:focus-visible,
+  [role="radio"][aria-checked="true"]:focus-visible,
+  [role="menuitemradio"][aria-checked="true"]:focus-visible {
+    outline-offset: 2px !important;
+  }
+
+  /* A button drawn as words only (a text button, a link-style button) reads as
+     plain text once its colour is gone: underlined, it reads as something to
+     press. On the cards that wait for an answer every choice is boxed, like
+     the others beside it. */
+  .pg-btn--text,
+  button.link {
+    text-decoration: underline;
+  }
+
+  /* Over each component's own "border: 0" (a scoped rule outranks this one). */
+  :is([data-testid="approval-bar"], [data-testid="user-input-bar"]) button {
+    border: 1px solid ButtonText !important;
+  }
+}

@@ -9,6 +9,13 @@ const input = (extra: Partial<SubagentSummaryInput> = {}): SubagentSummaryInput 
 const ack = { call_id: "parent", text: "DISPATCH ACK, NOT AN ANSWER", duration_ms: 2, details: { id: "run-1", mode: "explore", background: true } };
 
 describe("factual delegated-task summaries", () => {
+  it("opens the retained transcript during the first turn without waiting for the settled result", () => {
+    const value = subagentSummary(input({ running: true, frames: [
+      { type: "session", session: "/s/subagents/live.jsonl", agent_id: "retained-a" },
+      { type: "thinking", text: "reading" },
+    ] }));
+    expect(value).toMatchObject({ live: true, childSession: "live", agentId: "retained-a" });
+  });
   it("prioritizes the full delegated task and uses only foreground original output", () => {
     const result = { call_id: "parent", text: "Original answer\nwith facts", duration_ms: 2400 };
     const value = subagentSummary(input({ result }));

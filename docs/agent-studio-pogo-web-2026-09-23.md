@@ -77,9 +77,9 @@ docker compose -f compose.yml up -d --no-build --no-deps pogo
 需要回滚运行镜像时，先确认没有运行中的任务，再执行：
 
 ```powershell
-docker compose -f compose.yml -f C:/Users/14777/.codex/agent-worker/maintenance/pogo-web-integration-20260923/rollback.compose.yml up -d --no-build --no-deps pogo
+docker compose -f compose.yml -f %USERPROFILE%/.codex/agent-worker/maintenance/pogo-web-integration-20260923/rollback.compose.yml up -d --no-build --no-deps pogo
 ```
 
 镜像回滚继续使用当前数据卷，原有普通 Pogo 会话保持可用；旧版本不提供新增的 Agent Studio 页面。快照卷单独保留，未自动覆盖当前数据。若需恢复快照，应先保存升级后的数据，再将快照复制到新卷并调整挂载，避免覆盖新产生的对话。
 
-本次 Kimi K3 `max` Worker 完成原版页面适配，GLM-5.3 `max` Worker 完成后端测试；主 Agent 复核并补齐运行时绑定、主题与页面生命周期处理，执行 Linux 验证、真实供应商验收和 Docker 更新。证据保存在本机 `C:/Users/14777/.codex/agent-worker/maintenance/pogo-web-integration-20260923/`，包含测试日志、供应商调用验收、会话保留清单和受保护文件的哈希核验。
+本次 Kimi K3 `max` Worker 完成原版页面适配，GLM-5.3 `max` Worker 完成后端测试；主 Agent 复核并补齐运行时绑定、主题与页面生命周期处理，执行 Linux 验证、真实供应商验收和 Docker 更新。证据保存在本机 `%USERPROFILE%/.codex/agent-worker/maintenance/pogo-web-integration-20260923/`，包含测试日志、供应商调用验收、会话保留清单和受保护文件的哈希核验。

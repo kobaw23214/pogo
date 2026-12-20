@@ -73,5 +73,14 @@ func wrapCommandWithProtection(cmd *exec.Cmd, manifest string) error {
 	return nil
 }
 
+// wrapCommandLimited is wrapCommandWithProtection: there is no sandbox here
+// to start a supervisor in.
+func wrapCommandLimited(cmd *exec.Cmd, manifest string, _ CommandLimits) error {
+	return wrapCommandWithProtection(cmd, manifest)
+}
+
+// ModelCommandLimits: none where commands are not confined.
+func ModelCommandLimits() CommandLimits { return CommandLimits{} }
+
 // annotateSandboxFailure has nothing to add where nothing was confined.
 func annotateSandboxFailure(string) string { return "" }

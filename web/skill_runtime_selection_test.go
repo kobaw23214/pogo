@@ -80,14 +80,15 @@ func TestRuntimeSkillSkillStudioDraftAndPublishBoundary(t *testing.T) {
 	}
 	runtimeSkillResponse(t, h.doAs(h.token, "GET", "/api/manage/capabilities", ""), 200, &catalog)
 	id := skillruntime.PackageSkillID(installed.Ref)
-	found := false
+	// Without an executor the Skill cannot run here, so the catalog leaves it
+	// and its tools out; a saved draft may still reference it (below).
 	for _, sk := range catalog.Skills {
-		if sk.ID == id && sk.Source == "bundle" && sk.State == "needs_configuration" {
-			found = true
+		if sk.ID == id {
+			t.Fatalf("unusable Skill listed in the unified catalog: %+v", catalog)
 		}
 	}
-	if !found || len(catalog.Tools) != 1 {
-		t.Fatalf("Skill Skill absent from unified catalog: %+v", catalog)
+	if len(catalog.Tools) != 0 {
+		t.Fatalf("unusable Skill's tools listed in the unified catalog: %+v", catalog.Tools)
 	}
 	selection := skillruntime.Selection{SkillIDs: []string{id}}
 	raw, _ := json.Marshal(selection)

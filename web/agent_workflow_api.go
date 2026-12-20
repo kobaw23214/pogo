@@ -42,6 +42,7 @@ type agentWorkflowRequest struct {
 	Steps            []af.Step       `json:"steps,omitempty"`
 	Graph            *af.Graph       `json:"graph,omitempty"`
 	ToolApprovalMode string          `json:"tool_approval_mode,omitempty"`
+	StartMode        string          `json:"start_mode,omitempty"`
 	Operations       []af.Operation  `json:"operations,omitempty"`
 	Definition       *af.Definition  `json:"definition,omitempty"`
 	Files            []string        `json:"files,omitempty"`
@@ -49,6 +50,25 @@ type agentWorkflowRequest struct {
 	NodeInputs       json.RawMessage `json:"node_inputs,omitempty"`
 	ItemIndex        *int            `json:"item_index,omitempty"`
 	IncludeDeleted   bool            `json:"include_deleted,omitempty"`
+	// What purge_removed deletes (agent_workflow_purge.go).
+	Workflows []awPurgeTarget `json:"workflows,omitempty"`
+
+	TemplateJSON string `json:"template_json,omitempty"`
+	// Path names a template file in the conversation's workspace, for
+	// import_template.
+	Path string `json:"path,omitempty"`
+
+	// MCP event triggers (agent_workflow_events.go).
+	SourceID        string            `json:"source_id,omitempty"`
+	EventName       string            `json:"event_name,omitempty"`
+	Arguments       json.RawMessage   `json:"arguments,omitempty"`
+	Mapping         map[string]string `json:"mapping,omitempty"`
+	Sample          *awEventSample    `json:"sample,omitempty"`
+	BindingID       string            `json:"binding_id,omitempty"`
+	BindingRevision int64             `json:"binding_revision,omitempty"`
+	EventID         string            `json:"event_id,omitempty"`
+	Reason          string            `json:"reason,omitempty"`
+	Before          int64             `json:"before,omitempty"`
 }
 type agentWorkflowCaps struct {
 	Read                    bool     `json:"read"`
@@ -60,6 +80,7 @@ type agentWorkflowCaps struct {
 	MissingTools            []string `json:"missing_tools"`
 	Reason                  string   `json:"reason,omitempty"`
 	GraphVersion            int      `json:"graph_version"`
+	TemplateVersion         int      `json:"template_version"`
 	StepKinds               []string `json:"step_kinds"`
 	ConditionOperators      []string `json:"condition_operators"`
 	MaxParallelNodes        int      `json:"max_parallel_nodes"`
@@ -71,7 +92,7 @@ type agentWorkflowCaps struct {
 }
 
 func awCaps(a studioAgent, available bool) agentWorkflowCaps {
-	c := agentWorkflowCaps{Read: true, Tools: []string{}, MissingTools: []string{}, GraphVersion: 1, ToolApprovalModes: []string{af.ToolApprovalStandard, af.ToolApprovalStrict, af.ToolApprovalAuto}, DefaultToolApprovalMode: af.ToolApprovalStandard,
+	c := agentWorkflowCaps{Read: true, Tools: []string{}, MissingTools: []string{}, GraphVersion: 1, TemplateVersion: af.WorkflowTemplateVersionResources, ToolApprovalModes: []string{af.ToolApprovalStandard, af.ToolApprovalStrict, af.ToolApprovalAuto}, DefaultToolApprovalMode: af.ToolApprovalStandard,
 		StepKinds:          []string{"agent", "code", "iteration", "loop", "confirm", "condition", "parallel", "join"},
 		ConditionOperators: []string{"equals", "not_equals", "contains", "not_contains", "is_empty", "not_empty", "gt", "gte", "lt", "lte"}, MaxParallelNodes: awGraphConcurrency, MaxSteps: af.MaxSteps, MaxRepeatItems: af.MaxRepeatItems, MaxCodeRetries: af.MaxCodeRetries}
 	for _, g := range []string{"read", "edit", "enable", "run"} {
@@ -87,7 +108,7 @@ func awCaps(a studioAgent, available bool) agentWorkflowCaps {
 	c.Run = available && tools.BuiltinSelected(a.Tools, "agent_workflow_run")
 	c.Confirm = c.Run
 	if !c.Edit || !c.Run {
-		c.Reason = "当前 Agent 尚未启用完整的内部工作流能力；请由有权管理者在 Agent 配置中勾选 agent-workflows Skill。"
+		c.Reason = "当前 Agent 尚未启用完整的内部工作流能力；请由有权管理者在 Agent 配置中勾选 agent-workflows 技能。"
 	}
 	return c
 }
@@ -115,21 +136,39 @@ func (s *Server) handleAgentWorkflow(w http.ResponseWriter, r *http.Request, gro
 		writeErr(w, 404, ErrNotFound)
 		return
 	}
+	// Whether the caller reaches the Agent comes first, as on its page
+	// (studioApp). Asked of any id, this answered 200 with a capability list
+	// to a read and 403 to a write: of a draft, of another account's
+	// assistant, of an id that is no Agent. A read took the Agent as it is
+	// stored besides, so a candidate flow was checked against a draft's own
+	// skills. The conversation tools do not come this way: their Agent is the
+	// one their conversation is bound to.
+	if _, reached := s.reachableAgent(r, r.PathValue("aid")); !reached {
+		writeErr(w, http.StatusNotFound, errAgentUnreached)
+		return
+	}
 	value, err := s.agentWorkflowAction(r.Context(), owner, r.PathValue("aid"), "", group, raw)
 	if err != nil {
-		status := 400
-		var denied *awHTTPError
-		if errors.As(err, &denied) {
-			status = denied.status
-		} else if errors.Is(err, taskqueue.ErrNotFound) || errors.Is(err, ErrNotFound) {
-			status = 404
-		} else if errors.Is(err, taskqueue.ErrConflict) || errors.Is(err, af.ErrConflict) {
-			status = 409
-		}
-		writeErr(w, status, err)
+		writeErr(w, awErrorStatus(err), err)
 		return
 	}
 	writeJSON(w, 200, value)
+}
+
+// awErrorStatus is the HTTP status of a workflow action's error.
+func awErrorStatus(err error) int {
+	var denied *awHTTPError
+	switch {
+	case errors.As(err, &denied):
+		return denied.status
+	case errors.Is(err, taskqueue.ErrAWEventStartRequired):
+		return http.StatusForbidden
+	case errors.Is(err, taskqueue.ErrNotFound) || errors.Is(err, ErrNotFound):
+		return http.StatusNotFound
+	case errors.Is(err, taskqueue.ErrConflict) || errors.Is(err, af.ErrConflict):
+		return http.StatusConflict
+	}
+	return http.StatusBadRequest
 }
 
 type awHTTPError struct {
@@ -162,14 +201,47 @@ func awFingerprint(a studioAgent) string {
 	return hex.EncodeToString(sum[:])
 }
 func awPublicRun(run af.Run) af.Run {
+	run.ResumeFrom = taskqueue.AWResumeFrom(run)
 	run.OwnerID = ""
 	run.AgentSnapshot = nil
 	run.Workspace = ""
-	run.Definition.OwnerID = ""
+	run.Definition = awPublicDefinition(run.Definition)
 	return run
 }
-func awPublicDefinition(d af.Definition) af.Definition { d.OwnerID = ""; return d }
-func (s *Server) agentWorkflowAction(ctx context.Context, owner *identity.Scope, aid, source, group string, raw []byte) (map[string]any, error) {
+func awRequestedStartMode(raw json.RawMessage) bool {
+	var value string
+	return json.Unmarshal(raw, &value) == nil && (value == af.StartManual || value == af.StartDataflow)
+}
+
+func awPublicDefinition(d af.Definition) af.Definition {
+	d.OwnerID = ""
+	d.StartMode = d.EffectiveStartMode()
+	return d
+}
+
+// The editor needs both the draft's start mode and the mode of the immutable
+// version its bindings are listening to. Keep this view out of stored records.
+func awDraftResponse(db *taskqueue.Store, out map[string]any, draft af.Definition) (map[string]any, error) {
+	var enabledMode string
+	if draft.EnabledVersion != "" {
+		enabled := draft
+		if draft.EnabledVersion != draft.DefinitionHash {
+			var err error
+			enabled, err = db.AWVersion(draft.OwnerID, draft.AgentID, draft.ID, draft.EnabledVersion)
+			if err != nil {
+				return nil, err
+			}
+		}
+		enabledMode = enabled.EffectiveStartMode()
+	}
+	out["workflow"] = struct {
+		af.Definition
+		EnabledStartMode string `json:"enabled_start_mode,omitempty"`
+	}{awPublicDefinition(draft), enabledMode}
+	return out, nil
+}
+
+func (s *Server) agentWorkflowAction(ctx context.Context, owner *identity.Scope, aid, source, group string, raw []byte) (result map[string]any, actionErr error) {
 	if !validID(aid) {
 		return nil, ErrNotFound
 	}
@@ -199,6 +271,22 @@ func (s *Server) agentWorkflowAction(ctx context.Context, owner *identity.Scope,
 	}
 	var fields map[string]json.RawMessage
 	_ = json.Unmarshal(raw, &fields)
+	if _, supplied := fields["template_json"]; supplied && (group != "edit" || q.Action != "import_template") {
+		return nil, errors.New("template_json 仅用于导入工作流模板")
+	}
+	if _, supplied := fields["path"]; supplied && (group != "edit" || q.Action != "import_template") {
+		return nil, errors.New("path 仅用于从对话工作区的文件导入工作流模板")
+	}
+	for _, name := range awEventFields {
+		if _, supplied := fields[name]; supplied && !awEventAction(group, q.Action) {
+			return nil, fmt.Errorf("%s 仅用于 MCP 事件触发的操作", name)
+		}
+	}
+	if mode, supplied := fields["start_mode"]; supplied {
+		if group != "edit" || q.Action != "create" || !awRequestedStartMode(mode) {
+			return nil, errors.New("start_mode 仅用于创建流程，取值为 manual 或 dataflow；修改请使用 set_metadata")
+		}
+	}
 	if mode, supplied := fields["tool_approval_mode"]; supplied {
 		var value string
 		if group != "edit" || q.Action != "create" || json.Unmarshal(mode, &value) != nil || value == "" || !af.ValidToolApprovalMode(value) {
@@ -209,6 +297,13 @@ func (s *Server) agentWorkflowAction(ctx context.Context, owner *identity.Scope,
 		var operations []map[string]json.RawMessage
 		if json.Unmarshal(value, &operations) == nil {
 			for _, operation := range operations {
+				if mode, supplied := operation["start_mode"]; supplied {
+					var op string
+					_ = json.Unmarshal(operation["op"], &op)
+					if group != "edit" || q.Action != "patch" || op != "set_metadata" || !awRequestedStartMode(mode) {
+						return nil, errors.New("仅可通过 set_metadata 设置开始方式为 manual 或 dataflow")
+					}
+				}
 				if mode, supplied := operation["tool_approval_mode"]; supplied {
 					var value, op string
 					_ = json.Unmarshal(operation["op"], &op)
@@ -221,6 +316,9 @@ func (s *Server) agentWorkflowAction(ctx context.Context, owner *identity.Scope,
 	}
 	if q.IncludeDeleted && (group != "read" || q.Action != "list") {
 		return nil, errors.New("include_deleted仅用于读取流程列表")
+	}
+	if _, supplied := fields["workflows"]; supplied && (group != "edit" || q.Action != "purge_removed") {
+		return nil, errors.New("workflows 仅用于清空「已移除」")
 	}
 	if q.ItemIndex != nil && (group != "read" || q.Action != "artifact" || *q.ItemIndex < 0 || *q.ItemIndex >= af.MaxRepeatItems) {
 		return nil, errors.New("item_index仅用于读取0–99号迭代项的真实产物")
@@ -241,8 +339,24 @@ func (s *Server) agentWorkflowAction(ctx context.Context, owner *identity.Scope,
 	if err != nil {
 		return nil, err
 	}
+	if q.RunID != "" {
+		if err := s.mgr.eventRunAllowed(db, owner, q.RunID, group != "read" && q.Action != "cancel"); err != nil {
+			return nil, err
+		}
+	}
 	key := sessionResultOwnerKey(owner)
 	out := map[string]any{"ok": true, "agent_id": aid, "capabilities": caps}
+	if group != "read" {
+		defer func() {
+			if actionErr == nil {
+				run, _ := result["run"].(af.Run)
+				s.mgr.assistantWorkChanged(owner, aid, run.SourceSessionID)
+			}
+		}()
+	}
+	if awEventAction(group, q.Action) {
+		return s.agentWorkflowEvent(ctx, owner, aid, q, fields, out)
+	}
 	switch group {
 	case "read":
 		switch q.Action {
@@ -275,7 +389,34 @@ func (s *Server) agentWorkflowAction(ctx context.Context, owner *identity.Scope,
 			if e != nil {
 				return nil, e
 			}
-			out["workflow"] = awPublicDefinition(d)
+			return awDraftResponse(db, out, d)
+		case "export_template":
+			if len(fields) > 2 || q.WorkflowID == "" {
+				return nil, errors.New("导出需要一个已保存的工作流")
+			}
+			template, e := db.AWExportTemplate(key, aid, q.WorkflowID)
+			if e != nil {
+				return nil, e
+			}
+			if e = s.mgr.awNameTemplateSkills(owner, a, &template); e != nil {
+				return nil, e
+			}
+			raw, e := json.Marshal(template)
+			if e != nil {
+				return nil, e
+			}
+			templateJSON := string(raw)
+			encoded, e := json.Marshal(templateJSON)
+			if e != nil {
+				return nil, e
+			}
+			// The client transports the original JSON as a string so code
+			// constants never pass through a JavaScript number. Leave room
+			// for the import envelope and its escaped idempotency key.
+			if len(encoded) > af.MaxRequestBytes-1024 {
+				return nil, errors.New("流程模板超过 4 MiB 的导入请求限制")
+			}
+			out["template_json"] = templateJSON
 		case "versions":
 			page, e := db.AWVersions(key, aid, q.WorkflowID, q.BeforeRevision)
 			if e != nil {
@@ -303,6 +444,17 @@ func (s *Server) agentWorkflowAction(ctx context.Context, owner *identity.Scope,
 				}
 				if d.Revision == 0 {
 					d.Revision = 1
+				}
+				// Match the defaults persisted by a new workflow so the reviewed
+				// candidate and its first saved version have the same hash.
+				if q.WorkflowID == "" {
+					d.CanonicalizeStartMode()
+					if d.Inputs == nil {
+						d.Inputs = []af.Input{}
+					}
+					if d.Steps == nil {
+						d.Steps = []af.Step{}
+					}
 				}
 			} else {
 				var e error
@@ -341,10 +493,13 @@ func (s *Server) agentWorkflowAction(ctx context.Context, owner *identity.Scope,
 			if e != nil {
 				return nil, e
 			}
-			for i := range rows {
-				rows[i] = awPublicRun(rows[i])
+			visible := rows[:0]
+			for _, row := range rows {
+				if s.mgr.eventRunAllowed(db, owner, row.ID, false) == nil {
+					visible = append(visible, awPublicRun(row))
+				}
 			}
-			out["runs"] = rows
+			out["runs"] = visible
 		case "run", "artifact":
 			run, e := db.AWRun(key, aid, q.WorkflowID, q.RunID)
 			if e != nil {
@@ -363,7 +518,7 @@ func (s *Server) agentWorkflowAction(ctx context.Context, owner *identity.Scope,
 							item := st.Repeat.Items[*q.ItemIndex]
 							if item.Index == *q.ItemIndex {
 								path, expectedSHA = item.Artifact, item.ArtifactSHA256
-								artifactStepID = awRepeatArtifactID(st.StepID, item.Index)
+								artifactStepID = awRepeatArtifactID(st.StepID, st.Resumed, item.Index)
 							}
 						}
 					}
@@ -389,28 +544,84 @@ func (s *Server) agentWorkflowAction(ctx context.Context, owner *identity.Scope,
 			return nil, errors.New("未知读取操作")
 		}
 	case "edit":
+		if awPurgeAction(q.Action) {
+			return s.agentWorkflowPurge(owner, aid, source, q, fields, out)
+		}
 		if q.RequestID == "" {
 			return nil, errors.New("编辑需要 request_id")
+		}
+		ensureWorkspace := func() error { return s.mgr.ensureWorkflowDirectory(owner, aid) }
+		if q.Action == "import_template" {
+			_, inline := fields["template_json"]
+			_, file := fields["path"]
+			_, named := fields["source_session_id"]
+			most := 3
+			if named {
+				most++
+			}
+			if len(fields) > most || inline == file || inline && q.TemplateJSON == "" || file && q.Path == "" {
+				return nil, errors.New("导入需要一份工作流模板：template_json，或对话工作区里模板文件的 path，二选一")
+			}
+			text := []byte(q.TemplateJSON)
+			if file {
+				if q.SourceSessionID == "" {
+					return nil, errors.New("path 是对话工作区里的文件，要在对话里导入")
+				}
+				if !af.SafePath(q.Path) {
+					return nil, errors.New("path 必须是对话工作区里的相对路径")
+				}
+				dir, e := s.awSourceDir(owner, aid, q.SourceSessionID)
+				if e != nil {
+					return nil, e
+				}
+				if text, e = s.mgr.awReadOwned(owner, filepath.Join(dir, filepath.FromSlash(q.Path)), af.MaxRequestBytes); e != nil {
+					return nil, fmt.Errorf("模板文件 %s: %w", q.Path, e)
+				}
+			}
+			var template af.WorkflowTemplate
+			if err := awDecode(text, &template); err != nil {
+				return nil, fmt.Errorf("无法读取工作流模板: %w", err)
+			}
+			var unresolved []awTemplateUnresolvedSkill
+			if template.Format == af.WorkflowTemplateFormat && af.ValidateTemplateVersion(template) == nil {
+				var err error
+				if unresolved, err = s.mgr.awMatchTemplateSkills(owner, a, &template); err != nil {
+					return nil, err
+				}
+			}
+			d, reused, e := db.AWImportTemplateWithWorkspace(key, aid, q.RequestID, template, ensureWorkspace)
+			if errors.Is(e, af.ErrInvalid) {
+				return nil, &awHTTPError{http.StatusBadRequest, e.Error()}
+			}
+			if e != nil {
+				return nil, e
+			}
+			out["reused"] = reused
+			if len(unresolved) > 0 {
+				out["unresolved_skills"] = unresolved
+			}
+			return awDraftResponse(db, out, d)
 		}
 		var inputs []af.Input
 		if len(q.Inputs) > 0 && json.Unmarshal(q.Inputs, &inputs) != nil {
 			return nil, errors.New("流程输入定义必须为参数列表")
 		}
-		d, reused, e := db.AWEdit(key, aid, af.EditRequest{Action: q.Action, WorkflowID: q.WorkflowID, RequestID: q.RequestID, Name: q.Name, Description: q.Description, ExpectedRevision: q.ExpectedRevision, Inputs: inputs, Steps: q.Steps, Graph: q.Graph, ToolApprovalMode: q.ToolApprovalMode, Operations: q.Operations, VersionID: q.VersionID, TargetRevision: q.TargetRevision})
+		edit := af.EditRequest{Action: q.Action, WorkflowID: q.WorkflowID, RequestID: q.RequestID, Name: q.Name, Description: q.Description, ExpectedRevision: q.ExpectedRevision, Inputs: inputs, Steps: q.Steps, Graph: q.Graph, ToolApprovalMode: q.ToolApprovalMode, StartMode: q.StartMode, Operations: q.Operations, VersionID: q.VersionID, TargetRevision: q.TargetRevision}
+		d, reused, e := db.AWEditWithWorkspace(key, aid, edit, ensureWorkspace)
 		if e != nil {
 			return nil, e
 		}
-		out["workflow"] = awPublicDefinition(d)
 		out["reused"] = reused
+		return awDraftResponse(db, out, d)
 	case "enable":
 		if q.Action != "enable" && q.Action != "disable" {
 			return nil, errors.New("仅支持启用或停用")
 		}
-		d, e := db.AWEnable(key, aid, q.WorkflowID, q.ExpectedRevision, q.ExpectedHash, q.Action == "enable")
+		d, e := db.AWEnable(key, aid, q.WorkflowID, q.ExpectedRevision, q.ExpectedHash, q.Action == "enable", q.RunID)
 		if e != nil {
 			return nil, e
 		}
-		out["workflow"] = awPublicDefinition(d)
+		return awDraftResponse(db, out, d)
 	case "confirm":
 		if q.StepID == "" || q.RequestID == "" || len(q.RequestID) > 128 || len(q.Feedback) > 16384 {
 			return nil, errors.New("确认请求缺少有效标识或意见过长")
@@ -453,7 +664,7 @@ func (s *Server) agentWorkflowAction(ctx context.Context, owner *identity.Scope,
 		if q.Action == "test_node" {
 			return s.agentWorkflowTestCodeNode(ctx, owner, a, db, q, out)
 		}
-		if q.Action != "trial" && q.Action != "start" && q.Action != "retry" {
+		if q.Action != "run_saved" && q.Action != "trial" && q.Action != "start" && q.Action != "retry" && q.Action != "resume" {
 			return nil, errors.New("未知执行操作")
 		}
 		d, e := db.AWGet(key, aid, q.WorkflowID)
@@ -466,7 +677,30 @@ func (s *Server) agentWorkflowAction(ctx context.Context, owner *identity.Scope,
 		if d.Archived {
 			return nil, errors.New("流程已归档")
 		}
+		if q.Action == "resume" {
+			// "retry" makes a new run from the first node; "resume" goes on
+			// with this one from the node where it stopped (AWResume).
+			old, e := db.AWRun(key, aid, q.WorkflowID, q.RunID)
+			if e != nil {
+				return nil, e
+			}
+			if e = s.mgr.checkPreviousWorkflow(ctx, owner, a, &old); e != nil {
+				return nil, e
+			}
+			run, _, reused, e := db.AWResume(key, aid, q.WorkflowID, q.RunID, q.RequestID)
+			if e != nil {
+				return nil, e
+			}
+			out["run"] = awPublicRun(run)
+			out["reused"] = reused
+			s.mgr.taskRuns.wake()
+			return out, nil
+		}
 		trial := q.Action == "trial"
+		fromSaved := q.Action == "run_saved"
+		if (fromSaved || q.Action == "start") && d.EffectiveStartMode() == af.StartDataflow {
+			return nil, taskqueue.ErrAWEventStartRequired
+		}
 		var retry string
 		var inputs map[string]string
 		var nodeTest *af.NodeTest
@@ -479,10 +713,11 @@ func (s *Server) agentWorkflowAction(ctx context.Context, owner *identity.Scope,
 				return nil, taskqueue.ErrConflict
 			}
 			d, inputs, trial, retry = old.Definition, old.Inputs, old.Trial, old.ID
+			fromSaved = old.FromSaved
 			nodeTest = old.NodeTest
 			q.Files = nil
 		}
-		if trial && q.Action != "retry" {
+		if (trial || fromSaved) && q.Action != "retry" {
 			if q.ExpectedRevision != d.Revision || q.ExpectedHash != af.Hash(d) {
 				return nil, taskqueue.ErrConflict
 			}
@@ -493,6 +728,9 @@ func (s *Server) agentWorkflowAction(ctx context.Context, owner *identity.Scope,
 			d, e = db.AWVersion(key, aid, d.ID, d.EnabledVersion)
 			if e != nil {
 				return nil, e
+			}
+			if d.EffectiveStartMode() == af.StartDataflow {
+				return nil, taskqueue.ErrAWEventStartRequired
 			}
 		}
 		if inputs == nil {
@@ -514,37 +752,36 @@ func (s *Server) agentWorkflowAction(ctx context.Context, owner *identity.Scope,
 		if e != nil {
 			return nil, e
 		}
+		run.FromSaved = fromSaved
+		keepWorkspace := false
+		defer func() {
+			if !keepWorkspace {
+				s.mgr.awRemoveWorkspace(owner, run.Workspace)
+			}
+		}()
 		if retry != "" {
 			run.NodeTest = nodeTest
 			old, e := db.AWRun(key, aid, q.WorkflowID, retry)
 			if e != nil {
 				return nil, e
 			}
-			if s.mgr.agentWorkflowFingerprint(a, owner) != old.AgentFingerprint {
-				return nil, errors.New("Agent配置已改变，请重新试跑")
+			if e = s.mgr.checkPreviousWorkflow(ctx, owner, a, &old); e != nil {
+				return nil, e
 			}
 			run.AgentSnapshot = old.AgentSnapshot
 			run.AgentFingerprint = old.AgentFingerprint
-			if e = s.mgr.checkAgentWorkflowResources(ctx, owner, a, old); e != nil {
-				s.mgr.awRemoveWorkspace(owner, run.Workspace)
-				return nil, e
-			}
 			if e = s.copyAgentWorkflowRetryFiles(owner, &run, old); e != nil {
-				s.mgr.awRemoveWorkspace(owner, run.Workspace)
 				return nil, e
 			}
 			if e = s.copyAgentWorkflowRetryResources(owner, &run, old); e != nil {
-				s.mgr.awRemoveWorkspace(owner, run.Workspace)
 				return nil, e
 			}
 		}
 		accepted, _, reused, e := db.AWAdmit(run, q.RequestID)
-		if e != nil || reused {
-			s.mgr.awRemoveWorkspace(owner, run.Workspace)
-		}
 		if e != nil {
 			return nil, e
 		}
+		keepWorkspace = !reused
 		out["run"] = awPublicRun(accepted)
 		out["reused"] = reused
 		s.mgr.taskRuns.wake()
@@ -578,7 +815,29 @@ func awReadFile(dir, relative string, limit int64) ([]byte, error) {
 	}
 	return b, err
 }
+
+// awSourceDir is the folder a call's file names are relative to: the
+// workspace of the conversation it came from, or the Agent's own folder.
+func (s *Server) awSourceDir(owner *identity.Scope, aid, source string) (string, error) {
+	base := s.mgr.cfg.Cwd
+	if owner != nil {
+		base = s.mgr.UserRoot(*owner)
+	}
+	if source == "" {
+		return filepath.Join(base, "agents", aid), nil
+	}
+	sess, err := s.mgr.Get(source)
+	if err != nil {
+		return "", err
+	}
+	return sess.cwd, nil
+}
+
 func (s *Server) prepareAgentWorkflowRun(ctx context.Context, owner *identity.Scope, a studioAgent, d af.Definition, source string, inputs map[string]string, files []string, trial bool, retry string) (af.Run, error) {
+	return s.prepareAgentWorkflowRunAt(ctx, owner, a, d, source, inputs, files, trial, retry, "afr_"+rand.Text(), true)
+}
+
+func (s *Server) prepareAgentWorkflowRunAt(ctx context.Context, owner *identity.Scope, a studioAgent, d af.Definition, source string, inputs map[string]string, files []string, trial bool, retry, id string, cleanupOnError bool) (af.Run, error) {
 	if len(files) > 16 {
 		return af.Run{}, errors.New("一次最多选择16份材料")
 	}
@@ -586,16 +845,11 @@ func (s *Server) prepareAgentWorkflowRun(ctx context.Context, owner *identity.Sc
 	if owner != nil {
 		base = s.mgr.UserRoot(*owner)
 	}
-	sourceDir := filepath.Join(base, "agents", a.ID)
-	if source != "" {
-		sess, e := s.mgr.Get(source)
-		if e != nil {
-			return af.Run{}, e
-		}
-		sourceDir = sess.cwd
+	sourceDir, err := s.awSourceDir(owner, a.ID, source)
+	if err != nil {
+		return af.Run{}, err
 	}
-	id := "afr_" + rand.Text()
-	workspace := filepath.Join(base, "agents", a.ID, "workflow-runs", id, "workspace")
+	workspace := filepath.Join(base, "agents", a.ID, awRunDirectory, id)
 	relative, err := s.mgr.awRelative(owner, filepath.Join(workspace, "inputs"))
 	if err != nil {
 		return af.Run{}, err
@@ -610,12 +864,11 @@ func (s *Server) prepareAgentWorkflowRun(ctx context.Context, owner *identity.Sc
 	}
 	success := false
 	defer func() {
-		if !success {
+		if !success && cleanupOnError {
 			s.mgr.awRemoveWorkspace(owner, workspace)
 		}
 	}()
-	snapshot, _ := json.Marshal(awExecutionSnapshot{Agent: a, Owner: owner})
-	run := af.Run{ID: id, OwnerID: sessionResultOwnerKey(owner), AgentID: a.ID, WorkflowID: d.ID, VersionID: af.Hash(d), Definition: d, AgentSnapshot: snapshot, AgentFingerprint: s.mgr.agentWorkflowFingerprint(a, owner), SourceSessionID: source, Workspace: workspace, Inputs: inputs, Trial: trial, RetryOf: retry, Status: af.Queued, CreatedAt: time.Now().UnixMilli(), Steps: []af.StepRun{}}
+	run := af.Run{ID: id, OwnerID: sessionResultOwnerKey(owner), AgentID: a.ID, WorkflowID: d.ID, VersionID: af.Hash(d), Definition: d, SourceSessionID: source, Workspace: workspace, Inputs: inputs, Trial: trial, RetryOf: retry, Status: af.Queued, CreatedAt: time.Now().UnixMilli(), Steps: []af.StepRun{}}
 	total := 0
 	for i, path := range files {
 		if !af.SafePath(path) {
@@ -640,6 +893,12 @@ func (s *Server) prepareAgentWorkflowRun(ctx context.Context, owner *identity.Sc
 		run.Files = append(run.Files, af.InputFile{Source: path, Path: dest, SHA256: hex.EncodeToString(sum[:])})
 	}
 	if retry == "" {
+		if err = s.mgr.refreshWorkflowCatalogs(ctx, owner, a); err != nil {
+			return af.Run{}, err
+		}
+		seal := s.mgr.workflowFingerprintInputs(a, owner)
+		run.AgentFingerprint = seal.digest()
+		run.AgentSnapshot = seal.snapshot(a, owner)
 		if err = s.freezeAgentWorkflowResources(ctx, owner, a, &run); err != nil {
 			return af.Run{}, err
 		}

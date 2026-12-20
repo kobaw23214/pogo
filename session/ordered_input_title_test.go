@@ -77,3 +77,39 @@ func TestOrderedUserInputTitleMatchesDiskAndPreservesCustomTitle(t *testing.T) {
 		t.Fatalf("custom title overwritten: %q", infos[0].Title)
 	}
 }
+
+// Walkthrough 10: files sent ahead of the words named the sidebar row, and a
+// row shows only its first few characters.
+func TestOrderedUserInputTitleSaysTheWordsBeforeTheFilesSentAheadOfThem(t *testing.T) {
+	file := func(name string) llm.Block {
+		return llm.Block{Type: llm.BlockFile, FilePath: "uploads/" + name, FileName: name}
+	}
+	for _, tc := range []struct {
+		name   string
+		layout string
+		blocks []llm.Block
+		want   string
+	}{
+		{"files above the text", "top", []llm.Block{file("report.pdf"), file("data.csv"), {Type: llm.BlockText, Text: "慢慢写一份季度报告\n"}}, "慢慢写一份季度报告〔report.pdf〕〔data.csv〕"},
+		{"an image above the text", "top", []llm.Block{{Type: llm.BlockImage, ImageRef: "uploads/图.png", ImageName: "图.png"}, {Type: llm.BlockText, Text: "这张图里是什么"}}, "这张图里是什么〔图.png〕"},
+		// Inline, the file is a word of the sentence: "a 和 b 比一比" stays as written.
+		{"a file put first in an inline sentence", "inline", []llm.Block{file("a.pdf"), {Type: llm.BlockText, Text: "和"}, file("b.pdf"), {Type: llm.BlockText, Text: "比一比"}}, "〔a.pdf〕和〔b.pdf〕比一比"},
+		{"files only", "top", []llm.Block{file("report.pdf"), {Type: llm.BlockText, Text: "  "}, file("data.csv")}, "〔report.pdf〕〔data.csv〕"},
+		{"a shortcut is words", "top", []llm.Block{{Type: llm.BlockText, Text: "周报", InputShortcut: &llm.InputShortcutSnapshot{Title: "周报"}}, file("data.csv"), {Type: llm.BlockText, Text: "本周的"}}, "〔周报〕〔data.csv〕本周的"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := llm.Message{Role: llm.RoleUser, InputLayout: tc.layout, Content: tc.blocks}
+			if got := UserInputTitle(m); got != tc.want {
+				t.Fatalf("title=%q want=%q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFirstLayerNameFromUploadRoots(t *testing.T) {
+	for _, p := range []string{"uploads/reports/month/data.csv", ".pogo/uploads/reports/month/data.csv", `.pogo\uploads\reports\month\data.csv`} {
+		if got := firstLayerName(p, "data.csv"); got != "reports" {
+			t.Errorf("firstLayerName(%q) = %q", p, got)
+		}
+	}
+}

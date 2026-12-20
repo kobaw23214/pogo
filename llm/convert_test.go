@@ -126,17 +126,50 @@ func TestImageBlockPersistsByReferenceOnly(t *testing.T) {
 	}
 }
 
-// The estimate follows what convert sends: 1600 for the bytes, the length of
-// the description when the model reads text instead.
+// The estimate follows what convert sends. An image that travels as pixels is
+// counted in tokens, by its area, because that is how providers bill it; one
+// that does not is counted as the text that stands in for it.
+//
+// The pixel figure used to be added to a byte count and divided by four with
+// it, so an image weighed 400 tokens where a provider charges about 1,600.
 func TestEstimateTokensCountsImages(t *testing.T) {
-	msgs := []Message{{Role: RoleUser, Content: []Block{
-		{Type: BlockImage, DataURL: "data:image/png;base64,x"},
-		{Type: BlockImage, ImageAlt: "12345678"},
-	}}}
-	got := EstimateTokens(msgs)
-	want := int64(1600+8) / BytesPerToken
-	if got != want {
-		t.Errorf("got %d want %d", got, want)
+	pixels := func(w, h int) int64 {
+		return EstimateTokens([]Message{{Role: RoleUser, Content: []Block{
+			{Type: BlockImage, DataURL: "data:image/png;base64,x", ImageW: w, ImageH: h}}}})
+	}
+	for _, tc := range []struct {
+		name string
+		w, h int
+		want int64
+	}{
+		{"unknown size is charged at the ceiling", 0, 0, 1600},
+		{"a viewport screenshot, by area", 1280, 800, 1365},
+		{"anything larger is downscaled before billing", 4000, 3000, 1600},
+		{"an icon still costs the provider's floor", 16, 16, 85},
+	} {
+		if got := pixels(tc.w, tc.h); got != tc.want {
+			t.Errorf("%s: %dx%d estimated at %d tokens, want %d", tc.name, tc.w, tc.h, got, tc.want)
+		}
+	}
+	// The same image inside a tool result costs the same.
+	observed := EstimateTokens([]Message{{Role: RoleUser, Content: []Block{{Type: BlockToolResult, ToolUseID: "c",
+		Images: []Block{{Type: BlockImage, DataURL: "data:image/jpeg;base64,x", ImageW: 1280, ImageH: 800}}}}}})
+	if observed != 1365 {
+		t.Errorf("a tool observation's image estimated at %d tokens, want 1365", observed)
+	}
+
+	// Without pixels the cost is the stand-in text, whichever one is sent: the
+	// description for a model that cannot see, the note for a retired image.
+	described := Block{Type: BlockImage, ImageRef: "uploads/a.png", ImageAlt: "12345678"}
+	if got, want := EstimateTokens([]Message{{Role: RoleUser, Content: []Block{described}}}),
+		int64(len(ImageStandIn(described)))/BytesPerToken; got != want || got == 0 {
+		t.Errorf("a described image estimated at %d tokens, want the %d of its stand-in", got, want)
+	}
+	retired := described
+	retired.ImageNote = "[an older image, sent as this note instead of its pixels]"
+	if got, want := EstimateTokens([]Message{{Role: RoleUser, Content: []Block{retired}}}),
+		int64(len(retired.ImageNote)+1)/BytesPerToken; got != want {
+		t.Errorf("a retired image estimated at %d tokens, want the %d of its note", got, want)
 	}
 }
 

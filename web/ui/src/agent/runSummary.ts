@@ -8,7 +8,9 @@ import type { ActivityRun } from "./activityRuns";
 export type SummaryClauseKind = "read" | "readOperations" | "list" | "search" | "write" | "command" | "wait"
   | "browserOpen" | "browserRead" | "browserOpenPages" | "browserReadPages"
   | "browserClick" | "browserType" | "browserOther" | "browserTabs"
-  | "office" | "source" | "mcp" | "skill" | "workflow" | "background" | "other";
+  | "office" | "source" | "mcp" | "skill" | "workflow" | "background" | "other"
+  // A Web service's steps: its builds and tests, and the rest (worded in webServiceSteps.summary).
+  | "serviceBuild" | "serviceTest" | "serviceOther";
 export interface SummaryClause { kind: SummaryClauseKind; count: number; object?: string }
 export interface ActivitySummary {
   clauses: SummaryClause[];
@@ -21,6 +23,10 @@ export interface ActivitySummary {
   notExecuted: number;
   controlled: number;
   denied: number;
+  /** Calls plan mode turned away: not run, and not failures. */
+  planRefused: number;
+  /** Questions and plans the person put aside ("先不回答", "先不决定"): their answer, and not failures. */
+  setAside: number;
   timedOut: number;
   cancelled: number;
   awaitingInput: number;
@@ -77,7 +83,7 @@ export function browserSummaryPageKey(page: BrowserPageSummary): string | undefi
 
 export function summarizeActivityCalls(calls: readonly TimelineCall[]): ActivitySummary {
   const out: ActivitySummary = { clauses: [], total: 0, successful: 0, failuresObserved: 0,
-    running: 0, gated: 0, incomplete: 0, notExecuted: 0, controlled: 0, denied: 0,
+    running: 0, gated: 0, incomplete: 0, notExecuted: 0, controlled: 0, denied: 0, planRefused: 0, setAside: 0,
     timedOut: 0, cancelled: 0, awaitingInput: 0, unknown: 0, environmentErrors: [] };
   const clauses = new Map<string, SummaryClause>();
   const distinct = new Map<string, Set<string>>();
@@ -109,8 +115,14 @@ export function summarizeActivityCalls(calls: readonly TimelineCall[]): Activity
     const errorCode = recordedActivityErrorCode(call);
     const control = toolControlOutcome(call);
     if (control === "human-control") { out.controlled++; continue; }
-    if (control === "denied") { out.denied++; continue; }
+    // Refused by the user, at the card or by a rule they saved.
+    if (control === "denied" || control === "rule-denied") { out.denied++; continue; }
+    if (control === "plan-refused") { out.planRefused++; continue; }
+    if (control === "unanswered" || control === "undecided") { out.setAside++; continue; }
     if (control === "approval-timeout") { out.timedOut++; continue; }
+    if (control === "unconfirmed") { out.notExecuted++; continue; }
+    // A tool this conversation does not have: skipped, not failed.
+    if (control === "missing-tool") { out.notExecuted++; continue; }
     if (control === "cancelled") { out.cancelled++; continue; }
     if (result.is_error && /^Tool(?: call)? "[^"\n]+" was not executed:/.test(reason)) { out.notExecuted++; continue; }
     const bash = isBashDetails(result.details) ? result.details : undefined;
@@ -132,9 +144,10 @@ export function summarizeActivityCalls(calls: readonly TimelineCall[]): Activity
       } else if (path) add("read", 1, undefined, path);
       else add("readOperations");
     } else if (name === "ls") add("list", 1, undefined, path);
-    else if (name === "find" || name === "grep") add("search");
+    else if (name === "find" || name === "grep" || name === "memory_search") add("search");
     else if (name === "write" || name === "edit") add("write", 1, undefined, path);
     else if (name === "bash") add(pureSleepSeconds(call) === undefined ? "command" : "wait");
+    else if (["information", "tool_result", "mcp_describe", "shell_describe", "workspace_info", "shortcut_read", "shortcut_query"].includes(name)) add("source");
     else if (name.startsWith("shell_")) add("command");
     else if (name === "browser") {
       const action = typeof args.action === "string" ? args.action : browser?.action;
@@ -150,12 +163,12 @@ export function summarizeActivityCalls(calls: readonly TimelineCall[]): Activity
         else recorded.forEach(page => pages[kind].ids.add(browserSummaryPageKey(page)!));
       }
     } else if (name === "docs_office" || name.startsWith("docs_")) add("office");
-    else if (["information", "tool_result", "mcp_describe", "shortcut_read", "shortcut_query"].includes(name)) add("source");
     else if (isMCPDetails(result.details)) add("mcp", 1, result.details.server || undefined);
     else if (name.startsWith("mcp_")) add("mcp");
     else if (isSkillDetails(result.details) || name.startsWith("skill_")) add("skill");
     else if (name.startsWith("agent_workflow_")) add("workflow");
     else if (name === "background_task" || name.startsWith("watch")) add("background");
+    else if (name === "web_service") add(args.action === "build" ? "serviceBuild" : args.action === "test" ? "serviceTest" : "serviceOther");
     else add("other");
   }
   for (const kind of ["browserOpen", "browserRead"] as const) {

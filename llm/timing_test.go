@@ -100,6 +100,10 @@ func TestTTFTIsMeasuredAgainstTheFinalAttempt(t *testing.T) {
 	if resp.Timing.Total < 200*time.Millisecond {
 		t.Errorf("Total = %v, want the backoff included", resp.Timing.Total)
 	}
+	if resp.Timing.Attempts != 2 || resp.Timing.AttemptTotal < resp.Timing.LastContent ||
+		resp.Timing.Total-resp.Timing.AttemptTotal < 200*time.Millisecond {
+		t.Errorf("attempt clock includes the previous attempt or its backoff: %+v", resp.Timing)
+	}
 }
 
 func TestFreshInputIsInputMinusCache(t *testing.T) {

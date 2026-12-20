@@ -68,6 +68,10 @@ type MCPDetails struct {
 	// instead of its one-line stand-in. Absent on the failure paths, where no
 	// result came back.
 	Content []MCPContentBlock `json:"content,omitempty"`
+	// Elicitations are the requests for input the server made during the
+	// call and how each ended (mcp_elicit.go): what was asked, never what was
+	// answered.
+	Elicitations []MCPElicitation `json:"elicitations,omitempty"`
 }
 
 // MCPAnnotations is the display copy of the server's tool annotations. Per
@@ -114,6 +118,8 @@ type MCPTool struct {
 	Transport string
 
 	server       string
+	pluginID     string // set by the host only, never inferred from MCP metadata
+	pluginRev    int
 	toolName     string // the name the server knows
 	wireName     string
 	title        string
@@ -385,6 +391,25 @@ func (t *MCPTool) Annotations() *mcp.ToolAnnotations {
 	return &clone
 }
 
+// NewPluginMCPTool marks an installed tool at the host boundary. Even a remote
+// server offering the same name, schema and _meta must have a distinct identity.
+func NewPluginMCPTool(id string, revision int, server string, spec *mcp.Tool, timeout time.Duration, caller MCPCaller) (*MCPTool, error) {
+	if id == "" || revision < 1 {
+		return nil, errors.New("plugin identity and revision are required")
+	}
+	t, err := NewMCPTool(server, spec, timeout, caller)
+	if err != nil {
+		return nil, err
+	}
+	t.pluginID, t.pluginRev = id, revision
+	identity := fmt.Sprintf("pogo-plugin\x00%s\x00%d\x00%s", id, revision, t.fingerprint)
+	t.fingerprint = fmt.Sprintf("%x", sha256.Sum256([]byte(identity)))
+	return t, nil
+}
+
+// PluginSource is empty for all external MCP methods.
+func (t *MCPTool) PluginSource() (string, int) { return t.pluginID, t.pluginRev }
+
 // DefinitionFingerprint identifies the complete incoming mcp.Tool: name,
 // full description before model-facing truncation, both schemas, annotations,
 // title, icons, and _meta. Connection configuration, credentials, and the
@@ -432,6 +457,26 @@ func (t *MCPTool) WithTransport(transport string) *MCPTool {
 	clone.Transport = transport
 	return &clone
 }
+
+// WithCaller returns a copy that reaches its server through caller, within
+// timeout (the tool's own when zero): the same definition, wire name and
+// handling of results, a different way to make the call. A group
+// conversation lends one member's own connection to a run this way, and
+// waits for that member to share what came back (web/room_lend.go). Same
+// shallow-copy safety argument as WithSpillDir.
+func (t *MCPTool) WithCaller(caller MCPCaller, timeout time.Duration) *MCPTool {
+	clone := *t
+	clone.caller = caller
+	if timeout > 0 {
+		clone.timeout = timeout
+	}
+	return &clone
+}
+
+// Caller is how the tool reaches its server, and Timeout the budget of one
+// call, for a copy made WithCaller that still needs the original route.
+func (t *MCPTool) Caller() MCPCaller      { return t.caller }
+func (t *MCPTool) Timeout() time.Duration { return t.timeout }
 
 // FullDescription is the server-declared description before model-facing
 // truncation. Like everything else on the wrapper it is untrusted display
@@ -523,8 +568,11 @@ func (t *MCPTool) Execute(ctx context.Context, raw json.RawMessage) (Result, err
 		Transport: t.Transport,
 	})
 	defer span.End("interrupted", "unknown_outcome")
-	runCtx, cancel := context.WithTimeout(ctx, t.timeout)
-	defer cancel()
+	// The timeout is the server's: it stands still while the server waits
+	// for the person to answer it (mcp_elicit.go).
+	runCtx, clock := startMCPCallClock(ctx, t.timeout)
+	defer clock.stop()
+	runCtx, notes := withMCPElicitationNotes(runCtx)
 
 	started := time.Now()
 	res, err := t.caller(runCtx, t.toolName, raw)
@@ -536,7 +584,8 @@ func (t *MCPTool) Execute(ctx context.Context, raw json.RawMessage) (Result, err
 		// Detached like the accessor's copy: details outlive the call, and a
 		// shared map would let one session's renderer mutate the pool's
 		// declaration for every other session.
-		InputSchema: detachedJSONMap(t.schema),
+		InputSchema:  detachedJSONMap(t.schema),
+		Elicitations: notes.taken(),
 	}
 
 	if err != nil {
@@ -551,7 +600,7 @@ func (t *MCPTool) Execute(ctx context.Context, raw json.RawMessage) (Result, err
 				span.EndDiagnostic("cancelled", "cancelled", mcpobserve.DiagnoseError(ctx.Err(), nil))
 			}
 			return t.resultWithPayload("Tool call aborted", details, nil), errors.New("Tool call aborted")
-		case errors.Is(runCtx.Err(), context.DeadlineExceeded):
+		case clock.timedOut():
 			details.TimedOut = true
 			span.EndDiagnostic("timeout", "timeout", mcpobserve.ExplicitDiagnostic("deadline_exceeded", "Tool call timed out after %s", t.timeout))
 			message := fmt.Sprintf("Tool call timed out after %s", t.timeout)
@@ -593,6 +642,9 @@ func (t *MCPTool) Execute(ctx context.Context, raw json.RawMessage) (Result, err
 	text := renderMCPContent(res, &details)
 	if text == "" {
 		text = "(no output)"
+	}
+	if note := mcpElicitationNote(details.Elicitations); note != "" {
+		text += "\n\n" + note
 	}
 	payload := &ResultPayload{Text: text, Format: "text"}
 	if res.StructuredContent != nil {

@@ -3,6 +3,7 @@ import { createSSRApp, defineComponent, effectScope, h, reactive, type ComputedR
 import { renderToString } from "@vue/server-renderer";
 import type { CompactionView, ContextMessage, Message, ToolResult } from "@/api/types";
 import ContextMeter from "./ContextMeter.vue";
+import { contextUsageWindow } from "@/agent/contextUsage";
 
 vi.mock("vue", async original => ({ ...await original<typeof import("vue")>(), useSSRContext: () => ({ modules: new Set() }) }));
 vi.mock("vue-i18n", async original => { const { ref } = await import("vue"); return { ...await original<typeof import("vue-i18n")>(), useI18n: () => ({ t: (key: string) => key, te: () => false, locale: ref("zh-CN") }) }; });
@@ -16,9 +17,8 @@ const contextMessages: ContextMessage[] = [{ role: "user", content: [{ type: "te
 const latestCompaction: CompactionView = { id: "c1", after: 2, ts: 100, summary: "compressed summary", before: 115, before_tokens: 10000, after_tokens: 500 };
 const props = () => ({ used: 10500, estimated: true, window: 100000, overhead: 10000, messages: visibleMessages, results: visibleResults, contextMessages, latestCompaction });
 
-interface Category { key: string; tokens: number; items?: { id: string; name: string; detail?: string }[] }
 interface Controller {
-  cats: ComputedRef<Category[]>;
+  raw: ComputedRef<{ user: number; assistant: number; tools: number }>;
   compactionStatus: ComputedRef<{ current: boolean; text: string } | null>;
   alreadyCompacted: ComputedRef<boolean>;
 }
@@ -36,20 +36,28 @@ async function render(overrides: Record<string, unknown> = {}) {
 }
 
 describe("compacted context breakdown", () => {
+  it.each([
+    { run: { context_window: 1000000, working_window: 200000 }, window: "200k", fraction: 0.5 },
+    { run: { context_window: 1000000 }, window: "1M", fraction: 0.1 },
+  ])("the meter ring and label use the same resolved budget: $run", async ({ run, window, fraction }) => {
+    const html = await render({ used: 100000, window: contextUsageWindow(run) });
+    expect(html).toContain(`100.0k / ${window}`);
+    const dash = html.match(/class="arc"[^>]*stroke-dasharray="([\d.]+) ([\d.]+)"/);
+    expect(dash).not.toBeNull();
+    expect(Number(dash![1]) / Number(dash![2])).toBeCloseTo(fraction);
+  });
   it("uses the model-facing summary instead of counting removed visible tool results", () => {
     const controller = mount();
-    const user = controller.cats.value.find(cat => cat.key === "user")!;
-    const tools = controller.cats.value.find(cat => cat.key === "tools")!;
-    expect(user.items).toHaveLength(1);
-    expect(user.items?.[0]?.detail).toBe("compressed summary");
-    expect(tools.tokens).toBe(0);
-    expect(tools.items).toBeUndefined();
+    // The summary is what the model reads now; the tool results it replaced are not counted.
+    expect(controller.raw.value.user).toBeGreaterThan(0);
+    expect(controller.raw.value.tools).toBe(0);
     expect(controller.compactionStatus.value?.current).toBe(true);
     expect(controller.alreadyCompacted.value).toBe(true);
   });
   it("shows the estimated compacted total and status without obsolete tool-output advice", async () => {
     const html = await render();
-    expect(html).toMatch(/class="big"[^>]*>~10.5K<\/span>/);
+    // The head says the share first, then the numbers (ui-details 26).
+    expect(html).toMatch(/data-testid="context-total"[^>]*>~10\.5k \/ /);
     expect(html).toContain("contextMeter.compact.statusCurrent");
     expect(html).toContain("contextMeter.compact.currentAdvice");
     expect(html).toContain("contextMeter.compact.doneLabel");

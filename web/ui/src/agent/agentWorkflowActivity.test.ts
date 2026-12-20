@@ -9,6 +9,18 @@ const run = (): AgentWorkflowRun => ({ id: 'run-a', agent_id: 'agent-a', workflo
   steps: [{ step_id: 'left', status: 'running', session_id: 'session-left', active_run_id: 'attempt-left' }, { step_id: 'right', status: 'running', session_id: 'session-right', active_run_id: 'attempt-right' }] });
 
 describe('scoped workflow node activities', () => {
+  it('accepts live positive rate-limit seconds and rejects malformed item countdowns', () => {
+    const frame = activity();
+    frame.nodes[0] = { ...frame.nodes[0]!, phase: 'rate_limited', retry_in_seconds: 2 };
+    expect(workflowActivitySnapshot(frame, 'agent-a', 'flow-a', 'run-a')).toBe(frame);
+    frame.nodes[0].rate_limited_items = [{ index: -1, session_id: 's', active_run_id: 'r', retry_in_seconds: 2 }];
+    expect(workflowActivitySnapshot(frame, 'agent-a', 'flow-a', 'run-a')).toBeNull();
+    delete frame.nodes[0].rate_limited_items;
+    frame.nodes[0].retry_in_seconds = 0;
+    expect(workflowActivitySnapshot(frame, 'agent-a', 'flow-a', 'run-a')).toBeNull();
+    delete frame.nodes[0].retry_in_seconds; frame.nodes[0].phase = 'model';
+    expect(workflowActivitySnapshot(frame, 'agent-a', 'flow-a', 'run-a')).toBe(frame);
+  });
   it('accepts code execution activity without fabricating an Agent session or model turn', () => {
     const snapshot=activity(); snapshot.nodes=[{step_id:'calculate',status:'running',phase:'running',observed:true,updated_at:100}];
     const stored=run(); stored.definition.steps=[{id:'calculate',kind:'code'}]; stored.steps=[{step_id:'calculate',status:'running'}];

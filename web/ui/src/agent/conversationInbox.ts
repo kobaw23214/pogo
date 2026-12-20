@@ -1,7 +1,8 @@
-import type { Block, InboxItem, MessageInputPart } from "@/api/types";
+import type { Block, InboxItem, Message, MessageInputPart } from "@/api/types";
 import { randomUUID } from "@/utils/uuid";
 import { blocksComposerParts, inputPartsBlocks, composerInputParts } from "./orderedInput";
 import { composerOrderedText, type ComposerPart } from "./composerParts";
+import { messageAttachmentIds } from "./attachmentRefs";
 
 export function inboxMessageBlocks(item: InboxItem): Block[] {
   return item.parts ? inputPartsBlocks(item.parts) : [{ type: "text", text: item.text }];
@@ -19,13 +20,15 @@ export function inboxDraftParts(item: InboxItem): ComposerPart[] {
   });
 }
 
-export function inboxDraftSubmission(parts: readonly ComposerPart[]): { text: string; parts: MessageInputPart[] } {
+export function inboxDraftSubmission(parts: readonly ComposerPart[], original?: InboxItem): { text: string; parts: MessageInputPart[] } {
+  const ids = original ? messageAttachmentIds(inboxMessageBlocks(original)) : undefined;
   return {
     text: composerOrderedText(parts, () => ""),
     parts: composerInputParts(parts, key => {
       const part = parts.find(value => value.type === "file" && value.key === key);
       if (!part || part.type !== "file" || !part.path || part.status === "uploading" || part.status === "error") throw new Error("File is not ready");
-      return [part.path];
+      const id = ids?.get(part.path);
+      return [id ? { path: part.path, attachment_id: id } : part.path];
     }),
   };
 }
@@ -41,6 +44,34 @@ export function mergeInboxItem(items: readonly InboxItem[], incoming: InboxItem)
 
 export function pendingInboxItems(items: readonly InboxItem[]): InboxItem[] {
   return items.filter(item => item.status === "queued" || item.status === "steering");
+}
+
+/**
+ * The items the list above the box has to show: not the ones the conversation
+ * already shows, as a question on its way (the page's own bubble, which carries
+ * the inbox id it went out under) or as the server's copy, before the item says
+ * it was delivered. An idle conversation starts a sent message at once, and the
+ * server says queued and steering a checkpoint before the message itself:
+ * the list showed it for that moment beside the question.
+ */
+export function queueOutsideConversation(items: InboxItem[], ...conversation: readonly (readonly Pick<Message, "inbox_id">[])[]): InboxItem[] {
+  // Nothing waiting, nothing to leave out: the conversation is not read at all.
+  if (!items.some(item => item.status === "queued" || item.status === "steering")) return items;
+  const shown = new Set<string>();
+  for (const messages of conversation) for (const message of messages) if (message.inbox_id) shown.add(message.inbox_id);
+  return items.some(item => shown.has(item.id)) ? items.filter(item => !shown.has(item.id)) : items;
+}
+
+/**
+ * The bubbles a read-only view of a session drew for what was sent from it
+ * (the assistant window's peek), less the ones the conversation already shows:
+ * the session's own copy says the inbox id the bubble went out under.
+ */
+export function bubblesNotYetShown<T extends Pick<Message, "inbox_id">>(bubbles: readonly T[], shown: readonly Pick<Message, "inbox_id">[]): T[] {
+  if (!bubbles.length) return [];
+  const ids = new Set<string>();
+  for (const message of shown) if (message.inbox_id) ids.add(message.inbox_id);
+  return bubbles.filter(bubble => !bubble.inbox_id || !ids.has(bubble.inbox_id));
 }
 
 export function inboxId(): string {

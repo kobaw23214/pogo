@@ -234,6 +234,36 @@ func TestWebServiceStudioGrantRefreshReachesExistingAndNewConversations(t *testi
 	}
 }
 
+// The tool's rules reach the model exactly while the tool does: absent before
+// the grant, present in the first request after it, absent again once revoked,
+// in a conversation that existed all along.
+func TestWebServiceRulesFollowTheGrantInActualRequests(t *testing.T) {
+	managed := newWebServiceHostManager(t)
+	h, capture := newStudioHarness(t, []llm.Response{textTurn("no tool"), textTurn("granted"), textTurn("revoked")}, func(c *Config) { c.WebServices = managed })
+	definition := postStudioAgent(t, h, studioAgentCapsBody("Web operator", "ready", map[string]any{"tools": []string{}}), 201)
+	sid := startStudioConversation(t, h, definition.ID)
+	const rules, guard = "Managed websites (the web_service tool):", "only when it is actually listed among the available tools"
+	carries := func(step string, want bool) {
+		t.Helper()
+		systems, _, _, _ := capture.snapshot()
+		system := systems[len(systems)-1]
+		if strings.Contains(system, rules) != want || strings.Contains(system, "preview-mode=path") != want {
+			t.Fatalf("%s: web_service rules in the request = %v, want %v", step, !want, want)
+		}
+		if !strings.Contains(system, guard) {
+			t.Fatalf("%s: the sentence a conversation without the tool relies on is gone", step)
+		}
+	}
+	studioAsk(t, h, sid, "what can you render")
+	carries("before the grant", false)
+	definition = patchStudioPolicy(t, h, definition, map[string]any{"tools": []string{tools.WebServiceName}})
+	studioAsk(t, h, sid, "list this conversation's managed services")
+	carries("after the grant", true)
+	patchStudioPolicy(t, h, definition, map[string]any{"tools": []string{}})
+	studioAsk(t, h, sid, "and now")
+	carries("after revocation", false)
+}
+
 func TestWebServiceHostRejectsControlStoreInsideFileToolRoots(t *testing.T) {
 	workspace := t.TempDir()
 	managed, err := webservice.NewManager(webservice.Options{Root: filepath.Join(workspace, "private"), Installation: "private-boundary", Runner: &webServiceHostRunner{running: map[string]bool{}}, Gateway: webServiceHostGateway{}})

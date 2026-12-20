@@ -7,6 +7,7 @@ export interface InformationFile { name: string; mime: string; size: number; sha
 export interface InformationEntry {
   id: string; parent_id: string; kind: "folder" | "file" | "shortcut"; name: string;
   version: number; created_at: string; updated_at: string;
+  excerpt?: string;
   file?: InformationFile; shortcut?: ShortcutSnapshot;
 }
 export interface InformationTree { scope_id: string; revision: number; entries: InformationEntry[]; can_write: boolean }
@@ -18,6 +19,7 @@ const validID = (value: unknown) => typeof value === "string" && /^inf_[a-f0-9]{
 export function isInformationEntry(value: unknown): value is InformationEntry {
   if (!value || typeof value !== "object") return false;
   const entry = value as InformationEntry;
+  if ("excerpt" in entry && typeof entry.excerpt !== "string") return false;
   if (!validID(entry.id) || entry.parent_id !== "" && !validID(entry.parent_id) || !["folder", "file", "shortcut"].includes(entry.kind) || typeof entry.name !== "string" || !entry.name.trim() || !Number.isSafeInteger(entry.version) || entry.version < 1 || typeof entry.created_at !== "string" || typeof entry.updated_at !== "string") return false;
   if (entry.file && (typeof entry.file.name !== "string" || typeof entry.file.mime !== "string" || !Number.isSafeInteger(entry.file.size) || entry.file.size < 0 || !/^[a-f0-9]{64}$/.test(entry.file.sha256) || !/^information-assets\/[a-f0-9]{64}\/[^/\\\u0000]+$/.test(entry.file.asset))) return false;
   if (entry.shortcut && (typeof entry.shortcut.id !== "string" || typeof entry.shortcut.title !== "string" || typeof entry.shortcut.content !== "string" || validateInputParts([{ type: "shortcut", shortcut_id: entry.shortcut.id, title: entry.shortcut.title, text: entry.shortcut.content, icon: entry.shortcut.icon, language: entry.shortcut.language, ...(entry.shortcut.parts ? { parts: entry.shortcut.parts } : {}) }]))) return false;

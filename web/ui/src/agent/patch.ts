@@ -12,6 +12,7 @@
 export interface DiffSide {
   kind: "ctx" | "del" | "add" | "empty";
   no?: number;
+  noNewline?: boolean;
   text: string;
 }
 
@@ -63,6 +64,7 @@ export function parsePatch(patch: string): ParsedPatch | null {
 
     let oldNo = hunk.oldStart;
     let newNo = hunk.newStart;
+    let previous: DiffSide[] = [];
     let dels: DiffSide[] = [];
     let adds: DiffSide[] = [];
     const flushChange = () => {
@@ -83,22 +85,29 @@ export function parsePatch(patch: string): ParsedPatch | null {
       // split("\n") leaves one empty element for the trailing newline.
       if (ln === "" && i === lines.length - 1) continue;
       const c = ln[0];
-      if (c === "\\") continue; // "\ No newline" marker (our generator never emits one)
+      if (c === "\\") {
+        if (ln === "\\ No newline at end of file") for (const cell of previous) cell.noNewline = true;
+        continue;
+      }
       if (c === "-") {
-        dels.push({ kind: "del", no: oldNo++, text: ln.slice(1) });
+        const cell: DiffSide = { kind: "del", no: oldNo++, text: ln.slice(1) };
+        dels.push(cell);
+        previous = [cell];
         continue;
       }
       if (c === "+") {
-        adds.push({ kind: "add", no: newNo++, text: ln.slice(1) });
+        const cell: DiffSide = { kind: "add", no: newNo++, text: ln.slice(1) };
+        adds.push(cell);
+        previous = [cell];
         continue;
       }
       // A context line. A truly empty one is git's convention for a blank line.
       flushChange();
       const text = c === " " ? ln.slice(1) : "";
-      hunk.rows.push({
-        left: { kind: "ctx", no: oldNo++, text },
-        right: { kind: "ctx", no: newNo++, text },
-      });
+      const left: DiffSide = { kind: "ctx", no: oldNo++, text };
+      const right: DiffSide = { kind: "ctx", no: newNo++, text };
+      hunk.rows.push({ left, right });
+      previous = [left, right];
     }
     flushChange();
     hunks.push(hunk);

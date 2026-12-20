@@ -59,7 +59,7 @@ func TestToolBudgetDeliversRegisteredSkillInstructionsWhole(t *testing.T) {
 				t.Fatal(err)
 			}
 			client := &fakeClient{responses: []llm.Response{skillAndNotesTurn(sk.Path)}}
-			a := New(Config{Client: client, Registry: registry, ToolOutputBudget: tc.cfg})
+			a := newWithEvidence(Config{Client: client, Registry: registry, ToolOutputBudget: tc.cfg})
 			events := drain(a.Run(context.Background(), "load the workflow Skill and my notes"))
 			if end := events[len(events)-1]; end.Kind != EventAgentEnd || end.Err != nil {
 				t.Fatalf("run failed: %+v", end)

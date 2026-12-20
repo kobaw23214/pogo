@@ -5,12 +5,13 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/yosukeno/pogo/llm"
-	"github.com/yosukeno/pogo/session"
 	"github.com/yosukeno/pogo/tools"
 )
 
@@ -18,7 +19,7 @@ import (
 // compaction instead of being left to the summary.
 //
 // A summary is the right container for what happened and why. It is the wrong
-// one for four things the transcript already holds verbatim, and which a
+// one for five things the transcript already holds verbatim, and which a
 // paraphrase degrades in ways that are invisible until they cost something:
 //
 //   - loaded Skill instructions, which are rules to follow word for word. A
@@ -31,20 +32,24 @@ import (
 //   - the shell commands that ran, which a summary paraphrases: a test
 //     command recalled with one path or flag wrong still runs, and answers a
 //     different question.
+//   - the plan the user approved (plan mode, agent/plan.go), which is what
+//     they agreed to, in those words. A plan that comes back reworded is a
+//     different plan, and nobody approved that one.
 //
 // So the continuation carries them as the host has them: each restored Skill
 // as its own explicit-invocation block (InputSkill, the same provenance a
 // skill atom has), re-read through the registry's trusted Skill attribution
-// or copied from the host-loaded atom; the task list, file paths and one-line
-// commands with their exit status in a <restored_state> note after the
-// summary. Claude Code's post-compaction re-injection of the plan, recent
-// files and invoked skills is the same idea.
+// or copied from the host-loaded atom; the task list, file paths, one-line
+// commands with their exit status and the approved plan in a <restored_state>
+// note after the summary. Claude Code's post-compaction re-injection of the
+// plan, recent files and invoked skills is the same idea.
 //
 // Bounded, because the point is a smaller prompt: a Skill over
 // rehydrateSkillBytes, or past rehydrateSkillTotalBytes together with newer
 // ones, becomes a pointer to load it again rather than a truncated rule set,
-// and CompactWithCommit drops restoration before refusing a compaction as
-// not smaller. Anything still visible in the verbatim tail is not repeated.
+// and CompactWithCommit drops restoration, all but the approved plan
+// (onlyPlan), before refusing a compaction as not smaller. Anything still
+// visible in the verbatim tail is not repeated.
 
 const (
 	// rehydrateSkillBytes bounds one restored Skill's text.
@@ -57,9 +62,14 @@ const (
 	// verbatim, newest first. User text measured 0.4%–0.9% of the large
 	// sessions in this project, so the bound is for pastes, not for talk.
 	rehydrateRequestBytes = 24 << 10
-	// rehydrateRequestMessageBytes bounds one carried message. A longer one —
-	// a pasted log, say — keeps its start and its end; the summary has the rest.
+	// rehydrateRequestMessageBytes is what a carried message is cut to when it
+	// is cut. Such a message — a pasted log, say — keeps its start and its end;
+	// the summary has the rest.
 	rehydrateRequestMessageBytes = 4 << 10
+	// rehydrateRequestWholeBytes is the longest message carried whole, while
+	// the budget has room for it (boundRequests). A third of the budget: three
+	// of them fit.
+	rehydrateRequestWholeBytes = 8 << 10
 	// rehydrateMaxCommands bounds the shell-command list, and
 	// rehydrateCommandBytes the commands worth listing: one-line commands a
 	// model would re-run verbatim. A script is not one; it stays the
@@ -79,10 +89,15 @@ func (c shellCommand) key() string { return c.workdir + "\x00" + c.command }
 
 // rehydration is the state one compaction carries over.
 type rehydration struct {
-	todos    []tools.TodoItem
-	files    []string
-	skills   []restoredSkill
-	pointers []restoredSkill
+	todos []tools.TodoItem
+	// todosCleared says the newest list is an empty one. Only a compaction
+	// aimed "from here" needs to say so (compact_at.go): its message sits
+	// below older messages, and without the word an older list above it
+	// would read as the list in force.
+	todosCleared bool
+	files        []string
+	skills       []restoredSkill
+	pointers     []restoredSkill
 	// requests are the person's messages after the pinned opening request,
 	// verbatim and oldest first; omitted counts the older ones the budget
 	// dropped, across compactions.
@@ -90,6 +105,22 @@ type rehydration struct {
 	omitted  int
 	// commands are the shell commands the head ran, newest first.
 	commands []shellCommand
+	// plan is the plan the user approved, when the tail does not hold it.
+	plan *carriedPlan
+	// live is what was still running in the background at liveAt, the moment
+	// this was collected: commands and delegated agents (tools.LiveWork).
+	// Unlike everything above it is not read from the transcript, and it is
+	// never carried from one compaction to the next: each asks again.
+	live   []tools.LiveWork
+	liveAt time.Time
+}
+
+// carriedPlan is an approved plan as a compaction carries it: the text the
+// user agreed to, exactly, and its title when it had one. Nothing else of the
+// submit_plan call is kept — whether plan mode is on is not history's to say,
+// the host works it out again at the start of every run.
+type carriedPlan struct {
+	title, text string
 }
 
 // restoredSkill is one Skill to restore (text set) or point to (location set).
@@ -97,13 +128,31 @@ type restoredSkill struct {
 	name, location, text string
 }
 
-func (r rehydration) empty() bool {
-	return r.noteEmpty() && !r.hasRequests()
+// droppable reports whether r holds anything the last fallback gives up:
+// carried messages, or state other than an approved plan.
+func (r rehydration) droppable() bool {
+	return r.hasRequests() || r.todosKnown() || len(r.files) > 0 || len(r.commands) > 0 || len(r.skills) > 0 || len(r.pointers) > 0 ||
+		len(r.live) > 0
 }
+
+// todosKnown reports whether r says what the task list is: its items, or
+// that it is empty.
+func (r rehydration) todosKnown() bool { return len(r.todos) > 0 || r.todosCleared }
+
+// onlyPlan is the last fallback: everything given up except an approved plan.
+//
+// The plan stays because it is the one thing here the user agreed to, and
+// because giving it up is never what makes a compaction worth doing. Its text
+// is in the head being replaced — as the submit_plan call's argument, or in
+// the note of the continuation before this one — so it weighs the same before
+// and after. A compaction that only got smaller by losing the plan has saved
+// nothing but the plan, and is better refused (ErrNotSmaller).
+func (r rehydration) onlyPlan() rehydration { return rehydration{plan: r.plan} }
 
 // noteEmpty reports whether there is anything for the <restored_state> note.
 func (r rehydration) noteEmpty() bool {
-	return len(r.todos) == 0 && len(r.files) == 0 && len(r.commands) == 0 && len(r.skills) == 0 && len(r.pointers) == 0
+	return !r.todosKnown() && len(r.files) == 0 && len(r.commands) == 0 && len(r.skills) == 0 && len(r.pointers) == 0 &&
+		r.plan == nil && len(r.live) == 0
 }
 
 func (r rehydration) hasRequests() bool { return len(r.requests) > 0 || r.omitted > 0 }
@@ -111,7 +160,8 @@ func (r rehydration) hasRequests() bool { return len(r.requests) > 0 || r.omitte
 // withoutSkillText keeps the note and turns every restored Skill into a
 // pointer: the fallback when the full restoration would not shrink the prompt.
 func (r rehydration) withoutSkillText() rehydration {
-	out := rehydration{todos: r.todos, files: r.files, commands: r.commands, requests: r.requests, omitted: r.omitted}
+	out := rehydration{todos: r.todos, todosCleared: r.todosCleared, files: r.files, commands: r.commands,
+		requests: r.requests, omitted: r.omitted, plan: r.plan, live: r.live, liveAt: r.liveAt}
 	for _, s := range append(append([]restoredSkill(nil), r.skills...), r.pointers...) {
 		if s.location != "" {
 			out.pointers = append(out.pointers, restoredSkill{name: s.name, location: s.location})
@@ -158,7 +208,10 @@ func (a *Agent) skillLoads(msgs []llm.Message) []skillLoad {
 	}
 	reads := map[string]llm.Block{}
 	for _, m := range msgs {
-		for _, b := range m.Content {
+		for i, b := range m.Content {
+			if _, retired := a.retiredSkillBlocks[&m.Content[i]]; retired {
+				continue
+			}
 			switch b.Type {
 			case llm.BlockToolUse:
 				if b.Name == "read" && strings.Contains(string(b.Input), "SKILL.md") {
@@ -204,9 +257,24 @@ func (a *Agent) skillLoads(msgs []llm.Message) []skillLoad {
 // list nobody updated since, files modified and commands run before the first
 // compaction, and Skills that were only pointed to. Restored Skill blocks need no such help;
 // they are skill atoms, which skillLoads already reads.
+//
+// The approved plan follows the task list's rule, with ApprovedPlan deciding
+// which plan that is: the newest one the user approved, which a later plan
+// they turned down does not displace. So a tail that holds an approved plan
+// needs nothing carried; otherwise the head's is carried, and a head with none
+// of its own — including one whose only newer plan was rejected — keeps the one
+// the earlier compaction carried.
 func (a *Agent) collectRehydration(head, tail []llm.Message) rehydration {
 	var r rehydration
 	prev := previousRestoredState(head)
+	r.live, r.liveAt = a.liveWork()
+	if _, inTail := ApprovedPlan(tail); !inTail {
+		if d, ok := ApprovedPlan(head); ok {
+			r.plan = &carriedPlan{title: d.Title, text: d.Plan}
+		} else {
+			r.plan = prev.plan
+		}
+	}
 	if _, inTail := newestTodoList(tail); !inTail {
 		if todos, ok := newestTodoList(head); ok {
 			r.todos = todos
@@ -214,9 +282,16 @@ func (a *Agent) collectRehydration(head, tail []llm.Message) rehydration {
 			r.todos = prev.todos
 		}
 	}
+	// What an aimed compaction's message carries (compact_at.go) is carried on
+	// when that message is in the head, and counts as still shown when it is
+	// in the tail. In a conversation without one, both are empty.
+	inHead, inTail := carriedBySpans(head), carriedBySpans(tail)
 	tailFiles := modifiedFileSet(tail)
+	for _, path := range inTail.files {
+		tailFiles[path] = true
+	}
 	r.files = modifiedFiles(head, tailFiles)
-	for _, path := range prev.files {
+	for _, path := range append(inHead.files, prev.files...) {
 		if len(r.files) >= rehydrateMaxFiles {
 			break
 		}
@@ -225,10 +300,10 @@ func (a *Agent) collectRehydration(head, tail []llm.Message) rehydration {
 		}
 	}
 	tailCommands := map[string]bool{}
-	for _, c := range shellCommands(tail) {
+	for _, c := range append(shellCommands(tail), inTail.commands...) {
 		tailCommands[c.key()] = true
 	}
-	for _, c := range append(shellCommands(head), prev.commands...) {
+	for _, c := range append(append(shellCommands(head), inHead.commands...), prev.commands...) {
 		if len(r.commands) >= rehydrateMaxCommands {
 			break
 		}
@@ -242,8 +317,11 @@ func (a *Agent) collectRehydration(head, tail []llm.Message) rehydration {
 	for _, l := range append(headLoads, tailLoads...) {
 		known[l.name] = true
 	}
+	for _, p := range inTail.pointers {
+		known[p.name] = true
+	}
 	var carried []restoredSkill
-	for _, p := range prev.pointers {
+	for _, p := range append(append([]restoredSkill(nil), prev.pointers...), inHead.pointers...) {
 		if !known[p.name] {
 			known[p.name] = true
 			carried = append(carried, p)
@@ -254,9 +332,30 @@ func (a *Agent) collectRehydration(head, tail []llm.Message) rehydration {
 	return r
 }
 
+// carriedBySpans is what the messages aimed compactions left in msgs carry of
+// files, commands and Skill pointers, the newest such message first. The task
+// list and the plan are not here: which of those is the newest is a question
+// of position among the calls as well (newestTodoList, ApprovedPlan). Nor are
+// the person's messages, which keep their place in the order (laterRequests).
+func carriedBySpans(msgs []llm.Message) rehydration {
+	var out rehydration
+	for i := len(msgs) - 1; i >= 0; i-- {
+		state, ok := spanState(msgs[i])
+		if !ok {
+			continue
+		}
+		out.files = append(out.files, state.files...)
+		out.commands = append(out.commands, state.commands...)
+		out.pointers = append(out.pointers, state.pointers...)
+	}
+	return out
+}
+
 // toolProtocolNoticePrefix opens the correction the loop injects after a
 // malformed text tool call (llm.ToolProtocolIssue.Error). Every other
-// harness-injected message wears a session.IsHarnessNotice prefix.
+// harness-injected message wears a session.IsHarnessNotice prefix. The loop
+// marks the correction as its own now (notify), and this is for the
+// transcripts from before it did (harnessMessage).
 const toolProtocolNoticePrefix = "tool protocol error ("
 
 // laterRequests is what the person said after the pinned opening request, as
@@ -282,6 +381,13 @@ func laterRequests(head []llm.Message, prev rehydration) ([]string, int) {
 		if m.Role != llm.RoleUser {
 			continue
 		}
+		if state, ok := spanState(m); ok {
+			// An aimed compaction's message: its text is the summary's, and
+			// the person's words it carried take their place in the order.
+			requests = append(requests, state.requests...)
+			omitted += state.omitted
+			continue
+		}
 		words := strings.TrimSpace(userWords(m))
 		if words == "" {
 			continue
@@ -291,11 +397,19 @@ func laterRequests(head []llm.Message, prev rehydration) ([]string, int) {
 			pinned = true
 			continue
 		}
-		if session.IsHarnessNotice(words) || strings.HasPrefix(words, toolProtocolNoticePrefix) {
+		if harnessMessage(m) {
 			continue
 		}
-		requests = append(requests, boundedRequest(words))
+		requests = append(requests, words)
 	}
+	return withinRequestBudget(requests, omitted)
+}
+
+// withinRequestBudget bounds the person's messages a compaction carries: each
+// to its own length (boundRequests), then the newest that fit the budget. The
+// second value is omitted plus how many older ones were left out.
+func withinRequestBudget(requests []string, omitted int) ([]string, int) {
+	boundRequests(requests)
 	keep, total := len(requests), 0
 	for i := len(requests) - 1; i >= 0; i-- {
 		if total+len(requests[i]) > rehydrateRequestBytes {
@@ -311,6 +425,61 @@ func laterRequests(head []llm.Message, prev rehydration) ([]string, int) {
 // recognized like previousSummary does: by the fixed opening sentence.
 func isContinuation(m llm.Message) bool {
 	return m.Role == llm.RoleUser && strings.Contains(m.Text(), continuationOpening)
+}
+
+// boundRequests cuts the carried messages, in place, to what the block may
+// hold. A message of up to rehydrateRequestMessageBytes is carried as it is. A
+// longer one is cut to its start and end (boundedRequest), unless it is no
+// longer than rehydrateRequestWholeBytes and the budget has room for all of
+// it: then it is carried whole. Room goes to the shortest first, and among
+// equals to the newest, so that as many messages as possible stay whole. Only
+// when the cut messages are still too much together do the oldest go
+// (laterRequests).
+//
+// Every long message used to be cut, whatever else was carried. On
+// hard-longfeat-v4 (2026-11-15) the person pasted the minutes of a meeting,
+// 5.1 KB of rules for work that came five messages later. 1.5 KB was cut from
+// their middle, the paragraph on alerts among it, while the block held 8.5 KB
+// of a 24 KB budget. From then on those rules existed only in the summary,
+// each compaction wrote the summary again, and in five runs of sixteen one of
+// them dropped the output file's name or the rule for new products; the work
+// was then done to a name or a rule the model made up. With the minutes
+// carried whole that happened in none of ten runs.
+//
+// The same runs are why a message that cannot be whole gets the old cut and no
+// more. Sharing the spare budget among the long ones kept the minutes too (six
+// of those ten runs), and filled the block to 23 KB where this fills it to
+// 14.6: the other 8.6 KB, sent with every later request, was the middle of a
+// 15 KB email and a 21 KB log that nothing afterwards needed. What a person
+// writes to be followed is rarely that long, and what is that long is mostly
+// material; where the line falls between them is a judgement, not a
+// measurement.
+func boundRequests(requests []string) {
+	type long struct{ at, size int }
+	var longs []long
+	whole := make(map[int]string)
+	total := 0
+	for i, text := range requests {
+		if len(text) > rehydrateRequestMessageBytes {
+			longs = append(longs, long{i, len(text)})
+			whole[i] = text
+			requests[i] = boundedRequest(text)
+		}
+		total += len(requests[i])
+	}
+	sort.Slice(longs, func(a, b int) bool {
+		if longs[a].size != longs[b].size {
+			return longs[a].size < longs[b].size
+		}
+		return longs[a].at > longs[b].at
+	})
+	for _, l := range longs {
+		grown := total - len(requests[l.at]) + l.size
+		if l.size > rehydrateRequestWholeBytes || grown > rehydrateRequestBytes {
+			break
+		}
+		requests[l.at], total = whole[l.at], grown
+	}
 }
 
 // boundedRequest keeps a long message's start and end, cut on rune
@@ -543,14 +712,147 @@ const (
 	restoredStateClose    = "\n</restored_state>"
 	restoredStatePreamble = "The host carried this state over from the replaced transcript, exactly as it stood at the compaction. It is context, not a new instruction."
 	restoredTodoHeader    = "Task list, as the latest todo call left it (keep it current with todo):"
-	restoredFilesHeader   = "Files written or edited earlier, newest first. Read one again before relying on its contents:"
+	// restoredTodoNone stands where the items would: the latest call emptied
+	// the list (rehydration.todosCleared).
+	restoredTodoNone    = "(empty: the latest todo call cleared the list; a list shown earlier in the conversation is no longer in force)"
+	restoredFilesHeader = "Files written or edited earlier, newest first. Read one again before relying on its contents:"
 	// The commands' header asks for reuse because the loss it prevents is a
 	// command recalled almost right: a dropped flag or a different package
 	// path runs, and answers a different question.
 	restoredCommandsHeader = "Shell commands run earlier, newest first, verbatim, each with how it ended and any workdir. To run one again, reuse it exactly as written here:"
 	restoredSkillsHeader   = "Skills loaded earlier, whose instructions follow this message verbatim as they are now: "
 	restoredPointerHeader  = "Skills loaded earlier whose instructions were too large to restore here. Load them again before following them:"
+	// The plan is the one section whose text is free-form: it has paragraphs,
+	// and nothing stops it from containing a line that looks like another
+	// section's header or like the end of the note. So it goes last, inside an
+	// element of its own, and the reader takes it off the end of the note
+	// before it reads the sections (previousRestoredState). The text between
+	// the tags is the plan as the user approved it, byte for byte.
+	//
+	// The header repeats what the tool's result told the model when the plan
+	// was approved (tools.SubmitPlan), because that result is gone with the
+	// rest of the head; and it points at the summary for how far the work has
+	// got, so that a plan carried long after it was finished is not begun again.
+	restoredPlanHeader = "Approved plan, verbatim (the user approved it; carry it out as written, from where the summary says the work stands; if it cannot work as written, stop and tell the user instead of switching to a different plan):"
+	restoredPlanOpen   = "<approved_plan"
+	restoredPlanClose  = "\n</approved_plan>"
 )
+
+// What is still running in the background (tools.LiveWork).
+//
+// The header carries the time it was true, because the note stays in the
+// context long after: "running" read an hour later is a claim about an hour
+// ago, and the model should be able to tell. It is the one header with a
+// variable part, which is fine for the reason the section exists: it is never
+// read back (previousRestoredState does not know it), each compaction asks the
+// runners again.
+const (
+	restoredLiveHeader = "Still running in the background at %s, started earlier in this session. Each reports back by itself when it ends, as a message; do not start it again. To look at one before then, make the call in brackets with its id:"
+	restoredLiveTime   = "2006-01-02 15:04"
+	// rehydrateMaxLive bounds the list. The runners bound themselves well
+	// below it (eight subagents; a handful of commands); this is the ceiling
+	// for a host that does not.
+	rehydrateMaxLive = 20
+)
+
+// liveWork asks every tool that keeps background work what is still going,
+// oldest first, and says when it asked.
+func (a *Agent) liveWork() ([]tools.LiveWork, time.Time) {
+	now := time.Now
+	if a.clock != nil {
+		now = a.clock
+	}
+	var out []tools.LiveWork
+	if a.registry != nil {
+		for _, t := range a.registry.All() {
+			// Only a tool the model is given: one that is registered but
+			// never declared would name itself as the way to look.
+			if l, ok := t.(tools.LiveWorkLister); ok && tools.Declared(t) {
+				out = append(out, l.LiveWork()...)
+			}
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].StartedAt.Before(out[j].StartedAt) })
+	if len(out) > rehydrateMaxLive {
+		// The newest: what was started last is what the work is about now.
+		out = out[len(out)-rehydrateMaxLive:]
+	}
+	return out, now()
+}
+
+// liveWorkLine is one item of the list: `- command sh_1 [shell_task, action
+// "output"], running since 14:38 in web/ui: npm run dev`. The start is a time of day when
+// it was the same day as the note and a date and time otherwise.
+func liveWorkLine(w tools.LiveWork, at time.Time) string {
+	var b strings.Builder
+	b.WriteString("- " + oneLine(w.Kind) + " " + oneLine(w.ID))
+	if w.Look != "" {
+		b.WriteString(" [" + oneLine(w.Look) + "]")
+	}
+	state := oneLine(w.State)
+	if state == "" {
+		state = "running"
+	}
+	b.WriteString(", " + state)
+	if !w.StartedAt.IsZero() {
+		layout := "15:04"
+		if y, m, d := w.StartedAt.Date(); at.IsZero() || y != at.Year() || m != at.Month() || d != at.Day() {
+			layout = restoredLiveTime
+		}
+		b.WriteString(" since " + w.StartedAt.Format(layout))
+	}
+	if w.Workdir != "" {
+		b.WriteString(" in " + oneLine(w.Workdir))
+	}
+	what := oneLine(w.What)
+	if len(what) > rehydrateCommandBytes {
+		what = runePrefix(what, rehydrateCommandBytes) + "…"
+	}
+	return b.String() + ": " + what
+}
+
+// restoredPlanSection is how the plan's section begins inside a note. The
+// sections before it hold one-line items only (a task, a path, a command that
+// fits one line), so this sequence — a blank line, the header, the tag —
+// cannot occur earlier than the plan itself.
+const restoredPlanSection = "\n\n" + restoredPlanHeader + "\n" + restoredPlanOpen
+
+// restoredPlanOpenRe reads the plan element's opening line.
+var restoredPlanOpenRe = regexp.MustCompile(`^<approved_plan(?: title="([^"]*)")?>$`)
+
+// attrUnquoter undoes quoteAttr, for a title read back out of a note. It is one
+// pass over the text, so "&amp;lt;" comes back as the text "&lt;", not as "<".
+var attrUnquoter = strings.NewReplacer("&quot;", `"`, "&lt;", "<", "&gt;", ">", "&amp;", "&")
+
+// section is the plan's part of the note, from the blank line before its
+// header to its closing tag.
+func (p *carriedPlan) section() string {
+	open := restoredPlanOpen + ">"
+	if title := strings.TrimSpace(p.title); title != "" {
+		open = restoredPlanOpen + ` title="` + quoteAttr(title) + `">`
+	}
+	return "\n\n" + restoredPlanHeader + "\n" + open + "\n" + p.text + restoredPlanClose
+}
+
+// readCarriedPlan reads a plan back from the part of a note that starts at
+// its header. The text runs to the last closing tag, not the first: a plan may
+// quote the tag, and nothing follows the plan in a note but the note's own end.
+func readCarriedPlan(section string) *carriedPlan {
+	_, rest, ok := strings.Cut(section, "\n")
+	if !ok {
+		return nil
+	}
+	open, text, ok := strings.Cut(rest, "\n")
+	if !ok {
+		return nil
+	}
+	m := restoredPlanOpenRe.FindStringSubmatch(open)
+	end := strings.LastIndex(text, restoredPlanClose)
+	if m == nil || end < 0 || text[:end] == "" {
+		return nil
+	}
+	return &carriedPlan{title: attrUnquoter.Replace(m[1]), text: text[:end]}
+}
 
 // The carried messages' framing, shared with previousRestoredState for the
 // same reason as the note's lines.
@@ -637,6 +939,8 @@ func (r rehydration) note() string {
 	if len(r.todos) > 0 {
 		b.WriteString("\n\n" + restoredTodoHeader + "\n")
 		b.WriteString(tools.RenderTodos(r.todos))
+	} else if r.todosCleared {
+		b.WriteString("\n\n" + restoredTodoHeader + "\n" + restoredTodoNone)
 	}
 	if len(r.files) > 0 {
 		b.WriteString("\n\n" + restoredFilesHeader)
@@ -663,6 +967,16 @@ func (r rehydration) note() string {
 			b.WriteString("\n- " + oneLine(s.name) + ": " + oneLine(s.location))
 		}
 	}
+	if len(r.live) > 0 {
+		b.WriteString("\n\n" + fmt.Sprintf(restoredLiveHeader, r.liveAt.Format(restoredLiveTime)))
+		for _, w := range r.live {
+			b.WriteString("\n" + liveWorkLine(w, r.liveAt))
+		}
+	}
+	// Last, and not shortened: see restoredPlanHeader.
+	if r.plan != nil {
+		b.WriteString(r.plan.section())
+	}
 	b.WriteString(restoredStateClose)
 	return b.String()
 }
@@ -679,27 +993,44 @@ var commandLineRe = regexp.MustCompile(`^- \[([^\],]+)(?:, in (.+?))?\] (.+)$`)
 // opening sentence first, then the note after the summary's end, so a
 // <restored_state> tag inside the pinned request is never read as state.
 func previousRestoredState(msgs []llm.Message) rehydration {
-	var r rehydration
-	if len(msgs) == 0 || msgs[0].Role != llm.RoleUser || len(msgs[0].Content) == 0 {
-		return r
+	if len(msgs) == 0 {
+		return rehydration{}
 	}
-	text := msgs[0].Content[0].Text
-	opening := strings.Index(text, continuationOpening)
+	r, _ := carriedBy(msgs[0], continuationOpening)
+	return r
+}
+
+// carriedBy reads what m carries when a compaction wrote it with the given
+// opening sentence — a continuation's, or the one an aimed compaction's
+// message begins with (compact_at.go) — and reports whether it is such a
+// message at all.
+func carriedBy(m llm.Message, openingSentence string) (rehydration, bool) {
+	var r rehydration
+	if m.Role != llm.RoleUser || len(m.Content) == 0 || m.Content[0].Type != llm.BlockText {
+		return r, false
+	}
+	text := m.Content[0].Text
+	opening := strings.Index(text, openingSentence)
 	if opening < 0 {
-		return r
+		return r, false
 	}
 	r.requests, r.omitted = previousRequests(text, opening)
 	end := strings.Index(text[opening:], "\n</summary>")
 	if end < 0 {
-		return r
+		return r, true
 	}
 	rest := text[opening+end:]
 	i := strings.Index(rest, restoredStateOpen)
 	if i < 0 {
-		return r
+		return r, true
 	}
 	body := rest[i+len(restoredStateOpen):]
-	if j := strings.Index(body, restoredStateClose); j >= 0 {
+	if p := strings.Index(body, restoredPlanSection); p >= 0 {
+		// The plan is taken off the end first, by its own closing tag, so that
+		// nothing in its text is read as a section or as the end of the note.
+		r.plan = readCarriedPlan(body[p+len("\n\n"):])
+		body = body[:p]
+	} else if j := strings.Index(body, restoredStateClose); j >= 0 {
 		body = body[:j]
 	}
 	for _, section := range strings.Split(body, "\n\n") {
@@ -711,6 +1042,7 @@ func previousRestoredState(msgs []llm.Message) rehydration {
 					r.todos = append(r.todos, tools.TodoItem{Task: m[2], Status: m[1]})
 				}
 			}
+			r.todosCleared = len(r.todos) == 0 && strings.TrimSpace(lines) == restoredTodoNone
 		case restoredFilesHeader:
 			for _, line := range strings.Split(lines, "\n") {
 				if path, ok := strings.CutPrefix(line, "- "); ok && strings.TrimSpace(path) != "" {
@@ -727,13 +1059,16 @@ func previousRestoredState(msgs []llm.Message) rehydration {
 			for _, line := range strings.Split(lines, "\n") {
 				entry, ok := strings.CutPrefix(line, "- ")
 				name, location, found := strings.Cut(entry, ": ")
+				if name == retiredBackgroundSkill && retiredBackgroundSkillPath(location) {
+					continue
+				}
 				if ok && found && name != "" && location != "" {
 					r.pointers = append(r.pointers, restoredSkill{name: name, location: location})
 				}
 			}
 		}
 	}
-	return r
+	return r, true
 }
 
 func validTodoStatus(status string) bool {

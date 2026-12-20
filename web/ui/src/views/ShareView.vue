@@ -1,8 +1,9 @@
 <script setup lang="ts">
+import { vTip } from "@/components/base/tip";
 import { getLocale } from "@/i18n";
 import { computed, onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
-import { Check, CopyDocument, InfoFilled } from "@element-plus/icons-vue";
+import { Check, Copy, Info } from "@/components/icons/lineIcons";
 import Logo from "@/components/Logo.vue";
 import StudioEntrySkeleton from "@/components/studio/StudioEntrySkeleton.vue";
 import AnswerText from "@/components/AnswerText.vue";
@@ -14,6 +15,7 @@ import { normalizeMessages } from "@/api/messageContent";
 import { emptyLive, type ShareEntry } from "@/api/types";
 import { buildTimeline } from "@/agent/timeline";
 import { buildExchanges, foldable, type Exchange } from "@/agent/exchanges";
+import { visibleNotices, noticeText } from "@/agent/activityRuns";
 
 /**
  * The public share page: /share/{id}, no login, no token.
@@ -92,12 +94,13 @@ async function copyAnswer() {
 
     <article v-else class="sheet">
       <div class="meta">
-        <span v-if="entry.title" class="title">{{ entry.title }}</span>
+        <!-- The page's one heading (ui-details 46). -->
+        <h1 v-if="entry.title" class="title">{{ entry.title }}</h1>
         <span class="facts">
           <span v-if="entry.model">{{ entry.model }}</span>
           <span v-if="createdLabel">{{ createdLabel }}</span>
-          <button class="copy" :title="t('turnCard.copyAnswer')" @click="copyAnswer">
-            <el-icon><Check v-if="copied" /><CopyDocument v-else /></el-icon>
+          <button class="copy" v-tip="t('turnCard.copyAnswer')" @click="copyAnswer">
+            <el-icon><Check v-if="copied" /><Copy v-else /></el-icon>
           </button>
         </span>
       </div>
@@ -106,7 +109,8 @@ async function copyAnswer() {
            folded into its log, the conclusion outside the fold. Read-only —
            a share has no gates to answer and no sheets to open. -->
       <template v-if="exchange">
-        <div v-if="exchange.user" class="ask">
+        <p v-if="exchange.user?.retry" class="ask-retry" data-testid="ask-retry">{{ t("runNotice.retried") }}</p>
+        <div v-else-if="exchange.user" class="ask">
           <div class="ask-bubble"><OrderedMessageContent v-if="exchange.user.orderedContent" :blocks="exchange.user.orderedContent" /><template v-else>{{ exchange.user.text }}</template></div>
         </div>
         <WorkLog
@@ -115,7 +119,6 @@ async function copyAnswer() {
           :run-active="false"
           :skills="[]"
           cwd=""
-          :todo-pinned="false"
         />
         <template v-else>
           <TurnCard
@@ -125,13 +128,12 @@ async function copyAnswer() {
             :run-active="false"
             :skills="[]"
             cwd=""
-            :todo-pinned="false"
           />
           <!-- Harness nudges, the session view's rule: quiet system lines in
                the flat rendering, folded away with the work log otherwise. -->
-          <div v-for="n in exchange.notices" :key="n.id" class="notice" :title="n.text">
-            <el-icon class="nico"><InfoFilled /></el-icon>
-            <span class="ntext">{{ n.text }}</span>
+          <div v-for="n in visibleNotices(exchange)" :key="n.id" class="notice" v-tip="noticeText(n.text)">
+            <el-icon class="nico"><Info /></el-icon>
+            <span class="ntext">{{ noticeText(n.text) }}</span>
           </div>
         </template>
       </template>
@@ -172,7 +174,7 @@ async function copyAnswer() {
 }
 
 .brand {
-  font-size: 14px;
+  font-size: 0.875rem;
   font-weight: 600;
 }
 
@@ -181,7 +183,7 @@ async function copyAnswer() {
   margin: 120px auto 0;
   text-align: center;
   color: var(--el-text-color-secondary);
-  font-size: 14px;
+  font-size: 0.875rem;
 }
 
 .sheet {
@@ -189,7 +191,7 @@ async function copyAnswer() {
   margin: 14px auto 0;
   background: var(--el-bg-color);
   border: 1px solid var(--el-border-color-lighter);
-  border-radius: 14px;
+  border-radius: var(--pg-radius-card);
   padding: 26px 30px;
   box-shadow: 0 1px 3px rgb(0 0 0 / 4%);
 }
@@ -204,8 +206,10 @@ async function copyAnswer() {
 }
 
 .title {
-  font-size: 15px;
+  margin: 0;
+  font-size: 0.9375rem;
   font-weight: 650;
+  line-height: inherit;
   color: var(--el-text-color-primary);
 }
 
@@ -213,12 +217,21 @@ async function copyAnswer() {
   display: flex;
   align-items: center;
   gap: 12px;
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--el-text-color-placeholder);
 }
 
 /* The question, right-aligned like the session view's own bubble, and never
    truncated — the share exists to show it. */
+/* A retried turn: one quiet line where a bubble would be. */
+.ask-retry {
+  margin: 24px 0 12px;
+  text-align: right;
+  color: var(--el-text-color-secondary);
+  font-size: var(--pg-font-aux);
+  line-height: var(--pg-line-aux);
+}
+
 .ask {
   display: flex;
   justify-content: flex-end;
@@ -228,9 +241,9 @@ async function copyAnswer() {
 .ask-bubble {
   max-width: 85%;
   padding: 9px 13px;
-  border-radius: 12px 12px 4px;
+  border-radius: var(--pg-radius-card) var(--pg-radius-card) 4px;
   background: var(--el-color-primary-light-8);
-  font-size: 13.5px;
+  font-size: var(--pg-font-ui);
   line-height: 1.65;
   white-space: pre-wrap;
   word-break: break-word;
@@ -244,11 +257,11 @@ async function copyAnswer() {
   align-items: baseline;
   gap: 6px;
   margin: 6px 0;
-  font-size: 11px;
+  font-size: var(--pg-font-note);
   color: var(--el-text-color-secondary);
 
   .nico {
-    font-size: 11px;
+    font-size: var(--pg-font-note);
     flex: 0 0 auto;
     position: relative;
     top: 1px;
@@ -266,7 +279,7 @@ async function copyAnswer() {
   margin: 0 0 6px;
 
   :deep(.answer) {
-    font-size: 13.5px;
+    font-size: var(--pg-font-ui);
     color: var(--el-text-color-regular);
   }
 }
@@ -276,7 +289,7 @@ async function copyAnswer() {
 }
 
 .label {
-  font-size: 11px;
+  font-size: var(--pg-font-note);
   color: var(--el-text-color-placeholder);
   margin-bottom: 2px;
 }
@@ -288,11 +301,11 @@ async function copyAnswer() {
   width: 22px;
   height: 22px;
   border: 0;
-  border-radius: 5px;
+  border-radius: var(--pg-radius-tag);
   background: transparent;
   color: var(--el-text-color-placeholder);
   cursor: pointer;
-  font-size: 13px;
+  font-size: 0.8125rem;
 
   &:hover {
     background: var(--el-fill-color-light);
@@ -309,7 +322,7 @@ async function copyAnswer() {
   margin-top: 26px;
   padding-top: 12px;
   border-top: 1px solid var(--el-border-color-extra-light);
-  font-size: 11.5px;
+  font-size: var(--pg-font-note);
   color: var(--el-text-color-placeholder);
 }
 </style>

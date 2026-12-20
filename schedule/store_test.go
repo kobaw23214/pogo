@@ -1,6 +1,9 @@
 package schedule
 
 import (
+	"context"
+	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -29,6 +32,7 @@ func TestJobsRoundTrip(t *testing.T) {
 	j1.MaxTurns, j1.BudgetUSD, j1.Model = 25, 1.5, "glm-5.2"
 	j2 := testJob("bbbbbbbb")
 	j2.Kind, j2.EverySec = KindEvery, 1800
+	j2.ContinueSessionID = "source-conversation"
 	if err := s.Add(j1); err != nil {
 		t.Fatal(err)
 	}
@@ -49,6 +53,57 @@ func TestJobsRoundTrip(t *testing.T) {
 	j2.DefHash = DefinitionHash(j2)
 	if !reflect.DeepEqual(jobs[0], j1) || !reflect.DeepEqual(jobs[1], j2) {
 		t.Errorf("round trip mismatch:\n got %+v\nwant %+v and %+v", jobs, j1, j2)
+	}
+}
+
+func TestDefinitionHashContinueSessionPreservesOldHashes(t *testing.T) {
+	// Fixed hashes of the pre-continuation canonical JSON. Empty new fields
+	// must be omitted, preserving both old minimal and old configured tasks.
+	j := testJob("old-hash")
+	if got := DefinitionHash(j); got != "af21f919f6c9bc36fd2003b340fdd680fadd2e9f43a0cf9557a47712640badc4" {
+		t.Fatalf("legacy hash changed: %s", got)
+	}
+	j.MaxTurns, j.BudgetUSD, j.Model = 25, 1.5, "glm-5.2"
+	oldHash := DefinitionHash(j)
+	if oldHash != "b5bbcb32d1c081ce118623914a88f6ea980595ddee2320f6d8162323147e6d72" {
+		t.Fatalf("configured legacy hash changed: %s", oldHash)
+	}
+	j.ContinueSessionID = "source-conversation"
+	if DefinitionHash(j) == oldHash {
+		t.Fatal("continuation target was not sealed")
+	}
+}
+
+func TestContinueSessionTamperingRefusesBeforeRun(t *testing.T) {
+	s := NewStore(t.TempDir())
+	j := testJob("continue-tamper")
+	j.ContinueSessionID = "original-conversation"
+	if err := s.Add(j); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(s.jobsPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var jobs []Job
+	if err := json.Unmarshal(raw, &jobs); err != nil {
+		t.Fatal(err)
+	}
+	jobs[0].ContinueSessionID = "somebody-elses-conversation"
+	raw, err = json.Marshal(jobs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.jobsPath(), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	ran := false
+	_, err = s.RunOnce(context.Background(), j.ID, TriggerScheduled, nil, func(context.Context, Job, LogPaths, io.Writer) RunOutcome {
+		ran = true
+		return RunOutcome{}
+	})
+	if ran || err == nil || !strings.Contains(err.Error(), "definition changed") {
+		t.Fatalf("tampered target ran=%v, err=%v", ran, err)
 	}
 }
 

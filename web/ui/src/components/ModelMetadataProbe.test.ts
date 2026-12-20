@@ -17,17 +17,20 @@ vi.mock("element-plus", () => ({ ElMessage: { success: host.success, error: host
 vi.mock("@/api/client", () => ({ api: { probeConfigMetadata: host.query, saveConfig: host.save, probeConfig: host.generate, visionProbe: host.vision } }));
 
 import ModelMetadataProbe from "./ModelMetadataProbe.vue";
+import CurlCommand from "./settings/CurlCommand.vue";
+import { find, mountComponent, text } from "./websiteComponentTestHarness";
 
-interface Provider { name: string; baseUrl: string; keyEnv: string; keyValue: string; resolvedKey?: string; headers: { k: string; v: string }[] }
+interface Provider { name: string; savedName?: string; baseUrl: string; keyEnv: string; keyValue: string; headers: { k: string; v: string }[] }
 interface Props { provider: Provider; model: string }
 interface Controller {
   preset: Ref<ModelMetadataPreset>; queryModel: Ref<string>; busy: Ref<boolean>; result: Ref<ConfigProbeResult | null>; error: Ref<string>;
   query: ComputedRef<{ request: unknown; error: string }>; canSend: ComputedRef<boolean>; curl: ComputedRef<string>;
   detected: ComputedRef<{ rows: ModelMetadataRow[]; validJSON: boolean }>; prettyBody: ComputedRef<string>; showUnknown: ComputedRef<boolean>;
+  command: Ref<Record<string, unknown> | null>;
   send(): Promise<void>; copy(): Promise<void>;
 }
 const scopes: ReturnType<typeof effectScope>[] = [];
-const provider = (): Provider => ({ name: "intranet", baseUrl: "http://example.invalid/gateway/team/compatible/v1/", keyEnv: "PRIVATE_MODEL_KEY", keyValue: "typed-fixture", resolvedKey: "saved-fixture", headers: [{ k: " X-Tenant ", v: "synthetic-tenant" }] });
+const provider = (): Provider => ({ name: "intranet", baseUrl: "http://example.invalid/gateway/team/compatible/v1/", keyEnv: "PRIVATE_MODEL_KEY", keyValue: "typed-fixture", headers: [{ k: " X-Tenant ", v: "synthetic-tenant" }] });
 const response = (extra: Partial<ConfigProbeResult> = {}): ConfigProbeResult => ({ ok: true, status: 200, status_text: "200 OK", body: JSON.stringify({ data: [{ id: "private-model", max_model_len: 32768, max_output_tokens: 8192 }] }), ...extra });
 function deferred<T>() { let resolve!: (value: T) => void, reject!: (reason: unknown) => void; const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; }
 function mount(extra: Partial<Props> = {}) {
@@ -131,16 +134,37 @@ describe("Model metadata inspection remains separate from model configuration", 
   it("shell-quotes query data and custom headers literally, and never interprets configured text as shell code", async () => {
     const { c, props } = mount(); props.provider.keyValue = "fixture'$(do-not-run)`literal`";
     props.provider.headers = [{ k: "X-Literal", v: "owner's $(never-run)" }]; c.preset.value = "ollama-show"; c.queryModel.value = "owner's-model";
-    expect(c.curl.value).toContain("'Authorization: Bearer fixture'\\''$(do-not-run)`literal`'");
+    // The key is never written into the command, typed or saved: its place
+    // names the variable it is read from.
+    expect(c.curl.value).toContain('-H "Authorization: Bearer $PRIVATE_MODEL_KEY"'); expect(c.curl.value).not.toContain("do-not-run");
     expect(c.curl.value).toContain("'X-Literal: owner's".replace("owner's", "owner'\\''s"));
     expect(c.curl.value).toContain("owner'\\''s-model"); expect(c.curl.value).not.toContain("\n+  ");
     await c.send(); const sent = host.query.mock.calls[0]![0] as ConfigMetadataProbeRequest;
     expect(sent.key).toBe(props.provider.keyValue); expect(sent.model).toBe("owner's-model");
   });
 
+  it("names a variable for a header saved as a secret, and tells the server which saved provider to read it from", async () => {
+    const { c, props } = mount(); props.provider.savedName = "intranet-old"; props.provider.headers = [{ k: "X-Api-Key", v: "********" }];
+    expect(c.curl.value).toContain('-H "X-Api-Key: $X_API_KEY"'); expect(c.curl.value).not.toContain("********");
+    await c.send(); const sent = host.query.mock.calls[0]![0] as ConfigMetadataProbeRequest;
+    // The stand-in travels as it is; the server puts the saved value back.
+    expect(sent.headers).toEqual({ "X-Api-Key": "********" }); expect(sent.saved_as).toBe("intranet-old");
+  });
+
   it("copies only the displayed metadata request and does not submit or persist anything", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined); vi.stubGlobal("navigator", { clipboard: { writeText } });
-    const { c } = mount(); await c.copy(); expect(writeText).toHaveBeenCalledExactlyOnceWith(c.curl.value);
+    const { c } = mount();
+    // The probe delegates to its child. Calling setup() alone leaves the
+    // template ref empty, so mount the real command preview for this test.
+    const preview = mountComponent(CurlCommand, "./settings/CurlCommand.vue", { text: c.curl.value });
+    try {
+      c.command.value = preview.exposed();
+      expect(text(find(preview.root, n => n.tag === "pre"))).toBe(c.curl.value);
+      await c.copy();
+      expect(writeText).toHaveBeenCalledExactlyOnceWith(c.curl.value);
+    } finally {
+      preview.app.unmount();
+    }
     expect(host.query).not.toHaveBeenCalled(); expect(host.save).not.toHaveBeenCalled(); expect(host.generate).not.toHaveBeenCalled();
   });
 });

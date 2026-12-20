@@ -1,29 +1,87 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from "vue";
-import { Check, CopyDocument, Download, FullScreen, Grid, Search } from "@element-plus/icons-vue";
+import { vTip } from "@/components/base/tip";
+import { computed, ref, useId, watch, type ComponentPublicInstance } from "vue";
 import { useI18n } from "vue-i18n";
+import PgIconButton from "@/components/base/PgIconButton.vue";
+import { toast } from "@/components/base/toast";
+import BlockCopy from "./blocks/BlockCopy.vue";
+import BlockFrame from "./blocks/BlockFrame.vue";
+import BlockGlyph from "./blocks/BlockGlyph.vue";
+import BlockRepair from "./blocks/BlockRepair.vue";
+import { useBlockRepair, type BlockCheck } from "./blocks/blockRepair";
+import { numericColumns, tableClipboard } from "./blocks/numericColumns";
+import { tolerantJSON } from "./blocks/tolerantJSON";
+import { useBlockFullscreen } from "./blocks/useBlockFullscreen";
 import CodeBlock from "./CodeBlock.vue";
-import { parseDataTable, serializeCSV, type DataTableFormat } from "./dataTable";
+import { parseDataTable, serializeCSV, type DataTableData, type DataTableFormat } from "./dataTable";
 
-const props = defineProps<{ source: string; format: DataTableFormat }>();
+/**
+ * A table of data — a ```csv or ```json-table block — in the content-block
+ * frame (ui-details 06): "表格 · 120 行" on the left of the header, the
+ * actions on the right as 28px icons, and the table set like every other one:
+ * a 13/20 header, 14/22 cells, rules between rows, numbers flush right.
+ *
+ * Unlike a table written in Markdown this one can be long, so it sorts, and
+ * once it has more rows than a page it also searches and pages. A short one
+ * shows neither: ten rows do not need a search box.
+ *
+ * A JSON table that is not JSON is mended here when the slip is a common one
+ * (tolerantJSON), and otherwise written again by a model once its answer is
+ * complete (blocks/blockRepair.ts), like a chart. A CSV table is read
+ * leniently already, and what it can still fail on — no rows, too many — no
+ * one can mend.
+ */
+const props = defineProps<{
+  source: string;
+  format: DataTableFormat;
+  /** The answer is complete: a broken table may be sent to be written again. */
+  settled?: boolean;
+  /** The conversation the table belongs to; absent where nothing is sent. */
+  conversation?: string | null;
+  /** The answer stopped inside the block: its fence was never closed. */
+  cut?: boolean;
+}>();
 const { t, locale } = useI18n();
+
+/** Below this many rows the search box and the pager stay away. */
+const PAGE = 10;
+
 const query = ref("");
 const page = ref(1);
-const pageSize = ref(10);
+const pageSize = ref(PAGE);
 const sort = ref<{ id: string; direction: "asc" | "desc" } | null>(null);
 const showSource = ref(false);
-const fullscreen = ref(false);
-const copied = ref(false);
-const notice = ref("");
 const shell = ref<HTMLElement | null>(null);
-const fullscreenButton = ref<HTMLButtonElement | null>(null);
+function bindFrame(instance: unknown) {
+  shell.value = (instance as ComponentPublicInstance | null)?.$el ?? null;
+}
+const { fullscreen, toggle: toggleFullscreen } = useBlockFullscreen(shell);
 const descriptionId = `data-table-${useId()}-description`;
-let previousFocus: HTMLElement | null = null;
-let copyTimer: ReturnType<typeof setTimeout> | undefined;
 
-const parsed = computed(() => parseDataTable(props.source, props.format));
-const table = computed(() => parsed.value.ok ? parsed.value.table : null);
+function checkTable(text: string): BlockCheck<DataTableData> {
+  const parsed = parseDataTable(text, props.format);
+  if (parsed.ok) return { ok: true, value: parsed.table };
+  const detail = parsed.reason === "invalid" ? "not a JSON array of row objects, nor an object with a columns list and a rows list" : undefined;
+  return { ok: false, error: t(`dataTable.${parsed.reason}`), detail, final: parsed.reason !== "invalid" };
+}
+const repair = useBlockRepair({
+  kind: "table",
+  source: () => props.source,
+  settled: () => props.settled ?? true,
+  conversation: () => props.conversation,
+  check: checkTable,
+  fixes: (text) => {
+    // Read as rows: a cell that is code is the table's data, never dropped.
+    const json = props.format === "json" ? tolerantJSON(text, "rows") : null;
+    return json === null ? [] : [json];
+  },
+  repairable: () => props.format === "json",
+  cut: () => !!props.cut,
+});
+const table = computed(() => (repair.phase === "drawn" ? repair.result : null));
 const collator = computed(() => new Intl.Collator(locale.value, { numeric: true, sensitivity: "base" }));
+const numeric = computed(() => table.value ? numericColumns(table.value.rows, table.value.columns.length) : []);
+const paged = computed(() => (table.value?.rows.length ?? 0) > PAGE);
 
 const filteredRows = computed(() => {
   const rows = table.value?.rows ?? [];
@@ -57,7 +115,6 @@ watch(() => props.source, () => {
   sort.value = null;
   page.value = 1;
   showSource.value = false;
-  notice.value = "";
 });
 
 function toggleSort(id: string) {
@@ -74,33 +131,17 @@ function sortLabel(column: { id: string; label: string }): string {
   const state = sort.value?.id === column.id ? sort.value.direction : "none";
   return t(`dataTable.sort.${state}`, { column: column.label });
 }
-watch(fullscreen, async value => {
-  if (value) {
-    previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    await nextTick();
-    fullscreenButton.value?.focus();
-  } else {
-    const target = previousFocus;
-    previousFocus = null;
-    target?.focus();
-  }
-});
-async function copySource() {
-  try {
-    await navigator.clipboard.writeText(props.source);
-    copied.value = true;
-    clearTimeout(copyTimer);
-    copyTimer = setTimeout(() => { copied.value = false; }, 1200);
-  } catch {
-    copied.value = false;
-  }
+/** What copy puts on the clipboard: the rows as they are sorted and filtered now. */
+function clipboard() {
+  const current = table.value;
+  if (!current) return { text: props.source };
+  return tableClipboard(current.columns.map(column => column.label), sortedRows.value);
 }
 function downloadCSV() {
   const current = table.value;
   if (!current) return;
-  notice.value = "";
   try {
-    const blob = new Blob(["\uFEFF", serializeCSV(current, sortedRows.value)], { type: "text/csv;charset=utf-8" });
+    const blob = new Blob(["﻿", serializeCSV(current, sortedRows.value)], { type: "text/csv;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
@@ -108,84 +149,47 @@ function downloadCSV() {
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   } catch {
-    notice.value = t("dataTable.downloadFailed");
+    toast(t("dataTable.downloadFailed"), { tone: "error" });
   }
 }
-async function toggleFullscreen() {
-  const element = shell.value;
-  if (!element) return;
-  try {
-    if (document.fullscreenElement) await document.exitFullscreen();
-    else if (element.requestFullscreen) await element.requestFullscreen();
-    else fullscreen.value = !fullscreen.value;
-  } catch {
-    fullscreen.value = !fullscreen.value;
-  }
-}
-function syncFullscreen() { fullscreen.value = document.fullscreenElement === shell.value; }
-function onKeydown(event: KeyboardEvent) {
-  if (!fullscreen.value) return;
-  if (event.key === "Escape") {
-    event.preventDefault();
-    if (document.fullscreenElement) void document.exitFullscreen().catch(() => { fullscreen.value = false; });
-    else fullscreen.value = false;
-    return;
-  }
-  if (event.key !== "Tab" || !shell.value) return;
-  const focusable = Array.from(shell.value.querySelectorAll<HTMLElement>('button:not(:disabled), input, select, a[href], [tabindex="0"]'))
-    .filter(element => element.offsetParent !== null);
-  if (!focusable.length) {
-    event.preventDefault();
-    return;
-  }
-  const first = focusable[0];
-  const last = focusable[focusable.length - 1];
-  if (event.shiftKey && document.activeElement === first) {
-    event.preventDefault();
-    last.focus();
-  } else if (!event.shiftKey && document.activeElement === last) {
-    event.preventDefault();
-    first.focus();
-  }
-}
-onMounted(() => {
-  document.addEventListener("fullscreenchange", syncFullscreen);
-  document.addEventListener("keydown", onKeydown);
-});
-onBeforeUnmount(() => {
-  clearTimeout(copyTimer);
-  document.removeEventListener("fullscreenchange", syncFullscreen);
-  document.removeEventListener("keydown", onKeydown);
-});
 </script>
 
 <template>
-  <section
-    ref="shell"
+  <BlockFrame
+    v-if="table"
+    :ref="bindFrame"
     class="data-table"
-    :class="{ 'is-fullscreen': fullscreen }"
+    :label="t('contentBlock.table')"
+    :meta="t('contentBlock.rows', { n: table.rows.length }, table.rows.length)"
+    :fullscreen="fullscreen"
     :role="fullscreen ? 'dialog' : undefined"
     :aria-modal="fullscreen ? 'true' : undefined"
     :aria-label="fullscreen ? t('dataTable.fullscreenTitle') : undefined"
   >
-    <template v-if="table">
-      <header class="table-bar">
-        <div class="table-title">
-          <el-icon aria-hidden="true"><Grid /></el-icon>
-          <strong>{{ t('dataTable.title') }}</strong>
-          <span>{{ t('dataTable.shape', { rows: table.rows.length, columns: table.columns.length }) }}</span>
-        </div>
-        <div class="table-actions">
-          <button type="button" @click="showSource = !showSource">{{ showSource ? t('dataTable.showTable') : t('dataTable.showSource') }}</button>
-          <button type="button" @click="copySource"><el-icon aria-hidden="true"><Check v-if="copied" /><CopyDocument v-else /></el-icon>{{ copied ? t('dataTable.copied') : t('dataTable.copy') }}</button>
-          <button type="button" @click="downloadCSV"><el-icon aria-hidden="true"><Download /></el-icon>{{ t('dataTable.download') }}</button>
-          <button ref="fullscreenButton" type="button" @click="toggleFullscreen"><el-icon aria-hidden="true"><FullScreen /></el-icon>{{ fullscreen ? t('dataTable.exitFullscreen') : t('dataTable.fullscreen') }}</button>
-        </div>
-      </header>
+    <!-- The header's own source view shows what was written. -->
+    <template v-if="repair.how !== 'source'" #status>
+      <BlockRepair :state="repair.how === 'model' ? 'redrawn' : 'fixed'" :toggle="false" />
+    </template>
+    <template #actions>
+      <PgIconButton :label="t(showSource ? 'dataTable.showTable' : 'dataTable.showSource')" :size="28" :active="showSource" :aria-pressed="showSource" data-block-action="source" @click="showSource = !showSource">
+        <BlockGlyph :name="showSource ? 'table' : 'code'" />
+      </PgIconButton>
+      <BlockCopy :content="clipboard" :label="t('contentBlock.copyTable')" />
+      <PgIconButton :label="t('dataTable.download')" :size="28" data-block-action="download" @click="downloadCSV">
+        <BlockGlyph name="download" />
+      </PgIconButton>
+      <PgIconButton :label="t(fullscreen ? 'contentBlock.exitFullscreen' : 'contentBlock.fullscreen')" :size="28" data-block-action="fullscreen" @click="toggleFullscreen">
+        <BlockGlyph :name="fullscreen ? 'shrink' : 'expand'" />
+      </PgIconButton>
+    </template>
 
-      <div v-if="!showSource" class="table-tools">
+    <!-- The source view is the block's own content, so the code block inside
+         it drops its frame and header rather than drawing a box in a box. -->
+    <CodeBlock v-if="showSource" class="table-source" :code="source" :lang="format === 'csv' ? 'csv' : 'json'" :collapsed-height="360" />
+    <template v-else>
+      <div v-if="paged" class="table-tools">
         <label class="table-search">
-          <el-icon aria-hidden="true"><Search /></el-icon>
+          <BlockGlyph name="search" />
           <input v-model="query" type="search" :placeholder="t('dataTable.search')" :aria-label="t('dataTable.search')" />
         </label>
         <label class="page-size">{{ t('dataTable.pageSize') }}
@@ -195,54 +199,61 @@ onBeforeUnmount(() => {
         </label>
       </div>
 
-      <CodeBlock v-if="showSource" :code="source" :lang="format === 'csv' ? 'csv' : 'json'" :collapsed-height="360" />
-      <template v-else>
-        <p v-if="notice" class="table-notice" role="status">{{ notice }}</p>
-        <p :id="descriptionId" class="sr-only">{{ t('dataTable.keyboardHelp') }}</p>
-        <div class="table-scroll" tabindex="0" :aria-label="t('dataTable.title')" :aria-describedby="descriptionId">
-          <table>
-            <caption class="sr-only">{{ t('dataTable.caption', { rows: table.rows.length, columns: table.columns.length }) }}</caption>
-            <thead>
-              <tr>
-                <th class="row-number" scope="col">#</th>
-                <th v-for="column in table.columns" :key="column.id" scope="col" :aria-sort="ariaSort(column.id)">
-                  <button type="button" class="sort-button" :aria-label="sortLabel(column)" @click="toggleSort(column.id)">
-                    <span>{{ column.label }}</span>
-                    <span class="sort-indicator" aria-hidden="true">{{ sort?.id === column.id ? (sort.direction === 'asc' ? '↑' : '↓') : '↕' }}</span>
-                  </button>
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="(row, rowIndex) in visibleRows" :key="rangeStart + rowIndex">
-                <th class="row-number" scope="row">{{ rangeStart + rowIndex }}</th>
-                <td v-for="(value, columnIndex) in row" :key="table.columns[columnIndex].id" :title="value"><span>{{ value || '—' }}</span></td>
-              </tr>
-              <tr v-if="!visibleRows.length">
-                <td class="empty-result" :colspan="table.columns.length + 1">{{ t('dataTable.noResults') }}</td>
-              </tr>
-            </tbody>
-          </table>
+      <p :id="descriptionId" class="sr-only">{{ t('dataTable.keyboardHelp') }}</p>
+      <div class="table-scroll" tabindex="0" role="region" :aria-label="t('dataTable.title')" :aria-describedby="descriptionId">
+        <table>
+          <caption class="sr-only">{{ t('dataTable.caption', { rows: table.rows.length, columns: table.columns.length }) }}</caption>
+          <thead>
+            <tr>
+              <th v-for="(column, columnIndex) in table.columns" :key="column.id" scope="col" :class="{ num: numeric[columnIndex] }" :aria-sort="ariaSort(column.id)">
+                <button type="button" class="sort-button" :aria-label="sortLabel(column)" @click="toggleSort(column.id)">
+                  <span>{{ column.label }}</span>
+                  <BlockGlyph v-if="sort?.id === column.id" class="sort-indicator" :name="sort.direction === 'asc' ? 'chevron-up' : 'chevron-down'" />
+                </button>
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="(row, rowIndex) in visibleRows" :key="rangeStart + rowIndex">
+              <td v-for="(value, columnIndex) in row" :key="table.columns[columnIndex].id" v-tip="value.length > 80 ? value : undefined" :class="{ num: numeric[columnIndex] }"><span>{{ value || '—' }}</span></td>
+            </tr>
+            <tr v-if="!visibleRows.length">
+              <td class="empty-result" :colspan="table.columns.length">{{ t('dataTable.noResults') }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <footer v-if="paged" class="table-footer">
+        <span aria-live="polite" aria-atomic="true">{{ t('dataTable.range', { start: rangeStart, end: rangeEnd, total: sortedRows.length }) }}</span>
+        <div class="pagination">
+          <PgIconButton :label="t('dataTable.previous')" :size="28" :disabled="page <= 1" @click="page--"><BlockGlyph class="flip" name="chevron-right" /></PgIconButton>
+          <span>{{ t('dataTable.page', { page, pages: totalPages }) }}</span>
+          <PgIconButton :label="t('dataTable.next')" :size="28" :disabled="page >= totalPages" @click="page++"><BlockGlyph name="chevron-right" /></PgIconButton>
         </div>
-        <footer class="table-footer">
-          <span aria-live="polite" aria-atomic="true">{{ t('dataTable.range', { start: rangeStart, end: rangeEnd, total: sortedRows.length }) }}</span>
-          <div class="pagination">
-            <button type="button" :disabled="page <= 1" :aria-label="t('dataTable.previous')" @click="page--">‹</button>
-            <span>{{ t('dataTable.page', { page, pages: totalPages }) }}</span>
-            <button type="button" :disabled="page >= totalPages" :aria-label="t('dataTable.next')" @click="page++">›</button>
-          </div>
-        </footer>
-      </template>
+      </footer>
     </template>
+  </BlockFrame>
 
-    <div v-else class="table-fallback">
-      <p role="alert">{{ t(`dataTable.${parsed.ok ? 'empty' : parsed.reason}`) }}</p>
-      <CodeBlock :code="source" :lang="format === 'csv' ? 'csv' : 'json'" :collapsed-height="280" />
-    </div>
-  </section>
+  <!-- Not a table after all: it holds its place while a model writes it
+       again, and otherwise says why and shows what was written. -->
+  <BlockRepair
+    v-else
+    v-model:open="repair.sourceOpen"
+    class="data-table-fallback"
+    :state="repair.phase === 'waiting' ? 'waiting' : 'failed'"
+    :label="t('contentBlock.table')"
+    :source="source"
+    :lang="format === 'csv' ? 'csv' : 'json'"
+    :hint="t(repair.waitsForAnswer ? 'blockRepair.afterAnswer.table' : 'blockRepair.hint.table')"
+    :reason="repair.error"
+    :retryable="repair.canRetry"
+    :unavailable="repair.unavailable"
+    :cut="cut"
+    @retry="repair.retry()"
+  />
 </template>
 
-<style scoped>
+<style scoped lang="scss">
 .sr-only {
   position: absolute;
   width: 1px;
@@ -254,141 +265,232 @@ onBeforeUnmount(() => {
   white-space: nowrap;
   border: 0;
 }
-.data-table {
-  position: relative;
-  min-width: 0;
-  margin: 0.85em 0;
-  overflow: hidden;
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: 10px;
-  background: var(--el-bg-color);
-  color: var(--el-text-color-primary);
-}
-.data-table.is-fullscreen {
-  position: fixed;
-  inset: 0;
-  z-index: 3000;
-  display: flex;
-  flex-direction: column;
-  margin: 0;
-  padding: 12px;
-  border-radius: 0;
-}
-.data-table:fullscreen { display: flex; flex-direction: column; padding: 12px; }
-.table-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px 14px;
-  padding: 8px 10px 8px 14px;
-  border-bottom: 1px solid var(--el-border-color-extra-light);
-  background: var(--el-fill-color-lighter);
-}
-.table-title, .table-actions, .table-tools, .table-footer, .pagination {
-  display: flex;
-  align-items: center;
-}
-.table-title { min-width: 0; gap: 7px; font-size: 12px; }
-.table-title > .el-icon { color: var(--el-color-primary); }
-.table-title > span { color: var(--el-text-color-secondary); font-size: 11px; font-weight: 400; }
-.table-actions { flex-wrap: wrap; gap: 3px; }
-.table-actions button, .pagination button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  min-height: 27px;
-  padding: 4px 7px;
+
+.table-source {
   border: 0;
-  border-radius: 5px;
-  background: transparent;
-  color: var(--el-text-color-secondary);
-  cursor: pointer;
-  font: inherit;
-  font-size: 11px;
+  border-radius: 0;
+
+  :deep(.bar) {
+    display: none;
+  }
 }
-.table-actions button:hover, .pagination button:not(:disabled):hover { background: var(--el-fill-color); color: var(--el-text-color-primary); }
+
+.table-tools,
+.table-footer,
+.pagination {
+  display: flex;
+  align-items: center;
+}
+
 .table-tools {
+  flex: none;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 10px;
-  padding: 9px 12px;
+  gap: 8px 12px;
+  padding: 8px 14px;
   border-bottom: 1px solid var(--el-border-color-extra-light);
 }
+
 .table-search {
   display: flex;
   align-items: center;
   flex: 1 1 220px;
   max-width: 360px;
-  gap: 7px;
-  padding: 6px 9px;
-  border: 1px solid var(--el-border-color-light);
-  border-radius: 6px;
+  height: 32px;
+  gap: 8px;
+  padding: 0 10px;
+  border: 1px solid var(--el-border-color);
+  border-radius: var(--pg-radius-control);
   color: var(--el-text-color-secondary);
+  font-size: 1rem;
+
+  &:focus-within {
+    border-color: var(--el-color-primary);
+    box-shadow: var(--pg-ring);
+  }
+
+  input {
+    width: 100%;
+    min-width: 0;
+    border: 0;
+    outline: 0;
+    background: transparent;
+    color: var(--el-text-color-primary);
+    font: inherit;
+    font-size: var(--pg-font-aux);
+    line-height: var(--pg-line-aux);
+  }
 }
-.table-search:focus-within { border-color: var(--el-color-primary); box-shadow: var(--pg-ring); }
-.table-search input { width: 100%; min-width: 0; border: 0; outline: 0; background: transparent; color: inherit; font: inherit; font-size: 12px; }
-.page-size { display: inline-flex; align-items: center; gap: 6px; color: var(--el-text-color-secondary); font-size: 11px; }
-.page-size select { padding: 4px 6px; border: 1px solid var(--el-border-color-light); border-radius: 5px; background: var(--el-bg-color); color: inherit; }
-.table-scroll { max-width: 100%; max-height: 520px; overflow: auto; outline: none; scrollbar-width: thin; }
-.table-scroll:focus-visible { box-shadow: inset var(--pg-ring); }
-.is-fullscreen .table-scroll, .data-table:fullscreen .table-scroll { flex: 1; max-height: none; }
-table { width: 100%; min-width: max-content; border-collapse: separate; border-spacing: 0; font-size: 12px; }
-thead { position: sticky; top: 0; z-index: 2; }
-th, td { padding: 9px 12px; border-bottom: 1px solid var(--el-border-color-extra-light); text-align: left; vertical-align: top; }
-thead th { padding: 0; background: var(--el-fill-color-light); color: var(--el-text-color-regular); font-weight: 600; white-space: nowrap; }
+
+.page-size {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--el-text-color-secondary);
+  font-size: var(--pg-font-note);
+  line-height: var(--pg-line-note);
+
+  select {
+    height: 28px;
+    padding: 0 6px;
+    border: 1px solid var(--el-border-color);
+    border-radius: var(--pg-radius-control);
+    background: var(--el-bg-color);
+    color: var(--el-text-color-primary);
+    font: inherit;
+  }
+}
+
+.table-scroll {
+  min-width: 0;
+  max-width: 100%;
+  max-height: 520px;
+  overflow: auto;
+  scrollbar-width: thin;
+
+  /* The frame clips, so the ring is drawn inside it. */
+  &:focus-visible {
+    outline-offset: -2px;
+  }
+}
+
+.data-table.is-fullscreen .table-scroll,
+.data-table:fullscreen .table-scroll {
+  flex: 1 1 auto;
+  max-height: none;
+}
+
+table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: var(--pg-font-ui);
+  line-height: var(--pg-line-ui);
+}
+
+thead {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+
+th,
+td {
+  min-width: 96px;
+  text-align: left;
+  vertical-align: top;
+}
+
+/* Sticky cells need a surface of their own, or the rows show through. */
+thead th {
+  padding: 0;
+  background: var(--pg-block-bg);
+  color: var(--el-text-color-regular);
+  font-size: var(--pg-font-aux);
+  font-weight: 600;
+  line-height: var(--pg-line-aux);
+  white-space: nowrap;
+}
+
 .sort-button {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  gap: 6px;
   width: 100%;
-  min-width: 110px;
-  gap: 12px;
-  padding: 9px 12px;
+  padding: 8px 14px;
   border: 0;
   background: transparent;
   color: inherit;
-  cursor: pointer;
   font: inherit;
-  text-align: left;
+  text-align: inherit;
+  cursor: pointer;
+  transition: color var(--pg-transition);
+
+  &:hover {
+    color: var(--el-text-color-primary);
+  }
+
+  &:focus-visible {
+    outline-offset: -2px;
+  }
 }
-.sort-button:hover { color: var(--el-color-primary); background: var(--el-fill-color); }
-.sort-indicator { color: var(--el-color-primary); font-size: 12px; }
-tbody tr:nth-child(even) { background: var(--el-fill-color-lighter); }
-tbody tr:hover { background: var(--pg-accent-wash); }
-tbody tr:last-child > th, tbody tr:last-child > td { border-bottom: 0; }
-td { max-width: 300px; color: var(--el-text-color-regular); }
-td > span {
-  display: -webkit-box;
-  overflow: hidden;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 3;
-  overflow-wrap: anywhere;
-  white-space: pre-wrap;
+
+.sort-indicator {
+  color: var(--el-text-color-secondary);
+  font-size: 0.875rem;
 }
-.row-number { min-width: 44px; width: 44px; color: var(--el-text-color-placeholder); text-align: right; font-variant-numeric: tabular-nums; font-weight: 400; }
-.empty-result { padding: 34px 16px; color: var(--el-text-color-secondary); text-align: center; }
+
+td {
+  max-width: 320px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--el-border-color-extra-light);
+
+  > span {
+    display: -webkit-box;
+    overflow: hidden;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+  }
+}
+
+tbody tr:hover > td {
+  background: var(--el-fill-color-extra-light);
+}
+
+.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+
+  .sort-button {
+    justify-content: flex-end;
+  }
+
+  > span {
+    white-space: nowrap;
+  }
+}
+
+.empty-result {
+  padding: 32px 16px;
+  color: var(--el-text-color-secondary);
+  text-align: center;
+}
+
 .table-footer {
+  flex: none;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px;
-  padding: 7px 12px;
+  min-height: 40px;
+  padding: 4px 8px 4px 14px;
   border-top: 1px solid var(--el-border-color-extra-light);
   color: var(--el-text-color-secondary);
-  font-size: 11px;
+  font-size: var(--pg-font-note);
+  line-height: var(--pg-line-note);
+  font-variant-numeric: tabular-nums;
 }
-.pagination { gap: 6px; }
-.pagination button { min-width: 27px; padding: 2px 7px; font-size: 18px; line-height: 1; }
-.pagination button:disabled { opacity: 0.35; cursor: not-allowed; }
-.table-notice { margin: 8px 12px; color: var(--el-color-warning); font-size: 12px; }
-.table-fallback { padding: 12px; }
-.table-fallback > p { margin: 0 0 8px; color: var(--el-color-warning); font-size: 12px; }
+
+.pagination {
+  gap: 4px;
+}
+
+.flip {
+  transform: rotate(180deg);
+}
+
+.data-table-fallback {
+  min-width: 0;
+}
+
 @media (max-width: 600px) {
-  .table-bar { align-items: flex-start; }
-  .table-actions { width: 100%; }
-  .table-actions button { padding: 4px 6px; }
-  .table-search { max-width: none; }
-  td { max-width: 220px; }
+  .table-search {
+    max-width: none;
+  }
+
+  td {
+    max-width: 220px;
+  }
 }
 </style>

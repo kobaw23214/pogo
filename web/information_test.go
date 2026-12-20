@@ -176,7 +176,7 @@ func TestInformationAPIFileAssetsResolveOldVersionsAndSafeInline(t *testing.T) {
 	infoJSON(t, h, aliceToken, "GET", "/api/information/entries/"+q.Entry.ID+"/assets/content?version=1&asset="+url.QueryEscape(first.Entry.File.Asset), nil, 404)
 	infoJSON(t, h, aliceToken, "GET", "/api/information/entries/"+q.Entry.ID+"/assets/content?asset="+url.QueryEscape(asset.Part.Path), nil, 400)
 	p := resolved.Parts[0].Parts[1].Path
-	if strings.HasPrefix(p, "information-assets/") || !strings.HasPrefix(p, "uploads/information/") {
+	if strings.HasPrefix(p, "information-assets/") || !strings.HasPrefix(p, ".pogo/uploads/information/") {
 		t.Fatal("file not materialized")
 	}
 	data, err := os.ReadFile(filepath.Join(h.session(sid).cwd, p))

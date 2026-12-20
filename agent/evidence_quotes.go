@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/yosukeno/pogo/llm"
 )
 
 const evidenceQuoteMaxItems = 128
@@ -294,4 +296,22 @@ func EvidenceQuoteRewriteFailure(original, replacement string, ledger *evidenceL
 		return "quote_rewrite_still_not_verbatim"
 	}
 	return ""
+}
+
+// evidenceQuoteCheck is the verbatim quotation check. Only the declared JSON
+// evidence[].quote contract opts into a literal check. One text-only repair
+// may change quotations, while every other value remains protected by the
+// rewrite validator.
+func evidenceQuoteCheck(a *Agent, f *finishAttempt) (string, finishStep) {
+	if f.run.quoteRetried || f.repairing || f.stop != llm.StopEndTurn || !a.hasTurnCapacity(f.turn+1) {
+		return "", finishPass
+	}
+	notice := EvidenceQuoteRepairNotice(CheckEvidenceQuotes(f.answer.Text(), f.run.evidence))
+	if notice == "" {
+		return "", finishPass
+	}
+	f.run.quoteRetried = true
+	fallback := f.answer
+	f.run.quoteFallback = &fallback
+	return notice, finishAgain
 }

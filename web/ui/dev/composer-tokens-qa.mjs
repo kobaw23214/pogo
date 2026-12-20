@@ -5,7 +5,7 @@ import { chromium } from '../../../browser-runtime/node_modules/playwright/index
 
 process.umask(0o077);
 const base = process.argv[2] || 'http://127.0.0.1:19794';
-const output = path.resolve(process.argv[3] || '/Users/wangy/Documents/DiscoverAgent/.localagent/checks/composer-tokens-20261009/ui-1');
+const output = path.resolve(process.argv[3] || './artifacts/composer-tokens-20261009/ui-1');
 assert.match(base, /^http:\/\/127\.0\.0\.1:19794$/);
 await fs.mkdir(output, { recursive: true, mode: 0o700 });
 const report = { scope: 'Actual AgentView and command-token UI using a fictional Agent/session, in-memory SSE/fetch/clipboard and synthetic pick/drop/IME events only; no deployed API, model, real page or browser operations', passed: false, checks: [], screenshots: [] };

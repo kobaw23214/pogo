@@ -50,7 +50,7 @@ func TestTurnPersisterReproducesTheRun(t *testing.T) {
 		{Message: llm.Message{Role: llm.RoleAssistant, Content: []llm.Block{{Type: llm.BlockText, Text: "done"}}},
 			StopReason: llm.StopEndTurn},
 	}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(tool), MaxTurns: 10, SoftTurns: 1})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool), MaxTurns: 10, SoftTurns: 1})
 
 	disk := collectPersister(t, a, "go")
 
@@ -81,7 +81,7 @@ func TestTurnPersisterNeverLeavesAnUnpairedToolUseOnDisk(t *testing.T) {
 		Message:    llm.Message{Role: llm.RoleAssistant, Content: []llm.Block{{Type: llm.BlockText, Text: "done"}}},
 		StopReason: llm.StopEndTurn,
 	})}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(tool), MaxTurns: 10})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool), MaxTurns: 10})
 
 	var events []Event
 	drain(tap(a.Run(context.Background(), "go"), func(e Event) { events = append(events, e) }))
@@ -155,7 +155,7 @@ func TestTurnPersisterFlushesAnAnswerBeforeLandingSteering(t *testing.T) {
 		{Message: llm.Message{Role: llm.RoleAssistant, Content: []llm.Block{{Type: llm.BlockText, Text: "second answer"}}},
 			StopReason: llm.StopEndTurn},
 	}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(tool), MaxTurns: 10})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool), MaxTurns: 10})
 	c.onStream = func(n int) {
 		if n == 2 && !a.Steer("one more thing") {
 			t.Error("steering was refused mid-run")
@@ -215,7 +215,7 @@ func TestTurnPersisterCancellationWaitsForSlowConsumer(t *testing.T) {
 		}}
 		response := toolCalls("wait")
 		response.Usage = llm.Usage{Input: 120, Output: 18, CacheRead: 40, Reasoning: 6}
-		a := New(Config{Client: &fakeClient{responses: []llm.Response{response}}, Registry: tools.NewRegistry(tool)})
+		a := newWithEvidence(Config{Client: &fakeClient{responses: []llm.Response{response}}, Registry: tools.NewRegistry(tool)})
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		var disk []llm.Message

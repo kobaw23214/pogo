@@ -187,6 +187,6 @@ LLM 调用保留项目配置的模型、请求兼容设置、额外参数及请�
 - macOS worker 40/40、受限 Linux/arm64 worker 40/40，评测套件 86/86，参考操作 20/20、noop 假完成 0/20；Go Browser/适配器 schema 的 race、相关 vet、最终 Go→Chromium 的两个整链用例通过。
 - Linux 初次 38/39 失败于原有指针归因问题，冻结旧版也复现；修复后才放行候选模型评测。中间快照及失败日志保留，没有调用它们的付费模型来替代最终成绩。
 - Compose 解析 4 项（10 个配置组合）和部署 mock 16 项通过；本轮没有更改前端组件、跑全项目 Linux Go race 或重部署。
-- 实验根目录为 `browser-runtime/eval/runs/stability-20261002/`（Git 忽略）：`baseline/`、`candidate/` 各有报告、60 份 trace 和截图；[对照报告](../browser-runtime/eval/runs/stability-20261002/comparison.html)、`comparison.json`、`background-scope-benchmark.json` 汇总证据。
+- 实验根目录为 `browser-runtime/eval/runs/stability-20261002/`（Git 忽略）：`baseline/`、`candidate/` 各有报告、60 份 trace 和截图；对照报告、`comparison.json`、`background-scope-benchmark.json` 汇总证据。
 - `baseline-source/`、`final-source/` 保留源码和实际适配器二进制；`experiment.json`、`final.patch`、`integrity.json` 保存版本线索与一致性检查。结束时当前代码/评测源码及实际二进制指纹一致；124 个结构化报告/trace 文件扫描未发现所用模型凭据。
 - 原始模型输出、超时和错误没有替换；成本因缺配置单价仍为 null，不推断免费。三个重复使用同一 seed，下一轮仍需未见布局、多 seed、长任务和视觉模型，不能用本轮 60/60 外推通用 SOTA。

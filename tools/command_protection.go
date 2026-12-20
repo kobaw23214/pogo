@@ -156,6 +156,11 @@ func (protection commandDocumentProtection) mountArgs(writable []string) []strin
 
 // checkManagedDocumentMutation guards host file tools with the same live
 // registry as command mounts. It leaves new/unmanaged outputs available.
+// CheckManagedDocumentMutation shares the file-tool guard with turn restores.
+func CheckManagedDocumentMutation(filename, manifestPath string) error {
+	return checkManagedDocumentMutation(filename, manifestPath)
+}
+
 func checkManagedDocumentMutation(filename, manifestPath string) error {
 	if manifestPath == "" {
 		manifestPath = inheritedCommandProtection(nil)

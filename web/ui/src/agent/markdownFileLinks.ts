@@ -84,6 +84,8 @@ export function installMarkdownFileLinks(md: MarkdownEngine, labels: FileLinkLab
       (target.lookupByName ? ' data-file-lookup-by-name="1"' : "") +
       (target.lineStart ? ` data-file-line-start="${target.lineStart}"` : "") +
       (target.lineEnd ? ` data-file-line-end="${target.lineEnd}"` : "") +
+      // Written as a link, a file is drawn as a link; named in code or in passing, as inline code (board 04).
+      (content !== undefined && !card ? ' data-file-form="link"' : "") +
       ` title="${esc(labels.tooltip(location(target)))}" aria-label="${esc(labels.openLabel(target.name))}"`;
     if (card) {
       const kind = labels.cardKind?.(card) ?? card;

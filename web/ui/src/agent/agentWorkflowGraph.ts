@@ -1,4 +1,4 @@
-import type { AgentWorkflowDefinition, AgentWorkflowRun } from "@/api/agentWorkflows";
+import type { AgentWorkflowDefinition, AgentWorkflowEdge, AgentWorkflowRun } from "@/api/agentWorkflows";
 import type { AgentWorkflowNodeActivity } from './agentWorkflowActivity';
 import { workflowNodeCount } from './agentWorkflowRepeat';
 import { AGENT_WORKFLOW_MAX_STEPS } from './agentWorkflowLimits';
@@ -45,6 +45,7 @@ export interface AgentWorkflowCanvasNodeData {
   kind: AgentWorkflowNodeKind;
   title: string;
   description: string;
+  startMode?: AgentWorkflowDefinition["start_mode"];
   outputFile?: string;
   codeLanguage?: string;
   repeatProgress?: {kind:string;completed:number;failed:number;total:number};
@@ -53,7 +54,7 @@ export interface AgentWorkflowCanvasNodeData {
   editable: boolean;
   index?: number;
   elapsedMs?: number;
-  ports?: { id: string; label: string }[];
+  ports?: { id: 'true' | 'false' | 'out'; label: string }[];
   canInsert?: boolean;
   branch?: 'true' | 'false';
   updated?: boolean;
@@ -118,6 +119,61 @@ export function layoutAgentWorkflow(definition: AgentWorkflowDefinition): AgentW
     return result;
   }
   return Object.fromEntries(agentWorkflowNodeIds(definition).map((id, index) => [id, { x: 48 + index * 310, y: 92 }]));
+}
+
+/** A redundant long edge can create a dummy vertex in every intermediate
+ * rank. Use the DAG's transitive reduction for positioning; keep every real
+ * edge in the canvas and workflow definition. */
+function layoutConstraints(edges: AgentWorkflowEdge[], traversal: string[]) {
+  const incoming = new Map(traversal.map(id => [id, [] as string[]]));
+  for (const edge of edges) incoming.get(edge.target)?.push(edge.source);
+  const ancestors = new Map<string, Set<string>>();
+  for (const id of traversal) {
+    const reached = new Set<string>();
+    for (const parent of incoming.get(id)!) {
+      reached.add(parent);
+      for (const ancestor of ancestors.get(parent) ?? []) reached.add(ancestor);
+    }
+    ancestors.set(id, reached);
+  }
+  return edges.filter(({ source, target }) => !incoming.get(target)?.some(parent => ancestors.get(parent)?.has(source)));
+}
+
+/** Arrange on request. Dagre orders parallel branches, reserves lanes for long
+ * edges and centers joins on their incoming branches using the actual card sizes. */
+export async function arrangeAgentWorkflow(
+  definition: AgentWorkflowDefinition,
+  dimensions: Record<string, { width: number; height: number } | undefined> = {},
+): Promise<AgentWorkflowPositions> {
+  const [{ Graph }, { layout }] = await Promise.all([
+    import("dagre-d3-es/src/graphlib/graph.js"),
+    import("dagre-d3-es/src/dagre/layout.js"),
+  ]);
+  const graph = new Graph().setGraph({ rankdir: "LR", ranksep: 88, nodesep: 56, edgesep: 32, marginx: 48, marginy: 48 });
+  const ids = agentWorkflowNodeIds(definition);
+  // Internal keys also isolate user-chosen step names from graphlib's helper nodes.
+  const key = (id: string) => `workflow:${id}`;
+  const order = new Map(ids.map((id, index) => [id, index]));
+  for (const id of ids) {
+    const size = dimensions[id];
+    graph.setNode(key(id), {
+      width: size && Number.isFinite(size.width) && size.width > 0 ? size.width : 248,
+      height: size && Number.isFinite(size.height) && size.height > 0 ? size.height : 168,
+    });
+  }
+  // Seed the crossing reduction in the same order as the condition's ports,
+  // even when saving the definition changes the serialization order of edges.
+  const edges = workflowEdges(definition).filter(edge => order.has(edge.source) && order.has(edge.target));
+  edges.sort((a, b) => Number(a.branch === 'false') - Number(b.branch === 'false') || order.get(a.target)! - order.get(b.target)!);
+  const traversal = workflowTopologicalIds({ ...definition, graph: { version: 1, edges } });
+  const rank = new Map(traversal.map((id, index) => [id, index]));
+  edges.sort((a, b) => (rank.get(a.source) ?? ids.length) - (rank.get(b.source) ?? ids.length));
+  for (const edge of layoutConstraints(edges, traversal)) graph.setEdge(key(edge.source), key(edge.target), {});
+  layout(graph, {});
+  return Object.fromEntries(ids.map(id => {
+    const { x, y, width, height } = graph.node(key(id));
+    return [id, { x: x - width / 2, y: y - height / 2 }];
+  }));
 }
 
 /** Keep known valid coordinates; stale positions do not become phantom nodes. */
@@ -188,14 +244,14 @@ export function buildAgentWorkflowGraph(options: {
   const stepRuns = new Map(run?.steps?.map(step => [step.step_id, step]) ?? []);
   const now = options.now ?? Date.now();
   const data: AgentWorkflowCanvasNodeData[] = [{
-    id: AGENT_WORKFLOW_INPUT, kind: "input", title: "",
+    id: AGENT_WORKFLOW_INPUT, kind: "input", title: "", startMode: definition.start_mode ?? "manual",
     description: (definition.inputs ?? []).map(input => input.label || input.key).join(" · "),
     status: run ? run.status === "queued" ? "queued" : "completed" : "", active: options.selectedId === AGENT_WORKFLOW_INPUT, editable,
   }];
   for (const [index, step] of definition.steps.entries()) {
     const stored = stepRuns.get(step.id);
     const projectedStatus = agentWorkflowStepDisplayStatus(run, step.id);
-    const observed = run && step.kind === 'agent' ? options.activities?.[step.id] : undefined;
+    const observed = run && ['agent', 'iteration', 'loop'].includes(step.kind) ? options.activities?.[step.id] : undefined;
     // Activity belongs to one node session/attempt. A completed stored result
     // also wins over an earlier stream frame that is still in flight.
     const matching = observed?.step_id === step.id && (!stored?.session_id || !observed.session_id || stored.session_id === observed.session_id) &&
@@ -220,7 +276,7 @@ export function buildAgentWorkflowGraph(options: {
     active: options.selectedId === AGENT_WORKFLOW_OUTPUT, editable,
   });
   const updated = new Set(run ? [] : options.updatedIds);
-  const nodes = data.map(node => ({
+  const nodes = data.map<AgentWorkflowGraphNode>(node => ({
     id: node.id, type: "procedure" as const, position: positions[node.id], data: {
       ...node,
       updated: updated.has(node.id),

@@ -279,8 +279,9 @@ func TestWriteCapsOversizedDiffDetails(t *testing.T) {
 	if d.Added != 3 || d.Removed != 2 {
 		t.Errorf("stats must survive the cap: added=%d removed=%d, want 3/2", d.Added, d.Removed)
 	}
-	if want := fmt.Sprintf("Successfully wrote %d bytes to big.txt", len(content)); res.Text != want {
-		t.Errorf("model-facing text changed: %q, want %q", res.Text, want)
+	// The cap trims what the page gets, not what the model is told.
+	if want := fmt.Sprintf("Successfully wrote %d bytes to %s (was 2 lines, now 3: 3 added, 2 removed). Changed lines:\n", len(content), filepath.Join(dir, "big.txt")); !strings.HasPrefix(res.Text, want) {
+		t.Errorf("model-facing text changed: %q, want it to start %q", res.Text, want)
 	}
 
 	// On the wire the bodies are omitted entirely and too_big says why.
@@ -300,6 +301,36 @@ func TestWriteCapsOversizedDiffDetails(t *testing.T) {
 	}
 	if wire["too_big"] != true {
 		t.Errorf("too_big = %v, want true", wire["too_big"])
+	}
+}
+
+func TestWriteReportsResolvedLiteralPath(t *testing.T) {
+	for _, path := range []string{"~/.ssh/askpass.sh", "$HOME/.ssh/askpass.sh"} {
+		t.Run(path, func(t *testing.T) {
+			dir, home := t.TempDir(), t.TempDir()
+			t.Setenv("HOME", home)
+			w := &Write{Cwd: dir}
+			content := "helper body\n"
+			res, err := w.Execute(context.Background(), args(t, map[string]any{
+				"path": path, "content": content,
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := filepath.Join(dir, filepath.FromSlash(path))
+			if got := read(t, target); got != content {
+				t.Errorf("literal path content = %q, want %q", got, content)
+			}
+			if want := fmt.Sprintf("Successfully wrote %d bytes to %s", len(content), target); res.Text != want {
+				t.Errorf("write receipt = %q, want %q", res.Text, want)
+			}
+			if details := res.Details.(WriteDetails); details.Path != path {
+				t.Errorf("details path = %q, want original %q", details.Path, path)
+			}
+			if _, err := os.Stat(filepath.Join(home, ".ssh", "askpass.sh")); !os.IsNotExist(err) {
+				t.Errorf("literal path unexpectedly reached HOME: %v", err)
+			}
+		})
 	}
 }
 
@@ -986,5 +1017,39 @@ func TestReadRefusesAmbiguousArguments(t *testing.T) {
 	}
 	if _, ok := res.Details.(ReadDetails); !ok {
 		t.Errorf("Details = %T: a duplicated single path should collapse to one file", res.Details)
+	}
+}
+
+func TestEditMultiBlockTotalsMatchRenderedLines(t *testing.T) {
+	dir := t.TempDir()
+	first := "import os\nimport sys"
+	last := "def main():\n    old1()\n    old2()\n    old3()"
+	write(t, dir, "app.py", first+"\n"+strings.Repeat("# between\n", 16)+last+"\n")
+	// Two unchanged import lines, one empty addition, and an unchanged
+	// function signature. Only the body of the second block is removed.
+	edits := []editOp{{first, first + "\n\nimport json"}, {last, "def main():\n" + strings.Repeat("    new()\n", 14) + "    return"}}
+	res, err := (&Edit{Cwd: dir}).Execute(t.Context(), args(t, editArgs{Path: "app.py", Edits: edits}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := res.Details.(EditDetails)
+	if d.Edits != 2 || d.Added != 17 || d.Removed != 3 || !strings.Contains(d.Diff, "unchanged line(s)") {
+		t.Fatalf("unexpected receipt %+v", d)
+	}
+	var plus, minus int
+	for _, row := range strings.Split(d.Diff, "\n") {
+		if strings.HasPrefix(row, "+") {
+			plus++
+		} else if strings.HasPrefix(row, "-") {
+			minus++
+		} else {
+			continue
+		}
+		if strings.Contains(row, "import os") || strings.Contains(row, "import sys") || strings.Contains(row, "def main") {
+			t.Fatalf("context marked as changed %q", row)
+		}
+	}
+	if plus != d.Added || minus != d.Removed {
+		t.Fatalf("stats +%d -%d, rendered +%d -%d", d.Added, d.Removed, plus, minus)
 	}
 }

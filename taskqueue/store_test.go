@@ -831,3 +831,72 @@ func TestAbruptProcessDeathRetainsClaimAndPendingWork(t *testing.T) {
 		t.Fatal("crash recovery consumed untouched queued work")
 	}
 }
+
+// RecoverRuns says which runs it interrupted. Such a run may be continued
+// once (ContinueAfterRestart): a new run of the task with TriggerRestart and
+// the payload given, admitted again for a repeated request. A continuation is
+// not continued, nor is a run that ended any other way.
+func TestARunACrashInterruptedIsContinuedOnce(t *testing.T) {
+	s, path := testStore(t)
+	running := claimed(t, s, request("crashed"))
+	if _, err := s.AttachSession(running.ID, running.Revision, "conversation:1"); err != nil {
+		t.Fatal(err)
+	}
+	failed := claimed(t, s, request("failed"))
+	if _, err := s.Finish(failed.ID, failed.Revision, Outcome{Status: Failed, Error: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	recovered, err := reopened.RecoverRuns()
+	if err != nil || len(recovered) != 1 || recovered[0].ID != running.ID || recovered[0].Status != Interrupted ||
+		recovered[0].EndReason != EndControllerRestart || recovered[0].SessionID != "conversation:1" {
+		t.Fatalf("recovered = %+v, %v", recovered, err)
+	}
+	interrupted := recovered[0]
+	payload := json.RawMessage(`{"continue":"conversation:1"}`)
+	child, err := reopened.ContinueAfterRestart(interrupted.ID, interrupted.Revision, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if child.Status != Queued || child.Trigger != TriggerRestart || child.RetryOf != interrupted.ID ||
+		child.Attempt != interrupted.Attempt+1 || child.TaskID != interrupted.TaskID || string(child.Payload) != string(payload) {
+		t.Fatalf("continuation = %+v", child)
+	}
+	if again, err := reopened.ContinueAfterRestart(interrupted.ID, interrupted.Revision, payload); err != nil || again.ID != child.ID {
+		t.Fatalf("a repeated request admitted %+v, %v", again, err)
+	}
+	if !reflect.DeepEqual(getRun(t, reopened, interrupted.ID), interrupted) {
+		t.Error("continuing changed the interrupted run")
+	}
+	// The continuation, interrupted by a crash in its turn, is not continued.
+	going, err := reopened.Claim(child.ID, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := reopened.RecoverRuns()
+	if err != nil || len(again) != 1 || again[0].ID != going.ID {
+		t.Fatalf("second recovery = %+v, %v", again, err)
+	}
+	_, err = reopened.ContinueAfterRestart(again[0].ID, again[0].Revision, payload)
+	expectError(t, err, ErrConflict)
+	// Nor a run that failed, one a stop interrupted (it recorded its own
+	// outcome), or one at another revision.
+	_, err = reopened.ContinueAfterRestart(failed.ID, getRun(t, reopened, failed.ID).Revision, payload)
+	expectError(t, err, ErrConflict)
+	stopping := claimed(t, reopened, request("stopped"))
+	stopped, err := reopened.Finish(stopping.ID, stopping.Revision, Outcome{Status: Interrupted, Error: "服务停止；执行结果待核查，未自动重跑"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = reopened.ContinueAfterRestart(stopped.ID, stopped.Revision, payload)
+	expectError(t, err, ErrConflict)
+	_, err = reopened.ContinueAfterRestart(interrupted.ID, interrupted.Revision-1, payload)
+	expectError(t, err, ErrConflict)
+}

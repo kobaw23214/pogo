@@ -319,15 +319,26 @@ describe("server-generated follow-up chips", () => {
 
   it("stores the chips with the message they were made for", () => {
     const s = useAgentStream();
-    s.apply({ seq: 1, type: "followups", ts: 1, message_id: "m12", chips: [chip] });
-    expect(s.followups.value).toEqual({ messageId: "m12", chips: [chip] });
+    s.apply({ seq: 1, type: "followups", ts: 1, message_id: "m12", chips: [chip], next_step: 0 });
+    expect(s.followups.value).toEqual({ messageId: "m12", chips: [chip], nextStep: 0 });
+  });
+
+  // Which chip the composer may offer is the server's to say (next_step).
+  // Not saying is saying none: the page never picks one itself.
+  it("keeps which chip the composer may offer, and none when the server names none", () => {
+    const s = useAgentStream();
+    const other = { title: "维护窗口", prompt: "下周二的维护会影响哪些服务" };
+    s.apply({ seq: 1, type: "followups", ts: 1, message_id: "m12", chips: [chip, other], next_step: 1 });
+    expect(s.followups.value.nextStep).toBe(1);
+    s.apply({ seq: 2, type: "followups", ts: 2, message_id: "m12", chips: [chip, other] });
+    expect(s.followups.value).toEqual({ messageId: "m12", chips: [chip, other], nextStep: null });
   });
 
   it("clears them when the next question starts", () => {
     const s = useAgentStream();
     s.apply({ seq: 1, type: "followups", ts: 1, message_id: "m12", chips: [chip] });
     s.apply({ seq: 2, type: "user_message", ts: 2, message_id: "u2", role: "user", text: "next" });
-    expect(s.followups.value).toEqual({ messageId: null, chips: [] });
+    expect(s.followups.value).toEqual({ messageId: null, chips: [], nextStep: null });
   });
 
   it("restores from a snapshot, and one without them clears wholesale", () => {
@@ -350,13 +361,13 @@ describe("server-generated follow-up chips", () => {
       seq: 2,
       type: "snapshot",
       ts: 2,
-      snapshot: { ...base, seq: 2, followups: { message_id: "m12", chips: [chip] } },
+      snapshot: { ...base, seq: 2, followups: { message_id: "m12", chips: [chip], next_step: 0 } },
     });
-    expect(reconnected.followups.value).toEqual({ messageId: "m12", chips: [chip] });
+    expect(reconnected.followups.value).toEqual({ messageId: "m12", chips: [chip], nextStep: 0 });
 
     // A later snapshot without followups means the session has none — the old
     // ones must not linger.
     reconnected.apply({ seq: 3, type: "snapshot", ts: 3, snapshot: { ...base, seq: 3 } });
-    expect(reconnected.followups.value).toEqual({ messageId: null, chips: [] });
+    expect(reconnected.followups.value).toEqual({ messageId: null, chips: [], nextStep: null });
   });
 });

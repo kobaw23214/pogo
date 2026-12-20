@@ -9,64 +9,68 @@ import (
 	"github.com/yosukeno/pogo/llm"
 )
 
-// TestDetectStagnation tests the stagnation detection logic
-func TestDetectStagnation(t *testing.T) {
-	a := &Agent{stagnationThreshold: 3}
-
-	tests := []struct {
-		name     string
-		history  []string
-		expected bool
-		reason   string
-	}{
-		{
-			name:     "No history",
-			history:  []string{},
-			expected: false,
-			reason:   "",
-		},
-		{
-			name:     "Below threshold",
-			history:  []string{"hash1", "hash2"},
-			expected: false,
-			reason:   "",
-		},
-		{
-			name:     "Exactly at threshold",
-			history:  []string{"hash1", "hash1", "hash1"},
-			expected: true,
-			reason:   "3 identical tool results in a row",
-		},
-		{
-			name:     "Above threshold",
-			history:  []string{"hash1", "hash1", "hash1", "hash1"},
-			expected: true,
-			reason:   "3 identical tool results in a row",
-		},
-		{
-			name:     "Pattern broken",
-			history:  []string{"hash1", "hash1", "hash2", "hash1", "hash1"},
-			expected: false,
-			reason:   "",
-		},
-		{
-			name:     "Consecutive then broken",
-			history:  []string{"hash1", "hash1", "hash1", "hash2"},
-			expected: false,
-			reason:   "",
-		},
+// The counter behind the two-stage stop-loss: a notice at the threshold, the end
+// at twice the threshold, and any different round in between starts over.
+func TestRepeatedRounds(t *testing.T) {
+	type step struct {
+		round  string
+		notice bool
+		end    string
 	}
-
+	tests := []struct {
+		name  string
+		limit int
+		steps []step
+	}{
+		{name: "notice at the threshold, once", limit: 3, steps: []step{
+			{round: "a"}, {round: "a"}, {round: "a", notice: true}, {round: "a"}, {round: "a"},
+			{round: "a", end: "6 identical rounds of tool calls in a row"},
+		}},
+		{name: "a different round starts over", limit: 3, steps: []step{
+			{round: "a"}, {round: "a"}, {round: "b"}, {round: "a"}, {round: "a"}, {round: "a", notice: true},
+		}},
+		{name: "a second streak earns its own notice", limit: 3, steps: []step{
+			{round: "a"}, {round: "a"}, {round: "a", notice: true}, {round: "b"},
+			{round: "b"}, {round: "b", notice: true}, {round: "b"}, {round: "a"}, {round: "a"},
+		}},
+		{name: "alternating rounds never count", limit: 3, steps: []step{
+			{round: "a"}, {round: "b"}, {round: "a"}, {round: "b"}, {round: "a"}, {round: "b"}, {round: "a"},
+		}},
+		{name: "off", limit: 0, steps: []step{
+			{round: "a"}, {round: "a"}, {round: "a"}, {round: "a"}, {round: "a"}, {round: "a"}, {round: "a"},
+		}},
+		{name: "a limit of one is read as two", limit: 1, steps: []step{
+			{round: "a"}, {round: "a", notice: true}, {round: "a"},
+			{round: "a", end: "4 identical rounds of tool calls in a row"},
+		}},
+	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			stagnant, reason := a.detectStagnation(tt.history)
-			if stagnant != tt.expected {
-				t.Errorf("detectStagnation() stagnant = %v, expected %v", stagnant, tt.expected)
-			}
-			if reason != tt.reason {
-				t.Errorf("detectStagnation() reason = %q, expected %q", reason, tt.reason)
+			var r repeatedRounds
+			for i, s := range tt.steps {
+				notice, end := r.observe(tt.limit, s.round)
+				if (notice != "") != s.notice {
+					t.Errorf("round %d: notice = %q, want one: %v", i+1, notice, s.notice)
+				}
+				if end != s.end {
+					t.Errorf("round %d: end = %q, want %q", i+1, end, s.end)
+				}
 			}
 		})
+	}
+}
+
+// The notice is a loop notice (the page hides it, memory does not read it as the
+// user's words) and tells the model how many rounds it has left.
+func TestStagnationNoticeSaysWhereTheRunStops(t *testing.T) {
+	notice := stagnationNotice(3, 6)
+	if !strings.HasPrefix(notice, NoticePrefix) {
+		t.Errorf("notice lacks the loop prefix: %q", notice)
+	}
+	for _, want := range []string{"last 3 rounds", "stopped at 6 identical rounds"} {
+		if !strings.Contains(notice, want) {
+			t.Errorf("notice lacks %q: %q", want, notice)
+		}
 	}
 }
 

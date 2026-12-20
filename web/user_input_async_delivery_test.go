@@ -8,7 +8,9 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/yosukeno/pogo/config"
 	"github.com/yosukeno/pogo/llm"
@@ -16,24 +18,43 @@ import (
 )
 
 func TestAsyncUserInputAnswerSteersActiveRunWithoutAnotherRun(t *testing.T) {
-	model := &asyncUserInputModel{histories: make(chan []llm.Message, 4), secondStarted: make(chan struct{}), releaseSecond: make(chan struct{})}
+	model := &asyncUserInputModel{name: tools.RequestUserInputName, histories: make(chan []llm.Message, 4), secondStarted: make(chan struct{}), releaseSecond: make(chan struct{})}
 	h := newHarness(t, nil, func(cfg *Config) {
 		cfg.NewClient = func(config.Resolved, func(llm.RetryInfo)) llm.Client { return model }
 	})
+	// Registered after the harness, so it runs before the harness closes the
+	// manager: a failure below never leaves the second call waiting.
+	release := sync.OnceFunc(func() { close(model.releaseSecond) })
+	t.Cleanup(release)
 	sid := h.createSession()
 	stream := h.start(sid, "登记可选问题后继续")
 	requestEvent := stream.wait(t, EvUserInputRequest)
 	request := *requestEvent.UserInput
 	stream.wait(t, EvToolEnd)
-	select {
-	case <-model.secondStarted:
-	case <-stream.frames:
-		t.Fatal("run ended before the active-delivery setup")
+	// The loop announces every model call with turn_start before making it, so
+	// that frame can arrive before the second call has begun; on a busy
+	// machine it usually does. Only the run's end means the setup was missed.
+	deadline := time.After(20 * time.Second)
+waitForSecondCall:
+	for {
+		select {
+		case <-model.secondStarted:
+			break waitForSecondCall
+		case e, open := <-stream.frames:
+			if !open {
+				t.Fatal("stream ended before the second model call")
+			}
+			if e.Type == EvRunEnd {
+				t.Fatalf("run ended before the active-delivery setup (error: %q)", e.Error)
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for the second model call")
+		}
 	}
 	body := fmt.Sprintf(`{"action":"user_input_answer","request_id":%q,"revision":1,"answers":{"approach":["A"],"checks":["单测","端到端"]}}`, request.RequestID)
 	h.post("/api/sessions/"+sid+"/control", body, http.StatusOK)
 	stream.wait(t, EvUserInputResolved)
-	close(model.releaseSecond)
+	release()
 	stream.wait(t, EvRunEnd)
 	if model.calls != 3 {
 		t.Fatalf("active answer caused a separate run: %d model calls", model.calls)

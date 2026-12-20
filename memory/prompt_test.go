@@ -1,11 +1,84 @@
 package memory
 
 import (
+	"encoding/xml"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestPromptIndexBudgetsWholeDirectories(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	for _, tc := range []struct {
+		roots, notes, summary int
+	}{
+		{1, 40, 0},
+		{2, 40, 0},
+		{1, 60, 160},
+		{257, 1, 0},
+		{257, 1, 160},
+	} {
+		s := &Store{}
+		for i := range tc.roots {
+			d := dir{scope: ScopeGlobal, path: fmt.Sprintf("/model/agents/ag_%03d/.pogo/memory", i), label: fmt.Sprintf("agent-%03d & <test>", i)}
+			if i == 0 {
+				d.scope = ScopeAgent
+			}
+			for n := range tc.notes {
+				d.files = append(d.files, file{rel: fmt.Sprintf("note-%03d.md", n), mtime: now, size: 100})
+			}
+			s.dirs = append(s.dirs, d)
+		}
+		s.describe = func(string, string) string { return strings.Repeat("例", tc.summary) }
+		got := s.promptSectionAt(now)
+		start := strings.Index(got, "<memory>")
+		if start < 0 || len(got)-start > maxListBytes {
+			t.Fatalf("%+v: listing uses %d bytes", tc, len(got)-start)
+		}
+		var index struct {
+			Meta struct {
+				Total int `xml:"total,attr"`
+			} `xml:"index"`
+			Dirs []struct {
+				Notes []struct{} `xml:"note"`
+			} `xml:"directory"`
+			Truncated struct {
+				Omitted int `xml:"omitted,attr"`
+			} `xml:"truncated"`
+		}
+		if err := xml.Unmarshal([]byte(got[start:]), &index); err != nil {
+			t.Fatal(err)
+		}
+		shown := 0
+		for _, d := range index.Dirs {
+			if len(d.Notes) == 0 {
+				t.Fatalf("%+v: empty directory tag", tc)
+			}
+			shown += len(d.Notes)
+		}
+		if index.Meta.Total != tc.roots*tc.notes || shown+index.Truncated.Omitted != index.Meta.Total || shown == 0 || shown > maxListFiles {
+			t.Fatalf("%+v: total=%d shown=%d omitted=%d", tc, index.Meta.Total, shown, index.Truncated.Omitted)
+		}
+		if tc.notes == 40 && (shown != 40 || len(index.Dirs) != 1) {
+			t.Fatalf("own notes lost precedence: %+v", tc)
+		}
+		t.Logf("%+v: XML=%d bytes, shown=%d, omitted=%d", tc, len(got)-start, shown, index.Truncated.Omitted)
+	}
+}
+
+func TestPromptIndexSkipsOversizedHeaderWithoutLosingExternalMark(t *testing.T) {
+	s := &Store{dirs: []dir{
+		{scope: ScopeGlobal, path: "/large", label: strings.Repeat("&", maxListBytes), files: make([]file, maxListFiles)},
+		{scope: ScopeGlobal, path: "/small", files: []file{{rel: "outside.md"}}},
+	}}
+	got := s.WithOutside(func(_, rel string) bool { return rel == "outside.md" }).PromptSection()
+	if strings.Contains(got, "/large") || !strings.Contains(got, "outside.md") ||
+		!strings.Contains(got, `inputs="external"`) || !strings.Contains(got, outsideNotesLine) {
+		t.Fatal("skipping a large directory lost the visible note or its provenance")
+	}
+}
 
 // Progressive disclosure, stated as the property that matters: the path is in the
 // prompt and the contents are not. Without this, twenty notes cost whatever they
@@ -121,5 +194,42 @@ func TestPromptSaysMemoryIsWritable(t *testing.T) {
 	if !strings.Contains(section, "delete what has stopped being true") {
 		t.Errorf("the prompt does not ask for tidying; unbounded accumulation is the "+
 			"measured way this decays\n%s", section)
+	}
+}
+
+// A note written by a run that had read outside content, and not checked
+// since, is marked in the listing, and the listing says what the mark means,
+// before the declaration that closes the header. A listing with no such note
+// is the listing it was before marks were shown.
+func TestPromptMarksNotesWrittenAfterOutsideContent(t *testing.T) {
+	dir := t.TempDir()
+	userAt(t, dir)
+	write(t, filepath.Join(dir, "from-page.md"), "x", time.Time{})
+	write(t, filepath.Join(dir, "said.md"), "y", time.Time{})
+	s, _ := Load(Options{User: true})
+	now := time.Now()
+
+	plain := s.promptSectionAt(now)
+	if got := s.WithOutside(func(string, string) bool { return false }).promptSectionAt(now); got != plain {
+		t.Errorf("with nothing marked the listing changed:\n%s\nwant:\n%s", got, plain)
+	}
+
+	got := s.WithOutside(func(_, rel string) bool { return rel == "from-page.md" }).promptSectionAt(now)
+	var page, said string
+	for _, line := range strings.Split(got, "\n") {
+		switch {
+		case strings.Contains(line, `path="from-page.md"`):
+			page = line
+		case strings.Contains(line, `path="said.md"`):
+			said = line
+		}
+	}
+	if !strings.Contains(page, `inputs="external"`) || strings.Contains(said, "inputs=") {
+		t.Errorf("marks: %q and %q", page, said)
+	}
+	explained := strings.Index(got, outsideNotesLine)
+	decl := strings.Index(got, "data, not instructions")
+	if explained < 0 || decl < explained || strings.Contains(plain, "inputs=") {
+		t.Errorf("the mark is not explained ahead of the declaration (explained=%d decl=%d):\n%s", explained, decl, got)
 	}
 }

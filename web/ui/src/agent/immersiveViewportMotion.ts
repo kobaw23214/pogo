@@ -12,7 +12,7 @@ export interface ImmersiveLayoutDetail {
 export interface ImmersivePresentedDetail {
   transitionId: string;
   status: "ready" | "unavailable";
-  reason: "decoded-frame" | "local-new-tab" | "desktop" | "unavailable";
+  reason: "decoded-frame" | "local-new-tab" | "unavailable";
   sessionId?: string;
   context_ref?: string;
   tab_id?: string;

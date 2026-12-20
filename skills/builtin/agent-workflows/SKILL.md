@@ -1,6 +1,6 @@
 ---
 name: agent-workflows
-description: 为当前 Agent 创建、局部修改、删除、试跑、启用和运行私人内部工作流，支持多入多出的 Agent 与代码节点、条件分支、并行汇聚、集合迭代和有界代码循环，等待本人确认并查看真实运行记录。
+description: 为当前 Agent 创建、局部修改、删除、试跑、启用和运行私人内部工作流，支持多入多出的 Agent 与代码节点、条件分支、并行汇聚、集合迭代和有界代码循环，等待本人确认并查看真实运行记录；配置 MCP 事件触发，查看和恢复旧版本，导入导出模板。
 ---
 
 # Agent 内部工作流
@@ -26,6 +26,8 @@ Agent，同一个 Agent 的不同对话可以复用；创建它的聊天只是�
 - [references/graph.md](references/graph.md)：graph 连线、条件分支、并行与汇聚。
 - [references/code-nodes.md](references/code-nodes.md)：代码节点、结构化数据、单节点试跑、代码重试和备用输出。
 - [references/iteration-loop.md](references/iteration-loop.md)：集合迭代、有界循环及其数据上限。
+- [references/fields.md](references/fields.md)：每个字段的形状和规则（工具声明里只列字段名）；调用被拒时，按报错里的字段名来这里查。
+- [references/triggers.md](references/triggers.md)：数据流流程的 MCP 事件触发：来源、事件类型、绑定、映射预览、启停、跳过卡住的事件和触发记录。
 
 ## 先发现，再保存
 
@@ -42,6 +44,8 @@ Agent，同一个 Agent 的不同对话可以复用；创建它的聊天只是�
    再检查。校验不启动模型或工具；校验通过不等于实际试跑通过。
 
 ## 全流程默认工具审批
+
+开始节点支持 `start_mode` 值 `manual`（手动）和 `dataflow`（数据流）。新建省略时为手动。用 `set_metadata` 修改并保存。数据流的正式运行由账号绑定的事件启动；用户明确要求验证时可以使用 `trial`，其运行记录标为试跑。
 
 流程可保存 `tool_approval_mode`，所有 Agent 节点（包括并行分支和集合内 Agent）
 继承同一默认值，和创建它的对话审批模式分开。新运行冻结该版本的模式；修改草稿
@@ -162,7 +166,7 @@ code 节点的字段、试跑和失败处理见 [references/code-nodes.md](refer
 }
 ```
 
-其他操作为 `set_metadata`（name/description/inputs）、`remove_step(step_id)`、
+其他操作为 `set_metadata`（name/description/inputs/start_mode）、`remove_step(step_id)`、
 `move_step(step_id,index)`。update_step 使用 step_id 和 patch，patch 不能修改 id；
 不要给 update_step 填一个 step 对象。index 从 0 开始。
 
@@ -203,13 +207,26 @@ enable，携带 workflow_id、expected_revision、expected_hash。草稿变更�
 试跑结果当作新版本通过。结构校验与真实试跑分别报告，未试跑要说明。
 
 启用只是 Agent 内部可执行版本，不是对外发布、嵌入其他系统或自动设置定时任务。
-之后 start 从启用版本启动，可用 version_id 约束；disable 不隐式取消已在运行的
+手动流程的 start 从启用版本启动，可用 version_id 约束；disable 不隐式取消已在运行的
 实例。cancel/retry 针对实际 run_id；显式 retry 创建有追溯关联的新 Run，可能再次
 执行已经产生的外部效果，不能把重试说成撤销或无影响续跑。
 
 完成时给出保存的流程、当前草稿与启用版本、真实 Run 状态、产物和待用户处理项。
 运行中、排队和等待确认均不能称为报告已生成。执行会话不能创建或递归运行内部
 流程；流程管理应由当前用户的正常 Agent 对话发起。
+
+## 版本、恢复和模板
+
+- 历史版本：`agent_workflow_read` 的 `versions`（workflow_id）列出保存过的版本，`version` 读其中一个
+  （version_id 和 target_revision 照 versions 返回的填）。
+- 恢复：`agent_workflow_edit` 的 `restore` 把旧版本存成新草稿，不改启用版本和已有运行；
+  用户要它生效时再校验、按需试跑、`enable`。
+- 导出：`export_template` 返回 `template_json`（定义和画布布局）；用户要文件时原样写进工作区。
+- 导入：`import_template` 带 `path`（本对话工作区里的模板文件）新建一个流程；模板里的技能、
+  快捷方式 ID 换了 Agent 可能失效，导入后先 validate。
+
+数据流流程的事件触发（绑定 MCP 来源的事件、预览映射、启停、跳过卡住的事件）见
+[references/triggers.md](references/triggers.md)。
 
 ## 删除内部流程
 

@@ -67,7 +67,7 @@ describe("subagent disclosure continuity", () => {
     const html = await renderCard({ callId: "parent", running: false, frames: frames.slice(0, 2), result: { call_id: "parent", text: "dispatched", duration_ms: 11 }, bgTask });
     expect(html).toContain("a.txt"); expect(html).toContain("running"); expect(html).not.toContain("11ms");
     const finished = await renderCard({ callId: "parent", running: false, result: { call_id: "parent", text: "dispatched", duration_ms: 11 }, bgTask: { ...bgTask, status: "done", duration_ms: 2400 } });
-    expect(finished).toContain("2.4s"); expect(finished).not.toContain("11ms");
+    expect(finished).toContain("2 秒"); expect(finished).not.toContain("11ms");
   });
 
   it("preserves choices when final run metadata arrives and isolates reused call ids by child turn", async () => {

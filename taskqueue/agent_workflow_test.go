@@ -14,7 +14,12 @@ import (
 
 func awFixture(t *testing.T, s *Store, owner, agent string) af.Definition {
 	t.Helper()
-	d, reused, e := s.AWEdit(owner, agent, af.EditRequest{Action: "create", RequestID: "create", Name: "资料报告", Inputs: []af.Input{{Key: "topic", Required: true}}, Steps: []af.Step{{ID: "collect", Kind: "agent", Task: "整理 {{ inputs.topic }}", OutputFile: "notes.md"}, {ID: "review", Kind: "confirm", Prompt: "确认 {{ steps.collect.summary }}"}, {ID: "report", Kind: "agent", Task: "按 {{ steps.review.feedback }} 写报告", OutputFile: "report.md"}}})
+	return awFixtureMode(t, s, owner, agent, "")
+}
+
+func awFixtureMode(t *testing.T, s *Store, owner, agent, mode string) af.Definition {
+	t.Helper()
+	d, reused, e := s.AWEdit(owner, agent, af.EditRequest{Action: "create", RequestID: "create", Name: "资料报告", StartMode: mode, Inputs: []af.Input{{Key: "topic", Required: true}}, Steps: []af.Step{{ID: "collect", Kind: "agent", Task: "整理 {{ inputs.topic }}", OutputFile: "notes.md"}, {ID: "review", Kind: "confirm", Prompt: "确认 {{ steps.collect.summary }}"}, {ID: "report", Kind: "agent", Task: "按 {{ steps.review.feedback }} 写报告", OutputFile: "report.md"}}})
 	if e != nil || reused {
 		t.Fatalf("create %v %v", reused, e)
 	}
@@ -106,6 +111,40 @@ func TestAgentWorkflowDraftScopePreciseVersionAndAtomicEdits(t *testing.T) {
 	if e != nil || old.Name != d2.Name || old.Revision != 2 {
 		t.Fatal("version changed", e)
 	}
+	// A manual run pins the saved definition even when a different version
+	// is enabled. Recheck at admission, after the host has frozen inputs.
+	for _, tc := range []struct {
+		id   string
+		def  af.Definition
+		want error
+	}{{"old-saved", old, ErrConflict}, {"current-saved", newDraft, nil}} {
+		r := awRunFixture(tc.def, tc.id)
+		r.FromSaved, r.Trial = true, false
+		_, _, _, err := s.AWAdmit(r, tc.id)
+		awExpect(t, err, tc.want)
+	}
+}
+
+func TestAgentWorkflowLatestRun(t *testing.T) {
+	s, _ := testStore(t)
+	d := awFixture(t, s, "alice", "research")
+	if _, ok, e := s.AWLatestRun("alice", "research", d.ID); e != nil || ok {
+		t.Fatalf("a workflow that never ran has no latest run: %v %v", ok, e)
+	}
+	if _, _, _, e := s.AWAdmit(awRunFixture(d, "run-a"), "first"); e != nil {
+		t.Fatal(e)
+	}
+	later, _, _, e := s.AWAdmit(awRunFixture(d, "run-b"), "second")
+	if e != nil {
+		t.Fatal(e)
+	}
+	r, ok, e := s.AWLatestRun("alice", "research", d.ID)
+	if e != nil || !ok || r.ID != later.ID || r.WorkflowID != d.ID {
+		t.Fatalf("latest run = %q %v %v, want %q", r.ID, ok, e, later.ID)
+	}
+	if _, ok, e := s.AWLatestRun("bob", "research", d.ID); e != nil || ok {
+		t.Fatalf("another owner sees no run: %v %v", ok, e)
+	}
 }
 
 func TestAgentWorkflowAdmissionAtomicAndConcurrentReplay(t *testing.T) {
@@ -176,6 +215,45 @@ func TestAgentWorkflowAdmissionAtomicAndConcurrentReplay(t *testing.T) {
 	}
 }
 
+func TestActiveRunStatusKeepsEachRunsFirstStartTime(t *testing.T) {
+	s, _ := testStore(t)
+	d := awFixture(t, s, "alice", "research")
+	r, q, _, err := s.AWAdmit(awRunFixture(d, "started"), "start-first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	queued, _, _, err := s.AWAdmit(awRunFixture(d, "queued"), "start-second")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, q = awWaiting(t, s, r, q)
+	if q.StartedAt == 0 {
+		t.Fatal("claimed execution has no start time")
+	}
+	check := func(status string) {
+		t.Helper()
+		rows, err := s.AWActiveRunStatus(d.OwnerID, d.AgentID)
+		if err != nil || len(rows) != 2 {
+			t.Fatalf("active runs = %+v, err = %v", rows, err)
+		}
+		byID := map[string]AWRunStatus{rows[0].ID: rows[0], rows[1].ID: rows[1]}
+		if got := byID[r.ID]; got.Status != status || got.StartedAt != q.StartedAt {
+			t.Errorf("started run = %+v, want status %q and first start %d", got, status, q.StartedAt)
+		}
+		if got := byID[queued.ID]; got.Status != af.Queued || got.StartedAt != 0 || got.CreatedAt != queued.CreatedAt {
+			t.Errorf("unclaimed run = %+v, want queued at %d without start time", got, queued.CreatedAt)
+		}
+	}
+	check(af.WaitingConfirmation)
+	if _, err := s.Finish(q.ID, q.Revision, Outcome{Status: Completed, SessionID: r.ExecutionSessionID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := s.AWConfirm(d.OwnerID, d.AgentID, d.ID, r.ID, "confirm", "continue", "review"); err != nil {
+		t.Fatal(err)
+	}
+	check(af.Queued)
+}
+
 func TestAgentWorkflowConfirmationSameRunAndPreviousSlotRace(t *testing.T) {
 	s, _ := testStore(t)
 	d := awFixture(t, s, "alice", "research")
@@ -184,6 +262,26 @@ func TestAgentWorkflowConfirmationSameRunAndPreviousSlotRace(t *testing.T) {
 		t.Fatal(e)
 	}
 	r, q = awWaiting(t, s, r, q)
+	mustReview := func(owner, agent string, trials bool, status, step string) {
+		t.Helper()
+		got, err := s.AWReviewRuns(owner, agent, trials)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status == "" {
+			if len(got) != 0 {
+				t.Fatalf("unexpected actionable run: %+v", got)
+			}
+			return
+		}
+		want := AWReviewRun{ID: r.ID, WorkflowID: d.ID, SourceSessionID: r.SourceSessionID, Name: d.Name, Status: status, StepID: step}
+		if len(got) != 1 || got[0] != want {
+			t.Fatalf("review runs = %+v, want %+v", got, want)
+		}
+	}
+	mustReview("alice", "research", false, af.WaitingConfirmation, "review")
+	mustReview("bob", "research", true, "", "")
+	mustReview("alice", "other", true, "", "")
 	_, _, _, e = s.AWConfirm("bob", "research", d.ID, r.ID, "confirm", "continue")
 	awExpect(t, e, ErrNotFound)
 	_, _, _, e = s.AWConfirm("alice", "research", d.ID, r.ID, "wrong-step", "增加出处", "collect")
@@ -192,6 +290,7 @@ func TestAgentWorkflowConfirmationSameRunAndPreviousSlotRace(t *testing.T) {
 	if e != nil || reused || continued.ID != r.ID || continued.CurrentStep != 2 || continued.Status != af.Queued || continued.Steps[1].Feedback != "增加出处" {
 		t.Fatalf("confirm %+v %v %v", continued, reused, e)
 	}
+	mustReview("alice", "research", true, "", "")
 	_, e = s.Claim(next.ID, 2)
 	awExpect(t, e, ErrBusy)
 	old, oldQ, reused, e := s.AWConfirm("alice", "research", d.ID, r.ID, "confirm", "增加出处", "review")
@@ -235,6 +334,26 @@ func TestAgentWorkflowConfirmationSameRunAndPreviousSlotRace(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	mustReview("alice", "research", false, "", "")
+	mustReview("alice", "research", true, af.Completed, "")
+	_, e = s.AWEnable("alice", "research", d.ID, d.Revision, d.DefinitionHash, true, "another-trial")
+	awExpect(t, e, ErrConflict)
+	for i := 0; i < 2; i++ {
+		if _, e = s.AWEnable("alice", "research", d.ID, d.Revision, d.DefinitionHash, true, r.ID); e != nil {
+			t.Fatalf("enable reviewed trial attempt %d: %v", i, e)
+		}
+	}
+	mustReview("alice", "research", true, "", "")
+	if _, e = s.AWEnable("alice", "research", d.ID, d.Revision, d.DefinitionHash, false); e != nil {
+		t.Fatal(e)
+	}
+	mustReview("alice", "research", true, af.Completed, "")
+	name := "Updated draft"
+	_, _, e = s.AWEdit("alice", "research", af.EditRequest{Action: "patch", WorkflowID: d.ID, ExpectedRevision: d.Revision, RequestID: "newer-draft", Operations: []af.Operation{{Op: "set_metadata", Name: &name}}})
+	if e != nil {
+		t.Fatal(e)
+	}
+	mustReview("alice", "research", true, "", "")
 	executions, e := s.AWExecutions("alice", "research", d.ID, r.ID)
 	if e != nil || len(executions) != 2 {
 		t.Fatalf("%d segments %v", len(executions), e)

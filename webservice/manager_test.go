@@ -425,6 +425,73 @@ func TestSnapshotExcludesSecretsAndRejectsSymlinkEscape(t *testing.T) {
 	requireCode(t, err, "INVALID_PROJECT_ROOT")
 }
 
+// A build compares modification times (Maven silently skips resources whose
+// time is the epoch) and a compiled binary needs its execute bit, so the
+// snapshot carries both. Neither is part of the source digest: touching a file
+// or changing its mode is not a source change.
+func TestSnapshotCarriesModificationTimeAndExecuteBit(t *testing.T) {
+	workspace := t.TempDir()
+	stamp := time.Date(2024, 3, 4, 5, 6, 7, 890_000_000, time.UTC)
+	for name, mode := range map[string]os.FileMode{"app.py": 0600, "bin/server": 0755, "run.sh": 0700, "group-only": 0610} {
+		loc := filepath.Join(workspace, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(loc), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(loc, []byte(name), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(loc, mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(loc, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	archive, before, err := snapshot(workspace, ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	modes := map[string]int64{}
+	reader := tar.NewReader(bytes.NewReader(archive))
+	for {
+		header, err := reader.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if header.Typeflag != tar.TypeReg {
+			t.Fatalf("%s is not a regular file entry", header.Name)
+		}
+		if !header.ModTime.Equal(stamp.Truncate(time.Second)) {
+			t.Errorf("%s modification time = %s, want %s", header.Name, header.ModTime.UTC(), stamp.Truncate(time.Second))
+		}
+		modes[header.Name] = header.Mode
+	}
+	want := map[string]int64{"app.py": 0644, "bin/server": 0755, "run.sh": 0755, "group-only": 0644}
+	if len(modes) != len(want) {
+		t.Fatalf("snapshot entries: %v", modes)
+	}
+	for name, mode := range want {
+		if modes[name] != mode {
+			t.Errorf("%s mode = %o, want %o", name, modes[name], mode)
+		}
+	}
+	later := stamp.Add(48 * time.Hour)
+	for _, name := range []string{"app.py", "run.sh"} {
+		if err := os.Chtimes(filepath.Join(workspace, name), later, later); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(filepath.Join(workspace, "run.sh"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, after, err := snapshot(workspace, "."); err != nil || after != before {
+		t.Fatalf("source digest follows time or mode: %s -> %s (%v)", before, after, err)
+	}
+}
+
 func TestSnapshotRejectsReplacedWorkspaceAndCancellation(t *testing.T) {
 	parent := t.TempDir()
 	workspace := filepath.Join(parent, "workspace")
@@ -447,5 +514,47 @@ func TestSnapshotRejectsReplacedWorkspaceAndCancellation(t *testing.T) {
 	_, _, err = snapshotContext(ctx, outside, ".")
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("snapshot cancellation not respected: %v", err)
+	}
+}
+
+func TestPublishedSnapshotKeepsBusinessUploadsAndOmitsSystemFiles(t *testing.T) {
+	workspace := t.TempDir()
+	for name, data := range map[string]string{
+		"agent/.pogo/uploads/attachment.pdf": "host", "agent/.pogo-workflows/run.json": "host", "agent/.pogo-office-stage": "host",
+		"agent/.github/workflows/build.yml": "source", "agent/public/uploads/logo.svg": "source", "agent/uploads/user.txt": "source",
+		"agent/uploads/.cache/sessions/room.json": `["uploads/report.pdf"]`, "agent/uploads/report.pdf": "host",
+	} {
+		loc := filepath.Join(workspace, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(loc), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(loc, []byte(data), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for project, want := range map[string]string{"agent": ".github/workflows/build.yml,public/uploads/logo.svg,uploads/user.txt", "agent/uploads": "user.txt"} {
+		archive, _, err := snapshot(workspace, project)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reader := tar.NewReader(bytes.NewReader(archive))
+		var names []string
+		for {
+			h, err := reader.Next()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			names = append(names, h.Name)
+		}
+		if strings.Join(names, ",") != want {
+			t.Errorf("publishing %s included %v, want %s", project, names, want)
+		}
+	}
+	for _, dir := range []string{"agent/.pogo/uploads", "agent/.pogo-workflows", "agent/uploads/.cache/sessions"} {
+		_, _, err := snapshot(workspace, dir)
+		requireCode(t, err, "INVALID_PROJECT_ROOT")
 	}
 }

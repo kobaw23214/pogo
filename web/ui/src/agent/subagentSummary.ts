@@ -87,11 +87,12 @@ export function subagentSummary(input: SubagentSummaryInput): SubagentSummary {
   const resultText = background ? nonempty(notice?.result) : nonempty(input.result?.text);
   const error = nonempty(input.bgTask?.error) ?? (notice?.failed ? nonempty(notice.error) : undefined) ?? nonempty(end?.error)
     ?? (!background && input.result?.is_error ? nonempty(input.result.text) : undefined);
-  const session = nonempty(details?.session) ?? nonempty((frames ?? []).find(frame => frame.session)?.session) ?? nonempty(notice?.transcript);
+  const header = frames?.find(frame => frame.type === "session");
+  const session = nonempty(details?.session) ?? nonempty(header?.session) ?? nonempty(notice?.transcript);
   return {
     task: nonempty(args.task) ?? nonempty(input.bgTask?.task) ?? nonempty(notice?.brief) ?? gt("subagentResult.taskFallback"),
     state, live, background, action, activeCount, recent, resultText, error,
-    childSession: childSessionId(session), agentId: details?.agent_id ?? notice?.agentId,
+    childSession: childSessionId(session), agentId: details?.agent_id ?? notice?.agentId ?? nonempty(header?.agent_id),
     runId: details?.run_id ?? details?.id ?? input.bgTask?.task_id,
     model: nonempty(details?.model) ?? nonempty((frames ?? []).find(frame => frame.model)?.model),
     mode: nonempty(details?.mode) ?? nonempty(args.mode) ?? nonempty(input.bgTask?.mode) ?? notice?.mode,

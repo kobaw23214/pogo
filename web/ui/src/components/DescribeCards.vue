@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import { vTip } from "@/components/base/tip";
 import { ref } from "vue";
 import { useI18n } from "vue-i18n";
-import { ArrowDown, Check, Loading, WarningFilled } from "@element-plus/icons-vue";
+import { Check, ChevronDown, Loading, WarningFilled } from "@/components/icons/lineIcons";
 import type { ImageDescribe } from "@/agent/useAgentStream";
 import { formatDuration } from "@/agent/timeline";
 
@@ -31,14 +32,14 @@ function toggle(ref: string) {
       <img class="describe-thumb" :src="urlFor(d.ref)" :alt="d.name" loading="lazy" />
       <div class="describe-main">
         <div class="describe-head">
-          <span class="describe-name" :title="d.name">{{ d.name }}</span>
+          <span class="describe-name" v-tip="d.name">{{ d.name }}</span>
           <span v-if="d.status === 'running'" class="describe-state">
             <el-icon class="is-loading"><Loading /></el-icon>
             {{ t("agentView.describe.running") }}…
           </span>
           <span v-else-if="d.status === 'done'" class="describe-state ok">
             <el-icon><Check /></el-icon>
-            {{ t("agentView.describe.done") }}<template v-if="d.durationMs"> · {{ formatDuration(d.durationMs) }}</template>
+            {{ t("agentView.describe.done") }}<template v-if="d.durationMs && formatDuration(d.durationMs)"> · {{ formatDuration(d.durationMs) }}</template>
           </span>
           <span v-else class="describe-state bad">
             <el-icon><WarningFilled /></el-icon>
@@ -46,7 +47,7 @@ function toggle(ref: string) {
           </span>
           <button v-if="d.text" class="describe-toggle" @click="toggle(d.ref)">
             {{ open[d.ref] ? t("agentView.describe.collapse") : t("agentView.describe.expand") }}
-            <el-icon class="describe-caret" :class="{ flipped: open[d.ref] }"><ArrowDown /></el-icon>
+            <el-icon class="describe-caret" :class="{ flipped: open[d.ref] }"><ChevronDown /></el-icon>
           </button>
         </div>
         <div v-if="d.error" class="describe-error">{{ d.error }}，{{ t("agentView.describe.fallback") }}</div>
@@ -67,7 +68,7 @@ function toggle(ref: string) {
 /* The step tag is the mental map (step 1 of 2), not a title: quiet caps that
    read as a label for the group below. */
 .describe-tag {
-  font-size: 11px;
+  font-size: var(--pg-font-note);
   letter-spacing: 0.02em;
   color: var(--el-text-color-secondary);
 }
@@ -77,7 +78,7 @@ function toggle(ref: string) {
   gap: 10px;
   padding: 8px 10px;
   border: 1px solid var(--el-border-color-lighter);
-  border-radius: 10px;
+  border-radius: var(--pg-radius-card);
   background: var(--el-fill-color-lighter);
 
   &.failed {
@@ -89,7 +90,7 @@ function toggle(ref: string) {
   width: 44px;
   height: 44px;
   object-fit: cover;
-  border-radius: 6px;
+  border-radius: var(--pg-radius-tag);
   flex: 0 0 auto;
 }
 
@@ -112,7 +113,7 @@ function toggle(ref: string) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--el-text-color-regular);
 }
 
@@ -121,15 +122,15 @@ function toggle(ref: string) {
   align-items: center;
   gap: 4px;
   flex: 0 0 auto;
-  font-size: 11px;
+  font-size: var(--pg-font-note);
   color: var(--el-text-color-secondary);
 
   &.ok {
-    color: var(--el-color-success);
+    color: var(--pg-success-text);
   }
 
   &.bad {
-    color: var(--el-color-warning);
+    color: var(--pg-warning-text);
   }
 }
 
@@ -142,7 +143,7 @@ function toggle(ref: string) {
   background: transparent;
   padding: 2px 4px;
   border-radius: 4px;
-  font-size: 11px;
+  font-size: var(--pg-font-note);
   color: var(--el-text-color-secondary);
   cursor: pointer;
   flex: 0 0 auto;
@@ -154,7 +155,7 @@ function toggle(ref: string) {
 }
 
 .describe-caret {
-  transition: transform 0.15s ease;
+  transition: transform var(--pg-dur-fast) var(--pg-ease);
 
   &.flipped {
     transform: rotate(180deg);
@@ -162,8 +163,8 @@ function toggle(ref: string) {
 }
 
 .describe-error {
-  font-size: 11px;
-  color: var(--el-color-warning);
+  font-size: var(--pg-font-note);
+  color: var(--pg-warning-text);
 }
 
 /* The description is progressive disclosure: collapsed behind the toggle,
@@ -173,9 +174,9 @@ function toggle(ref: string) {
   max-height: 180px;
   overflow: auto;
   padding: 6px 8px;
-  border-radius: 6px;
+  border-radius: var(--pg-radius-tag);
   background: var(--el-bg-color);
-  font-size: 12px;
+  font-size: 0.75rem;
   line-height: 1.6;
   color: var(--el-text-color-regular);
   white-space: pre-wrap;

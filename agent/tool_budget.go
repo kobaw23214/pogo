@@ -87,6 +87,15 @@ func (a *Agent) SetToolOutputBudget(cfg ToolOutputBudgetConfig) {
 
 func (a *Agent) activeContextEditConfig() ContextEditConfig {
 	cfg := a.contextEdit
+	cfg.images = a.clearedImageCost()
+	// The trial sizes of the working set (experiments.go), applied here so
+	// that they hold whatever sets the policy — the start, a model switch.
+	if a.experiments.ClearKeep > 0 {
+		cfg.Keep = a.experiments.ClearKeep
+	}
+	if a.experiments.ClearKeepTokens > 0 {
+		cfg.KeepTokens = a.experiments.ClearKeepTokens
+	}
 	if cfg.Trigger <= 0 && len(a.cleared) > 0 {
 		// A forced overflow recovery remains frozen even when automatic
 		// clearing is disabled. A late request must not resurrect its payloads.
@@ -104,18 +113,35 @@ func (a *Agent) resultViewAt(position toolResultPosition, original llm.Block) (c
 // persisted Text retain their original meaning; only this request's view uses
 // the bounded text and host-created recovery reference.
 func (a *Agent) cachedToolPrompt(messages []llm.Message) []llm.Message {
-	if a.toolOutputBudget.Disabled || len(a.toolResultViews) == 0 {
+	budgeted := !a.toolOutputBudget.Disabled && len(a.toolResultViews) > 0
+	if !budgeted && len(a.retiredSkillBlocks) == 0 && len(a.legacyBashHeaders) == 0 {
 		return messages
 	}
 	var out []llm.Message
 	for i, message := range messages {
 		copied := false
 		for j, block := range message.Content {
-			if block.Type != llm.BlockToolResult {
-				continue
-			}
-			view, ok := a.resultViewAt(toolResultPosition{i, j}, block)
-			if !ok || view.text == block.Text && view.resultID == block.ResultID {
+			if text, retired := a.retiredSkillBlocks[&message.Content[j]]; retired {
+				block.Text = text
+				block.InputSkill = ""
+				block.ResultID = ""
+			} else if block.Type == llm.BlockToolResult {
+				original := &message.Content[j]
+				if budgeted {
+					if view, ok := a.resultViewAt(toolResultPosition{i, j}, block); ok {
+						block.Text, block.ResultID = view.text, view.resultID
+					}
+				}
+				if header, old := a.legacyBashHeaders[original]; old {
+					prefix, _, _ := strings.Cut(original.Text, "\n")
+					if rest, ok := strings.CutPrefix(block.Text, prefix+"\n"); ok {
+						block.Text = header + "\n" + rest
+					}
+				}
+				if block.Text == original.Text && block.ResultID == original.ResultID {
+					continue
+				}
+			} else {
 				continue
 			}
 			if out == nil {
@@ -125,7 +151,7 @@ func (a *Agent) cachedToolPrompt(messages []llm.Message) []llm.Message {
 				out[i].Content = append([]llm.Block(nil), message.Content...)
 				copied = true
 			}
-			out[i].Content[j].Text, out[i].Content[j].ResultID = view.text, view.resultID
+			out[i].Content[j] = block
 		}
 	}
 	if out == nil {
@@ -192,7 +218,10 @@ func (a *Agent) cacheToolResults(ctx context.Context, calls, results []llm.Block
 			costs[i] = estimatedToolText(cached.text)
 		}
 	}
-	plan := planToolResultBudgetWhole(a.toolOutputBudget, max(int64(0), priorTokens), costs, failures, whole)
+	// The batch's images ride the next request however its text is cut, and
+	// they are not in priorTokens: the batch joins the history after this.
+	prior := toolBudgetAdd(max(int64(0), priorTokens), a.batchImageTokens(results))
+	plan := planToolResultBudgetWhole(a.toolOutputBudget, prior, costs, failures, whole)
 	if priorTokens >= 0 {
 		a.lastToolBudgetPlan = plan
 		a.lastToolBudgetMessage = messageIndex

@@ -54,6 +54,12 @@ func starterGenerationFiles(t *testing.T, dirs ...string) map[string][32]byte {
 			if err != nil {
 				return err
 			}
+			// The usage ledger records that a model call was made, which a
+			// generation does; it is neither the workspace nor Agent or
+			// session state (usage_ledger.go).
+			if entry.IsDir() && entry.Name() == ".usage" {
+				return filepath.SkipDir
+			}
 			if entry.IsDir() {
 				return nil
 			}
@@ -118,6 +124,10 @@ func TestStudioStarterGenerationUsesUnsavedDraftAndSelectedModelWithoutToolsOrWr
 	}
 	if after := starterGenerationFiles(t, h.mgr.cfg.Cwd, h.mgr.cfg.SessionDir); !reflect.DeepEqual(before, after) {
 		t.Fatal("unsaved generation wrote workspace or persisted Agent/session state")
+	}
+	// What it did write is the call, to the usage ledger: it spent on a line.
+	if day := h.mgr.usage.todayDay(); usageTotal(h.mgr.usage.rows(day, day, nil)).Calls != 1 {
+		t.Fatalf("the generation's call is not in the usage ledger: %+v", h.mgr.usage.rows(day, day, nil))
 	}
 	if len(h.mgr.studio.list(true)) != 0 {
 		t.Fatal("unsaved generation created an Agent")
@@ -359,11 +369,18 @@ func TestStudioStarterGenerationAuthenticationAndBodyBounds(t *testing.T) {
 	if len(cap.clientModels()) != 0 {
 		t.Fatal("invalid HTTP request reached model")
 	}
+	// Every account drafts its own Agents now (studio_owners.go), so an
+	// ordinary account may generate starters for its draft; anonymous may not.
 	mu := newMultiuserHarness(t, scriptedTurns(textTurn(generatedStarterJSON(2))))
 	resp = mu.doAs(aliceToken, http.MethodPost, studioStarterGenerateRoute, studioBody(starterGenerationBody(nil)))
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("non-admin generated: %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("account generated: %d, want 200", resp.StatusCode)
+	}
+	resp = mu.doAs("", http.MethodPost, studioStarterGenerateRoute, studioBody(starterGenerationBody(nil)))
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("anonymous generated: %d, want 401", resp.StatusCode)
 	}
 }
 
@@ -476,5 +493,37 @@ func TestStudioStarterGenerationNeverExecutesModelToolCallsOrPartialOutput(t *te
 				t.Fatal("bad model output caused an implicit repair/fallback call")
 			}
 		})
+	}
+}
+
+// An opening suggestion's icon says what the task is about. The generator used
+// to be offered a robot and a wand, and reached for them: a little robot on
+// every suggestion, which says only that the suggestion goes to an AI. Both
+// names stay valid for files that already carry them.
+func TestStarterGeneratorIsNotOfferedMarksThatOnlySayAI(t *testing.T) {
+	offered := studioStarterSystem[strings.Index(studioStarterSystem, "从以下集合选择："):]
+	offered = offered[:strings.Index(offered, "。")]
+	names := map[string]bool{}
+	for _, name := range strings.Split(strings.TrimPrefix(offered, "从以下集合选择："), ",") {
+		names[strings.TrimSpace(name)] = true
+	}
+	for _, name := range []string{"robot", "wand"} {
+		if names[name] {
+			t.Errorf("the generator is offered %q", name)
+		}
+		if !skills.StarterIconOK(name) {
+			t.Errorf("%q is no longer a valid icon; files that carry it would stop loading", name)
+		}
+	}
+	if len(names) != 48 || !names["message"] || !names["search"] || !names["download"] {
+		t.Errorf("offered %d icons: %v", len(names), names)
+	}
+	for name := range names {
+		if !skills.StarterIconOK(name) {
+			t.Errorf("the generator is offered %q, which the server would reject", name)
+		}
+	}
+	if !strings.Contains(studioStarterSystem, "拿不准就用 message") {
+		t.Error("the generator is not told what to use when unsure")
 	}
 }

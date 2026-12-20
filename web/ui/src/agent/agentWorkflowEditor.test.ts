@@ -13,6 +13,21 @@ function fixture(): AgentWorkflowDefinition {
 }
 
 describe('typed workflow inputs and explicit node resources', () => {
+  it('treats a missing start mode as manual and saves mode changes as independent metadata', () => {
+    const original = fixture();
+    const explicit = { ...original, start_mode: 'manual' as const };
+    expect(sameWorkflowContent(original, explicit)).toBe(true);
+    expect(workflowEditOperations(original, explicit)).toEqual([]);
+    const dataflow = { ...original, start_mode: 'dataflow' as const };
+    expect(workflowEditOperations(original, dataflow)).toEqual([{ op: 'set_metadata', start_mode: 'dataflow' }]);
+    expect(workflowEditOperations(dataflow, explicit)).toEqual([{ op: 'set_metadata', start_mode: 'manual' }]);
+    expect(workflowChanges(original, dataflow)).toContainEqual({ kind: 'changed', field: 'start_mode', before: 'manual', after: 'dataflow' });
+    const merged = mergeWorkflowEdits(original, dataflow, { ...original, name: 'renamed' });
+    expect(merged.conflicts).toEqual([]);
+    expect(merged.definition).toMatchObject({ name: 'renamed', start_mode: 'dataflow' });
+    expect(mergeWorkflowEdits(original, original, dataflow).definition.start_mode).toBe('dataflow');
+  });
+
   it('treats legacy unspecified types as text while retaining typed edits and binding removals in patches', () => {
     const base = fixture(), typed = cloneWorkflowDefinition(base);
     typed.inputs![0]!.type = 'text'; expect(sameWorkflowContent(base, typed)).toBe(true);

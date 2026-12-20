@@ -140,7 +140,7 @@ func TestNativeBrowserRealRuntime(t *testing.T) {
 		t.Fatalf("view/detail caused website request replay: %d login GETs", reads)
 	}
 	denied, err := browserTool.Execute(ctx, json.RawMessage(`{"action":"devtools","method":"Target.getTargets"}`))
-	if err != nil || !strings.Contains(denied.Text, "DEVTOOLS_METHOD_DENIED") {
+	if err == nil || !strings.Contains(denied.Text, "DEVTOOLS_METHOD_DENIED") {
 		t.Fatalf("browser-global access crossed the bridge: %s %v", denied.Text, err)
 	}
 	// Resolve a worker through the public inventory, then send the exact opaque
@@ -176,7 +176,7 @@ func TestNativeBrowserRealRuntime(t *testing.T) {
 	}
 	foreignTool := &tools.Browser{Link: sb.Browser(), ImageMode: tools.BrowserImageNone}
 	foreignResult, err := foreignTool.Execute(ctx, workerArgs)
-	if err != nil || !strings.Contains(foreignResult.Text, "DEVTOOLS_TARGET_NOT_AVAILABLE") || strings.Contains(foreignResult.Text, "worker-via-go-bridge") {
+	if err == nil || !strings.Contains(foreignResult.Text, "DEVTOOLS_TARGET_NOT_AVAILABLE") || strings.Contains(foreignResult.Text, "worker-via-go-bridge") {
 		t.Fatalf("foreign worker target reached another session: %s %v", foreignResult.Text, err)
 	}
 	r = op(sa, map[string]any{"action": "navigate", "url": upstream.URL + "/"})

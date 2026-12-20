@@ -19,4 +19,15 @@ describe("website native browser entry", () => {
   it.each(["javascript:alert(1)", "file:///tmp/index.html", url + "?token=x", url + "#x", url.replace("http://", "http://secret@"), "http://example.com/", "http://example.com/_pogo/web/no/", url + "\n"])("rejects non-grant or altered URLs", candidate => {
     expect(websiteBrowserRequestCurrent({ ...request, url: candidate }, "s1", [site])).toBe(false);
   });
+  it("sends a standing service's page from whichever conversation is shown, and only while its sheet is there", () => {
+    const standing: DockTab = { id: "website:unit:unit-1", kind: "website", label: "Website", webUnitId: "unit-1", closable: true };
+    const own = { ...request, unitId: "unit-1" };
+    expect(websiteBrowserRequestCurrent(own, "s1", [standing])).toBe(true);
+    expect(websiteBrowserRequestCurrent(own, "s2", [standing])).toBe(false);
+    expect(websiteBrowserRequestCurrent(own, "s1", [])).toBe(false);
+    expect(websiteBrowserRequestCurrent({ ...own, unitId: "unit-2" }, "s1", [standing])).toBe(false);
+    // A conversation's sheet does not answer for a standing service, nor the other way round.
+    expect(websiteBrowserRequestCurrent(own, "s1", [site])).toBe(false);
+    expect(websiteBrowserRequestCurrent(request, "s1", [standing])).toBe(false);
+  });
 });

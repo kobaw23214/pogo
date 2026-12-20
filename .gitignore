@@ -6,8 +6,15 @@ apiKey.txt
 # stray copy that turned out to be an ar archive. Both are build artifacts.
 /pogo
 /web/pogo
+# The eval program, when it is built without -o: `go build ./cmd/assistant-eval`
+# leaves it here, and `go build` inside cmd/assistant-eval leaves it there.
+# Both have been committed by mistake. Build it somewhere else, as its README
+# does (-o /tmp/assistant-eval).
+/assistant-eval
+/cmd/assistant-eval/assistant-eval
 
 web/ui/node_modules/
+plugin-runtime/node_modules/
 
 # OS / editor cruft.
 .DS_Store
@@ -38,3 +45,4 @@ deploy.env
 
 # Repository-root dependencies installed by local browser tooling.
 /node_modules/
+/web/test-users.json

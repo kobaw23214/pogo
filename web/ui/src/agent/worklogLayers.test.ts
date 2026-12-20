@@ -73,7 +73,7 @@ describe("buildWorkLogRows", () => {
     expect(rows[0].detail).toBe("a.ts");
     expect(rows[1].verb).toBe("已执行");
     expect(rows[1].detail).toBe("go build ./...");
-    expect(rows[1].meta).toBe("3.2s");
+    expect(rows[1].meta).toBe("3 秒");
   });
 
   it("marks a failed command red, with its exit code, and opens it by default", () => {
@@ -88,7 +88,8 @@ describe("buildWorkLogRows", () => {
     expect(rows[0].kind).toBe("command");
     expect(rows[0].failed).toBe(true);
     expect(rows[0].defaultOpen).toBe(true);
-    expect(rows[0].meta).toBe("800ms · exit 2");
+    // Under a second there is no length worth writing; the exit code stands alone.
+    expect(rows[0].meta).toBe("exit 2");
   });
 
   it("keeps the full command on the row so the opened label completes into it", () => {
@@ -137,7 +138,7 @@ describe("buildWorkLogRows", () => {
     expect(rows[0].kind).toBe("change");
     expect(rows[0].verb).toBe("改动");
     expect(rows[0].detail).toContain("file.ts");
-    expect(rows[0].meta).toBe("+82 −14 · 1.2s");
+    expect(rows[0].meta).toBe("+82 −14 · 1 秒");
     expect(rows[1].kind).toBe("card");
   });
 
@@ -154,7 +155,7 @@ describe("buildWorkLogRows", () => {
       { c1: result("c1", { duration_ms: 800 }), c2: result("c2", { duration_ms: 500 }) },
     );
     expect(rows[0].kind).toBe("explore");
-    expect(rows[0].meta).toBe("1.3s");
+    expect(rows[0].meta).toBe("1 秒");
   });
 
   it("keeps thinking and mid-work prose as their own rows, the conclusion nowhere", () => {

@@ -4,17 +4,173 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
 	"net/textproto"
 	"net/url"
 	"nhooyr.io/websocket"
+	"reflect"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func testSeparatePathRouter(t *testing.T, app, main http.Handler) (*routerFixture, *http.Client) {
+	t.Helper()
+	preview := httptest.NewUnstartedServer(nil)
+	transport := &http.Transport{Proxy: nil, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", preview.Listener.Addr().String())
+	}}
+	client := &http.Client{Transport: transport, Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	f := testRouter(t, app, main, func(opts *RouterOptions) {
+		opts.PreviewMode, opts.PreviewDomain = "path", ""
+		opts.PublicOrigin = "http://192.168.1.10:19770"
+		opts.MainHosts = []string{"192.168.1.10:19770", "localhost:19770", "[::1]:19770"}
+		opts.PreviewOrigin = "http://192.168.1.10:19771"
+		opts.BrowserURLVerified = true
+		opts.ProbeClient = client
+	}, false)
+	f.public = f.router.origin.String()
+	preview.Config.Handler = f.router.PreviewHandler()
+	preview.Start()
+	t.Cleanup(func() { transport.CloseIdleConnections(); preview.Close() })
+	return f, client
+}
+
+func TestSeparatePathRouterIsolationAndGrant(t *testing.T) {
+	var mainCalls, appCalls atomic.Int32
+	f, client := testSeparatePathRouter(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		appCalls.Add(1)
+		if req.Header.Get("Cookie") != "" || req.Header.Get("Authorization") != "" || req.URL.RequestURI() != "/assets/app.js?x=1" {
+			t.Error("application received credentials or the wrong path")
+		}
+		_, _ = io.WriteString(w, "website")
+	}), http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { mainCalls.Add(1); _, _ = io.WriteString(w, "main") }))
+	grant := applyOpen(t, f, f.record())
+	u, _ := url.Parse(grant.PreviewURL)
+	parents := []string{"http://192.168.1.10:19770", "http://[::1]:19770", "http://localhost:19770"}
+	if u.Scheme+"://"+u.Host != "http://192.168.1.10:19771" || !strings.HasPrefix(u.Path, previewPathPrefix) || grant.CanonicalOrigin != "http://192.168.1.10:19771" || !reflect.DeepEqual(grant.AllowedParentOrigins, parents) || grant.BrowserURL == nil || *grant.BrowserURL != grant.PreviewURL {
+		t.Fatalf("unexpected separate-port grant: %+v", grant)
+	}
+	for _, candidate := range []string{u.Path, "/_pogo", "/_pogo/api", "/%5fpogo/web/" + strings.Repeat("a", 48) + "/", "/other/../_pogo/web/invalid/"} {
+		resp, _ := response(t, f.client, http.MethodGet, f.public+candidate, nil, nil)
+		if resp.StatusCode != 404 || resp.Header.Get("Content-Security-Policy") == "" {
+			t.Fatalf("main listener served namespace %q: %d", candidate, resp.StatusCode)
+		}
+	}
+	for _, candidate := range []string{"/", "/api/sessions", "/assets/app.js", "/_pogo", "/_pogo/web/invalid/", u.Path + "../api"} {
+		resp, _ := response(t, client, http.MethodGet, grant.CanonicalOrigin+candidate, nil, nil)
+		if resp.StatusCode != 404 || resp.Header.Get("Content-Security-Policy") == "" {
+			t.Fatalf("website listener served other path %q: %d", candidate, resp.StatusCode)
+		}
+	}
+	for _, host := range []string{"evil.invalid:19771", "192.168.1.11:19771", "localhost:19770", "localhost:19772"} {
+		resp, _ := response(t, client, http.MethodGet, "http://"+host+u.Path, nil, nil)
+		if resp.StatusCode != 404 || resp.Header.Get("Content-Security-Policy") == "" {
+			t.Fatalf("website listener accepted host %q", host)
+		}
+	}
+	if mainCalls.Load() != 0 || appCalls.Load() != 0 {
+		t.Fatal("rejected requests reached an upstream")
+	}
+	for _, host := range []string{"localhost:19771", "192.168.1.10:19771", "[::1]:19771"} {
+		address := "http://" + host + u.Path
+		resp, body := response(t, client, http.MethodGet, address+"assets/app.js?x=1", nil, map[string]string{"Cookie": "pogo=private", "Authorization": "Bearer private", "Origin": "http://evil.invalid"})
+		if resp.StatusCode != 200 || body != "website" {
+			t.Fatalf("configured website host %s: %d %q", host, resp.StatusCode, body)
+		}
+		policy := resp.Header.Get("Content-Security-Policy")
+		if !reflect.DeepEqual(cspDirective(policy, "frame-ancestors"), parents) || !reflect.DeepEqual(cspDirective(policy, "connect-src"), []string{address, strings.Replace(address, "http:", "ws:", 1)}) || !strings.Contains(policy, "sandbox allow-scripts allow-forms;") || strings.Contains(policy, "allow-same-origin") {
+			t.Fatalf("wrong website CSP: %s", policy)
+		}
+	}
+	resp, body := response(t, f.client, http.MethodGet, f.public+"/api/main", nil, nil)
+	if resp.StatusCode != 200 || body != "main" || mainCalls.Load() != 1 || appCalls.Load() != 3 {
+		t.Fatal("main or website upstream routing changed")
+	}
+}
+
+func TestSeparatePathRouterProbeAndRedirect(t *testing.T) {
+	var calls atomic.Int32
+	f, client := testSeparatePathRouter(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		calls.Add(1)
+		if req.URL.Path == "/health" {
+			return
+		}
+		w.Header().Set("Location", "/next?x=1")
+		w.WriteHeader(http.StatusFound)
+	}), nil)
+	rec := f.record()
+	rec.State, rec.Spec.HealthPath = "starting", "/health"
+	if err := f.router.Apply(context.Background(), rec); err != nil {
+		t.Fatal(err)
+	}
+	health, err := f.router.Probe(context.Background(), rec)
+	if err != nil || health.Result != "passed" || calls.Load() != 2 {
+		t.Fatalf("separate listener probe: %+v %v, calls=%d", health, err, calls.Load())
+	}
+	rec.State, rec.Revision = "ready", rec.Revision+1
+	grant := applyOpen(t, f, rec)
+	u, _ := url.Parse(grant.PreviewURL)
+	resp, _ := response(t, client, http.MethodGet, "http://localhost:19771"+u.Path+"folder/page", nil, nil)
+	if resp.StatusCode != 302 || resp.Header.Get("Location") != u.Path+"next?x=1" {
+		t.Fatalf("redirect escaped website prefix: %d %q", resp.StatusCode, resp.Header.Get("Location"))
+	}
+}
+
+func TestSeparatePathRouterConfiguration(t *testing.T) {
+	base := RouterOptions{MainUpstream: "http://pogo:7777", MainHosts: []string{"localhost:19770"}, PublicOrigin: "http://localhost:19770", PreviewOrigin: "http://localhost:19771", PreviewMode: "path", AllowInsecureHTTP: true}
+	for _, tc := range []struct {
+		name   string
+		change func(*RouterOptions)
+	}{
+		{"same-port", func(o *RouterOptions) { o.PreviewOrigin = "http://127.0.0.1:19770" }},
+		{"main-authority", func(o *RouterOptions) { o.PreviewOrigin = o.PublicOrigin }},
+		{"subdomain", func(o *RouterOptions) { o.PreviewMode, o.PreviewDomain = "subdomain", "preview.example.test" }},
+		{"public-http", func(o *RouterOptions) { o.PreviewOrigin = "http://8.8.8.8:19771" }},
+		{"http-without-permission", func(o *RouterOptions) { o.PublicOrigin = "https://localhost:19770"; o.AllowInsecureHTTP = false }},
+		{"path", func(o *RouterOptions) { o.PreviewOrigin += "/app" }},
+		{"query", func(o *RouterOptions) { o.PreviewOrigin += "?x=1" }},
+		{"user", func(o *RouterOptions) { o.PreviewOrigin = "http://user@localhost:19771" }},
+		{"port", func(o *RouterOptions) { o.PreviewOrigin = "http://localhost:65536" }},
+		{"too-many-preview-hosts", func(o *RouterOptions) {
+			o.MainHosts = []string{"localhost:19770"}
+			for i := 0; i < 255; i++ {
+				o.MainHosts = append(o.MainHosts, "alias"+strconv.Itoa(i)+":19770")
+			}
+			o.PreviewOrigin = "http://127.0.0.1:19771"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := base
+			tc.change(&opts)
+			if r, err := NewRouter(opts); err == nil {
+				r.Close()
+				t.Fatal("invalid separate preview configuration accepted")
+			}
+		})
+	}
+	r, err := NewRouter(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Close()
+	base.PreviewOrigin = ""
+	r, err = NewRouter(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	w := httptest.NewRecorder()
+	r.PreviewHandler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, base.PublicOrigin+"/", nil))
+	if w.Code != 404 {
+		t.Fatal("unused preview handler served content")
+	}
+}
 
 func testPathRouter(t *testing.T, app, main http.Handler, secure bool) *routerFixture {
 	t.Helper()

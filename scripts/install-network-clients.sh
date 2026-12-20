@@ -8,7 +8,7 @@ clickhouse_version="${POGO_CLICKHOUSE_CLIENT_VERSION:-26.8.25.14}"
 apt-get update
 apt-get install -y --no-install-recommends \
   ca-certificates curl gnupg openssl \
-  openssh-client postgresql-client default-mysql-client lftp wget \
+  openssh-client sshpass postgresql-client default-mysql-client lftp wget \
   iputils-ping iproute2 netcat-openbsd bind9-dnsutils traceroute
 
 # Use the official signed LTS repository, including its native ARM64 packages.
@@ -42,7 +42,7 @@ install -m 0755 /usr/local/lib/pogo/clickhouse-client-compat /usr/local/bin/clic
 test -x /usr/local/bin/clickhouse-client
 sh -n /usr/local/lib/pogo/clickhouse-client-compat
 
-for client in curl wget ssh scp sftp psql mysql mariadb clickhouse-client lftp \
+for client in curl wget ssh sshpass scp sftp psql mysql mariadb clickhouse-client lftp \
   ping ip nc dig traceroute openssl; do
   command -v "$client" >/dev/null
 done

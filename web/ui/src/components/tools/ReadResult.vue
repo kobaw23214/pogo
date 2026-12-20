@@ -40,22 +40,22 @@ const nextOffset = computed(() => props.details.first_line + props.details.shown
 .meta {
   display: flex;
   gap: 10px;
-  font-size: 11px;
+  font-size: var(--pg-font-note);
   color: var(--el-text-color-secondary);
   margin-bottom: 4px;
 }
 
 .warn {
-  color: var(--el-color-warning);
+  color: var(--pg-warning-text);
 }
 
 .more {
   margin-top: 6px;
   border: 1px solid var(--el-border-color);
   background: transparent;
-  color: var(--el-color-primary);
+  color: var(--pg-accent-text);
   border-radius: 4px;
-  font-size: 11px;
+  font-size: var(--pg-font-note);
   padding: 3px 8px;
   cursor: pointer;
 }

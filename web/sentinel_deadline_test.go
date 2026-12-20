@@ -39,9 +39,6 @@ func TestSentinelHostPersistsRelativeDeadlineAndRegistrationReceipt(t *testing.T
 	if err != nil || saved.Spec.ExpiresAt != w.Spec.ExpiresAt {
 		t.Fatalf("deadline not durable: %+v %v", saved, err)
 	}
-	if !strings.HasPrefix(result.Text, `{"notice":`) || result.Details.(map[string]any)["background_handoff"] == nil {
-		t.Fatal("handoff missing")
-	}
 }
 
 func TestSentinelDeadlineTickRetiresWorkDuringMaintenance(t *testing.T) {

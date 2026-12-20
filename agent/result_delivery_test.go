@@ -91,7 +91,7 @@ func TestInitialResultDeliveryThroughAgentKeepsHistoryAndRecovery(t *testing.T) 
 			prepared := registry.PrepareResult(ctx, action.name, output, nil)
 			client := &deliveryModelClient{fakeClient: &fakeClient{responses: []llm.Response{toolCalls(action.name)}}, model: "glm-delivery-fixture"}
 			cfg := ToolOutputBudgetConfig{ContextWindow: 128000, MaxOutputTokens: 1000, PerResultTokens: 8192, BatchTokens: 24576}
-			a := New(Config{Client: client, Registry: registry, Citations: true, ToolOutputBudget: cfg})
+			a := newWithEvidence(Config{Client: client, Registry: registry, Citations: true, ToolOutputBudget: cfg})
 			events := drain(a.Run(ctx, "Keep this observation for later; do not analyze it yet."))
 			if end := events[len(events)-1]; end.Err != nil {
 				t.Fatalf("first delivery failed: %+v", end)
@@ -124,7 +124,7 @@ func TestInitialResultDeliveryThroughAgentKeepsHistoryAndRecovery(t *testing.T) 
 			before, _ := json.Marshal(history)
 			// SetMessages reconstructs the same first-delivery policy using a
 			// fresh registry against the original durable host-selected scope.
-			resumed := New(Config{Client: &fakeClient{}, Registry: tools.New(options), Citations: true, ToolOutputBudget: cfg})
+			resumed := newWithEvidence(Config{Client: &fakeClient{}, Registry: tools.New(options), Citations: true, ToolOutputBudget: cfg})
 			resumed.SetMessages(history)
 			resumed.ensureToolHistoryBudgets(ctx)
 			reopened := deliveryResultBlocks(resumed.cachedToolPrompt(resumed.Messages()))
@@ -166,7 +166,7 @@ func TestInitialResultDeliveryReaderPageStaysAuthoritative(t *testing.T) {
 		t.Fatal(err)
 	}
 	client := &fakeClient{responses: []llm.Response{{StopReason: llm.StopToolUse, Message: llm.Message{Role: llm.RoleAssistant, Content: []llm.Block{{Type: llm.BlockToolUse, ID: "exact-read", Name: tools.ToolResultReadName, Input: args}}}}}}
-	a := New(Config{Client: client, Registry: registry, ToolOutputBudget: ToolOutputBudgetConfig{PerResultTokens: 8192, BatchTokens: 24576}})
+	a := newWithEvidence(Config{Client: client, Registry: registry, ToolOutputBudget: ToolOutputBudgetConfig{PerResultTokens: 8192, BatchTokens: 24576}})
 	events := drain(a.Run(ctx, "Read the requested saved bytes."))
 	if end := events[len(events)-1]; end.Err != nil {
 		t.Fatalf("saved-result read failed: %+v", end)
@@ -185,7 +185,7 @@ func TestInitialResultDeliveryHostInlinePreferenceStillRespectsModelBudget(t *te
 	options.ResultDelivery = tools.ResultDeliveryPolicy{Mode: tools.ResultDeliveryInline}
 	registry := tools.New(options)
 	client := &fakeClient{responses: []llm.Response{toolCalls(action.name)}}
-	a := New(Config{Client: client, Registry: registry, ToolOutputBudget: ToolOutputBudgetConfig{PerResultTokens: 32768, BatchTokens: 32768}})
+	a := newWithEvidence(Config{Client: client, Registry: registry, ToolOutputBudget: ToolOutputBudgetConfig{PerResultTokens: 32768, BatchTokens: 32768}})
 	events := drain(a.Run(ctx, "Keep the host-selected inline observation."))
 	if end := events[len(events)-1]; end.Err != nil {
 		t.Fatal(end.Err)

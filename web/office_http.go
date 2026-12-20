@@ -115,6 +115,13 @@ func (s *Server) officeConversation(w http.ResponseWriter, r *http.Request, id s
 		officeHTTPError(w, officeFail(404, "CONVERSATION_NOT_FOUND", "会话不存在。"))
 		return nil, false
 	}
+	// The Office canvas is an editor. A room's viewer reads its documents
+	// through the file preview and opens none here; listing what is open and
+	// reading a document's versions stay available.
+	if r.Method != http.MethodGet && s.roomViewer(r, id) {
+		officeHTTPError(w, officeFail(403, "READ_ONLY_MEMBER", "观察者只能查看，不能打开或编辑文档。"))
+		return nil, false
+	}
 	session, err := s.mgr.Get(id)
 	if err != nil {
 		officeHTTPError(w, officeFail(404, "CONVERSATION_NOT_FOUND", "会话不存在。"))
@@ -145,6 +152,17 @@ func (s *Server) officeForRequest(w http.ResponseWriter, r *http.Request) (*offi
 	var owner *identity.Scope
 	if scope, ok := s.ownerScope(r); ok {
 		owner = &scope
+	}
+	// A group conversation's documents belong to the room, so every member
+	// works on them as the room; membership is what ownsSession checks.
+	if document != nil && document.owner != nil && document.owner.IsRoom() && s.ownsSession(r, document.conversationID) {
+		owner = document.owner
+		// Whatever the method: reading an open document's editor config is
+		// what hands out the right to edit it.
+		if s.roomViewer(r, document.conversationID) {
+			officeHTTPError(w, officeFail(403, "READ_ONLY_MEMBER", "观察者只能查看，不能打开或编辑文档。"))
+			return nil, false
+		}
 	}
 	if document == nil || !officeSameOwner(document.owner, owner) || (!document.readOnly && !s.ownsSession(r, document.conversationID)) {
 		officeHTTPError(w, officeFail(404, "DOCUMENT_NOT_FOUND", "文档会话不存在。"))

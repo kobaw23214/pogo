@@ -1,0 +1,211 @@
+// The built-in skills, as people see them: a name to read (the internal one is
+// "agent-workflows"), one line for a card or a row, and when the Agent reaches
+// for it. Keyed by the skill's internal name; a skill that is not listed here
+// — anything a user uploaded — shows the name and description it came with.
+// All eight languages live in this file, which keeps the namespace out of the
+// per-language JSON packs.
+export default {
+  namespace: "skillCatalog",
+  messages: {
+    "zh-CN": {
+      names: {
+        office: "办公文档", "browser-use": "浏览器", "skill-creator": "技能制作",
+        "agent-workflows": "工作流", "web-development": "网页开发", "web-drawing": "图表与长文",
+        "work-report": "工作报表",
+      },
+      summaries: {
+        office: "读写 Word、Excel、PDF",
+        "browser-use": "打开网页、点按、核对结果",
+        "skill-creator": "把做熟的流程存成技能",
+        "agent-workflows": "把固定的步骤编成流程来跑",
+        "web-development": "做网页和网站，可以预览",
+        "web-drawing": "在回答里画图表、排版",
+        "work-report": "把报表做成一页能分享、能打印的网页",
+      },
+      whenUsed: {
+        office: "你让它看或改 Word、Excel、PDF 文件的时候。",
+        "browser-use": "你给了网址，或者事情要在网页上点按、登录、核对的时候。",
+        "skill-creator": "你说“把这个流程存下来，以后照着做”的时候。",
+        "agent-workflows": "同一串步骤要反复做，或者要分支、并行、等你确认的时候。",
+        "web-development": "你要一个网页、一个小工具或者一个能打开的网站的时候。",
+        "web-drawing": "回答里需要图表、公式、流程图，或者一份排好版的长文的时候。",
+        "work-report": "你要网页版的工作报表、要发给别人或打印出来的时候。",
+      },
+    },
+    "zh-TW": {
+      names: {
+        office: "辦公文件", "browser-use": "瀏覽器", "skill-creator": "技能製作",
+        "agent-workflows": "工作流程", "web-development": "網頁開發", "web-drawing": "圖表與長文",
+        "work-report": "工作報表",
+      },
+      summaries: {
+        office: "讀寫 Word、Excel、PDF",
+        "browser-use": "開啟網頁、點按、核對結果",
+        "skill-creator": "把做熟的流程存成技能",
+        "agent-workflows": "把固定的步驟編成流程來跑",
+        "web-development": "做網頁和網站，可以預覽",
+        "web-drawing": "在回答裡畫圖表、排版",
+        "work-report": "把報表做成一頁能分享、能列印的網頁",
+      },
+      whenUsed: {
+        office: "你讓它看或改 Word、Excel、PDF 檔案的時候。",
+        "browser-use": "你給了網址，或者事情要在網頁上點按、登入、核對的時候。",
+        "skill-creator": "你說「把這個流程存下來，以後照著做」的時候。",
+        "agent-workflows": "同一串步驟要反覆做，或者要分支、平行、等你確認的時候。",
+        "web-development": "你要一個網頁、一個小工具或者一個能開啟的網站的時候。",
+        "web-drawing": "回答裡需要圖表、公式、流程圖，或者一份排好版的長文的時候。",
+        "work-report": "你要網頁版的工作報表、要傳給別人或列印出來的時候。",
+      },
+    },
+    en: {
+      names: {
+        office: "Office documents", "browser-use": "Browser", "skill-creator": "Skill maker",
+        "agent-workflows": "Workflows", "web-development": "Web development", "web-drawing": "Charts and long documents",
+        "work-report": "Work report",
+      },
+      summaries: {
+        office: "Reads and edits Word, Excel and PDF",
+        "browser-use": "Opens pages, clicks, and checks the result",
+        "skill-creator": "Saves a proven procedure as a skill",
+        "agent-workflows": "Runs fixed steps as a repeatable flow",
+        "web-development": "Builds web pages and sites, with a preview",
+        "web-drawing": "Draws charts and lays out long answers",
+        "work-report": "Turns a report into a web page to share or print",
+      },
+      whenUsed: {
+        office: "When you ask it to read or change a Word, Excel or PDF file.",
+        "browser-use": "When you give it a web address, or the job means clicking, signing in or checking something on a page.",
+        "skill-creator": "When you say “save this procedure and follow it next time”.",
+        "agent-workflows": "When the same steps come up again and again, or need branches, parallel work, or your confirmation.",
+        "web-development": "When you want a web page, a small tool, or a site you can open.",
+        "web-drawing": "When an answer needs a chart, a formula, a flowchart, or a long document laid out properly.",
+        "work-report": "When you want a work report as a web page, to send or print.",
+      },
+    },
+    ja: {
+      names: {
+        office: "オフィス文書", "browser-use": "ブラウザ", "skill-creator": "スキル作成",
+        "agent-workflows": "ワークフロー", "web-development": "ウェブ開発", "web-drawing": "図表と長文",
+        "work-report": "作業レポート",
+      },
+      summaries: {
+        office: "Word、Excel、PDF を読み書きします",
+        "browser-use": "ページを開き、クリックし、結果を確かめます",
+        "skill-creator": "うまくいった手順をスキルとして保存します",
+        "agent-workflows": "決まった手順をフローにして実行します",
+        "web-development": "ウェブページやサイトを作り、プレビューできます",
+        "web-drawing": "回答に図表を描き、レイアウトを整えます",
+        "work-report": "レポートを共有・印刷できるウェブページにします",
+      },
+      whenUsed: {
+        office: "Word、Excel、PDF ファイルを読ませたり直させたりするとき。",
+        "browser-use": "URL を渡したとき、またはページ上でのクリック、ログイン、確認が必要なとき。",
+        "skill-creator": "「この手順を保存して、次からそのとおりにして」と頼むとき。",
+        "agent-workflows": "同じ手順を何度も繰り返すとき、または分岐、並行処理、あなたの確認が必要なとき。",
+        "web-development": "ウェブページ、小さなツール、開けるサイトが欲しいとき。",
+        "web-drawing": "回答に図表、数式、フローチャート、またはきちんと組んだ長文が必要なとき。",
+        "work-report": "作業レポートをウェブページにしたいとき、送ったり印刷したりするとき。",
+      },
+    },
+    ko: {
+      names: {
+        office: "오피스 문서", "browser-use": "브라우저", "skill-creator": "스킬 만들기",
+        "agent-workflows": "워크플로", "web-development": "웹 개발", "web-drawing": "차트와 긴 글",
+        "work-report": "업무 보고서",
+      },
+      summaries: {
+        office: "Word, Excel, PDF를 읽고 씁니다",
+        "browser-use": "페이지를 열고, 누르고, 결과를 확인합니다",
+        "skill-creator": "잘 된 절차를 스킬로 저장합니다",
+        "agent-workflows": "정해진 단계를 흐름으로 묶어 실행합니다",
+        "web-development": "웹 페이지와 사이트를 만들고 미리 볼 수 있습니다",
+        "web-drawing": "답변에 차트를 그리고 글을 조판합니다",
+        "work-report": "보고서를 공유하고 인쇄할 수 있는 웹 페이지로 만듭니다",
+      },
+      whenUsed: {
+        office: "Word, Excel, PDF 파일을 읽거나 고치라고 할 때.",
+        "browser-use": "웹 주소를 주었거나, 페이지에서 누르고 로그인하고 확인해야 하는 일일 때.",
+        "skill-creator": "“이 절차를 저장해 두고 다음부터 그대로 해 줘”라고 할 때.",
+        "agent-workflows": "같은 단계를 여러 번 반복하거나, 분기, 병렬 처리, 사용자 확인이 필요할 때.",
+        "web-development": "웹 페이지, 작은 도구, 열어 볼 수 있는 사이트가 필요할 때.",
+        "web-drawing": "답변에 차트, 수식, 순서도 또는 잘 조판된 긴 글이 필요할 때.",
+        "work-report": "업무 보고서를 웹 페이지로 받거나, 보내거나 인쇄하고 싶을 때.",
+      },
+    },
+    de: {
+      names: {
+        office: "Office-Dokumente", "browser-use": "Browser", "skill-creator": "Skill-Erstellung",
+        "agent-workflows": "Workflows", "web-development": "Webentwicklung", "web-drawing": "Diagramme und lange Texte",
+        "work-report": "Arbeitsbericht",
+      },
+      summaries: {
+        office: "Liest und bearbeitet Word, Excel und PDF",
+        "browser-use": "Öffnet Seiten, klickt und prüft das Ergebnis",
+        "skill-creator": "Speichert ein bewährtes Vorgehen als Skill",
+        "agent-workflows": "Führt feste Schritte als wiederholbaren Ablauf aus",
+        "web-development": "Baut Webseiten und Sites, mit Vorschau",
+        "web-drawing": "Zeichnet Diagramme und setzt lange Antworten",
+        "work-report": "Macht aus einem Bericht eine Webseite zum Teilen und Drucken",
+      },
+      whenUsed: {
+        office: "Wenn es eine Word-, Excel- oder PDF-Datei lesen oder ändern soll.",
+        "browser-use": "Wenn Sie eine Webadresse nennen oder die Aufgabe Klicken, Anmelden oder Prüfen auf einer Seite verlangt.",
+        "skill-creator": "Wenn Sie sagen „speichere dieses Vorgehen und halte dich beim nächsten Mal daran“.",
+        "agent-workflows": "Wenn dieselben Schritte immer wieder anfallen oder Verzweigungen, parallele Arbeit oder Ihre Bestätigung brauchen.",
+        "web-development": "Wenn Sie eine Webseite, ein kleines Werkzeug oder eine Site zum Öffnen möchten.",
+        "web-drawing": "Wenn eine Antwort ein Diagramm, eine Formel, ein Flussdiagramm oder einen sauber gesetzten langen Text braucht.",
+        "work-report": "Wenn Sie einen Arbeitsbericht als Webseite möchten, zum Weitergeben oder Drucken.",
+      },
+    },
+    fr: {
+      names: {
+        office: "Documents bureautiques", "browser-use": "Navigateur", "skill-creator": "Création de compétences",
+        "agent-workflows": "Workflows", "web-development": "Développement web", "web-drawing": "Graphiques et longs documents",
+        "work-report": "Rapport de travail",
+      },
+      summaries: {
+        office: "Lit et modifie Word, Excel et PDF",
+        "browser-use": "Ouvre des pages, clique et vérifie le résultat",
+        "skill-creator": "Enregistre une procédure éprouvée comme compétence",
+        "agent-workflows": "Exécute des étapes fixes comme un flux répétable",
+        "web-development": "Construit des pages et des sites web, avec aperçu",
+        "web-drawing": "Dessine des graphiques et met en page les longues réponses",
+        "work-report": "Fait d’un rapport une page web à partager ou imprimer",
+      },
+      whenUsed: {
+        office: "Quand vous lui demandez de lire ou de modifier un fichier Word, Excel ou PDF.",
+        "browser-use": "Quand vous lui donnez une adresse web, ou que la tâche demande de cliquer, de se connecter ou de vérifier quelque chose sur une page.",
+        "skill-creator": "Quand vous dites « enregistre cette procédure et suis-la la prochaine fois ».",
+        "agent-workflows": "Quand les mêmes étapes reviennent sans cesse, ou qu’elles demandent des branches, du travail en parallèle ou votre confirmation.",
+        "web-development": "Quand vous voulez une page web, un petit outil ou un site que l’on peut ouvrir.",
+        "web-drawing": "Quand une réponse a besoin d’un graphique, d’une formule, d’un organigramme ou d’un long document bien mis en page.",
+        "work-report": "Quand vous voulez un rapport de travail en page web, pour l’envoyer ou l’imprimer.",
+      },
+    },
+    es: {
+      names: {
+        office: "Documentos de oficina", "browser-use": "Navegador", "skill-creator": "Creación de habilidades",
+        "agent-workflows": "Flujos de trabajo", "web-development": "Desarrollo web", "web-drawing": "Gráficos y documentos largos",
+        "work-report": "Informe de trabajo",
+      },
+      summaries: {
+        office: "Lee y edita Word, Excel y PDF",
+        "browser-use": "Abre páginas, hace clic y comprueba el resultado",
+        "skill-creator": "Guarda un procedimiento probado como habilidad",
+        "agent-workflows": "Ejecuta pasos fijos como un flujo repetible",
+        "web-development": "Crea páginas y sitios web, con vista previa",
+        "web-drawing": "Dibuja gráficos y maqueta respuestas largas",
+        "work-report": "Convierte un informe en una página web para compartir o imprimir",
+      },
+      whenUsed: {
+        office: "Cuando le pides que lea o cambie un archivo de Word, Excel o PDF.",
+        "browser-use": "Cuando le das una dirección web, o la tarea exige hacer clic, iniciar sesión o comprobar algo en una página.",
+        "skill-creator": "Cuando dices «guarda este procedimiento y síguelo la próxima vez».",
+        "agent-workflows": "Cuando los mismos pasos se repiten una y otra vez, o necesitan ramas, trabajo en paralelo o tu confirmación.",
+        "web-development": "Cuando quieres una página web, una herramienta pequeña o un sitio que se pueda abrir.",
+        "web-drawing": "Cuando una respuesta necesita un gráfico, una fórmula, un diagrama de flujo o un documento largo bien maquetado.",
+        "work-report": "Cuando quieres un informe de trabajo como página web, para enviarlo o imprimirlo.",
+      },
+    },
+  },
+};

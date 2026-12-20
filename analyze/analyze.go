@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/yosukeno/pogo/llm"
 	"github.com/yosukeno/pogo/session"
 )
 
@@ -163,6 +164,9 @@ type record struct {
 type messageRecord struct {
 	Role    string        `json:"role"`
 	Content []blockRecord `json:"content"`
+	// Call is the model call that produced an assistant message, absent on
+	// transcripts written before it was recorded. See llm.CallStats.
+	Call *llm.CallStats `json:"call,omitempty"`
 }
 
 type blockRecord struct {

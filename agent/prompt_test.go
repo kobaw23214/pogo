@@ -41,6 +41,15 @@ func TestSystemPromptSaysWhatCannotBeBatched(t *testing.T) {
 	}
 }
 
+func TestSystemPromptDefaultsToRelativeWorkspacePaths(t *testing.T) {
+	p := SystemPrompt("/workspace")
+	for _, want := range []string{"use relative paths by default", "Never guess an absolute path", "working directory: /workspace"} {
+		if !strings.Contains(p, want) {
+			t.Errorf("missing workspace guidance %q", want)
+		}
+	}
+}
+
 // Guidance that belongs to one tool must not be in the prompt, because the prompt is
 // sent whether or not that tool is registered. A read-only subagent has no bash, and
 // telling it about a shell it cannot reach is both a lie and a tax on every turn.

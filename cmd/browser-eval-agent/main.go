@@ -317,7 +317,8 @@ func runAgent(parent context.Context, request input, client llm.Client, cfg conf
 	end.ToolSchemaSHA256 = hex.EncodeToString(hash[:])
 	end.SchemaBytes = len(schema)
 	a := agent.New(agent.Config{Client: measured, Registry: registry, SystemPrompt: selected.prompt, MaxTurns: request.MaxTurns, TokenBudget: request.TokenBudget, CostBudget: request.CostBudget, Price: cfg.Price, TimeBudget: time.Duration(request.TimeBudgetMS) * time.Millisecond, ToolExecution: tools.Sequential, ImageResolver: resolver,
-		ToolOutputBudget: agent.ToolOutputBudgetConfig{ContextWindow: cfg.ContextWindow, MaxOutputTokens: cfg.MaxTokens}})
+		ToolOutputBudget: agent.ToolOutputBudgetConfig{ContextWindow: cfg.ContextWindow, MaxOutputTokens: cfg.MaxTokens},
+		FinishChecks:     agent.EvidenceFinishChecks()})
 	started := map[string]time.Time{}
 	prompt := request.Prompt + "\n\nStarting page: " + request.StartURL + "\nThe evaluator already navigated this session. Observe its current state; do not repeat the initial navigation just to initialize it."
 	for event := range a.Run(ctx, prompt) {

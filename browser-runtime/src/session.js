@@ -416,17 +416,110 @@ export class BrowserSession {
       const isConnected = Object.getOwnPropertyDescriptor(Node.prototype, 'isConnected').get;
       const rootHost = Object.getOwnPropertyDescriptor(ShadowRoot.prototype, 'host').get;
       const animations = Document.prototype.getAnimations.bind(document);
+      // Document.getAnimations() omits animations whose target is inside a
+      // shadow tree; every observed shadow root is asked separately.
+      const rootAnimations = ShadowRoot.prototype.getAnimations;
       const playState = Object.getOwnPropertyDescriptor(Animation.prototype, 'playState').get;
       const Observer = MutationObserver, observe = MutationObserver.prototype.observe, takeRecords = MutationObserver.prototype.takeRecords, disconnect = MutationObserver.prototype.disconnect;
       const addListener = EventTarget.prototype.addEventListener, removeListener = EventTarget.prototype.removeEventListener;
       const observed = new WeakSet(), observers = new Map(), knownRoots = new WeakMap();
       const animationIDs = new WeakMap();
-      let nextAnimation = 0, animationSignature = '', revision = 0;
+      // Revision counters restart in every document. A per-document nonce keeps
+      // a navigated child frame from reproducing an earlier document's tuple.
+      const doc = Array.from(crypto.getRandomValues(new Uint8Array(9)), byte => byte.toString(16).padStart(2, '0')).join('');
+      // Full scans cost about 20-40 ns per element; 200k elements stay within
+      // a few milliseconds, so ordinary large pages keep complete coverage.
+      const scanBudget = 200000, maxRoots = 4096;
+      let nextAnimation = 0, animationSignature = '', revision = 0, running = [];
       let revisionCovered = true, needsFullScan = false, hooksCovered = true;
-      const bump = () => { revision++; };
+      // Change journal for the element picker. Every change still advances
+      // the revision. The journal additionally remembers when a change is
+      // confined to a known box: a style attribute edit touching only
+      // properties that move or repaint that element's own subtree ("mover"),
+      // or any change inside an <svg> (its box never depends on its content,
+      // a "region"). Every other mutation and every event-driven bump is
+      // unbounded: it may move anything in this document.
+      const getAttribute = Element.prototype.getAttribute;
+      const ownerSVG = Object.getOwnPropertyDescriptor(SVGElement.prototype, 'ownerSVGElement').get;
+      const parentNode = Object.getOwnPropertyDescriptor(Node.prototype, 'parentNode').get;
+      const nodeType = Object.getOwnPropertyDescriptor(Node.prototype, 'nodeType').get;
+      const namespace = Object.getOwnPropertyDescriptor(Element.prototype, 'namespaceURI').get;
+      const localName = Object.getOwnPropertyDescriptor(Element.prototype, 'localName').get;
+      const svgNS = 'http://www.w3.org/2000/svg';
+      const clock = performance.now.bind(performance);
+      const selfOnly = /^(transform|translate|rotate|scale|opacity|filter|backdrop-filter|color|background(-[a-z]+)*|border(-[a-z]+)*-color|outline(-[a-z]+)*|box-shadow|text-shadow|visibility|pointer-events|z-index|cursor|will-change|transition(-[a-z]+)*|animation(-[a-z]+)*|fill|fill-opacity|stroke(-[a-z]+)*|stop-color|stop-opacity|mix-blend-mode|isolation|caret-color|accent-color|text-decoration-color|column-rule-color)$/;
+      let changeSeq = 0, unboundedSeq = 0;
+      const movers = new Map(), regions = new Map();
+      const bump = () => { revision++; unboundedSeq = ++changeSeq; };
+      const declarations = text => {
+        const out = new Map(), source = String(text ?? '');
+        let depth = 0, quote = '', start = 0;
+        for (let index = 0; index <= source.length; index++) {
+          const char = source[index];
+          if (quote) { if (char === '\\') index++; else if (char === quote) quote = ''; continue; }
+          if (char === '"' || char === "'") quote = char;
+          else if (char === '(') depth++;
+          else if (char === ')') depth = Math.max(0, depth - 1);
+          else if (index === source.length || char === ';' && !depth) {
+            const part = source.slice(start, index), colon = part.indexOf(':');
+            if (colon > 0) out.set(part.slice(0, colon).trim().toLowerCase(), part.slice(colon + 1).trim());
+            start = index + 1;
+          }
+        }
+        return out;
+      };
+      const confinedStyle = (before, after) => {
+        const a = declarations(before), b = declarations(after);
+        for (const [name, value] of a) if (b.get(name) !== value && !selfOnly.test(name)) return false;
+        for (const [name, value] of b) if (a.get(name) !== value && !selfOnly.test(name)) return false;
+        return true;
+      };
+      const isElement = node => !!node && invoke(nodeType, node) === 1;
+      const isSVG = node => isElement(node) && invoke(namespace, node) === svgNS;
+      // Outermost <svg> around an SVG element (null for the outer <svg> itself
+      // and for HTML). Changes inside it cannot change its layout box.
+      const svgRegion = node => {
+        if (!isSVG(node)) return null;
+        let outer = null;
+        for (let owner = invoke(ownerSVG, node); owner; owner = invoke(ownerSVG, owner)) outer = owner;
+        return outer;
+      };
+      const remember = (map, node, at) => {
+        map.delete(node); map.set(node, { seq: changeSeq, at });
+        // Forgetting a box would forget a change: treat it as unbounded.
+        if (map.size > 256) { map.delete(map.keys().next().value); unboundedSeq = changeSeq; }
+      };
+      const journal = records => {
+        changeSeq++;
+        try {
+          const styleNext = new Map(), changedTo = new Map(), at = clock();
+          // The value a style record changed to is the next record's old value
+          // for that element, or the current attribute for the last one.
+          for (let index = records.length - 1; index >= 0; index--) {
+            const record = records[index];
+            if (record.type !== 'attributes' || record.attributeName !== 'style' || !isElement(record.target)) continue;
+            changedTo.set(record, styleNext.has(record.target) ? styleNext.get(record.target) : invoke(getAttribute, record.target, 'style'));
+            styleNext.set(record.target, record.oldValue);
+          }
+          for (const record of records) {
+            if (record.type === 'attributes' && record.attributeName === marker) continue;
+            const target = record.target;
+            if (record.type === 'attributes') {
+              if (changedTo.has(record) && confinedStyle(record.oldValue, changedTo.get(record))) { remember(movers, target, at); continue; }
+              const region = svgRegion(target);
+              if (region) { remember(regions, region, at); continue; }
+              unboundedSeq = changeSeq; continue;
+            }
+            const element = isElement(target) ? target : record.type === 'characterData' ? invoke(parentNode, target) : null;
+            const region = isSVG(element) ? svgRegion(element) ?? (invoke(localName, element) === 'svg' ? element : null) : null;
+            if (region) remember(regions, region, at);
+            else unboundedSeq = changeSeq;
+          }
+        } catch { unboundedSeq = changeSeq; }
+      };
       const events = ['scroll', 'animationstart', 'animationend', 'animationcancel', 'transitionrun', 'transitionend', 'transitioncancel', 'load', 'error'];
-      const processRecords = (records, budget = { left: 20000 }) => {
-        if (records.some(record => record.type !== 'attributes' || record.attributeName !== marker)) revision++;
+      const processRecords = (records, budget = { left: scanBudget }) => {
+        if (records.some(record => record.type !== 'attributes' || record.attributeName !== marker)) { revision++; journal(records); }
         for (const record of records) {
           if (record.type !== 'childList') continue;
           // Existing-host declarative roots can appear without an added host.
@@ -442,12 +535,12 @@ export class BrowserSession {
       };
       const observeRoot = root => {
         if (observed.has(root)) return;
-        if (observers.size >= 512) { needsFullScan = true; revisionCovered = false; return; }
+        if (observers.size >= maxRoots) { needsFullScan = true; revisionCovered = false; return; }
         observed.add(root);
-        if (root !== document) revision++;
+        if (root !== document) bump();
         const observer = new Observer(records => processRecords(records));
         observers.set(root, observer);
-        invoke(observe, observer, root, { subtree: true, attributes: true, childList: true, characterData: true });
+        invoke(observe, observer, root, { subtree: true, attributes: true, attributeOldValue: true, childList: true, characterData: true });
         // Scroll/animation events within Shadow DOM need a listener on that
         // root: non-composed events cannot reach the document listener.
         for (const event of events) invoke(addListener, root, event, bump, true);
@@ -472,7 +565,7 @@ export class BrowserSession {
           for (const event of events) invoke(removeListener, root, event, bump, true);
           observers.delete(root); observed.delete(root);
         }
-        const budget = { left: 20000 };
+        const budget = { left: scanBudget };
         for (const observer of observers.values()) {
           processRecords(invoke(takeRecords, observer), budget);
           if (budget.left < 0) break;
@@ -491,35 +584,45 @@ export class BrowserSession {
       // Preserve the original return value/throw behavior while observing it.
       wrapMethod(Element.prototype, 'attachShadow', root => {
         knownRoots.set(invoke(rootHost, root), root);
-        revision++; observeRoot(root);
-        const budget = { left: 20000 }; discoverRoot(root, budget);
+        bump(); observeRoot(root);
+        const budget = { left: scanBudget }; discoverRoot(root, budget);
         if (budget.left < 0) { needsFullScan = true; revisionCovered = false; }
       });
       // CSSOM mutators do not necessarily produce MutationObserver records.
       // These hooks conservatively dirty the revision without reading content.
       for (const name of ['insertRule', 'deleteRule', 'addRule', 'removeRule', 'replaceSync']) wrapMethod(CSSStyleSheet.prototype, name, bump);
       wrapMethod(CSSStyleSheet.prototype, 'replace', result => { bump(); invoke(then, resolvePromise(result), bump, bump); });
-      for (const name of ['setProperty', 'removeProperty']) wrapMethod(CSSStyleDeclaration.prototype, name, bump);
+      // An element's inline declaration (no parent rule) reflects into its style
+      // attribute, which the observers already record and classify; only rule
+      // declarations need the conservative hook.
+      const parentRule = Object.getOwnPropertyDescriptor(CSSStyleDeclaration.prototype, 'parentRule').get;
+      const ruleBump = (result, declaration) => { try { if (invoke(parentRule, declaration) === null) return; } catch {} bump(); };
+      for (const name of ['setProperty', 'removeProperty']) wrapMethod(CSSStyleDeclaration.prototype, name, ruleBump);
       const cssText = Object.getOwnPropertyDescriptor(CSSStyleDeclaration.prototype, 'cssText');
       if (cssText?.set) {
-        try { Object.defineProperty(CSSStyleDeclaration.prototype, 'cssText', { ...cssText, set(value) { invoke(cssText.set, this, value); bump(); } }); }
+        try { Object.defineProperty(CSSStyleDeclaration.prototype, 'cssText', { ...cssText, set(value) { invoke(cssText.set, this, value); ruleBump(undefined, this); } }); }
         catch { hooksCovered = false; }
       }
       const animationRevision = () => {
-        const active = animations();
+        const active = [...animations()];
+        if (rootAnimations) for (const root of observers.keys()) {
+          if (root !== document && invoke(isConnected, root)) for (const animation of invoke(rootAnimations, root)) active.push(animation);
+        }
         if (active.length > 256) revisionCovered = false;
-        const signature = active.slice(0, 256).map(animation => {
+        const states = active.slice(0, 256).map(animation => {
           if (!animationIDs.has(animation)) animationIDs.set(animation, ++nextAnimation);
-          return `${animationIDs.get(animation)}:${invoke(playState, animation)}`;
-        }).sort().join(',');
-        if (signature !== animationSignature) { animationSignature = signature; revision++; }
+          return [animation, invoke(playState, animation)];
+        });
+        running = states.filter(([, state]) => state === 'running').map(([animation]) => animation);
+        const signature = states.map(([animation, state]) => `${animationIDs.get(animation)}:${state}`).sort().join(',');
+        if (signature !== animationSignature) { animationSignature = signature; bump(); }
       };
       const readRevision = () => {
         flushRecords();
-        const budget = { left: 20000 };
+        const budget = { left: scanBudget };
         discoverRoot(document, budget);
         needsFullScan = budget.left < 0;
-        revisionCovered = !needsFullScan && hooksCovered && observers.size < 512;
+        revisionCovered = !needsFullScan && hooksCovered && observers.size < maxRoots;
         animationRevision();
         return revision;
       };
@@ -538,6 +641,21 @@ export class BrowserSession {
       Object.defineProperty(readRevision, 'covered', { value: () => revisionCovered });
       Object.defineProperty(readRevision, 'fast', { value: fastRevision });
       Object.defineProperty(readRevision, 'observes', { value: root => observed.has(root) });
+      Object.defineProperty(readRevision, 'doc', { value: doc });
+      // Running animations as of the last revision read, shadow trees included.
+      // The element picker bounds where they can be without scanning again.
+      Object.defineProperty(readRevision, 'animations', { value: () => [...running] });
+      // Change journal (call fast() first so pending records are journaled).
+      // changes(since) lists the confined boxes changed after a sequence
+      // number; any unbounded change since then makes the answer "unbounded".
+      // A box removed from the document went with an unbounded childList
+      // change, so forgetting it loses nothing and frees the detached subtree.
+      const live = map => { for (const node of [...map.keys()]) if (!invoke(isConnected, node)) map.delete(node); return map; };
+      const changedSince = (map, since) => { const out = []; for (const [node, entry] of live(map)) if (entry.seq > since) out.push(node); return out; };
+      const changedWithin = (map, ms) => { const out = [], limit = clock() - ms; for (const [node, entry] of live(map)) if (entry.at >= limit) out.push(node); return out; };
+      Object.defineProperty(readRevision, 'seq', { value: () => changeSeq });
+      Object.defineProperty(readRevision, 'changes', { value: since => ({ unbounded: unboundedSeq > since, movers: changedSince(movers, since), regions: changedSince(regions, since) }) });
+      Object.defineProperty(readRevision, 'recent', { value: ms => ({ movers: changedWithin(movers, ms), regions: changedWithin(regions, ms) }) });
       Object.defineProperty(globalThis, key, { value: readRevision, configurable: false, writable: false });
       let pointer = null, pointerSeq = 0;
       const observePointer = event => {
@@ -824,7 +942,7 @@ export class BrowserSession {
     if (meta && this.phase === 'ready' && meta.controlPhase !== 'closing') this.refreshNavigationHistory(meta);
     const control = this.controlFor(meta);
     return {
-      backend: 'native', control_scope: 'tab', ...(this.host?.displayMode === 'desktop' ? { display_mode: 'desktop' } : {}), context_ref: this.contextRef, viewed_tab: meta?.id ?? '', control: control.mode, control_epoch: control.epoch, generation: this.generation,
+      backend: 'native', control_scope: 'tab', context_ref: this.contextRef, viewed_tab: meta?.id ?? '', control: control.mode, control_epoch: control.epoch, generation: this.generation,
       agent_capabilities: { explicit_page_binding: true, page_collections: true },
       document_version: meta?.version ?? 0, version: this.version(meta), busy: this.phase !== 'ready' || control.phase !== 'ready' || Boolean(meta?.ownershipPending || meta?.linkNavigationPending) || this.operationTouches(meta) || this.contextBlocked(),
       pick_pending: Boolean(meta && this.picker.pending.has(meta)),
@@ -1044,16 +1162,20 @@ export class BrowserSession {
 
   async refreshRevision(observation = this.observation(), meta = this.observationPage(observation), { fast = false, unbounded = false } = {}) {
     const documentVersion = meta.version;
-    const revisions = [];
-    for (const frame of meta.page.frames()) {
+    const revisions = [], frames = meta.page.frames();
+    for (const frame of frames) {
       revisions.push(await this.readObservation(frame, 'revision', () => fast
-        ? frame.evaluate(key => { const probe = globalThis[key]; return { r: probe?.fast?.() ?? 0, covered: typeof probe?.fast === 'function' && (probe.covered?.() ?? false), x: scrollX, y: scrollY, w: innerWidth, h: innerHeight }; }, this.revisionKey)
-        : frame.evaluate(key => ({ r: globalThis[key]?.() ?? 0, covered: globalThis[key]?.covered?.() ?? false, x: scrollX, y: scrollY, w: innerWidth, h: innerHeight }), this.revisionKey), observation, { unbounded }));
+        ? frame.evaluate(key => { const probe = globalThis[key]; return { d: probe?.doc ?? '', r: probe?.fast?.() ?? 0, covered: typeof probe?.fast === 'function' && (probe.covered?.() ?? false), x: scrollX, y: scrollY, w: innerWidth, h: innerHeight }; }, this.revisionKey)
+        : frame.evaluate(key => ({ d: globalThis[key]?.doc ?? '', r: globalThis[key]?.() ?? 0, covered: globalThis[key]?.covered?.() ?? false, x: scrollX, y: scrollY, w: innerWidth, h: innerHeight }), this.revisionKey), observation, { unbounded }));
     }
     this.checkObservation(observation);
     if (this.pages.get(meta.id) !== meta || meta.page.isClosed() || meta.version !== documentVersion) throw new HTTPError(409, 'page changed during revision observation; inspect the current page');
     meta.revision = createHash('sha256').update(JSON.stringify(revisions)).digest('hex').slice(0, 20);
     meta.revisionCovered = revisions.every(revision => revision.covered);
+    // Per-frame tuples let the element picker compare only the frames that
+    // contain a pointer position (an advertisement frame elsewhere cannot
+    // move or cover it).
+    meta.revisionFrames = frames.map((frame, index) => [frame, revisions[index]]);
     return this.version(meta);
   }
 
@@ -1895,6 +2017,7 @@ export class BrowserSession {
       const afterOverlay = version ? await overlay(version) : null;
       this.checkObservation(observation);
       const after = version ? await revision() : null;
+      const tuples = meta.revisionFrames, covered = meta.revisionCovered;
       if (this.pages.get(meta.id) !== meta || meta.page.isClosed() || stamp !== this.frameIdentity(meta)) throw new HTTPError(409, 'page document changed while capturing frame; request a new frame');
       const currentViewport = this.viewport(meta);
       if (currentViewport.width !== viewport.width || currentViewport.height !== viewport.height) throw new HTTPError(409, 'page viewport changed while capturing frame; request a new frame');
@@ -1902,13 +2025,17 @@ export class BrowserSession {
       // Animations and frequently updating DOM can prevent a stable revision
       // indefinitely. Pixels from the same document remain useful to view,
       // but an empty version explicitly withholds all coordinate authority.
+      // Element selection still gets a picker version for every capture: an
+      // "unverified" one grants nothing by itself, and the picker certifies a
+      // fresh capture at the pointer instead (picker.readPreview).
       const selected = { identity: stamp, context_ref: this.contextRef, viewed_tab: meta.id, viewport };
-      if (!version || !after || version !== after) return { data, version: '', ...selected };
+      if (!version || !after || version !== after) return { data, version: '', pickVersion: this.picker.rememberFrame(meta, { identity: stamp, viewport }), ...selected };
+      const pickVersion = this.picker.rememberFrame(meta, { version, identity: stamp, viewport, frames: tuples, covered });
       const geometry = value => JSON.stringify([value.pointer, value.target, value.focus]);
       const stable = before?.tab_id === meta.id && afterOverlay?.tab_id === meta.id && sequence === this.activity.seq && geometry(before) === geometry(afterOverlay);
       // A pointer/focus change need not mutate the DOM. Keep the valid image,
       // but omit uncertain decorations instead of drawing them on wrong pixels.
-      return { data, version, ...selected, ...(stable ? { overlay: afterOverlay } : {}) };
+      return { data, version, pickVersion, ...selected, ...(stable ? { overlay: afterOverlay } : {}) };
     })();
     const flight = { stamp, promise: null };
     flight.promise = bounded(raw, 5000).catch(error => {

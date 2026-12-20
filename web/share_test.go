@@ -31,7 +31,7 @@ func writeShareableSession(t *testing.T, dir string) string {
 		{Role: llm.RoleAssistant, Content: []llm.Block{
 			{Type: llm.BlockText, Text: "Let me look."},
 			{Type: llm.BlockToolUse, ID: "c1", Name: "mal_stats", Input: nil},
-		}},
+		}, Call: &llm.CallStats{Model: "k3", TTFTMS: 4800, TotalMS: 7100, Usage: llm.Usage{Input: 12000, Output: 40}}},
 		{Role: llm.RoleUser, Content: []llm.Block{
 			{Type: llm.BlockToolResult, ToolUseID: "c1", Text: "12 families"},
 		}},
@@ -118,6 +118,13 @@ func TestShareCreateView(t *testing.T) {
 	toolRes, ok := view.Results["c1"]
 	if !ok || toolRes.Name != "mal_stats" || toolRes.Text != "12 families" {
 		t.Fatalf("results[c1] = %+v, %v", toolRes, ok)
+	}
+	// The owner's bookkeeping stays with the owner: a public link does not say
+	// which model answered, how long it took or what it was billed.
+	for _, m := range view.Messages {
+		if m.Call != nil {
+			t.Fatalf("shared message %s carries the model call record: %+v", m.ID, *m.Call)
+		}
 	}
 
 	// Public by design: no credential at all still reads the snapshot — this

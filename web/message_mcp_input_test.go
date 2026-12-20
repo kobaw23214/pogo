@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -163,6 +164,80 @@ func TestMCPInputDraftCompletionHonorsAgentSelectionWithoutCreatingSession(t *te
 	after, err := h.mgr.List()
 	if err != nil || len(after) != len(before) {
 		t.Fatal("completing a draft created an empty conversation")
+	}
+}
+
+func TestAccountAssistantMCPCompletionFollowsHandoffCandidates(t *testing.T) {
+	fixture := newWebCatalogFixture(t, false, true)
+	store := filepath.Join(t.TempDir(), "mcp.json")
+	servers := map[string]*mcpclient.ServerConfig{
+		"alpha": {URL: fixture.url, StartupTimeoutMs: 5000},
+		"beta":  {URL: fixture.url, StartupTimeoutMs: 5000},
+	}
+	if err := mcpclient.Save(store, mcpclient.Config{Servers: servers}); err != nil {
+		t.Fatal(err)
+	}
+	h, _ := newRoomHarness(t, scriptedTurns(textTurn("done")), func(c *Config) { c.MCPClientStore = store })
+	waitCatalog(t, h.mgr.mcpPool, func(list []tools.Tool, _ []mcpclient.Status) bool { return len(list) == 2 })
+	makeAgent := func(bearer, name, status string, selected []string) studioAgent {
+		t.Helper()
+		var a studioAgent
+		body := studioBody(studioAgentCapsBody(name, status, map[string]any{"skills": []string{}, "mcp_servers": selected}))
+		if err := json.Unmarshal(h.expect(bearer, http.MethodPost, "/api/manage/agents", body, http.StatusCreated), &a); err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+	allowed := makeAgent(aliceToken, "Alpha", "ready", []string{"alpha"})
+	makeAgent(aliceToken, "Also Alpha", "ready", []string{"alpha"})
+	disabled := makeAgent(aliceToken, "No MCP", "ready", []string{})
+	makeAgent(aliceToken, "Unpublished Beta", "draft", []string{"beta"})
+	makeAgent(bobToken, "Beta", "ready", []string{"beta"})
+
+	query := func(bearer, want string) superEnsured {
+		t.Helper()
+		var own superEnsured
+		if err := json.Unmarshal(h.expect(bearer, http.MethodPost, "/api/me/assistant", "", http.StatusOK), &own); err != nil {
+			t.Fatal(err)
+		}
+		for _, suffix := range []string{"", "&session_id=" + own.SessionID} {
+			var reply struct {
+				Methods []agent.MCPInvocationMethod `json:"mcp_methods"`
+			}
+			path := "/api/tools?agent_id=" + own.AgentID + suffix
+			if err := json.Unmarshal(h.expect(bearer, http.MethodGet, path, "", http.StatusOK), &reply); err != nil {
+				t.Fatal(err)
+			}
+			if len(reply.Methods) != 1 || reply.Methods[0].Server != want || reply.Methods[0].Name != "echo" {
+				t.Fatalf("methods at %s = %+v, want only %s/echo", path, reply.Methods, want)
+			}
+		}
+		return own
+	}
+	alice := query(aliceToken, "alpha")
+	query(bobToken, "beta")
+	h.expect(bobToken, http.MethodGet, "/api/tools?agent_id="+alice.AgentID, "", http.StatusNotFound)
+	h.expect(bobToken, http.MethodGet, "/api/tools?agent_id="+alice.AgentID+"&session_id="+alice.SessionID, "", http.StatusNotFound)
+
+	// Completion and sending only record a reference in the assistant. A worker
+	// still resolves that reference against its own tools at hand-off time.
+	sess := h.session(alice.SessionID)
+	h.expect(aliceToken, http.MethodPost, "/api/sessions/"+alice.SessionID+"/messages", `{"prompt":"/mcp:alpha/echo 检索"}`, http.StatusAccepted)
+	waitIdleRun(t, sess)
+	refs := h.mgr.pendingHandoffReferences(alice.SessionID)
+	if len(refs) != 1 || refs[0].Type != "mcp" || refs[0].Server != "alpha" || refs[0].Name != "echo" {
+		t.Fatalf("pending hand-off references = %+v", refs)
+	}
+	if methods := sess.agent.MCPInvocationMethods(); len(methods) != 0 || fixture.calls.Load() != 0 {
+		t.Fatalf("the assistant got executable tools: %+v, remote calls: %d", methods, fixture.calls.Load())
+	}
+	worker := h.session(h.studioConversationAs(aliceToken, allowed.ID))
+	if kept, dropped := worker.acceptReferences(refs); len(kept) != 1 || len(dropped) != 0 {
+		t.Fatalf("selected worker rejected its method: %+v, %v", kept, dropped)
+	}
+	worker = h.session(h.studioConversationAs(aliceToken, disabled.ID))
+	if kept, dropped := worker.acceptReferences(refs); len(kept) != 0 || len(dropped) != 1 {
+		t.Fatalf("unconfigured worker received an executable reference: %+v, %v", kept, dropped)
 	}
 }
 

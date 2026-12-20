@@ -206,13 +206,14 @@ func TestEditKeepsItsFlatFormButStillValidates(t *testing.T) {
 // tool whose valid arguments its own schema rejects is a trap for the model.
 func TestEveryToolAcceptsArgumentsMatchingItsSchema(t *testing.T) {
 	valid := map[string]string{
-		"read":  `{"path":"a.go"}`,
-		"ls":    `{"path":"."}`,
-		"find":  `{"pattern":"*.go"}`,
-		"grep":  `{"pattern":"x","include":"*.go"}`,
-		"write": `{"path":"a.go","content":"x"}`,
-		"edit":  `{"path":"a.go","edits":[{"oldText":"a","newText":"b"}]}`,
-		"bash":  `{"command":"ls","timeout":10}`,
+		"read":            `{"path":"a.go"}`,
+		"ls":              `{"path":"."}`,
+		"find":            `{"pattern":"*.go"}`,
+		"grep":            `{"pattern":"x","include":"*.go"}`,
+		"write":           `{"path":"a.go","content":"x"}`,
+		"edit":            `{"path":"a.go","edits":[{"oldText":"a","newText":"b"}]}`,
+		"bash":            `{"command":"ls","timeout":10}`,
+		ShellDescribeName: `{"name":"jq"}`,
 		// Validation checks the ID's argument shape without reading storage.
 		ToolResultReadName: `{"result_id":"R` + strings.Repeat("a", 64) + `"}`,
 	}

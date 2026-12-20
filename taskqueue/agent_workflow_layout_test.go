@@ -38,8 +38,10 @@ func TestAgentWorkflowLayoutScopeRevisionAndSnapshotIsolation(t *testing.T) {
 		t.Fatalf("initial %+v %v", initial, err)
 	}
 	request := af.LayoutSave{RequestID: "move-one", ExpectedDefinitionRevision: d.Revision, Positions: map[string]af.Position{af.LayoutInputNode: {X: 1, Y: 2}, "collect": {X: 200, Y: 40}}, Viewport: &af.Viewport{Zoom: 0.8}}
+	first := af.EdgePorts{Source: "bottom", Target: "top"}
+	request.EdgePorts = map[string]af.EdgePorts{"__input::collect": first}
 	got, reused, err := s.AWSaveLayout("alice", "research", d.ID, request)
-	if err != nil || reused || got.LayoutRevision != 1 || got.Positions["collect"].X != 200 {
+	if err != nil || reused || got.LayoutRevision != 1 || got.Positions["collect"].X != 200 || got.EdgePorts["__input::collect"] != first {
 		t.Fatalf("save %+v %v %v", got, reused, err)
 	}
 	_, err = s.AWLayout("bob", "research", d.ID)
@@ -62,6 +64,38 @@ func TestAgentWorkflowLayoutScopeRevisionAndSnapshotIsolation(t *testing.T) {
 	_ = s.db.QueryRow(`SELECT record FROM agent_workflow_runs WHERE id=?`, run.ID).Scan(&afterRun)
 	if !bytes.Equal(beforeDefinition, afterDefinition) || !bytes.Equal(beforeVersion, afterVersion) || !bytes.Equal(beforeRun, afterRun) {
 		t.Fatal("layout changed semantic definition, activation or historical run")
+	}
+}
+
+func TestAgentWorkflowLayoutClientsPreserveOrClearPorts(t *testing.T) {
+	s, _ := testStore(t)
+	d := awFixture(t, s, "alice", "research")
+	first := af.EdgePorts{Source: "top", Target: "left"}
+	request := af.LayoutSave{RequestID: "ports", ExpectedDefinitionRevision: d.Revision, Positions: map[string]af.Position{}}
+	save := func() (af.Layout, error) {
+		result, _, err := s.AWSaveLayout("alice", "research", d.ID, request)
+		return result, err
+	}
+	for key, pair := range map[string]af.EdgePorts{"collect::collect": first, "__input::collect": {Source: "middle", Target: "right"}} {
+		request.EdgePorts = map[string]af.EdgePorts{key: pair}
+		_, err := save()
+		awExpect(t, err, af.ErrInvalid)
+	}
+	request.EdgePorts = map[string]af.EdgePorts{"__input::collect": first}
+	if _, err := save(); err != nil {
+		t.Fatal(err)
+	}
+	request.RequestID, request.ExpectedLayoutRevision, request.EdgePorts = "pan", 1, nil
+	got, err := save()
+	if err != nil || got.EdgePorts["__input::collect"] != first {
+		t.Fatalf("older client lost stored ports: %+v %v", got, err)
+	}
+	request.EdgePorts = map[string]af.EdgePorts{}
+	_, err = save()
+	awExpect(t, err, ErrConflict) // Same request ID as the pan, different intent.
+	request.RequestID, request.ExpectedLayoutRevision = "clear", 2
+	if got, err = save(); err != nil || len(got.EdgePorts) != 0 {
+		t.Fatalf("explicit reset kept ports: %+v %v", got, err)
 	}
 }
 
@@ -111,6 +145,7 @@ func TestAgentWorkflowLayoutConcurrentReplayAndDurableProjection(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := af.LayoutSave{RequestID: "same-layout", ExpectedDefinitionRevision: d.Revision, Positions: map[string]af.Position{"first": {X: 200}, "review": {X: 500}, af.LayoutOutputNode: {X: 800}}}
+	req.EdgePorts = map[string]af.EdgePorts{"__input::first": {Source: "bottom", Target: "top"}, "first::review": {Source: "left", Target: "right"}}
 	var wg sync.WaitGroup
 	var fresh atomic.Int32
 	for range 6 {
@@ -155,6 +190,9 @@ func TestAgentWorkflowLayoutConcurrentReplayAndDurableProjection(t *testing.T) {
 	}
 	if _, exists := view.Positions["review"]; exists {
 		t.Fatal("removed step exposed in current layout projection")
+	}
+	if len(view.EdgePorts) != 1 || view.EdgePorts["__input::first"] != req.EdgePorts["__input::first"] {
+		t.Fatalf("reopened layout did not project current edges: %+v", view.EdgePorts)
 	}
 	if view.Positions["first"].X != 200 {
 		t.Fatal("saved position lost")

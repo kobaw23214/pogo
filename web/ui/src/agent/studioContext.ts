@@ -49,7 +49,10 @@ export function studioPath(
  * Which session to open at boot: the deep link wins, then this Agent's own
  * remembered session, then the list's first row. A candidate absent from THIS
  * Agent's list is ignored outright — never another Agent's memory, never the
- * account-wide session pool. null means the caller creates a fresh session.
+ * account-wide session pool. A group conversation opens only from a link (the
+ * group chat page opens rooms that way): remembered or first, it is skipped,
+ * since the session list does not show it. null means the caller creates a
+ * fresh session.
  */
 export function chooseBootSession(
   sessions: readonly SessionInfo[],
@@ -58,8 +61,8 @@ export function chooseBootSession(
 ): string | null {
   const listed = (sid?: string | null): sid is string => !!sid && sessions.some((s) => s.id === sid);
   if (listed(requested)) return requested;
-  if (listed(remembered)) return remembered;
-  return sessions[0]?.id ?? null;
+  if (listed(remembered) && !sessions.some((s) => s.id === remembered && s.room)) return remembered;
+  return sessions.find((s) => !s.room)?.id ?? null;
 }
 
 /**

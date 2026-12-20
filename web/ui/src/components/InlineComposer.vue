@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { inject, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { EditorState, Plugin, TextSelection, type Transaction } from "prosemirror-state";
-import { EditorView, type NodeView } from "prosemirror-view";
+import { Decoration, DecorationSet, EditorView, type NodeView } from "prosemirror-view";
 import { baseKeymap, splitBlock } from "prosemirror-commands";
 import { closeHistory, history, redo, undo } from "prosemirror-history";
 import { keymap } from "prosemirror-keymap";
 import { useI18n } from "vue-i18n";
 import { composerDocument, composerDocumentParts, composerTextSelection, freshComposerSlice, inlineComposerSchema } from "@/agent/inlineComposerModel";
-import { completeInlineComposerSlash, inlineComposerSlashQuery } from "@/agent/inlineComposerSuggestions";
+import { completeInlineComposerMention, completeInlineComposerSlash, inlineComposerMentionQuery, inlineComposerSlashQuery } from "@/agent/inlineComposerSuggestions";
 import { composerDisplayText, composerOccurrenceID, elementComposerPart, fileComposerPart, normalizeComposerParts, type ComposerElementPart, type ComposerFilePart, type ComposerPart, type ComposerReferencePart, type ComposerSelection } from "@/agent/composerParts";
 import { parsePickedCached, type ElementPick } from "@/agent/elementPicker";
 import { citeFaviconKey } from "@/agent/citeFavicon";
@@ -17,6 +17,7 @@ import { starterIconFor } from "./starterIcons";
 import { uiIconPaths } from "@/agent/uiIcons";
 import { snapshotComposerElementIcons } from "@/agent/orderedInput";
 import { mcpInvocationText, type MCPReference } from "@/agent/mcpInvocation";
+import { roomMentionSpans } from "@/agent/rooms";
 import "./commandToken.css";
 import "prosemirror-view/style/prosemirror.css";
 
@@ -25,9 +26,14 @@ const props = withDefaults(defineProps<{
   placeholder?: string;
   disabled?: boolean;
   ariaLabel?: string;
+  /** Ids of what describes the box (the composer's next-step suggestion). */
+  ariaDescribedby?: string;
   /** Forms edit multiline prompts; the main conversation submits on Enter. */
   submitOnEnter?: boolean;
-}>(), { placeholder: "", disabled: false, ariaLabel: "", submitOnEnter: true });
+  /** A room's Agent and member names: their @mentions are drawn as pills
+   *  (decorations only — the text stays exactly what is sent). */
+  mentions?: { agents: readonly string[]; members: readonly string[] } | null;
+}>(), { placeholder: "", disabled: false, ariaLabel: "", ariaDescribedby: "", submitOnEnter: true, mentions: null });
 const emit = defineEmits<{
   "update:modelValue": [parts: ComposerPart[]];
   submit: [];
@@ -71,6 +77,8 @@ function syncAttributes() {
   view.dom.setAttribute("data-empty", String(view.state.doc.textContent.length === 0 && !composerDocumentParts(view.state.doc).some((part) => part.type !== "text")));
   view.dom.setAttribute("data-placeholder", props.placeholder);
   view.dom.setAttribute("aria-label", props.ariaLabel || props.placeholder || t("uiCoverage.composer.messageLabel"));
+  if (props.ariaDescribedby) view.dom.setAttribute("aria-describedby", props.ariaDescribedby);
+  else view.dom.removeAttribute("aria-describedby");
   view.dom.setAttribute("aria-disabled", String(props.disabled));
   view.dom.querySelectorAll<HTMLButtonElement>(".inline-reference-remove").forEach((button) => { button.disabled = props.disabled; });
 }
@@ -111,6 +119,15 @@ function insertText(text: string) {
 }
 function getSlashQuery(): { text: string; from: number; to: number } | null {
   return view ? inlineComposerSlashQuery(view.state) : null;
+}
+function getMentionQuery(): { text: string; from: number; to: number } | null {
+  return view ? inlineComposerMentionQuery(view.state) : null;
+}
+function completeMention(value: string) {
+  if (!view || props.disabled) return false;
+  const tr = completeInlineComposerMention(view.state, value);
+  if (!tr) return false;
+  view.dispatch(tr.scrollIntoView()); view.focus(); return true;
 }
 function completeSlash(value: string, skillName?: string, mcp?: MCPReference) {
   if (!view || props.disabled) return false;
@@ -198,7 +215,7 @@ function referenceView(initial: import("prosemirror-model").Node, editor: Editor
   const remove = document.createElement("button");
   remove.type = "button";
   remove.tabIndex = -1;
-  remove.innerHTML = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="m6 6 8 8m0-8-8 8" /></svg>';
+  remove.innerHTML = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.46" stroke-linecap="round" aria-hidden="true"><path d="m6 6 8 8m0-8-8 8" /></svg>';
   copy.append(icon, type, dataBadge, page, separator, label);
   primary.append(copy);
   dom.append(primary, remove);
@@ -211,17 +228,17 @@ function referenceView(initial: import("prosemirror-model").Node, editor: Editor
     dom.dataset.pogoComposerPart = JSON.stringify(part);
     dom.dataset.occurrenceId = part.id;
     type.hidden = !token;
-    type.textContent = method ? "MCP" : skill ? t("uiCoverage.composer.skill") : "";
+    type.textContent = part.type === "mcp" ? (part.plugin_id ? "DSH" : "MCP") : skill ? t("uiCoverage.composer.skill") : "";
     page.hidden = separator.hidden = true;
     dataBadge.hidden = true;
     icon.hidden = false;
-    if (skill) icon.innerHTML = '<svg class="command-token-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 9 5v8l-9 5-9-5V8l9-5Zm-9 5 9 5 9-5m-9 5v8M7.5 5.5l9 5"/></svg>';
-    else if (method) icon.innerHTML = '<svg class="command-token-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m8 12 3 3 7-7M7 7l-3 3a4 4 0 0 0 0 6l2 2a4 4 0 0 0 6 0l2-2M17 17l3-3a4 4 0 0 0 0-6l-2-2a4 4 0 0 0-6 0l-2 2"/></svg>';
+    if (skill) icon.innerHTML = '<svg class="command-token-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 9 5v8l-9 5-9-5V8l9-5Zm-9 5 9 5 9-5m-9 5v8M7.5 5.5l9 5"/></svg>';
+    else if (method) icon.innerHTML = '<svg class="command-token-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m8 12 3 3 7-7M7 7l-3 3a4 4 0 0 0 0 6l2 2a4 4 0 0 0 6 0l2-2M17 17l3-3a4 4 0 0 0 0-6l-2-2a4 4 0 0 0-6 0l-2 2"/></svg>';
     else if (part.type === "element") {
       const card = parsePickedCached(part.text).cards[0];
       const title = part.title || part.pick?.pageTitle || card?.title;
       const favicon = elementPageFavicon(part.pick?.pageURL || card?.url, part.favicon || part.pick?.icon, faviconArchive);
-      const globe = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>';
+      const globe = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>';
       icon.innerHTML = globe;
       if (favicon) {
         const image = document.createElement("img");
@@ -249,7 +266,7 @@ function referenceView(initial: import("prosemirror-model").Node, editor: Editor
       icon.innerHTML = `<svg width="22" height="22" viewBox="0 0 ${glyph.width} ${glyph.height}">${glyph.body}</svg>`;
     }
     label.textContent = part.label;
-    dom.title = part.type === "element" ? [part.title, part.pick?.preview || part.label].filter(Boolean).join("\n") : part.type === "shortcut" ? part.title : part.type === "skill" ? `/skill:${part.name}` : part.type === "mcp" ? mcpInvocationText(part.server, part.name) : part.type === "office" ? part.label : part.error || part.path || part.label;
+    dom.title = part.type === "element" ? [part.title, part.pick?.preview || part.label].filter(Boolean).join("\n") : part.type === "shortcut" ? part.title : part.type === "skill" ? `/skill:${part.name}` : part.type === "mcp" ? mcpInvocationText(part.server, part.name, part.plugin_id) : part.type === "office" ? part.label : part.error || part.path || part.label;
     remove.setAttribute("aria-label", removeLabel(part));
     remove.title = removeLabel(part);
     remove.disabled = props.disabled;
@@ -282,6 +299,8 @@ function referenceView(initial: import("prosemirror-model").Node, editor: Editor
   };
 }
 
+watch(() => props.mentions, () => { if (view) view.dispatch(view.state.tr.setMeta("mentions", true)); }, { deep: true });
+
 onMounted(() => {
   if (!host.value) return;
   view = new EditorView(host.value, {
@@ -292,6 +311,25 @@ onMounted(() => {
         history(),
         keymap({ "Mod-z": undo, "Mod-y": redo, "Shift-Mod-z": redo, "Shift-Enter": splitBlock }),
         keymap(baseKeymap),
+        new Plugin({
+          // @mentions as pills, the composer twin of MentionText: the run is
+          // tinted and an Agent's "@" carries the spark (see the styles).
+          props: {
+            decorations(state) {
+              const names = props.mentions;
+              if (!names) return null;
+              const found: Decoration[] = [];
+              state.doc.descendants((node, pos) => {
+                if (!node.isText || !node.text) return;
+                for (const span of roomMentionSpans(node.text, names.agents, names.members)) {
+                  found.push(Decoration.inline(pos + span.start, pos + span.end, { class: `inline-mention ${span.kind}` }));
+                  if (span.kind === "agent") found.push(Decoration.inline(pos + span.start, pos + span.start + 1, { class: "inline-mention-at" }));
+                }
+              });
+              return found.length ? DecorationSet.create(state.doc, found) : null;
+            },
+          },
+        }),
         new Plugin({
           appendTransaction(_transactions, _old, state) {
             const seen = new Set<string>();
@@ -360,14 +398,14 @@ onMounted(() => {
 });
 watch(() => props.modelValue, parts => { applyExternal(parts); void snapshotEditorIcons(); }, { deep: true });
 watch(uiIconPaths, () => refreshReferences.forEach(refresh => refresh()));
-watch(() => [props.disabled, props.placeholder, props.ariaLabel, locale.value], () => {
+watch(() => [props.disabled, props.placeholder, props.ariaLabel, props.ariaDescribedby, locale.value], () => {
   view?.setProps({ editable: () => !props.disabled });
   refreshReferences.forEach((refresh) => refresh());
   syncAttributes();
 });
 onBeforeUnmount(() => { mounted = false; view?.destroy(); view = undefined; });
 defineExpose({
-  focus, insertReference, replaceReference, insertElement, insertAttachment, insertParts, insertText, setSelection, setTextSelection, getSlashQuery, completeSlash,
+  focus, insertReference, replaceReference, insertElement, insertAttachment, insertParts, insertText, setSelection, setTextSelection, getSlashQuery, completeSlash, getMentionQuery, completeMention,
   getSelection: currentSelection,
   getParts: () => view ? composerDocumentParts(view.state.doc) : normalizeComposerParts(props.modelValue),
   getText: () => composerDisplayText(view ? composerDocumentParts(view.state.doc) : props.modelValue),
@@ -381,11 +419,27 @@ defineExpose({
 <style scoped>
 .inline-composer { position: relative; width: 100%; min-width: 0; font: inherit; color: inherit; }
 .inline-composer :deep(.inline-composer-document) { position: relative; box-sizing: border-box; min-height: 90px; max-height: min(40vh, 360px); padding: 0; overflow-y: auto; overflow-wrap: anywhere; white-space: pre-wrap; outline: none; line-height: 1.7; font: inherit; color: inherit; }
-.inline-composer :deep(.inline-composer-document[data-empty="true"]::before) { position: absolute; top: 0; left: 0; pointer-events: none; color: var(--text-muted, #8b8882); content: attr(data-placeholder); }
+/* The grey text of an empty box: the placeholder token every skin holds to
+   4.5:1 (it was a grey of its own, #8b8882, 3.5:1 on white, through a
+   variable that no skin defines); where the first typed line will be,
+   whatever padding the box has (it sat at the box's corner, above and left
+   of the caret on a phone); and one line cut with an ellipsis, like the
+   plain box's. */
+.inline-composer :deep(.inline-composer-document[data-empty="true"]::before) { position: absolute; inset: 0; padding: inherit; overflow: hidden; pointer-events: none; color: var(--el-text-color-placeholder); white-space: nowrap; text-overflow: ellipsis; content: attr(data-placeholder); }
 .inline-composer :deep(.inline-composer-document p) { margin: 0; min-height: 1.7em; }
+/* @mentions (the decorations above): an Agent's run in the accent tint with
+   the spark over its "@" (the same AGENT_MENTION_PATH as agent/mentionGlyph.ts),
+   a member's in a quieter tint. */
+.inline-composer :deep(.inline-mention) { border-radius: var(--pg-radius-tag); box-shadow: 0 0 0 2px var(--mention-tint); background: var(--mention-tint); }
+.inline-composer :deep(.inline-mention.agent) { --mention-tint: color-mix(in srgb, var(--el-color-primary) 16%, transparent); color: var(--pg-accent-text); }
+.inline-composer :deep(.inline-mention.member) { --mention-tint: color-mix(in srgb, var(--el-text-color-primary) 9%, transparent); }
+.inline-composer :deep(.inline-mention-at) { position: relative; color: transparent; }
+.inline-composer :deep(.inline-mention-at)::after { content: ""; position: absolute; inset: 0; margin: auto; width: 0.9em; height: 0.9em; background: var(--el-color-primary);
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 2.5l1.9 5.6a3 3 0 0 0 1.9 1.9L21.5 12l-5.7 1.9a3 3 0 0 0-1.9 1.9L12 21.5l-1.9-5.7a3 3 0 0 0-1.9-1.9L2.5 12l5.7-1.9a3 3 0 0 0 1.9-1.9z'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 2.5l1.9 5.6a3 3 0 0 0 1.9 1.9L21.5 12l-5.7 1.9a3 3 0 0 0-1.9 1.9L12 21.5l-1.9-5.7a3 3 0 0 0-1.9-1.9L2.5 12l5.7-1.9a3 3 0 0 0 1.9-1.9z'/%3E%3C/svg%3E") center / contain no-repeat; }
 .inline-composer :deep(.inline-reference) { display: inline-flex; align-items: center; box-sizing: border-box; max-width: min(calc(100% - 6px), 420px); margin: 2px 3px; vertical-align: middle; user-select: all; cursor: pointer; white-space: nowrap; }
 .inline-composer :deep(.inline-reference-primary) { min-width: 0; }
-.inline-composer :deep(.inline-reference:not(.skill)) { gap: 4px; padding: 2px 4px 2px 8px; border: 1px solid var(--el-border-color-lighter); border-radius: 8px; background: var(--el-fill-color-lighter); color: var(--el-text-color-regular); font-size: 12px; line-height: 20px; }
+.inline-composer :deep(.inline-reference:not(.skill)) { gap: 4px; padding: 2px 4px 2px 8px; border: 1px solid var(--el-border-color-lighter); border-radius: var(--pg-radius-control); background: var(--el-fill-color-lighter); color: var(--el-text-color-regular); font-size: 0.75rem; line-height: 1.25rem; }
 .inline-composer :deep(.inline-reference:not(.skill):hover) { background: var(--el-fill-color); border-color: var(--el-color-primary-light-5); }
 .inline-composer :deep(.inline-reference:not(.skill) .command-token-copy) { gap: 4px; }
 .inline-composer :deep(.inline-reference-label) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -398,7 +452,7 @@ defineExpose({
 .inline-composer :deep(.inline-reference.file .inline-reference-icon) { margin: 4px; }
 .inline-composer :deep(.inline-reference.element .inline-reference-icon) { color: var(--el-text-color-secondary); }
 .inline-composer :deep(.inline-reference.element .inline-reference-label) { font-family: var(--el-font-family-mono, monospace); }
-.inline-composer :deep(.inline-reference-data) { flex: none; color: var(--el-color-success); }
+.inline-composer :deep(.inline-reference-data) { flex: none; color: var(--pg-success-text); }
 .inline-composer :deep(.inline-reference.has-data) { border-color: color-mix(in srgb, var(--el-color-success) 45%, var(--el-border-color-lighter)); }
 .inline-composer :deep(.inline-reference:not(.skill) .inline-reference-remove) { flex: 0 0 auto; display: inline-grid; place-items: center; width: 18px; height: 18px; margin: 0; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--el-text-color-secondary); cursor: pointer; }
 .inline-composer :deep(.inline-reference:not(.skill) .inline-reference-remove svg) { width: 16px; height: 16px; pointer-events: none; }
@@ -408,5 +462,5 @@ defineExpose({
 .inline-composer :deep(.inline-reference.error) { color: var(--danger, #be4b42); border-color: currentColor; }
 .inline-composer.disabled { opacity: .65; }
 @media (pointer: coarse) { .inline-composer :deep(.inline-reference:not(.skill) .inline-reference-remove) { width: 28px; height: 28px; } }
-.inline-reference.shortcut { border-color:color-mix(in srgb,var(--el-color-primary) 28%,transparent); background:color-mix(in srgb,var(--el-color-primary) 8%,transparent); color:var(--el-color-primary); }
+.inline-reference.shortcut { border-color:color-mix(in srgb,var(--el-color-primary) 28%,transparent); background:color-mix(in srgb,var(--el-color-primary) 8%,transparent); color:var(--pg-accent-text); }
 </style>

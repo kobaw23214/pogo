@@ -1,6 +1,6 @@
 # 定时任务
 
-> 2026-10-23 Web 更新：Agent 的入口已升级为「后台任务」，时间与条件触发共用持久执行队列；Web 准入、恢复和操作语义以 [后台任务](background-tasks.md) 为准。下文的独立 CLI / OS 调度说明仍适用，旧 Web 面板描述保留作历史参考。
+> 会话面板显示由 Agent 启动的[后台 Bash](background-tasks.md)。本文介绍独立 CLI 和宿主的持久定时计划，以及已有计划的执行与维护。
 
 > 2026-09-29：交互 TUI、无界面 CLI 与 Web 定时器是不同层。普通 prompt 任务通过 CLI 子进程执行，绑定 Agent 的定时任务使用 Web Agent 执行器。Windows 的非 Unix 调度锁当前返回不支持，不能仅凭管理页面和 internal 后端存在就认定任务可执行。
 

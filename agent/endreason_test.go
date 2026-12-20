@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -99,7 +101,7 @@ func TestUnregisteredEndReasonHalts(t *testing.T) {
 
 func TestRunEndsCompletedWhenTheModelStops(t *testing.T) {
 	c := &fakeClient{}
-	a := New(Config{Client: c, Registry: tools.NewRegistry()})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry()})
 
 	end := endOf(t, drain(a.Run(context.Background(), "hello")))
 	if end.EndReason != EndCompleted {
@@ -119,7 +121,7 @@ func TestRunEndsWithTurnLimit(t *testing.T) {
 	c := &fakeClient{responses: []llm.Response{
 		toolCalls("echo"), toolCalls("echo"), toolCalls("echo"), toolCalls("echo"),
 	}}
-	a := New(Config{
+	a := newWithEvidence(Config{
 		Client: c, Registry: tools.NewRegistry(echo), MaxTurns: 2,
 		// Off, or identical results would trip stagnation first and this test would
 		// pass while asserting the wrong reason.
@@ -150,7 +152,7 @@ func TestRunEndsWithTokenBudget(t *testing.T) {
 		},
 		toolCalls("echo"),
 	}}
-	a := New(Config{
+	a := newWithEvidence(Config{
 		Client: c, Registry: tools.NewRegistry(echo),
 		TokenBudget: 100, StagnationThreshold: 0,
 	})
@@ -171,7 +173,7 @@ func TestRunEndsWithCostBudget(t *testing.T) {
 		},
 		toolCalls("echo"),
 	}}
-	a := New(Config{
+	a := newWithEvidence(Config{
 		Client: c, Registry: tools.NewRegistry(echo),
 		CostBudget: 1.0, Price: &llm.Price{Input: 10, Output: 30},
 		StagnationThreshold: 0,
@@ -196,7 +198,7 @@ func TestRunEndsWithCostBudget(t *testing.T) {
 // path nil-safe-but-wrong passed this test, which is how that got established.
 func TestACostBudgetWithoutAPriceDoesNotStopTheRun(t *testing.T) {
 	c := &fakeClient{}
-	a := New(Config{
+	a := newWithEvidence(Config{
 		Client: c, Registry: tools.NewRegistry(),
 		CostBudget: 0.000001, // Price is nil.
 	})
@@ -211,7 +213,7 @@ func TestACostBudgetWithoutAPriceDoesNotStopTheRun(t *testing.T) {
 // The rate belongs to the model, so a switch has to move it. Left alone, the new
 // model's tokens would be charged at the old model's price.
 func TestSetPriceMovesTheRateWithTheModel(t *testing.T) {
-	a := New(Config{
+	a := newWithEvidence(Config{
 		Client: &fakeClient{}, Registry: tools.NewRegistry(),
 		CostBudget: 1.0, Price: &llm.Price{Input: 10},
 	})
@@ -241,7 +243,7 @@ func TestRunEndsWithTimeBudget(t *testing.T) {
 		return tools.Result{Text: "ok"}, nil
 	}}
 	c := &fakeClient{responses: []llm.Response{toolCalls("echo"), toolCalls("echo")}}
-	a := New(Config{
+	a := newWithEvidence(Config{
 		Client: c, Registry: tools.NewRegistry(echo),
 		TimeBudget: time.Millisecond, StagnationThreshold: 0,
 	})
@@ -252,24 +254,96 @@ func TestRunEndsWithTimeBudget(t *testing.T) {
 	}
 }
 
+// identicalRounds is n replies that each make the same call. fakeTool's default
+// output is fixed and toolCalls reuses the same call id, so every round hashes
+// the same, which is the shape the stagnation check looks for.
+func identicalRounds(n int) []llm.Response {
+	out := make([]llm.Response, n)
+	for i := range out {
+		out[i] = toolCalls("echo")
+	}
+	return out
+}
+
+// Two stages: the third identical round earns the model a notice and the run
+// goes on; the sixth ends it.
 func TestRunEndsWithStagnation(t *testing.T) {
-	// fakeTool's default output is fixed and toolCalls reuses the same call id, so
-	// each batch hashes identically — which is exactly the shape the check looks for.
 	echo := &fakeTool{name: "echo"}
-	c := &fakeClient{responses: []llm.Response{
-		toolCalls("echo"), toolCalls("echo"), toolCalls("echo"), toolCalls("echo"),
-	}}
-	a := New(Config{
+	c := &fakeClient{responses: identicalRounds(8)}
+	a := newWithEvidence(Config{
 		Client: c, Registry: tools.NewRegistry(echo),
 		StagnationThreshold: 3, MaxTurns: 20,
 	})
 
-	end := endOf(t, drain(a.Run(context.Background(), "go")))
+	events := drain(a.Run(context.Background(), "go"))
+	end := endOf(t, events)
 	if end.EndReason != EndStagnation {
 		t.Fatalf("EndReason = %q, want %q (err: %v)", end.EndReason, EndStagnation, end.Err)
 	}
 	if got := end.EndReason.Disposition(); got != DispositionIntervene {
 		t.Errorf("disposition = %q, want %q", got, DispositionIntervene)
+	}
+	if end.Err == nil || !strings.Contains(end.Err.Error(), "6 identical rounds") {
+		t.Errorf("err = %v, want it to name the six identical rounds", end.Err)
+	}
+	if n := c.callCount(); n != 6 {
+		t.Errorf("model calls = %d, want 6: the run ends on the sixth identical round", n)
+	}
+
+	// One notice, after the third round, in front of the fourth request.
+	var notices []string
+	for _, e := range events {
+		if e.Kind == EventSteer && strings.Contains(e.Text, "Repeated round") {
+			notices = append(notices, e.Text)
+		}
+	}
+	if len(notices) != 1 {
+		t.Fatalf("notices = %d, want exactly one: %q", len(notices), notices)
+	}
+	for i, seen := range c.seen {
+		told := false
+		for _, m := range seen {
+			if m.Role == llm.RoleUser && strings.Contains(m.Text(), "Repeated round") {
+				told = true
+			}
+		}
+		if want := i >= 3; told != want {
+			t.Errorf("request %d: model told it is repeating itself = %v, want %v", i+1, told, want)
+		}
+	}
+}
+
+// A model that heeds the notice finishes normally.
+func TestStagnationNoticeLeavesTheRunGoing(t *testing.T) {
+	echo := &fakeTool{name: "echo"}
+	c := &fakeClient{responses: append(identicalRounds(3), final("换了个办法，做完了"))}
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(echo), StagnationThreshold: 3, MaxTurns: 20})
+
+	end := endOf(t, drain(a.Run(context.Background(), "go")))
+	if end.EndReason != EndCompleted {
+		t.Fatalf("EndReason = %q, want %q (err: %v)", end.EndReason, EndCompleted, end.Err)
+	}
+}
+
+// The same call returning something new is not a repeat: a poll whose output
+// moves can go on as long as it likes.
+func TestRepeatedCallsWithChangingResultsAreNotStagnation(t *testing.T) {
+	n := 0
+	poll := &fakeTool{name: "echo", run: func(context.Context, json.RawMessage) (tools.Result, error) {
+		n++
+		return tools.Result{Text: fmt.Sprintf("progress %d%%", n)}, nil
+	}}
+	c := &fakeClient{responses: append(identicalRounds(12), final("done"))}
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(poll), StagnationThreshold: 3, MaxTurns: 20})
+
+	events := drain(a.Run(context.Background(), "go"))
+	if end := endOf(t, events); end.EndReason != EndCompleted {
+		t.Fatalf("EndReason = %q, want %q (err: %v)", end.EndReason, EndCompleted, end.Err)
+	}
+	for _, e := range events {
+		if e.Kind == EventSteer && strings.Contains(e.Text, "Repeated round") {
+			t.Errorf("a poll with changing output was called a repeat: %q", e.Text)
+		}
 	}
 }
 
@@ -286,7 +360,7 @@ func (c *failingClient) Stream(
 
 func TestRunEndsWithTransportError(t *testing.T) {
 	c := &failingClient{err: errors.New("dial tcp: connection refused")}
-	a := New(Config{Client: c, Registry: tools.NewRegistry()})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry()})
 
 	end := endOf(t, drain(a.Run(context.Background(), "go")))
 	if end.EndReason != EndTransportError {
@@ -312,7 +386,7 @@ func TestRunEndsWithContextOverflowWhenClearingCannotHelp(t *testing.T) {
 	}}
 	// No tool results in the history, so forceClear has nothing to free and returns
 	// false — which is the state that makes an overflow terminal.
-	a := New(Config{Client: c, Registry: tools.NewRegistry()})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry()})
 
 	end := endOf(t, drain(a.Run(context.Background(), "go")))
 	if end.EndReason != EndContextOverflow {
@@ -335,7 +409,7 @@ func TestRunEndsWithAbortedWhenTheClientReportsIt(t *testing.T) {
 		Message:    llm.Message{Role: llm.RoleAssistant},
 		StopReason: llm.StopAborted,
 	}}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry()})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry()})
 
 	end := endOf(t, drain(a.Run(context.Background(), "go")))
 	if end.EndReason != EndAborted {
@@ -356,7 +430,7 @@ func TestRunEndsWithAbortedWhenCancelledDuringAToolBatch(t *testing.T) {
 		return tools.Result{Text: "ok"}, nil
 	}}
 	c := &fakeClient{responses: []llm.Response{toolCalls("echo"), toolCalls("echo")}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(echo)})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(echo)})
 
 	end := endOf(t, drain(a.Run(ctx, "go")))
 	if end.EndReason != EndAborted {
@@ -374,7 +448,7 @@ func TestRunEndsWithMaxTokens(t *testing.T) {
 		}},
 		StopReason: llm.StopMaxTokens,
 	}}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry()})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry()})
 
 	end := endOf(t, drain(a.Run(context.Background(), "go")))
 	if end.EndReason != EndMaxTokens {
@@ -390,7 +464,7 @@ func TestRunEndsWithMaxTokens(t *testing.T) {
 func TestOnlyTheTerminalEventCarriesAnEndReason(t *testing.T) {
 	echo := &fakeTool{name: "echo"}
 	c := &fakeClient{responses: []llm.Response{toolCalls("echo")}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(echo)})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(echo)})
 
 	events := drain(a.Run(context.Background(), "go"))
 	for _, e := range events {
@@ -411,7 +485,7 @@ func TestOnlyTheTerminalEventCarriesAnEndReason(t *testing.T) {
 // forgotten assignment into a stalled driver rather than a test failure.
 func TestNoExitPathLeavesTheEndReasonEmpty(t *testing.T) {
 	echo := &fakeTool{name: "echo"}
-	loops := []llm.Response{toolCalls("echo"), toolCalls("echo"), toolCalls("echo"), toolCalls("echo")}
+	loops := identicalRounds(8)
 
 	cases := []struct {
 		name string
@@ -436,6 +510,9 @@ func TestNoExitPathLeavesTheEndReasonEmpty(t *testing.T) {
 		{name: "time budget", cfg: Config{
 			Client: &fakeClient{responses: loops}, TimeBudget: time.Nanosecond, StagnationThreshold: 0,
 		}},
+		{name: "empty reply", cfg: Config{
+			Client: &fakeClient{responses: []llm.Response{final(""), final("")}},
+		}},
 		{name: "transport error", cfg: Config{
 			Client: &failingClient{err: errors.New("boom")},
 		}},
@@ -450,7 +527,7 @@ func TestNoExitPathLeavesTheEndReasonEmpty(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := tc.cfg
 			cfg.Registry = tools.NewRegistry(echo)
-			a := New(cfg)
+			a := newWithEvidence(cfg)
 			end := endOf(t, drain(a.Run(context.Background(), "go")))
 			if end.EndReason == "" {
 				t.Fatalf("run ended with an empty EndReason (err: %v)", end.Err)
@@ -470,7 +547,7 @@ func TestNoExitPathLeavesTheEndReasonEmpty(t *testing.T) {
 			cancel()
 			return tools.Result{Text: "ok"}, nil
 		}}
-		a := New(Config{
+		a := newWithEvidence(Config{
 			Client:   &fakeClient{responses: loops},
 			Registry: tools.NewRegistry(cancelling),
 		})

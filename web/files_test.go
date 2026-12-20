@@ -229,6 +229,7 @@ func TestFilesIndexSkipsNoise(t *testing.T) {
 	writeFixture(t, cwd, "sub/z.go", "package x")
 	writeFixture(t, cwd, "node_modules/leftpad/index.js", "x")
 	writeFixture(t, cwd, "dist/bundle.js", "x")
+	writeFixture(t, cwd, "agents/demo/.pogo-workflows/run/inputs/source.md", "frozen")
 	writeFixture(t, cwd, ".git/HEAD", "x")
 
 	body := getJSON(t, h, "/api/files/index", http.StatusOK)
@@ -419,5 +420,44 @@ func TestFileMkdir(t *testing.T) {
 		if fi, err := os.Stat(filepath.Join(h.mgr.Cwd(), dir)); err != nil || !fi.IsDir() {
 			t.Errorf("%s was not created: %v", dir, err)
 		}
+	}
+}
+
+func TestFilesLegacyAttachmentVisibility(t *testing.T) {
+	h := filesHarness(t)
+	root := h.mgr.Cwd()
+	for name, data := range map[string]string{
+		".github/workflows/build.yml": "user",
+		"app/.pogo-office-stage":      "host", "app/.pogo/uploads/note.txt": "host",
+		"app/uploads/.cache/sessions/s.json": `["uploads/old.txt"]`, "app/uploads/old.txt": "private",
+		"app/uploads/user.txt": "ordinary", "app/public/uploads/logo.svg": "ordinary",
+	} {
+		writeFixture(t, root, name, data)
+	}
+	hidden := func(dir, name string) bool {
+		t.Helper()
+		body := getJSON(t, h, "/api/files?path="+dir, http.StatusOK)
+		for _, e := range body["entries"].([]any) {
+			entry := e.(map[string]any)
+			if entry["name"] == name {
+				flag, _ := entry["hidden"].(bool)
+				return flag
+			}
+		}
+		t.Fatalf("%s/%s missing from listing", dir, name)
+		return false
+	}
+	if hidden("app", "uploads") || hidden("app/uploads", "user.txt") || !hidden("app/uploads", "old.txt") || !hidden("app", ".pogo") || !hidden("app", ".pogo-office-stage") {
+		t.Fatal("mixed-directory visibility was incorrect")
+	}
+	paths := getJSON(t, h, "/api/files/index", http.StatusOK)["paths"].([]any)
+	if fmt.Sprint(paths) != "[.github/workflows/build.yml app/public/uploads/logo.svg app/uploads/user.txt]" {
+		t.Fatalf("quick open = %v", paths)
+	}
+	if err := os.Remove(filepath.Join(root, "app/uploads/user.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if !hidden("app", "uploads") {
+		t.Fatal("metadata-only legacy folder should be marked hidden")
 	}
 }

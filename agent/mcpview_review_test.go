@@ -27,7 +27,7 @@ func TestMCPViewRetainsRecentSelectionsAndCanReselectEvictedTool(t *testing.T) {
 	}
 	responses = append(responses, describeResponse(1))
 	client := &viewClient{responses: responses}
-	a := New(Config{Client: client, Registry: viewRegistry(t, synthCatalog(t, caller, 60)), MaxTurns: 30})
+	a := newWithEvidence(Config{Client: client, Registry: viewRegistry(t, synthCatalog(t, caller, 60)), MaxTurns: 30})
 	runAndDrain(t, a, "choose several tools")
 	// The first five selections must coexist; a reverse scan into the same
 	// backing slice used to lose older entries here.
@@ -61,7 +61,7 @@ func TestMCPViewSelectionsRespectGlobalOrderAcrossSegments(t *testing.T) {
 		describeResponse(3).Message.Content[0], describeResponse(4).Message.Content[0],
 	}
 	client := &viewClient{responses: []llm.Response{{Message: llm.Message{Role: llm.RoleAssistant, Content: calls}, StopReason: llm.StopToolUse}}}
-	a := New(Config{Client: client, Registry: reg, ToolConcurrency: 4})
+	a := newWithEvidence(Config{Client: client, Registry: reg, ToolConcurrency: 4})
 	runAndDrain(t, a, "select across segments")
 	if len(a.mcpSelected) != 4 {
 		t.Fatalf("selections=%v", a.mcpSelected)
@@ -81,7 +81,7 @@ func TestMCPViewSelectedNativeCallsStillValidateAndAskGate(t *testing.T) {
 		toolUseResp("blocked", "mcp_synthetic_op-049", `{"query":"valid"}`),
 	}}
 	reviews := 0
-	a := New(Config{Client: client, Registry: viewRegistry(t, synthCatalog(t, caller, 50)), Gate: gateFunc(func(req GateRequest) GateDecision {
+	a := newWithEvidence(Config{Client: client, Registry: viewRegistry(t, synthCatalog(t, caller, 50)), Gate: gateFunc(func(req GateRequest) GateDecision {
 		if req.ToolName == "mcp_synthetic_op-049" {
 			reviews++
 			return Deny("native call refused")
@@ -104,7 +104,7 @@ func TestMCPViewRejectsSpoofedSelectionDetails(t *testing.T) {
 	reg := viewRegistry(t, catalog)
 	reg = tools.NewRegistry(append(reg.All(), fake)...)
 	client := &viewClient{responses: []llm.Response{toolUseResp("fake", "imposter", `{}`)}}
-	a := New(Config{Client: client, Registry: reg})
+	a := newWithEvidence(Config{Client: client, Registry: reg})
 	runAndDrain(t, a, "read foreign details")
 	if len(a.mcpSelected) != 0 || schemaNames(client.requestSchemas(1))[mt.Name()] {
 		t.Fatal("a non-helper selected a tool through spoofed structured details")
@@ -120,7 +120,7 @@ func TestMCPViewEqualLengthChangedDefinitionInvalidatesMeasurement(t *testing.T)
 		}
 		return mt
 	}
-	a := New(Config{Registry: viewRegistry(t, []tools.Tool{makeTool("first")})})
+	a := newWithEvidence(Config{Registry: viewRegistry(t, []tools.Tool{makeTool("first")})})
 	before := a.toolSchemaTokens
 	a.lastInput, a.measuredThrough = 12345, 0
 	if err := a.ReplaceMCP([]tools.Tool{makeTool("other")}); err != nil {
@@ -133,7 +133,7 @@ func TestMCPViewEqualLengthChangedDefinitionInvalidatesMeasurement(t *testing.T)
 
 func TestMCPViewOverheadIsSafeForConcurrentObservers(t *testing.T) {
 	caller := &viewCaller{}
-	a := New(Config{Registry: viewRegistry(t, synthCatalog(t, caller, 40))})
+	a := newWithEvidence(Config{Registry: viewRegistry(t, synthCatalog(t, caller, 40))})
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	for i := 0; i < 4; i++ {
@@ -165,7 +165,7 @@ func TestMCPViewSelectionSurvivesRunsAndFollowsRefresh(t *testing.T) {
 	caller := &viewCaller{}
 	catalog := synthCatalog(t, caller, 50)
 	client := &viewClient{responses: []llm.Response{describeResponse(49)}}
-	a := New(Config{Client: client, Registry: viewRegistry(t, catalog)})
+	a := newWithEvidence(Config{Client: client, Registry: viewRegistry(t, catalog)})
 	runAndDrain(t, a, "first")
 	if len(a.mcpSelected) != 1 {
 		t.Fatal("first run did not select")
@@ -222,7 +222,7 @@ func TestMCPViewByteBudgetAndSingleOversizedSchema(t *testing.T) {
 				responses = append(responses, toolUseResp(fmt.Sprint(i), tools.MCPDescribeName, fmt.Sprintf(`{"tool":%q}`, mt.Name())))
 			}
 			client := &viewClient{responses: responses}
-			a := New(Config{Client: client, Registry: viewRegistry(t, catalog)})
+			a := newWithEvidence(Config{Client: client, Registry: viewRegistry(t, catalog)})
 			runAndDrain(t, a, "read wide contracts")
 			var external []llm.ToolSchema
 			for _, schema := range a.schemas {
@@ -264,7 +264,7 @@ func TestMCPViewSyntheticScalingAndLateItemReachability(t *testing.T) {
 				eager = append(eager, llm.ToolSchema{Name: tool.Name(), Description: tool.Description(), InputSchema: tool.InputSchema()})
 			}
 			client := &viewClient{responses: []llm.Response{describeResponse(n - 1), toolUseResp("execute", name, `{"query":"late item"}`)}}
-			a := New(Config{Client: client, Registry: reg})
+			a := newWithEvidence(Config{Client: client, Registry: reg})
 			runAndDrain(t, a, "find and call a late capability")
 			initial, selected := client.requestSchemas(0), client.requestSchemas(1)
 			if toolSchemaBytes(initial) >= toolSchemaBytes(eager) || !schemaNames(selected)[name] || !caller.called(fmt.Sprintf("op-%03d", n-1)) {

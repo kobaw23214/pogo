@@ -1,0 +1,5 @@
+/deps/
+/deps-test/
+/reports/
+/data/
+__pycache__/

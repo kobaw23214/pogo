@@ -236,17 +236,15 @@ function scenario(task, seed, repeat, origin) {
     } else if (prefix === 'spa') {
       await wait('Pending: 4'); await click(`button[data-id="${data.target}"]`); await wait('Pending: 3'); await extract('#board', `${data.target}`);
     } else if (prefix === 'tabs') {
-      const home = (await run({ action: 'tabs' })).active_tab;
+      // The worker keeps an ordinary target=_blank link in the current tab
+      // (src/link-navigation.js), so clicking one no longer yields a second
+      // tab. Open each reference in its own agent tab, from the address its
+      // link carries; the judge still requires two different tabs.
       async function openReference(kind, fact) {
-        await click(`#${kind}`);
-        // A popup event may arrive after click's observation. Inspect tabs until
-        // it exists; never repeat the click to compensate for observation lag.
-        let tab;
-        for (let i = 0; i < 30 && !tab; i++) { const observed = await run({ action: 'tabs' }); tab = JSON.parse(observed.text).find(t => t.url === origin + base + `/${kind}`); if (!tab) await sleep(25); }
-        if (!tab) throw new Error(`${task.id}: reference tab did not open`);
-        await run({ action: 'tab', target: tab.id }); await extract('#reference', fact);
+        await run({ action: 'tab', tab_action: 'new', url: origin + base + `/${kind}` });
+        await extract('#reference', fact);
       }
-      await openReference('quote', data.quote); await run({ action: 'tab', target: home }); await openReference('delivery', String(data.shipping));
+      await openReference('quote', data.quote); await openReference('delivery', String(data.shipping));
     } else if (prefix === 'delayed') {
       await click('#load'); await wait('Inventory ready'); await extract('#inventory', data.winner.sku); await type('#quantity', data.quantity); await click(`button[data-sku="${data.winner.sku}"]`); await wait('Reservation confirmed:'); const receipt = await extract('#status'); answer = { sku: data.winner.sku, quantity: data.quantity, reservation_id: /RES-\d+-\d+/.exec(receipt)?.[0] };
     } else {

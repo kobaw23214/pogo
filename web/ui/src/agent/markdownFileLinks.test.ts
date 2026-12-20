@@ -141,6 +141,13 @@ describe("Answer file paths share Markdown's token boundaries", () => {
     expect(html).not.toContain("workspace-file-card");
     expect(html.match(/class="workspace-file-link"/g)).toHaveLength(2);
   });
+  it("says which file was written as a link, so it can be drawn as one; a name in code or in passing is not", () => {
+    const html = engine().render("请查看 [报告](uploads/report.pdf)，以及 `uploads/chart.png`。");
+    expect(html.match(/class="workspace-file-link"/g)).toHaveLength(2);
+    expect(html.match(/data-file-form="link"/g)).toHaveLength(1);
+    expect(html).toMatch(/data-workspace-file="uploads\/report\.pdf"[^>]*data-file-form="link"/);
+    expect(html).not.toMatch(/data-workspace-file="uploads\/chart\.png"[^>]*data-file-form/);
+  });
 });
 
 describe("Rendered file-button navigation metadata", () => {

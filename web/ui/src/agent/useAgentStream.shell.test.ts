@@ -34,6 +34,25 @@ describe("conversation command jobs", () => {
     expect(stream.shellTasks.value).toEqual({});
   });
 
+  it("accepts queued commands, advances to running, and invalidates files only on completion", () => {
+    const stream = create();
+    const queued = job({ status: "queued" });
+    const running = job({ status: "running", revision: 2 });
+    stream.apply({ seq: 1, ts: 1000, type: "snapshot", snapshot: snapshot([queued, running]) });
+    expect(stream.shellTasks.value.shell_one.status).toBe("running");
+    stream.apply({ seq: 2, ts: 2000, type: "snapshot", snapshot: snapshot([]) });
+    stream.acceptShellTask(queued);
+    expect(stream.shellTasks.value.shell_one.status).toBe("queued");
+    stream.acceptShellTask(running);
+    stream.acceptShellTask({ ...queued, revision: 3 });
+    expect(stream.shellTasks.value.shell_one.status).toBe("running");
+    expect(stream.workspaceRevision.value).toBe(0);
+    stream.acceptShellTask(job({ status: "completed", revision: 4 }));
+    stream.acceptShellTask({ ...queued, revision: 5 });
+    expect(stream.shellTasks.value.shell_one.status).toBe("completed");
+    expect(stream.workspaceRevision.value).toBe(1);
+  });
+
   it("validates snapshots and live records identically without replaying file invalidations", () => {
     const stream = create();
     const invalid = [null, job({ task_id: "__proto__" }), job({ command: 1 as never }), job({ workdir: null as never }), job({ output_tail: [] as never }), job({ started_at: NaN }), job({ ended_at: -1 }), job({ background: "yes" as never }), job({ output_bytes: -1 }), job({ revision: Infinity })];

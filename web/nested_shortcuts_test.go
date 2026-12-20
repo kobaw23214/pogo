@@ -134,7 +134,7 @@ func TestPrivateShortcutAssetsRecursiveDurableAndOwnerAgentScoped(t *testing.T) 
 			continue
 		}
 		resolved := starterAssetReply(t, res)
-		if len(resolved.Attachments) != 1 || !strings.HasPrefix(resolved.Parts[1].Parts[0].Path, "uploads/shortcuts/") || resolved.Parts[1].Parts[0].Path != resolved.Parts[1].Parts[2].Path {
+		if len(resolved.Attachments) != 1 || !strings.HasPrefix(resolved.Parts[1].Parts[0].Path, UploadsDir+"/shortcuts/") || resolved.Parts[1].Parts[0].Path != resolved.Parts[1].Parts[2].Path {
 			t.Fatal("recursive materialization order or deduplication lost")
 		}
 		got, err := os.ReadFile(filepath.Join(h.session(target.sid).cwd, filepath.FromSlash(resolved.Parts[1].Parts[0].Path)))

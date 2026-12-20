@@ -59,6 +59,13 @@ describe("parsePatch", () => {
     expect(hunkSide(p!.hunks[1], "right")).toContain("line twenty-seven");
   });
 
+  it("attaches the missing final newline to the actual side", () => {
+    const patch = "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-same\n\\ No newline at end of file\n+same\n";
+    const [row] = parsePatch(patch)!.hunks[0].rows;
+    expect(row.left.noNewline).toBe(true);
+    expect(row.right.noNewline).toBeUndefined();
+  });
+
   it("returns null for text that is not a patch", () => {
     expect(parsePatch("")).toBeNull();
     expect(parsePatch("Successfully replaced 1 block(s)")).toBeNull();

@@ -134,7 +134,7 @@ func TestSubagentEndCarriesTheFrames(t *testing.T) {
 // the notification becomes the prompt of a fresh run, and the spend is on disk
 // by the time anyone looks.
 func TestBgCompletionWakesAnIdleSession(t *testing.T) {
-	h := newHarness(t, func(int) (llm.Response, error) { return textTurn("noted"), nil })
+	h := newHarness(t, scriptedTurns(toolTurn(tools.ProjectGitName, `{"action":"status"}`), textTurn("noted")))
 	sid := h.createSession()
 	sess := h.session(sid)
 
@@ -176,6 +176,14 @@ func TestBgCompletionWakesAnIdleSession(t *testing.T) {
 	if h.calls() == 0 {
 		t.Error("the wake never reached the model")
 	}
+	for _, msg := range sess.agent.Messages() {
+		for _, block := range msg.Content {
+			if block.Type == llm.BlockToolResult && block.ToolUseID == "call_"+tools.ProjectGitName && block.IsError && strings.Contains(block.Text, "forbidden") {
+				return
+			}
+		}
+	}
+	t.Fatal("a background wake must not inherit the interactive project Git capability")
 }
 
 // A subagent's unanswered card must not hold the main conversation's approvals

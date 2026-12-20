@@ -43,10 +43,19 @@ func committedRecords(records []Record, diags *[]string) ([]Record, int) {
 	return out, dropped
 }
 
+// UnconfirmedResult is the result of a call that was waiting at a
+// confirmation card when the server stopped: it was not run. The same words
+// whether the server stopped the ordinary way, which settles the call with
+// them (web.WebGate.Review), or was killed, which leaves it to recovery.
+const UnconfirmedResult = "[pogo] This step was waiting for the user's confirmation when the conversation stopped (the server restarted), so it was not run. If it is still needed, ask for it again: the user will be asked to confirm it."
+
 // recoverToolResults makes a legacy or damaged transcript resumable without
 // guessing whether an interrupted tool ran. Only missing results are supplied;
 // real results and their evidence are retained. The original file is untouched.
-func recoverToolResults(messages []Timed) ([]Timed, int) {
+//
+// A call in unconfirmed was waiting at a confirmation card when the process
+// ended (waiting.go): it was not run, and its result says so.
+func recoverToolResults(messages []Timed, unconfirmed map[string]bool) ([]Timed, int) {
 	out := make([]Timed, 0, len(messages))
 	var pending []llm.Block
 	var pendingTime int64
@@ -57,8 +66,11 @@ func recoverToolResults(messages []Timed) ([]Timed, int) {
 		}
 		blocks := make([]llm.Block, 0, len(pending))
 		for _, call := range pending {
-			blocks = append(blocks, llm.Block{Type: llm.BlockToolResult, ToolUseID: call.ID, IsError: true,
-				Text: "[pogo] This tool call was interrupted before its result was saved. Its outcome is unknown. The tool has not been rerun; check the current state before retrying any action."})
+			text := "[pogo] This tool call was interrupted before its result was saved. Its outcome is unknown. The tool has not been rerun; check the current state before retrying any action."
+			if unconfirmed[call.ID] {
+				text = UnconfirmedResult
+			}
+			blocks = append(blocks, llm.Block{Type: llm.BlockToolResult, ToolUseID: call.ID, IsError: true, Text: text})
 		}
 		out = append(out, Timed{Message: llm.Message{Role: llm.RoleUser, Content: blocks}, Time: pendingTime})
 		recovered += len(pending)

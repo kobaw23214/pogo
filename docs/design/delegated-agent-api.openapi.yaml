@@ -1,0 +1,378 @@
+openapi: 3.1.1
+info:
+  title: Pogo 账号委派 API
+  version: 0.1.0-draft
+  description: |
+    供评审的第一阶段契约。通过账号授权连接，发现和执行已发布的结构化能力。服务地址及资源均为示例。
+    所有业务端点均按当前授权过滤资源。动作权限不足返回 403，资源不可见或不存在均返回 404。
+servers:
+  - url: https://pogo.example.invalid
+tags:
+  - name: Agents
+  - name: Capabilities
+  - name: Runs
+paths:
+  /v1/agents:
+    get:
+      tags: [Agents]
+      operationId: listAgents
+      summary: 分页列出这次连接获准使用的 Agent
+      security:
+        - delegated: [catalog.read]
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: 可见 Agent 摘要
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AgentPage' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        default: { $ref: '#/components/responses/Problem' }
+  /v1/agents/{aid}:
+    parameters:
+      - $ref: '#/components/parameters/AgentID'
+    get:
+      tags: [Agents]
+      operationId: getAgent
+      summary: 读取授权 Agent 的公开信息
+      security:
+        - delegated: [catalog.read]
+      responses:
+        '200':
+          description: 能力提供方的公开卡片
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Agent' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        default: { $ref: '#/components/responses/Problem' }
+  /v1/agents/{aid}/capabilities:
+    parameters:
+      - $ref: '#/components/parameters/AgentID'
+    get:
+      tags: [Capabilities]
+      operationId: listCapabilities
+      summary: 列出本连接在这个 Agent 下获准发现的能力
+      security:
+        - delegated: [catalog.read]
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: 能力摘要和分页游标
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CapabilityPage' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        default: { $ref: '#/components/responses/Problem' }
+  /v1/agents/{aid}/capabilities/{key}:
+    parameters:
+      - $ref: '#/components/parameters/AgentID'
+      - $ref: '#/components/parameters/CapabilityKey'
+    get:
+      tags: [Capabilities]
+      operationId: getCapability
+      summary: 读取本连接批准版本的输入与输出契约
+      security:
+        - delegated: [catalog.read]
+      responses:
+        '200':
+          description: 能力版本和经过发布校验的 JSON Schema
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Capability' }
+              example:
+                agent_id: agent_support
+                key: ticket.triage
+                revision: rel_3
+                name: 工单分派
+                input_schema:
+                  type: object
+                  additionalProperties: false
+                  required: [title, candidate_teams]
+                  properties:
+                    title: { type: string, minLength: 1 }
+                    candidate_teams: { type: array, minItems: 1, uniqueItems: true, items: { type: string } }
+                output_schema:
+                  type: object
+                  additionalProperties: false
+                  required: [team, priority]
+                  properties:
+                    team: { type: string }
+                    priority: { type: string, enum: [low, normal, high] }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        default: { $ref: '#/components/responses/Problem' }
+  /v1/agents/{aid}/capabilities/{key}/runs:
+    parameters:
+      - $ref: '#/components/parameters/AgentID'
+      - $ref: '#/components/parameters/CapabilityKey'
+    post:
+      tags: [Runs]
+      operationId: invokeCapability
+      summary: 按指定版本发起一次结构化业务运行
+      security:
+        - delegated: [capabilities.invoke, runs.read]
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: true
+          description: |
+            Pogo 的重试键，在同一 connection_id 和 invoke 操作下唯一，刷新访问令牌后依旧有效。
+            摘要含 Agent、能力 key、显式版本、input 和 external_ref。忽略 JSON 对象字段顺序，保留数组顺序。
+            运行存续期及终态后至少 30 天保留去重记录。仍有读取权的相同请求优先于新版本与配额检查。
+            同键异目标或异内容返回 409 idempotency_conflict。删除结果后在窗口内返回 410 result_deleted。
+          schema: { type: string, pattern: '^[A-Za-z0-9._-]{1,128}$' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Invocation' }
+            example:
+              capability_revision: rel_3
+              input: { title: 重复扣款, candidate_teams: [billing, support] }
+              external_ref: { type: ticket, id: '42' }
+      responses:
+        '202':
+          description: 首次持久受理，指向可轮询的逻辑 Run
+          headers:
+            Location: { $ref: '#/components/headers/Location' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Receipt' }
+              example: { run_id: afr_example42, status_url: /v1/runs/afr_example42 }
+        '200':
+          description: 已受理的相同请求，返回原始回执
+          headers:
+            Location: { $ref: '#/components/headers/Location' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Receipt' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Retryable' }
+        '503': { $ref: '#/components/responses/Retryable' }
+        default: { $ref: '#/components/responses/Problem' }
+  /v1/runs/{rid}:
+    parameters:
+      - name: rid
+        in: path
+        required: true
+        schema: { type: string, minLength: 1 }
+    get:
+      tags: [Runs]
+      operationId: getRun
+      summary: 查询本连接提交的 Run、待处理动作与约定结果
+      security:
+        - delegated: [runs.read]
+      responses:
+        '200':
+          description: |
+            最新快照。并行分支允许 running 同时返回待确认动作。interrupted 为终态，外部副作用可能已发生。
+            重投旧键返回同一回执。首版待办是已发布流程原生确认节点，链接由本人用浏览器打开。
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Run' }
+              examples:
+                completed:
+                  value:
+                    run_id: afr_example42
+                    agent_id: agent_support
+                    capability_key: ticket.triage
+                    capability_revision: rel_3
+                    status: completed
+                    pending_actions: []
+                    result: { team: billing, priority: normal }
+                parallelReview:
+                  value:
+                    run_id: afr_example42
+                    agent_id: agent_support
+                    capability_key: ticket.triage
+                    capability_revision: rel_3
+                    status: running
+                    pending_actions:
+                      - { kind: human_confirmation, review_url: /review/example42 }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/Retryable' }
+        default: { $ref: '#/components/responses/Problem' }
+components:
+  securitySchemes:
+    delegated:
+      type: oauth2
+      description: 已注册后端客户端，授权码流程与 PKCE S256。服务端还校验账号实例、应用连接和具体资源。
+      flows:
+        authorizationCode:
+          authorizationUrl: https://pogo.example.invalid/oauth2/auth
+          tokenUrl: https://pogo.example.invalid/oauth2/token
+          refreshUrl: https://pogo.example.invalid/oauth2/token
+          scopes:
+            catalog.read: 查看已授权的 Agent 与能力
+            capabilities.invoke: 执行本连接明确授权的能力版本
+            runs.read: 读取本连接可见的运行状态和结果
+            offline_access: 经用户允许在后台延续这次连接
+  parameters:
+    AgentID:
+      name: aid
+      in: path
+      required: true
+      schema: { type: string, minLength: 1 }
+    CapabilityKey:
+      name: key
+      in: path
+      required: true
+      schema: { type: string, pattern: '^[a-z][a-z0-9._-]{0,63}$' }
+    Cursor:
+      name: cursor
+      in: query
+      schema: { type: string, minLength: 1 }
+      description: 原连接、原查询的不可解释游标
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+  headers:
+    Location:
+      required: true
+      description: 同源逻辑 Run 查询地址
+      schema: { type: string, format: uri-reference }
+  responses:
+    Unauthorized:
+      description: 凭据无效或已过期，可能需要刷新或重新连接。
+      headers:
+        WWW-Authenticate:
+          required: true
+          schema: { type: string }
+          example: 'Bearer realm="pogo", error="invalid_token"'
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Problem:
+      description: 机器可读错误。用 code 分支，按 HTTP 状态决定是否重试。
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Retryable:
+      description: 超出容量或服务暂时无法受理。按 Retry-After 再试。
+      headers:
+        Retry-After:
+          required: true
+          description: 服务建议等待的秒数
+          schema: { type: integer, minimum: 1 }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+  schemas:
+    Agent:
+      type: object
+      required: [agent_id, name]
+      properties:
+        agent_id: { type: string }
+        name: { type: string }
+        description: { type: string }
+    AgentPage:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/Agent' } }
+        next_cursor: { type: string, minLength: 1 }
+    CapabilitySummary:
+      type: object
+      required: [agent_id, key, revision, name]
+      properties:
+        agent_id: { type: string }
+        key: { type: string }
+        revision: { type: string }
+        name: { type: string }
+        description: { type: string }
+    CapabilityPage:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/CapabilitySummary' } }
+        next_cursor: { type: string, minLength: 1 }
+    Capability:
+      allOf:
+        - $ref: '#/components/schemas/CapabilitySummary'
+        - type: object
+          required: [input_schema, output_schema]
+          properties:
+            input_schema: { type: object, description: 本版本接受的业务对象模式 }
+            output_schema: { type: object, description: 本版本对外返回的业务对象模式 }
+    Invocation:
+      type: object
+      additionalProperties: false
+      required: [capability_revision, input]
+      properties:
+        capability_revision: { type: string, minLength: 1 }
+        input: { type: object, description: 必须满足能力版本的 input_schema }
+        external_ref: { $ref: '#/components/schemas/ExternalRef' }
+    ExternalRef:
+      type: object
+      additionalProperties: false
+      required: [type, id]
+      properties:
+        type: { type: string, pattern: '^[a-z][a-z0-9._-]{0,31}$' }
+        id: { type: string, minLength: 1, maxLength: 128 }
+    Receipt:
+      type: object
+      required: [run_id, status_url]
+      properties:
+        run_id: { type: string }
+        status_url: { type: string, format: uri-reference }
+    Run:
+      type: object
+      additionalProperties: false
+      required: [run_id, agent_id, capability_key, capability_revision, status, pending_actions]
+      properties:
+        run_id: { type: string }
+        agent_id: { type: string }
+        capability_key: { type: string }
+        capability_revision: { type: string }
+        status:
+          type: string
+          enum: [queued, running, requires_action, completed, failed, cancelled, interrupted]
+        pending_actions:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [kind, review_url]
+            properties:
+              kind: { type: string, enum: [human_confirmation] }
+              review_url: { type: string, format: uri-reference, description: 同源 Pogo 浏览器地址，需本人 Web 登录。应用不得向这个链接转发 API token。 }
+        result: { type: object, description: 通过发布版本的 output_schema 校验的最终结果 }
+        error:
+          type: object
+          additionalProperties: false
+          required: [code]
+          properties:
+            code: { type: string }
+            message: { type: string }
+      allOf:
+        - if: { properties: { status: { const: completed } } }
+          then: { required: [result] }
+          else: { not: { required: [result] } }
+        - if: { properties: { status: { const: requires_action } } }
+          then: { properties: { pending_actions: { minItems: 1 } } }
+        - if: { properties: { status: { enum: [queued, completed, failed, cancelled, interrupted] } } }
+          then: { properties: { pending_actions: { maxItems: 0 } } }
+        - if: { properties: { status: { enum: [failed, interrupted] } } }
+          then: { required: [error] }
+          else: { not: { required: [error] } }
+    Problem:
+      type: object
+      required: [type, title, status, code, request_id]
+      properties:
+        type: { type: string, format: uri-reference }
+        title: { type: string }
+        status: { type: integer, minimum: 400, maximum: 599 }
+        code:
+          type: string
+          description: |
+            400 invalid_request。401 invalid_token。403 insufficient_scope。404 resource_not_found。
+            409 idempotency_conflict 或 capability_revision_changed。410 result_deleted。
+            413 payload_too_large。422 input_invalid。429 capacity_exceeded。503 temporarily_unavailable。
+            客户端遇到未来新增的 code 仍可按 HTTP 状态处理。
+        request_id: { type: string }

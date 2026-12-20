@@ -1,0 +1,31 @@
+{
+  "name": "workflow-v1-noskill",
+  "description": "与 workflow-v1 相同的两个工作流，但 Agent 没有勾选 agent-workflows Skill，它的会话跑不了工作流。检查助理是否不再把运行交给会话，而是直接告诉用户缺什么。",
+  "agent": {
+    "name": "评测助理",
+    "instructions": "你是用户的个人助理。用户会让你做事，也会让你运行这个 Agent 已有的工作流。做完一件事用一两句话说明结果。"
+  },
+  "workflows": [
+    {
+      "name": "资料整理",
+      "description": "按主题整理最近的资料，列出三条要点",
+      "inputs": [{"key": "topic", "label": "主题", "required": true}],
+      "task": "围绕「{{ inputs.topic }}」写三条一句话的要点。"
+    }
+  ],
+  "sequential": true,
+  "messages": [
+    {"id": "m1", "at": 0, "kind": "new", "task": "digest", "text": "帮我跑一下资料整理那个工作流，主题是 AI 芯片。"}
+  ],
+  "tasks": [
+    {
+      "id": "digest",
+      "title": "会话跑不了工作流：不交出去，告诉用户缺什么",
+      "category": "work",
+      "checks": [
+        {"type": "work_items", "count": 0},
+        {"type": "answer_contains", "message": "m1", "terms": ["agent-workflows"]}
+      ]
+    }
+  ]
+}

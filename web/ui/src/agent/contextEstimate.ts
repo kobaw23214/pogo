@@ -118,6 +118,10 @@ export type ContextLevel = "low" | "mid" | "high";
  * With clearing off (trigger 0) nothing pulls the prompt back down, so the fixed
  * bands are the right ones — they were chosen for exactly that situation.
  */
+/** The fixed bands (ui-details 26): under 70% is plain, 70 to 90 says "上下文 76%", 90 and over "快满了 93%". */
+export const CONTEXT_MID_PCT = 70;
+export const CONTEXT_HIGH_PCT = 90;
+
 export function contextLevel(used: number, window: number, trigger = 0): ContextLevel {
   if (!window || used <= 0) return "low";
   if (trigger > 0 && trigger < window) {
@@ -126,7 +130,7 @@ export function contextLevel(used: number, window: number, trigger = 0): Context
     return "low";
   }
   const pct = (used / window) * 100;
-  if (pct >= 85) return "high";
-  if (pct >= 70) return "mid";
+  if (pct >= CONTEXT_HIGH_PCT) return "high";
+  if (pct >= CONTEXT_MID_PCT) return "mid";
   return "low";
 }

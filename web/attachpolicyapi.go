@@ -93,6 +93,8 @@ func (s *Server) handlePutAttachmentPolicy(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	}
+	s.prefsMu.Lock()
+	defer s.prefsMu.Unlock()
 	p, err := prefs.Load(s.prefsPath())
 	if err != nil {
 		writeErr(w, http.StatusConflict, fmt.Errorf(

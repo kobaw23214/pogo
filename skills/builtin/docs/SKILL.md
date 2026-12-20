@@ -24,8 +24,8 @@ Pogo 文件面板中的 Word/Excel，不操作用户电脑上的 Microsoft Offic
   `docs_office action:transform` 在受控副本运行 Python、提交新文件版本并刷新画布。
   不直接覆盖已有受管原文件；不因文件很小或 Office 断线而绕开事务。
 - **未打开文件的纯解析、PDF 阅读或生成新文件**：读取
-  [references/file-formats.md](references/file-formats.md)。已有 `docs_pdf-info`、
-  `docs_docx-text`、`docs_xlsx-sheet` 等工具继续可用，先导航再分段取内容。
+  [references/file-formats.md](references/file-formats.md)。用 `docs_read`，按文件类型选
+  `action`（`pdf-info`、`docx-text`、`xlsx-sheet` 等），先导航再分段取内容。
   PDF 解析并非在线可编辑画布；不承诺 OCR、旧二进制格式或宏执行。
 
 ## 共享画布与完成条件

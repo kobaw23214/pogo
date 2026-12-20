@@ -39,7 +39,7 @@ func TestAgentEndCarriesTheAverageFirstTokenLatency(t *testing.T) {
 		toolTurn,
 		textTurnWithTiming(200*time.Millisecond, 3*time.Second),
 	}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(&fakeTool{name: "noop"})})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(&fakeTool{name: "noop"})})
 
 	end := finalEvent(t, drain(a.Run(context.Background(), "go")))
 
@@ -71,7 +71,7 @@ func TestCallsWithNoMeasurementAreNotAveragedInAsZero(t *testing.T) {
 		unmeasured,
 		textTurnWithTiming(50*time.Millisecond, 2*time.Second),
 	}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(&fakeTool{name: "noop"})})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(&fakeTool{name: "noop"})})
 
 	end := finalEvent(t, drain(a.Run(context.Background(), "go")))
 
@@ -87,7 +87,7 @@ func TestPerCallTimingRidesOnTheMessageEvent(t *testing.T) {
 	c := &fakeClient{responses: []llm.Response{
 		textTurnWithTiming(80*time.Millisecond, 900*time.Millisecond),
 	}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry()})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry()})
 
 	var seen []llm.Timing
 	for _, e := range drain(a.Run(context.Background(), "go")) {
@@ -106,7 +106,7 @@ func TestPerCallTimingRidesOnTheMessageEvent(t *testing.T) {
 // TestTimingSummaryIsEmptyBeforeAnyCall keeps the renderer from printing
 // "ttft n/a" on a run that failed before it reached the model.
 func TestTimingSummaryIsEmptyBeforeAnyCall(t *testing.T) {
-	a := New(Config{Client: &fakeClient{}, Registry: tools.NewRegistry()})
+	a := newWithEvidence(Config{Client: &fakeClient{}, Registry: tools.NewRegistry()})
 	if got := a.Timing(); got.Calls != 0 || got.AvgTTFT != 0 {
 		t.Errorf("Timing() = %+v, want the zero value", got)
 	}
@@ -119,7 +119,7 @@ func TestTimingAccumulatesAcrossRuns(t *testing.T) {
 		textTurnWithTiming(10*time.Millisecond, 1*time.Second),
 		textTurnWithTiming(10*time.Millisecond, 3*time.Second),
 	}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry()})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry()})
 
 	drain(a.Run(context.Background(), "first"))
 	drain(a.Run(context.Background(), "second"))
@@ -130,5 +130,63 @@ func TestTimingAccumulatesAcrossRuns(t *testing.T) {
 	}
 	if want := 2 * time.Second; got.AvgTTFT != want {
 		t.Errorf("AvgTTFT = %v, want %v", got.AvgTTFT, want)
+	}
+}
+
+// TestEachAssistantMessageCarriesItsOwnCall is what lets a slow turn be
+// explained from the transcript: the message a call produced keeps that call's
+// first-token wait, total time and usage, and so does the event built from it.
+func TestEachAssistantMessageCarriesItsOwnCall(t *testing.T) {
+	toolTurn := toolCalls("noop")
+	toolTurn.Timing = llm.Timing{TTFB: 100 * time.Millisecond, TTFT: time.Second, Total: 1500 * time.Millisecond}
+	toolTurn.Usage = llm.Usage{Input: 12000, Output: 40, CacheRead: 11000}
+	answer := textTurnWithTiming(200*time.Millisecond, 3*time.Second)
+	answer.Timing.FirstText = 3500 * time.Millisecond
+	answer.Timing.LastContent = 5600 * time.Millisecond
+	c := &fakeClient{responses: []llm.Response{toolTurn, answer}}
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(&fakeTool{name: "noop"})})
+
+	events := drain(a.Run(context.Background(), "go"))
+
+	var calls []*llm.CallStats
+	for _, e := range events {
+		if e.Kind == EventMessage {
+			calls = append(calls, e.Message.Call)
+		}
+	}
+	if len(calls) != 2 || calls[0] == nil || calls[1] == nil {
+		t.Fatalf("calls on message events = %v, want two records", calls)
+	}
+	if got := *calls[0]; got.TTFBMS != 100 || got.TTFTMS != 1000 || got.TotalMS != 1500 || got.FirstTextMS != 0 ||
+		got.Usage != toolTurn.Usage || got.Model != c.Model() {
+		t.Errorf("tool turn call = %+v", got)
+	}
+	if got := *calls[1]; got.TTFTMS != 3000 || got.FirstTextMS != 3500 || got.LastContentMS != 5600 || got.TotalMS != 6000 {
+		t.Errorf("answer call = %+v", got)
+	}
+	// The history holds the same records, so the transcript does too.
+	var kept int
+	for _, m := range a.Messages() {
+		if m.Role == llm.RoleAssistant && m.Call != nil {
+			kept++
+		}
+	}
+	if kept != 2 {
+		t.Errorf("assistant messages with a call record in history = %d, want 2", kept)
+	}
+}
+
+// A call that measured nothing and reported no usage leaves no record, so a
+// scripted or aborted call does not write an empty object into the transcript.
+func TestAnUnmeasuredCallLeavesNoRecord(t *testing.T) {
+	c := &fakeClient{responses: []llm.Response{final("done")}}
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry()})
+
+	drain(a.Run(context.Background(), "go"))
+
+	for _, m := range a.Messages() {
+		if m.Call != nil {
+			t.Fatalf("message carries a call record with nothing measured: %+v", *m.Call)
+		}
 	}
 }

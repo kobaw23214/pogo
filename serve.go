@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/hex"
+	"flag"
 	"fmt"
 	"log"
 	"net"
@@ -17,7 +18,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/yosukeno/pogo/agent"
 	"github.com/yosukeno/pogo/catalog"
+	"github.com/yosukeno/pogo/computeruse"
 	"github.com/yosukeno/pogo/mcpclient"
 	"github.com/yosukeno/pogo/memory"
 	"github.com/yosukeno/pogo/observability"
@@ -38,10 +41,17 @@ type webOptions struct {
 	maxTurns            int
 	retries             int
 	stagnationThreshold int
+	toolFailureLimit    int
 	tokenBudget         int64
 	costBudget          float64
 	timeBudget          time.Duration
 	gateTimeout         time.Duration
+	unattended          bool
+	// runTimeout and runIdleTimeout are the two limits on a web run
+	// (web/run_watch.go). On the flag a zero idle timeout means off; the
+	// Manager reads zero as "use the default", so it is passed on as negative.
+	runTimeout     time.Duration
+	runIdleTimeout time.Duration
 	// catalog is the per-user session ownership registry, opened in serveWeb
 	// when an identity source arms isolation and handed to the Manager.
 	catalog *catalog.Store
@@ -50,6 +60,12 @@ type webOptions struct {
 	// compact is the raw -compact spec, resolved per session by the Manager the
 	// same way contextEdit is: the threshold is a function of the session's model.
 	compact string
+	// compactIdle is -compact-idle: whether an automatic compaction may run in
+	// the gap after a run rather than only before the next one.
+	compactIdle bool
+	// experiments are the trial behaviours -experiment named, handed to every
+	// session's agent.
+	experiments agent.Experiments
 	// contextEdit is the raw -context-edit spec, resolved per session by the Manager:
 	// "auto" is a fraction of the model's window, and the browser can switch models
 	// mid-session.
@@ -57,6 +73,11 @@ type webOptions struct {
 	// citations is the positive form of -no-citations: whether each session
 	// stamps tool results with source labels and asks the model to cite them.
 	citations bool
+	// audit is -verify-finish: whether every conversation's runs get the
+	// completion audit when the model tries to finish with an unverified
+	// change (agent/verifyfinish.go). Off unless asked for; an Agent can turn
+	// it on for its own conversations either way.
+	audit bool
 	// followups is -followups: whether a run's end triggers generated follow-up
 	// suggestion chips. On by default; off leaves rule-based matching as the
 	// only source.
@@ -73,13 +94,76 @@ type webOptions struct {
 // confined by the path guard; bash is a shell), so an open instance is a remote
 // shell. A generated token printed on startup, like Jupyter does, costs nothing
 // and removes the failure mode where someone ships the unauthenticated version.
+// webCompactSpec is the -compact value the browser server runs with: what was
+// given when the flag was given, and "auto" when it was not.
+//
+// The two front ends default differently on purpose. On the command line a
+// person is reading the transcript as it goes and /compact is one line away, so
+// compaction stays theirs to ask for. In the browser a conversation is picked
+// up again days later by someone who never thinks about its size, and "manual"
+// meant it only ever grew. An explicit -compact off still turns it off.
+func webCompactSpec(spec string, explicit bool) string {
+	if !explicit {
+		return "auto"
+	}
+	return spec
+}
+
+// flagWasSet reports whether a flag was given on the command line, as opposed
+// to holding its default. Only meaningful after flag.Parse.
+func flagWasSet(name string) bool {
+	set := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			set = true
+		}
+	})
+	return set
+}
+
+// checkContextSpecs refuses a -context-edit or -compact value that does not
+// parse, before the server starts.
+//
+// The Manager resolves both per session, against that session's model, and
+// drops the error — by then there is no one to report it to, and a mistyped
+// value would silently mean "off" for every session. Checked here against no
+// window at all, which is enough: whether a spec is well formed does not depend
+// on the model.
+func checkContextSpecs(contextEdit, compact string) error {
+	if _, err := agent.ParseContextEdit(contextEdit, 0, 0); err != nil {
+		return err
+	}
+	if _, err := agent.ParseCompactSpec(compact, 0, 0); err != nil {
+		return err
+	}
+	return nil
+}
+
 func serveWeb(o webOptions) error {
+	if err := checkContextSpecs(o.contextEdit, o.compact); err != nil {
+		return err
+	}
+	// Before anything reads the sandbox's environment or starts a command:
+	// the company's CA (init/ca in the offline bundle) for the commands.
+	if ca, err := tools.SetupCompanyCA(); err != nil {
+		fmt.Fprintln(os.Stderr, "pogo: "+err.Error())
+	} else if ca != nil {
+		fmt.Printf("  company CA: %d certificate(s) for commands (%s)\n", ca.Certificates, strings.Join(ca.Set, ", "))
+		for _, skipped := range ca.Skipped {
+			fmt.Fprintln(os.Stderr, "pogo: company CA: skipped "+skipped)
+		}
+	}
 	cwd := o.cwd
 	if cwd == "" {
 		var err error
 		if cwd, err = os.Getwd(); err != nil {
 			return err
 		}
+	}
+
+	deleteKey, err := agentDeleteDigest(os.Getenv("POGO_AGENT_DELETE_KEY_SHA256"), os.Getenv("POGO_AGENT_DELETE_KEY_FILE"))
+	if err != nil {
+		return fmt.Errorf("agent deletion key: %w", err)
 	}
 
 	token := strings.TrimSpace(os.Getenv("POGO_WEB_TOKEN"))
@@ -141,9 +225,6 @@ func serveWeb(o webOptions) error {
 			fmt.Fprintln(os.Stderr, "embedded skills unavailable")
 		}
 	}
-	skillList, skillDiags := skills.Load(o.skills)
-	reportSkillDiagnostics(skillDiags)
-
 	// Resolved once for the whole server, like skills and for the same reason.
 	o.memory.Cwd = cwd
 	mem, memDiags := memory.Load(o.memory)
@@ -175,28 +256,90 @@ func serveWeb(o webOptions) error {
 				service.Executor = executor
 			}
 		case "disabled":
-			service.SetExecutionError(&skillruntime.ExecutionError{Code: "EXECUTOR_DISABLED", Message: "Skill 执行已由 POGO_SKILL_RUNTIME_EXECUTOR=disabled 停用"})
+			service.SetExecutionError(&skillruntime.ExecutionError{Code: "EXECUTOR_DISABLED", Message: "技能执行已由 POGO_SKILL_RUNTIME_EXECUTOR=disabled 停用"})
 		default:
 			return fmt.Errorf("POGO_SKILL_RUNTIME_EXECUTOR: unsupported mode %q; use local or disabled", mode)
 		}
 		runtimeSkills = service
 	}
+	skillList, skillDiags := cleanupUnusableSkills(o.skills, runtimeSkills, time.Now(), os.Stderr)
+	reportSkillDiagnostics(skillDiags)
 	var managedHost atomic.Pointer[web.Manager]
+	webDependencies, dependencyDirs, err := webDependenciesFromEnv()
+	if err != nil {
+		return err
+	}
 	managedServices, managedPrivateDirs, managedCleanup, err := managedWebServicesFromEnv(func(record webservice.Record) {
 		if host := managedHost.Load(); host != nil {
 			host.ManagedWebServiceChanged(record)
 		}
-	})
+	}, webDependencies)
 	if err != nil {
 		return err
 	}
 	defer managedCleanup()
+	managedPrivateDirs = append(managedPrivateDirs, dependencyDirs...)
+	// A sandbox override persisted via the settings dialog is restored before
+	// anything reads the sandbox policy, so that every start-up line about
+	// containment speaks in the effective mode. The first read is the one
+	// that writes them, once: the sandbox's own report ("sandbox off (runtime
+	// override…)") and the Manager's ("NO ISOLATION between conversations'
+	// commands"), which NewManager below makes on Linux. Restored after it,
+	// as it once was, a saved "off" left both unwritten on an instance whose
+	// environment says enforce (serve_sandbox_order_test.go holds the order).
+	// The prefs file is also created up front when missing: the sandbox
+	// deny-binds it once it exists (tools/sandbox.go homeDenyFiles), and a
+	// settings file a sandboxed command can *create* is the same hole as one
+	// it can rewrite, just a restart later.
+	if p, err := prefs.Load(prefs.Path()); err == nil {
+		if p.SandboxMode != "" {
+			if serr := tools.SetSandboxOverride(p.SandboxMode); serr == nil {
+				fmt.Printf("pogo: sandbox mode override %q restored from %s\n", p.SandboxMode, prefs.Path())
+			}
+		}
+		if _, statErr := os.Stat(prefs.Path()); os.IsNotExist(statErr) {
+			_ = prefs.Save(prefs.Path(), p) // best-effort: nothing depends on it
+		}
+	}
+	// The search source is read once, like providers.json: a malformed file
+	// stops the start, a missing key is said and leaves web_search out.
+	webSearch, searchWarnings, err := tools.LoadWebSearchConfig()
+	if err != nil {
+		return fmt.Errorf("web search: %w", err)
+	}
+	for _, w := range searchWarnings {
+		fmt.Fprintln(os.Stderr, "pogo: warning:", w)
+	}
+	if webSearch != nil {
+		fmt.Printf("pogo: web search via %s (%s); offered to Agents that select web_search\n", webSearch.Backend, webSearch.BaseURL)
+	}
+	tools.InitShellInventory()
+	var computers *computeruse.Service
+	if listen := os.Getenv("POGO_COMPUTER_LISTEN"); listen != "" {
+		dir := os.Getenv("POGO_COMPUTER_DIR")
+		if !filepath.IsAbs(dir) {
+			return fmt.Errorf("POGO_COMPUTER_LISTEN requires an absolute POGO_COMPUTER_DIR outside the workspace")
+		}
+		if _, inside := tools.Resolve(cwd, dir); inside == nil {
+			return fmt.Errorf("POGO_COMPUTER_DIR must be outside the workspace")
+		}
+		computers, err = computeruse.Listen(listen, os.Getenv("POGO_COMPUTER_PUBLIC_URL"), dir)
+		if err != nil {
+			return fmt.Errorf("computer gateway: %w", err)
+		}
+		defer computers.Close()
+		defer tools.RegisterHostPrivateDirs([]string{dir})()
+		fmt.Printf("pogo: Windows device gateway at %s\n", computers.Endpoint)
+	}
 	mgr, err := web.NewManager(web.Config{
+		Computers:             computers,
 		WebServices:           managedServices,
+		WakeServiceAgents:     true,
 		WebServicePrivateDirs: managedPrivateDirs,
+		WebDependencies:       webDependencies,
+		WebSearch:             webSearch,
 		BrowserURL:            os.Getenv("POGO_BROWSER_URL"),
 		BrowserToken:          os.Getenv("POGO_BROWSER_TOKEN"),
-		BrowserDesktopOwner:   os.Getenv("POGO_BROWSER_DESKTOP_OWNER"),
 		SkillRuntime:          runtimeSkills,
 		Cwd:                   cwd,
 		SessionDir:            sessionDir,
@@ -204,10 +347,18 @@ func serveWeb(o webOptions) error {
 		Model:                 o.model,
 		Retries:               o.retries,
 		MaxTurns:              o.maxTurns,
+		ToolFailureLimit:      o.toolFailureLimit,
+		StagnationThreshold:   o.stagnationThreshold,
 		GateTimeout:           o.gateTimeout,
+		Unattended:            o.unattended,
+		RunTimeout:            o.runTimeout,
+		RunIdleTimeout:        runIdleSetting(o.runIdleTimeout),
 		ContextEdit:           o.contextEdit,
 		Compact:               o.compact,
+		CompactIdle:           o.compactIdle,
+		Experiments:           o.experiments,
 		Citations:             o.citations,
+		VerifyFinish:          o.audit,
 		Followups:             o.followups,
 		Skills:                skillList,
 		// The options the boot scan used, for the runtime reload a skill
@@ -236,9 +387,15 @@ func serveWeb(o webOptions) error {
 	defer mgr.Close()
 
 	opts := web.ServerOptions{
-		Token:    token,
-		DevProxy: o.dev,
-		Logger:   log.New(os.Stderr, "pogo: ", 0),
+		ComputerLocalPeer:    os.Getenv("POGO_COMPUTER_LOCAL_PEER"),
+		ComputerLocalHost:    os.Getenv("POGO_COMPUTER_LOCAL_HOST"),
+		Token:                token,
+		AgentDeleteKeySHA256: deleteKey,
+		DevProxy:             o.dev,
+		Logger:               log.New(os.Stderr, "pogo: ", 0),
+	}
+	if err := opts.ConfigureComputerGateway(os.Getenv("POGO_COMPUTER_GATEWAY_PEER"), os.Getenv("POGO_COMPUTER_GATEWAY_HOSTS")); err != nil {
+		return err
 	}
 	certificate, key := os.Getenv("POGO_WEB_TLS_CERT"), os.Getenv("POGO_WEB_TLS_KEY")
 	if certificate != "" || key != "" {
@@ -275,6 +432,15 @@ func serveWeb(o webOptions) error {
 	// every /api route. On means trusting every navigation target with the
 	// keys to the UI, which is why it is an explicit env, not a flag default.
 	opts.PanelAutoRegister = os.Getenv("POGO_PANEL_AUTO_REGISTER") == "1"
+	// The reverse proxies whose X-Forwarded-For the login lockout believes
+	// (web/trusted_proxies.go). Unset, every connection counts as its own
+	// address: behind a proxy that is one shared count for everyone. A value
+	// that does not parse stops the server, while someone is still reading.
+	trusted, err := web.ParseTrustedProxies(os.Getenv("POGO_TRUSTED_PROXIES"))
+	if err != nil {
+		return fmt.Errorf("POGO_TRUSTED_PROXIES: %w", err)
+	}
+	opts.TrustedProxies = trusted
 	// The starter-card editor's persistence, same state root as the panels.
 	// POGO_STARTERS_FILE moves it onto a volume (this deployment points it at
 	// /data, so edits survive container rebuilds).
@@ -288,6 +454,13 @@ func serveWeb(o webOptions) error {
 	opts.SharesStore = os.Getenv("POGO_SHARES_FILE")
 	if opts.SharesStore == "" {
 		opts.SharesStore = filepath.Join(filepath.Dir(sessionDir), "shares.json")
+	}
+	// Group conversations' membership sits beside the catalog it pairs with:
+	// the catalog says a room owns a conversation, this file says who is in
+	// the room. Same state root, same volume.
+	opts.RoomsStore = os.Getenv("POGO_ROOMS_FILE")
+	if opts.RoomsStore == "" {
+		opts.RoomsStore = filepath.Join(sessionDir, "rooms.json")
 	}
 	// The settings dialog's storage section edits prefs.json (spill retention).
 	// prefs.Path() already honours POGO_PREFS_FILE, so the server and the CLI's
@@ -379,22 +552,6 @@ func serveWeb(o webOptions) error {
 			fmt.Println("  token generated for this run; set POGO_WEB_TOKEN to pin it")
 		}
 	}
-	// A sandbox override persisted via the settings dialog is restored before
-	// the first probe report, so the report already speaks in the effective
-	// mode. The prefs file is also created up front when missing: the sandbox
-	// deny-binds it once it exists (tools/sandbox.go homeDenyFiles), and a
-	// settings file a sandboxed command can *create* is the same hole as one
-	// it can rewrite, just a restart later.
-	if p, err := prefs.Load(prefs.Path()); err == nil {
-		if p.SandboxMode != "" {
-			if serr := tools.SetSandboxOverride(p.SandboxMode); serr == nil {
-				fmt.Printf("pogo: sandbox mode override %q restored from %s\n", p.SandboxMode, prefs.Path())
-			}
-		}
-		if _, statErr := os.Stat(prefs.Path()); os.IsNotExist(statErr) {
-			_ = prefs.Save(prefs.Path(), p) // best-effort: nothing depends on it
-		}
-	}
 	// Probed here rather than lazily on the first command, so a deployment that
 	// asked for containment and is not getting it says so while someone is still
 	// reading the startup output. The mode is also what decides the wording of
@@ -483,4 +640,19 @@ func cleanEmptySessionsForServe(dir string) (int, error) {
 		return 0, err
 	}
 	return session.CleanEmpty(dir)
+}
+
+// runIdleSetting turns the -run-idle-timeout flag into what the Manager is
+// given, and says so on stderr when the value will stop runs that are working.
+// A warning rather than a refusal: an operator may want exactly that on a demo
+// instance, but nobody should arrive at it by rounding a number down.
+func runIdleSetting(d time.Duration) time.Duration {
+	if d <= 0 {
+		return -1
+	}
+	if quiet := web.LongestQuietStretch(); d <= quiet {
+		fmt.Fprintf(os.Stderr, "pogo: -run-idle-timeout %s is no longer than a healthy run may be silent (%s: a command at "+
+			"its longest timeout, or a delegated task). Runs waiting on one will be stopped as idle.\n", d, quiet)
+	}
+	return d
 }

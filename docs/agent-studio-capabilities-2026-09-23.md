@@ -72,12 +72,12 @@ Skill 的选择用于指令目录、Skill 补全、手动调用、可读 Skill �
 - Docker 镜像标识：`sha256:fff0d5ba5ecc273c19358672e4df58b4a4a4fdccaf3def3a986f4bbdeb2ff425`。
 - 上一版镜像保留为：`pogo:rollback-before-studio-capabilities-20260923`。
 - 停机后创建的数据卷快照：`pogo_studio_capabilities_backup_20260923_104106`。
-- 完整日志、API 回执、前后哈希与部署脚本：`C:/Users/14777/.codex/agent-worker/maintenance/pogo-studio-capabilities-20260923/`。
+- 完整日志、API 回执、前后哈希与部署脚本：`%USERPROFILE%/.codex/agent-worker/maintenance/pogo-studio-capabilities-20260923/`。
 
 回退前先确认没有正在运行的对话，并另存当前数据卷。若更新后尚未保存新的 Agent 能力配置，可从 `pogo` 目录执行：
 
 ```powershell
-docker compose -f compose.yml -f C:/Users/14777/.codex/agent-worker/maintenance/pogo-studio-capabilities-20260923/rollback.compose.yml up -d --no-build --no-deps pogo
+docker compose -f compose.yml -f %USERPROFILE%/.codex/agent-worker/maintenance/pogo-studio-capabilities-20260923/rollback.compose.yml up -d --no-build --no-deps pogo
 ```
 
 若已经保存新配置，旧版的严格 JSON 读取不识别新增能力字段，不能仅切镜像；需要同时使用兼容的 Agent 注册表快照，并先确认如何保留更新后的 Agent 与会话记录。不要直接用旧卷覆盖新产生的用户数据。

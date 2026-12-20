@@ -337,8 +337,7 @@ func TestOrderedInputAcceptsBoundedNativeObservationAfterEntityExpansion(t *test
 		"reference_hint: Locate this element again with a fresh browser snapshot or find before acting.\n" +
 		"browser_tab: t2\nframe_version: 1:t2:4:7::0:1440x900\nelement: button &quot;导出全部&quot;\n" +
 		"text: 导出全部\nposition: 20% top 30% left 100×40\nframe_url: " + html.EscapeString(url) + "\n" +
-		"observation_scope: native-dom-accessibility\n" +
-		"observation_details: Native DOM tag, accessible role/name/description and element geometry only; not complete visible page text. Form values were not read.\n</page-element>"
+		"observation_scope: frame container\n</page-element>"
 	if len(block) <= 16<<10 || len(block) > maxInputElementBytes {
 		t.Fatalf("fixture does not exercise producer expansion: %d", len(block))
 	}

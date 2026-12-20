@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // Actual built UI and native browser; exclusively owned objects/storage/site.
+import { readAgentDeleteKey } from '../../scripts/agent-delete-key.cjs';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
@@ -10,6 +11,7 @@ import { httpTransport, loopbackOrigin } from './native-only-deployed.mjs';
 const cfg = JSON.parse(await readFile(process.argv[2], 'utf8'));
 const origin = loopbackOrigin(cfg.appURL), output = process.argv[3];
 assert.ok(output && !output.includes('/private/'), 'fresh evidence directory required');
+const deleteKey = readAgentDeleteKey();
 await mkdir(output, { recursive: false, mode: 0o700 });
 const api = httpTransport(origin, { Authorization: `Bearer ${cfg.token}`, ...(cfg.releaseToken ? { 'X-Pogo-Release': cfg.releaseToken } : {}) });
 const report = { scope: 'Real built UI, Go and Chromium; synthetic bookmark sites; isolated storage and newly owned sessions', passed: false, checks: [], cleanup: {} };
@@ -136,7 +138,7 @@ try {
 } finally {
   releaseControl?.(); await context?.close(); await browser?.close();
   if (sid) { try { good(await api(`/api/sessions/${sid}`, 'DELETE'), 'session cleanup'); assert.equal((await api(`/api/sessions/${sid}`)).status, 404); report.cleanup.session = 'deleted and verified'; } catch { report.cleanup.session = 'failed'; report.passed = false; } }
-  if (agent) { try { good(await api(`/api/manage/agents/${agent.id}`, 'DELETE'), 'agent retirement'); report.cleanup.agent = 'retired'; } catch { report.cleanup.agent = 'failed'; report.passed = false; } }
+  if (agent) { try { good(await api(`/api/manage/agents/${agent.id}`, 'DELETE', { credential: deleteKey }), 'agent retirement'); report.cleanup.agent = 'retired'; } catch { report.cleanup.agent = 'failed'; report.passed = false; } }
   if (site) { site.closeAllConnections(); await new Promise(resolve => site.close(resolve)); }
   report.counters = counts;
   await writeFile(`${output}/summary.json`, JSON.stringify(report, null, 2), { mode: 0o600 });

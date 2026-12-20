@@ -64,7 +64,7 @@ func awResourceHash(data []byte) string {
 }
 func awSkillResourceReason(sk skills.Skill) string {
 	if sk.Source == "bundle-unavailable" {
-		return "运行时Skill授权、安装状态或能力绑定已不可用"
+		return "运行时技能授权、安装状态或能力绑定已不可用"
 	}
 	switch sk.Name {
 	case "agent-workflows", "background-tasks", "workflow-authoring":
@@ -74,7 +74,7 @@ func awSkillResourceReason(sk skills.Skill) string {
 		return "浏览器任务需要交互式会话授权，暂不能绑定到内部工作流节点"
 	}
 	if sk.DisableModelInvocation {
-		return "该Skill要求用户显式交互调用，不能自动在节点执行"
+		return "该技能要求用户显式交互调用，不能自动在节点执行"
 	}
 	return ""
 }
@@ -128,7 +128,7 @@ func (m *Manager) awResourceSkills(owner *identity.Scope, a studioAgent) (map[st
 			delete(selected, id)
 			read := func(relative string) ([]byte, bool, error) {
 				if installed.Revoked || len(a.SkillBinding) == 0 || m.cfg.SkillRuntime.ValidateBinding(a.SkillBinding) != nil {
-					return nil, false, errors.New("运行时Skill授权或绑定已不可用")
+					return nil, false, errors.New("运行时技能授权或绑定已不可用")
 				}
 				return m.cfg.SkillRuntime.SkillDocument(id, relative)
 			}
@@ -145,7 +145,7 @@ func (m *Manager) awResourceSkills(owner *identity.Scope, a studioAgent) (map[st
 	}
 	for id := range selected {
 		out[id] = skills.Skill{Name: id, Source: "bundle-unavailable", Path: "skill-runtime://" + id + "/SKILL.md", ReadDocument: func(string) ([]byte, bool, error) {
-			return nil, false, errors.New("运行时Skill已删除或执行环境不可用")
+			return nil, false, errors.New("运行时技能已删除或执行环境不可用")
 		}}
 	}
 	return out, nil
@@ -153,7 +153,7 @@ func (m *Manager) awResourceSkills(owner *identity.Scope, a studioAgent) (map[st
 func awReadResourceSkill(sk skills.Skill) ([]byte, error) {
 	data, truncated, err := skills.ReadDocument(sk, "SKILL.md")
 	if err != nil || truncated || len(data) > 256<<10 || !utf8.Valid(data) {
-		return nil, errors.New("Skill主文档不存在、不可读或超过256KiB")
+		return nil, errors.New("技能主文档不存在、不可读或超过256KiB")
 	}
 	return data, nil
 }
@@ -254,7 +254,7 @@ func (s *Server) agentWorkflowResources(ctx context.Context, owner *identity.Sco
 			return nil
 		}
 		if e.IsDir() {
-			if strings.HasPrefix(e.Name(), ".") || e.Name() == "workflow-runs" || e.Name() == "_resources" || strings.Count(p, "/") >= 8 {
+			if strings.HasPrefix(e.Name(), ".") || e.Name() == awLegacyRunDirectory || e.Name() == "_resources" || strings.Count(p, "/") >= 8 {
 				return fs.SkipDir
 			}
 			return nil
@@ -367,7 +367,7 @@ func (m *Manager) awCompileShortcut(ctx context.Context, owner *identity.Scope, 
 				}
 			case "mcp":
 				// A reference in material is a selector, never an implicit call.
-				text.WriteString(skills.MCPInputText(p.Server, p.Name))
+				text.WriteString(skills.MCPPartText(p))
 			case "skill":
 				var sk skills.Skill
 				matchedID := ""
@@ -381,7 +381,7 @@ func (m *Manager) awCompileShortcut(ctx context.Context, owner *identity.Scope, 
 					}
 				}
 				if !found {
-					return fmt.Errorf("快捷方式引用的Skill %s 未由所属Agent授权", p.Name)
+					return fmt.Errorf("快捷方式引用的技能 %s 未由所属Agent授权", p.Name)
 				}
 				if reason := awSkillResourceReason(sk); reason != "" {
 					return errors.New(reason)
@@ -410,7 +410,7 @@ func (m *Manager) awCompileShortcut(ctx context.Context, owner *identity.Scope, 
 				}
 				text.WriteString("\n附件：" + dest + "\n")
 			default:
-				return fmt.Errorf("快捷方式含暂不支持的引用类型 %s，请改为文本、Skill或已保存文件", p.Type)
+				return fmt.Errorf("快捷方式含暂不支持的引用类型 %s，请改为文本、技能或已保存文件", p.Type)
 			}
 			if text.Len() > 256<<10 {
 				return errors.New("快捷方式文本超过256KiB")
@@ -464,7 +464,7 @@ func (s *Server) freezeAgentWorkflowResources(ctx context.Context, owner *identi
 			if kind == "skill" || kind == "shortcut" {
 				inline += len(data)
 				if inline > 256<<10 {
-					return "", errors.New("每节点Skill与快捷方式内联正文合计不能超过256KiB")
+					return "", errors.New("每节点技能与快捷方式内联正文合计不能超过256KiB")
 				}
 			}
 			total += len(data)
@@ -491,7 +491,7 @@ func (s *Server) freezeAgentWorkflowResources(ctx context.Context, owner *identi
 			if kind == "skill" {
 				sk, ok := known[name]
 				if !ok {
-					return "", errors.New("节点Skill不在所属Agent授权集合内")
+					return "", errors.New("节点技能不在所属Agent授权集合内")
 				}
 				version := sk.Revision
 				if version == "" {
@@ -505,7 +505,7 @@ func (s *Server) freezeAgentWorkflowResources(ctx context.Context, owner *identi
 		for _, id := range step.Skills {
 			sk, ok := known[id]
 			if !ok {
-				return fmt.Errorf("节点 %s 绑定的Skill已撤销或不存在", step.ID)
+				return fmt.Errorf("节点 %s 绑定的技能已撤销或不存在", step.ID)
 			}
 			if reason := awSkillResourceReason(sk); reason != "" {
 				return errors.New(reason)
@@ -562,19 +562,19 @@ func (m *Manager) checkAgentWorkflowResources(ctx context.Context, owner *identi
 		for _, sk := range node.Skills {
 			current, ok := known[sk.ID]
 			if !ok || awSkillResourceReason(current) != "" {
-				return fmt.Errorf("节点Skill %s 的授权已撤销", sk.Name)
+				return fmt.Errorf("节点技能 %s 的授权已撤销", sk.Name)
 			}
 			hash, checked := documentHashes[sk.ID]
 			if !checked {
 				data, readErr := awReadResourceSkill(current)
 				if readErr != nil {
-					return fmt.Errorf("节点Skill %s 的主文档已不可用，请重新试跑", sk.Name)
+					return fmt.Errorf("节点技能 %s 的主文档已不可用，请重新试跑", sk.Name)
 				}
 				hash = awResourceHash(data)
 				documentHashes[sk.ID] = hash
 			}
 			if hash != sk.SHA256 {
-				return fmt.Errorf("节点Skill %s 的主文档已变化，请重新试跑；不会将新版指南混入本次运行", sk.Name)
+				return fmt.Errorf("节点技能 %s 的主文档已变化，请重新试跑；不会将新版指南混入本次运行", sk.Name)
 			}
 		}
 		for _, sc := range node.Shortcuts {
@@ -613,12 +613,24 @@ func (m *Manager) agentWorkflowResourcePrompt(owner *identity.Scope, run af.Run,
 	var out strings.Builder
 	out.WriteString("\n本节点显式绑定的冻结资源（不授予额外工具权限；普通Skill仅冻结主文档，包内其它文件仍使用会话能力锁）：\n")
 	for _, sk := range node.Skills {
-		fmt.Fprintf(&out, "\n<bound_skill name=%q version=%q path=%q>\n%s\n</bound_skill>\n", sk.Name, sk.Version, sk.Path, contents[sk.Path])
+		out.WriteString(awBoundSkillText(sk.Name, sk.Version, sk.Path, contents[sk.Path]))
 	}
 	for _, sc := range node.Shortcuts {
-		fmt.Fprintf(&out, "\n<bound_shortcut title=%q version=%q path=%q>\n%s\n</bound_shortcut>\n", sc.Title, sc.Version, sc.Path, contents[sc.Path])
+		out.WriteString(awBoundShortcutText(sc.Title, sc.Version, sc.Path, contents[sc.Path]))
 	}
 	return out.String(), nil
+}
+
+// awBoundSkillText and awBoundShortcutText are one frozen resource as a node's
+// prompt carries it: the text of a Skill's main document or of a shortcut,
+// inside its element and unable to close it (prompt_fences.go). Either can
+// have been written by an Agent, from whatever it had read.
+func awBoundSkillText(name, version, path string, content []byte) string {
+	return fmt.Sprintf("\n<bound_skill name=%q version=%q path=%q>\n%s\n</bound_skill>\n", name, version, path, workflowResourceFence.Hold(string(content)))
+}
+
+func awBoundShortcutText(title, version, path string, content []byte) string {
+	return fmt.Sprintf("\n<bound_shortcut title=%q version=%q path=%q>\n%s\n</bound_shortcut>\n", title, version, path, workflowResourceFence.Hold(string(content)))
 }
 
 func (s *Server) copyAgentWorkflowRetryResources(owner *identity.Scope, run *af.Run, old af.Run) error {
@@ -642,6 +654,18 @@ func (s *Server) copyAgentWorkflowRetryResources(owner *identity.Scope, run *af.
 	run.Resources = old.Resources
 	return nil
 }
+
+// awResourceError is a step resource the owning Agent cannot provide: a skill
+// outside its set or one a workflow step may not use, a revoked shortcut, or
+// more inline text than a step may carry. Reading it again does not help, as it
+// would after a failed read; the workflow or the Agent has to change first.
+// The message is the wrapped error's, so host error copy still matches it.
+type awResourceError struct{ err error }
+
+func (e *awResourceError) Error() string { return e.err.Error() }
+func (e *awResourceError) Unwrap() error { return e.err }
+
+func awResourceProblem(err error) error { return &awResourceError{err: err} }
 
 func (s *Server) validateAgentWorkflowResources(ctx context.Context, owner *identity.Scope, a studioAgent, d af.Definition) error {
 	needed := false
@@ -673,7 +697,7 @@ func (s *Server) validateAgentWorkflowResources(ctx context.Context, owner *iden
 				inline += len(data)
 			}
 			if inline > 256<<10 {
-				return "", errors.New("每节点Skill与快捷方式内联正文合计不能超过256KiB")
+				return "", awResourceProblem(errors.New("每节点技能与快捷方式内联正文合计不能超过256KiB"))
 			}
 			fileIndex++
 			name := filepath.Base(id)
@@ -690,10 +714,10 @@ func (s *Server) validateAgentWorkflowResources(ctx context.Context, owner *iden
 		for _, id := range step.Skills {
 			sk, ok := known[id]
 			if !ok {
-				return fmt.Errorf("节点 %s 的Skill不在所属Agent授权集合内", step.ID)
+				return awResourceProblem(fmt.Errorf("节点 %s 的技能不在所属Agent授权集合内", step.ID))
 			}
 			if reason := awSkillResourceReason(sk); reason != "" {
-				return errors.New(reason)
+				return awResourceProblem(errors.New(reason))
 			}
 			data, readErr := awReadResourceSkill(sk)
 			if readErr != nil {
@@ -706,7 +730,7 @@ func (s *Server) validateAgentWorkflowResources(ctx context.Context, owner *iden
 		for _, id := range step.Shortcuts {
 			ref, ok := refs[id]
 			if !ok {
-				return fmt.Errorf("节点 %s 的快捷方式已撤销或不存在", step.ID)
+				return awResourceProblem(fmt.Errorf("节点 %s 的快捷方式已撤销或不存在", step.ID))
 			}
 			text, compileErr := s.mgr.awCompileShortcut(ctx, owner, a, known, ref, checkBudget)
 			if compileErr != nil {

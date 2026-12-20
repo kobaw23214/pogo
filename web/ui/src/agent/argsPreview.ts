@@ -1,3 +1,5 @@
+import type { IncomingArgs } from "@/api/types";
+
 // Display helpers for the raw argument text of a call that is still being
 // generated (see IncomingArgs in api/types.ts). Everything here is lenient on
 // purpose: the text is a fragment of not-yet-valid JSON, so JSON.parse would
@@ -16,7 +18,18 @@
  * capped mid-argument, so it is almost never valid JSON.
  */
 export function extractPath(head: string): string | null {
-  const m = /"(?:path|file_path)"\s*:\s*"/.exec(head);
+  return extractQuotedValue(head, /"(?:path|file_path)"\s*:\s*"/);
+}
+
+/** A complete string field in a fragment; an unfinished value has no name
+ * to show yet, even when its prefix already looks like a known action. */
+export function extractStringField(text: string, key: string): string | null {
+  const escaped = key.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
+  return extractQuotedValue(text, new RegExp('"' + escaped + '"\\s*:\\s*"'));
+}
+
+function extractQuotedValue(head: string, key: RegExp): string | null {
+  const m = key.exec(head);
   if (!m) return null;
   let raw = "";
   for (let i = m.index + m[0].length; i < head.length; i++) {
@@ -46,6 +59,23 @@ export function extractPath(head: string): string | null {
  */
 export function incomingPath(incoming: { head?: string; tail?: string }): string | null {
   return extractPath(incoming.head ?? "") ?? extractPath(incoming.tail ?? "");
+}
+
+/** A field may arrive after a long argument has pushed it out of the head. */
+export function incomingStringField(incoming: { head?: string; tail?: string }, key: string): string | null {
+  return extractStringField(incoming.head ?? "", key) ?? extractStringField(incoming.tail ?? "", key);
+}
+
+/** Only work_item uses streamed fields to name its action. Other tools keep
+ * their existing previews, and these display-only fields never become args
+ * sent to the server. */
+export function incomingWorkItemArgs(incoming: Pick<IncomingArgs, "name" | "head" | "tail">): { action: string; title?: string; work_id?: string } | undefined {
+  if (incoming.name !== "work_item") return undefined;
+  const action = incomingStringField(incoming, "action");
+  if (action === null) return undefined;
+  const title = incomingStringField(incoming, "title");
+  const workId = incomingStringField(incoming, "work_id");
+  return { action, ...(title !== null ? { title } : {}), ...(workId !== null ? { work_id: workId } : {}) };
 }
 
 /**
@@ -100,7 +130,7 @@ export function previewLines(tail: string, maxLines: number): string[] {
  * escape (a lone `\`, or `\u12` with the rest still in flight) is dropped:
  * showing half an escape would flicker on every fragment.
  */
-function unescapeForDisplay(s: string): string {
+export function unescapeForDisplay(s: string): string {
   let out = "";
   for (let i = 0; i < s.length; i++) {
     if (s[i] !== "\\") {

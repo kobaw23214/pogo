@@ -57,7 +57,7 @@ func TestPersistFailureKeepsMessageAndUsageCursorsRetryable(t *testing.T) {
 	s.agent.SetUsage(llm.Usage{Input: 120, Output: 8}, llm.Usage{})
 	restore := obstructTranscript(t, s.Path())
 	defer restore()
-	s.finish()
+	s.finish(nil)
 	if s.persisted != 0 || s.recorded.Usage.Input != 0 {
 		t.Fatalf("failed write advanced cursor: %d %+v", s.persisted, s.recorded)
 	}
@@ -68,8 +68,8 @@ func TestPersistFailureKeepsMessageAndUsageCursorsRetryable(t *testing.T) {
 		t.Fatal("failed persistence still invoked model")
 	}
 	restore()
-	s.finish()
-	s.finish()
+	s.finish(nil)
+	s.finish(nil)
 	reopened, err := session.Open(s.Path())
 	if err != nil {
 		t.Fatal(err)
@@ -85,12 +85,12 @@ func TestPersistFailureKeepsMessageAndUsageCursorsRetryable(t *testing.T) {
 	s.agent.SetUsage(llm.Usage{Input: 150, Output: 10}, llm.Usage{})
 	restoreStats := obstructTranscript(t, s.Path())
 	defer restoreStats()
-	s.finish()
+	s.finish(nil)
 	if s.recorded.Usage.Input != 120 {
 		t.Fatal("failed stats write advanced usage cursor")
 	}
 	restoreStats()
-	s.finish()
+	s.finish(nil)
 	u, _ = s.store.UsageTotals()
 	if u.Input != 150 || u.Output != 10 {
 		t.Fatalf("stats retry mismatch: %+v", u)

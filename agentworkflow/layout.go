@@ -10,6 +10,10 @@ import (
 const LayoutInputNode = "__input"
 const LayoutOutputNode = "__output"
 
+// A full layout may include up to three connections per step, each keyed by
+// both endpoint IDs along with the optional condition branch.
+const MaxLayoutBytes = 192 << 10
+
 type Position struct {
 	X float64 `json:"x"`
 	Y float64 `json:"y"`
@@ -21,12 +25,18 @@ type Viewport struct {
 	Zoom float64 `json:"zoom"`
 }
 
+type EdgePorts struct {
+	Source string `json:"source"`
+	Target string `json:"target"`
+}
+
 type Layout struct {
-	WorkflowID         string              `json:"workflow_id"`
-	LayoutRevision     int64               `json:"layout_revision"`
-	DefinitionRevision int                 `json:"definition_revision"`
-	Positions          map[string]Position `json:"positions"`
-	Viewport           *Viewport           `json:"viewport,omitempty"`
+	WorkflowID         string               `json:"workflow_id"`
+	LayoutRevision     int64                `json:"layout_revision"`
+	DefinitionRevision int                  `json:"definition_revision"`
+	Positions          map[string]Position  `json:"positions"`
+	Viewport           *Viewport            `json:"viewport,omitempty"`
+	EdgePorts          map[string]EdgePorts `json:"edge_ports,omitempty"`
 }
 
 type LayoutSave struct {
@@ -35,6 +45,23 @@ type LayoutSave struct {
 	ExpectedDefinitionRevision int                 `json:"expected_definition_revision"`
 	Positions                  map[string]Position `json:"positions"`
 	Viewport                   *Viewport           `json:"viewport,omitempty"`
+	// Omission preserves the ports for older clients. An empty object clears them.
+	EdgePorts map[string]EdgePorts `json:"edge_ports,omitzero"`
+}
+
+func ValidateEdgePorts(ports map[string]EdgePorts) error {
+	if len(ports) > MaxSteps*3 {
+		return fmt.Errorf("%w: too many layout connections", ErrInvalid)
+	}
+	validSide := func(side string) bool {
+		return side == "left" || side == "right" || side == "top" || side == "bottom"
+	}
+	for _, pair := range ports {
+		if !validSide(pair.Source) || !validSide(pair.Target) {
+			return fmt.Errorf("%w: invalid connection side", ErrInvalid)
+		}
+	}
+	return nil
 }
 
 func validCoordinate(v float64) bool {
@@ -69,6 +96,34 @@ func LayoutNodes(d Definition) map[string]bool {
 	return nodes
 }
 
+// ProjectEdgePorts retains overrides for the displayed graph, including the
+// implicit edges of a sequential workflow. The key matches workflowEdgeKey in the UI.
+func ProjectEdgePorts(ports map[string]EdgePorts, d Definition) map[string]EdgePorts {
+	if len(ports) == 0 {
+		return nil
+	}
+	projected := make(map[string]EdgePorts)
+	include := func(source, branch, target string) {
+		key := source + ":" + branch + ":" + target
+		if pair, ok := ports[key]; ok {
+			projected[key] = pair
+		}
+	}
+	if d.Graph == nil {
+		previous := LayoutInputNode
+		for _, step := range d.Steps {
+			include(previous, "", step.ID)
+			previous = step.ID
+		}
+		include(previous, "", LayoutOutputNode)
+	} else {
+		for _, edge := range d.Graph.Edges {
+			include(edge.Source, edge.Branch, edge.Target)
+		}
+	}
+	return projected
+}
+
 // ProjectLayout removes stale coordinates from the response without writing
 // anything or advancing either revision. Historical Runs use their own graph.
 func ProjectLayout(layout Layout, d Definition) Layout {
@@ -82,5 +137,6 @@ func ProjectLayout(layout Layout, d Definition) Layout {
 	layout.WorkflowID = d.ID
 	layout.DefinitionRevision = d.Revision
 	layout.Positions = positions
+	layout.EdgePorts = ProjectEdgePorts(layout.EdgePorts, d)
 	return layout
 }

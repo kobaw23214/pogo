@@ -1,71 +1,236 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { ArrowLeft, ArrowRight, Close, Collection, Grid, House, Lock, Menu } from "@element-plus/icons-vue";
+import { Close, FolderAdd, Lightning, Plus, Search } from "@/components/icons/lineIcons";
+import { PgIconButton, PgMenu, type PgMenuEntry } from "@/components/base";
 import type { StarterCard } from "@/api/types";
-import type { ShortcutSnapshot, ShortcutsView } from "@/api/shortcuts";
+import { shortcutsApi, type ShortcutSnapshot, type ShortcutsView } from "@/api/shortcuts";
 import type { InformationEntry } from "@/api/information";
-import { shortcutFolderPath } from "@/agent/shortcutFolderTree";
+import { useAgentPageContext } from "@/agent/page/context";
+import { starterShortcutForCard } from "@/agent/starterShortcutProjection";
+import PanelPills from "./PanelPills.vue";
 import ShortcutsPanel from "./ShortcutsPanel.vue";
-import PrivateShortcutTree from "./PrivateShortcutTree.vue";
+import StarterCards from "./StarterCards.vue";
+import StarterDraftFooter from "./StarterDraftFooter.vue";
 import InformationLibrary from "./studio/InformationLibrary.vue";
+
+/**
+ * The shortcuts sheet of the right panel (ui-details 47), built like the files
+ * panel (25, 41): one 44-high bar with three pills — the Agent's own
+ * shortcuts, the information library, the home page's cards — and the
+ * buttons of the part on show; under it, that part. The library and the cards
+ * are mounted the first time they are shown. Leaving a part asks the part
+ * first when it holds an unsaved edit.
+ */
 const props = withDefaults(defineProps<{ agentId?: string; sessionId?: string | null; disabled?: boolean; active?: boolean; informationBusy?: boolean }>(), { agentId: "", sessionId: "", disabled: false, active: true, informationBusy: false });
-const emit = defineEmits<{ insert: [shortcut: ShortcutSnapshot]; insertInformation: [entry: InformationEntry]; openStarter: [card: StarterCard]; manageStarters: []; close: [] }>();
+const emit = defineEmits<{ insert: [shortcut: ShortcutSnapshot]; insertInformation: [entry: InformationEntry]; close: [] }>();
 const { t } = useI18n();
-type Section = "root" | "information" | "cards" | "private";
-const section = ref<Section>("root"), folderId = ref(""), visitedInformation = ref(false), visitedCards = ref(false), directoryOpen = ref(false);
+// AgentView already provides this page to its descendants. The tab and dialog
+// use the same refs and save hooks, including the Studio/global distinction.
+const {
+  starterCards, starters, canEditStarters, prepareStarterDraft, resetStarterDraft, saveStudioStarters, loadStarters, panels, isStudio,
+  canSaveStarterDraft, savingStarterDraft, saveCurrentStarterDraft,
+} = useAgentPageContext();
+type Section = "private" | "information" | "cards";
+const section = ref<Section>("private"), visitedInformation = ref(false), visitedCards = ref(false);
+const privateSearch = ref(false), cardsSearch = ref(false);
+const cardsQuery = ref(""), cardsError = ref(""), pickingCard = ref(false);
+const cardsPanel = ref<InstanceType<typeof StarterCards> | null>(null), cardsSearchInput = ref<HTMLInputElement | null>(null);
+let cardsReload: Promise<void> | undefined;
 const privateView = ref<ShortcutsView | null>(null);
-const information = ref<{ confirmLeave(): Promise<boolean> } | null>(null), privatePanel = ref<{ confirmLeave(): Promise<boolean> } | null>(null);
+const information = ref<{ confirmLeave(): Promise<boolean> } | null>(null);
+const privatePanel = ref<{ confirmLeave(): Promise<boolean>; openAdd?(parent?: string): void; addFolder?(parent?: string): void } | null>(null);
+const privateSearchButton = ref<InstanceType<typeof PgIconButton> | null>(null), cardsSearchButton = ref<InstanceType<typeof PgIconButton> | null>(null);
 let navigationSequence = 0, disposed = false, navigating = false;
 const blocked = computed(() => props.disabled || props.informationBusy);
 const folders = computed(() => privateView.value?.agent_id === (props.agentId || "") ? privateView.value.folders || [] : []);
-const path = computed(() => shortcutFolderPath(folders.value, folderId.value));
-const title = computed(() => section.value === "information" ? t("shortcutWorkspace.repositoryFolder") : section.value === "cards" ? t("shortcutWorkspace.cardsFolder") : path.value[path.value.length - 1]?.name || t("shortcutWorkspace.privateRootTitle"));
+const pills = computed(() => [
+  { value: "private" as const, label: t("shortcuts.title") },
+  { value: "information" as const, label: t("shortcutWorkspace.repositoryFolder") },
+  { value: "cards" as const, label: t("shortcutWorkspace.cardsFolder") },
+]);
+const newItems = computed<PgMenuEntry[]>(() => {
+  const shortcuts = privateView.value?.agent_id === (props.agentId || "") ? privateView.value.shortcuts.length : 0;
+  return [
+    { key: "shortcut", label: t("shortcutWorkspace.newShortcut"), icon: Lightning, disabled: !privateView.value || shortcuts >= 256 },
+    { key: "folder", label: t("shortcutWorkspace.addFolder"), icon: FolderAdd, disabled: !privateView.value || folders.value.length >= 256 },
+  ];
+});
 function receivedView(value: ShortcutsView) { if (!disposed && value.agent_id === (props.agentId || "")) privateView.value = value; }
 async function leaveCurrent() {
   if (privatePanel.value && !await privatePanel.value.confirmLeave()) return false;
   return !(section.value === "information" && information.value && !await information.value.confirmLeave());
 }
-async function navigate(next: Section, nextFolder = "") {
-  if (blocked.value || navigating || next === section.value && (next !== "private" || nextFolder === folderId.value)) return;
-  if (next === "private" && !folders.value.some(folder => folder.id === nextFolder)) return;
+async function navigate(next: Section) {
+  if (blocked.value || navigating || next === section.value || !pills.value.some(pill => pill.value === next)) return;
   const ticket = ++navigationSequence, agent = props.agentId, session = props.sessionId; navigating = true;
   try {
     if (!await leaveCurrent()) return;
     if (disposed || ticket !== navigationSequence || agent !== props.agentId || session !== props.sessionId || blocked.value) return;
     if (next === "information") visitedInformation.value = true;
     if (next === "cards") visitedCards.value = true;
-    folderId.value = next === "private" ? nextFolder : ""; section.value = next; directoryOpen.value = false;
+    section.value = next;
   } finally { if (ticket === navigationSequence) navigating = false; }
 }
-function back() { if (section.value === "private" && path.value.length > 1) void navigate("private", path.value[path.value.length - 2].id); else void navigate("root"); }
 async function close() {
   if (blocked.value || navigating) return;
   const ticket = ++navigationSequence, agent = props.agentId, session = props.sessionId; navigating = true;
   try { if (!await leaveCurrent()) return; if (!disposed && ticket === navigationSequence && agent === props.agentId && session === props.sessionId && !blocked.value) emit("close"); }
   finally { if (ticket === navigationSequence) navigating = false; }
 }
+function onNew(key: string) {
+  if (blocked.value || navigating || section.value !== "private") return;
+  if (key === "shortcut") privatePanel.value?.openAdd?.("");
+  else if (key === "folder") privatePanel.value?.addFolder?.("");
+}
+/** Search was closed from its own row (Esc): focus goes back to the button that opened it. */
+function searchClosed(part: "private" | "cards") {
+  void nextTick(() => ((part === "private" ? privateSearchButton : cardsSearchButton).value?.$el as HTMLElement | undefined)?.focus());
+}
 function insertInformation(entry: InformationEntry) { if (!disposed && !navigating && !blocked.value && props.active && section.value === "information" && entry.kind !== "folder") emit("insertInformation", entry); }
-function insertShortcut(value: ShortcutSnapshot) { if (!disposed && !navigating && !blocked.value && props.active && ["root", "private", "cards"].includes(section.value)) emit("insert", value); }
-watch(() => props.agentId, () => { navigationSequence++; navigating = false; privateView.value = null; section.value = "root"; folderId.value = ""; directoryOpen.value = false; });
-watch(folders, value => { if (section.value === "private" && !value.some(folder => folder.id === folderId.value)) { navigationSequence++; navigating = false; section.value = "root"; folderId.value = ""; } });
+function insertShortcut(value: ShortcutSnapshot) { if (!disposed && !navigating && !blocked.value && props.active && (section.value === "private" || section.value === "cards")) emit("insert", value); }
+function newCard() { if (!blocked.value && !navigating && props.active && section.value === "cards" && canEditStarters.value) cardsPanel.value?.openAdd(); }
+function cardsSaved() {
+  const agent = props.agentId, ticket = navigationSequence;
+  cardsError.value = "";
+  cardsReload = Promise.all([loadStarters(), shortcutsApi.list(agent || "")]).then(([, view]) => { receivedView(view); }).catch(error => {
+    if (!disposed && agent === props.agentId && ticket === navigationSequence) cardsError.value = t("shortcuts.loadFailed", { message: error instanceof Error ? error.message : String(error) });
+  });
+  return cardsReload;
+}
+async function pickCard(card: StarterCard, index = -1) {
+  if (disposed || navigating || blocked.value || !props.active || section.value !== "cards" || pickingCard.value || card.panel) return;
+  const agent = props.agentId, session = props.sessionId, ticket = navigationSequence;
+  pickingCard.value = true; cardsError.value = "";
+  try {
+    // A just-saved row may precede the page refetch. Wait for it, then request
+    // the current content-addressed IDs rather than reusing an old hash.
+    await cardsReload;
+    const view = await shortcutsApi.list(agent || "");
+    if (disposed || agent !== props.agentId || session !== props.sessionId || ticket !== navigationSequence) return;
+    const snapshot = starterShortcutForCard(card, index, starterCards.value, view);
+    if (!snapshot) throw new Error(t("starterCards.referenceChanged"));
+    insertShortcut(snapshot);
+  } catch (error) {
+    if (!disposed && agent === props.agentId && session === props.sessionId && ticket === navigationSequence) cardsError.value = t("shortcuts.loadFailed", { message: error instanceof Error ? error.message : String(error) });
+  } finally { pickingCard.value = false; }
+}
+function closeCardsSearch() { cardsQuery.value = ""; cardsSearch.value = false; searchClosed("cards"); }
+watch(cardsSearch, open => { if (open) void nextTick(() => cardsSearchInput.value?.focus()); else cardsQuery.value = ""; });
+watch(() => props.agentId, () => { navigationSequence++; navigating = false; privateView.value = null; section.value = "private"; privateSearch.value = false; cardsSearch.value = false; cardsQuery.value = ""; cardsError.value = ""; cardsReload = undefined; });
 onBeforeUnmount(() => { disposed = true; navigationSequence++; });
 defineExpose({ navigate });
 </script>
 <template>
   <section class="shortcut-workspace" data-testid="shortcut-workspace" :aria-label="t('shortcuts.title')">
-    <header class="workspace-header"><button type="button" class="workspace-directory-toggle" :disabled="blocked" :aria-expanded="directoryOpen" :aria-label="t('shortcutWorkspace.folders')" data-testid="shortcut-directories-toggle" @click="directoryOpen = !directoryOpen"><el-icon><Menu /></el-icon><span>{{ t('shortcutWorkspace.folders') }}</span></button><nav class="workspace-breadcrumb" :aria-label="t('shortcutWorkspace.folderPath')"><button v-if="section !== 'root'" type="button" class="workspace-back" :disabled="blocked" :aria-label="t('shortcutWorkspace.backToFolders')" data-testid="shortcut-folders-back" @click="back"><el-icon><ArrowLeft /></el-icon></button><button type="button" class="workspace-root-label" :class="{ active: section === 'root' }" :disabled="blocked" @click="navigate('root')">{{ t('shortcuts.title') }}</button><template v-if="section === 'private'"><template v-for="(folder, index) in path" :key="folder.id"><el-icon class="crumb-separator"><ArrowRight /></el-icon><button type="button" :class="{ active: index === path.length - 1 }" :disabled="blocked" :title="folder.name" @click="navigate('private', folder.id)">{{ folder.name }}</button></template></template><template v-else-if="section !== 'root'"><el-icon class="crumb-separator"><ArrowRight /></el-icon><strong>{{ title }}</strong></template></nav><button type="button" class="workspace-close" :disabled="blocked" :aria-label="t('shortcuts.closePanel')" @click="close"><el-icon><Close /></el-icon></button></header>
-    <div class="workspace-layout"><div v-if="directoryOpen" class="workspace-nav-backdrop" @click="directoryOpen = false" /><aside class="workspace-nav" :class="{ 'mobile-open': directoryOpen }" :aria-label="t('shortcutWorkspace.folders')" @keydown.esc.stop.prevent="directoryOpen = false"><div class="workspace-nav-title">{{ t('shortcutWorkspace.folders') }}</div><div role="tree" :aria-label="t('shortcutWorkspace.folders')"><button type="button" role="treeitem" aria-level="1" :aria-expanded="true" :aria-selected="section === 'root'" class="workspace-tree-folder root" :class="{ selected: section === 'root' }" :disabled="blocked" data-testid="shortcut-tree-root" @click="navigate('root')"><el-icon><House /></el-icon><span>{{ t('shortcuts.title') }}</span></button><div class="workspace-system-folders" role="group"><button type="button" role="treeitem" aria-level="2" :aria-selected="section === 'information'" class="workspace-tree-folder" :class="{ selected: section === 'information' }" :disabled="blocked" data-testid="shortcut-tree-information" @click="navigate('information')"><el-icon><Collection /></el-icon><span>{{ t('shortcutWorkspace.repositoryFolder') }}</span><el-icon class="source-lock"><Lock /></el-icon></button><button type="button" role="treeitem" aria-level="2" :aria-selected="section === 'cards'" class="workspace-tree-folder" :class="{ selected: section === 'cards' }" :disabled="blocked" data-testid="shortcut-tree-cards" @click="navigate('cards')"><el-icon><Grid /></el-icon><span>{{ t('shortcutWorkspace.cardsFolder') }}</span><el-icon class="source-lock"><Lock /></el-icon></button></div><div class="workspace-private-label">{{ t('shortcutWorkspace.agentPrivate') }}</div><PrivateShortcutTree :key="agentId" :folders="folders" :selected="section === 'private' ? folderId : ''" :disabled="blocked" @open="navigate('private', $event)" /></div><p class="workspace-nav-hint">{{ t('shortcutWorkspace.virtualFoldersHint') }}</p></aside>
-      <main class="workspace-content">
-        <ShortcutsPanel ref="privatePanel" v-show="section === 'root' || section === 'private'" private-only hide-close :agent-id="agentId" :session-id="sessionId" :folder-id="folderId" :active="active && (section === 'root' || section === 'private')" :disabled="blocked" :display-title="title" @view="receivedView" @open-folder="navigate('private', $event)" @insert="insertShortcut" @close="close"><template #root-presets><div v-if="section === 'root'" class="workspace-presets" data-testid="shortcut-folder-root"><div class="preset-heading"><strong>{{ t('shortcutWorkspace.presetSources') }}</strong><small>{{ t('shortcutWorkspace.readOnlySourceLabel') }}</small></div><div class="workspace-preset-grid"><button type="button" class="workspace-preset" :disabled="blocked" data-testid="shortcut-folder-information" @click="navigate('information')"><el-icon class="preset-symbol"><Collection /></el-icon><span><strong>{{ t('shortcutWorkspace.repositoryFolder') }}</strong><small>{{ t('shortcutWorkspace.repositoryHint') }}</small></span><el-icon class="source-lock"><Lock /></el-icon></button><button type="button" class="workspace-preset" :disabled="blocked" data-testid="shortcut-folder-cards" @click="navigate('cards')"><el-icon class="preset-symbol"><Grid /></el-icon><span><strong>{{ t('shortcutWorkspace.cardsFolder') }}</strong><small>{{ t('shortcutWorkspace.cardsHint') }}</small></span><el-icon class="source-lock"><Lock /></el-icon></button></div><div class="workspace-private-heading">{{ t('shortcutWorkspace.agentPrivate') }}</div></div></template></ShortcutsPanel>
-        <div v-if="visitedInformation" v-show="section === 'information'" class="workspace-information" data-testid="shortcut-information-folder"><InformationLibrary ref="information" picker :active="active && section === 'information'" :disabled="blocked" @select="insertInformation" /></div>
-        <ShortcutsPanel v-if="visitedCards" v-show="section === 'cards'" source-only read-only hide-close :agent-id="agentId" :session-id="sessionId" :active="active && section === 'cards'" :disabled="blocked" :display-title="t('shortcutWorkspace.cardsFolder')" @insert="insertShortcut" />
-      </main>
+    <header class="head">
+      <PanelPills id="shortcuts" :model-value="section" :pills="pills" :label="t('shortcutWorkspace.tabsLabel')" class="pills" @update:model-value="navigate" />
+      <span class="gap" />
+      <template v-if="section === 'private'">
+        <PgIconButton ref="privateSearchButton" :size="28" :label="t('shortcutWorkspace.search')" :active="privateSearch" :aria-pressed="privateSearch" :disabled="blocked" data-testid="shortcuts-search-toggle" @click="privateSearch = !privateSearch"><Search /></PgIconButton>
+        <PgMenu :items="newItems" :label="t('shortcutWorkspace.newMenu')" placement="bottom-end" @select="onNew">
+          <template #trigger="{ props: bind }">
+            <PgIconButton v-bind="bind" :size="28" :label="t('shortcutWorkspace.newMenu')" :tip="t('shortcutWorkspace.newShortcut')" :disabled="blocked || !privateView" data-testid="shortcut-new"><Plus /></PgIconButton>
+          </template>
+        </PgMenu>
+      </template>
+      <template v-else-if="section === 'cards'">
+        <PgIconButton ref="cardsSearchButton" :size="28" :label="t('shortcutWorkspace.searchCards')" :active="cardsSearch" :aria-pressed="cardsSearch" :disabled="blocked" data-testid="shortcuts-search-toggle" @click="cardsSearch = !cardsSearch"><Search /></PgIconButton>
+        <PgIconButton v-if="canEditStarters" :size="28" :label="t('starterCards.newCard')" :disabled="blocked || cardsPanel?.editing || cardsPanel?.saving" data-testid="starter-new" @click="newCard"><Plus /></PgIconButton>
+      </template>
+      <PgIconButton :size="28" :label="t('shortcuts.closePanel')" :disabled="blocked" data-testid="shortcuts-close" @click="close"><Close /></PgIconButton>
+    </header>
+    <div class="content">
+      <ShortcutsPanel
+        id="shortcuts-panel-private"
+        ref="privatePanel"
+        v-show="section === 'private'"
+        v-model:search-open="privateSearch"
+        role="tabpanel"
+        aria-labelledby="shortcuts-tab-private"
+        private-only
+        :agent-id="agentId"
+        :session-id="sessionId"
+        :active="active && section === 'private'"
+        :disabled="blocked"
+        @view="receivedView"
+        @insert="insertShortcut"
+        @search-closed="searchClosed('private')"
+      />
+      <div v-if="visitedInformation" v-show="section === 'information'" id="shortcuts-panel-information" role="tabpanel" aria-labelledby="shortcuts-tab-information" class="workspace-information" data-testid="shortcut-information-folder"><InformationLibrary ref="information" picker :active="active && section === 'information'" :disabled="blocked" @select="insertInformation" /></div>
+      <div
+        v-if="visitedCards"
+        id="shortcuts-panel-cards"
+        v-show="section === 'cards'"
+        class="workspace-cards"
+        role="tabpanel"
+        aria-labelledby="shortcuts-tab-cards"
+      >
+        <div v-if="cardsSearch" class="cards-search-row">
+          <Search aria-hidden="true" />
+          <input ref="cardsSearchInput" v-model="cardsQuery" type="search" :placeholder="t('starterCards.searchPlaceholder')" :aria-label="t('shortcutWorkspace.searchCards')" data-testid="shortcuts-search" @keydown.esc.stop.prevent="closeCardsSearch" />
+          <PgIconButton :size="28" :label="t('shortcuts.clearSearch')" @click="closeCardsSearch"><Close /></PgIconButton>
+        </div>
+        <p v-if="cardsError" class="cards-error" role="alert">{{ cardsError }}</p>
+        <div class="cards-content">
+          <StarterCards
+            :key="agentId"
+            ref="cardsPanel"
+            :cards="starterCards"
+            :set="starters"
+            :read-only="!canEditStarters"
+            :on-save="isStudio && canEditStarters ? saveStudioStarters : undefined"
+            :prepare-draft="prepareStarterDraft"
+            :max-cards="isStudio ? 0 : undefined"
+            :panels="isStudio ? undefined : panels"
+            :agent-id="agentId || undefined"
+            :query="cardsQuery"
+            :disabled="blocked || !active || section !== 'cards'"
+            :fallback="t(starterCards.length ? 'starterCards.pickHint' : 'starterCards.emptyShortcuts')"
+            show-downloads
+            @pick="pickCard"
+            @saved="cardsSaved"
+            @reset-draft="resetStarterDraft"
+          />
+        </div>
+        <StarterDraftFooter
+          class="cards-draft-foot"
+          :has-cards="!!starterCards.length"
+          :can-save-draft="canEditStarters ? canSaveStarterDraft : undefined"
+          :saving-draft="savingStarterDraft"
+          @save-draft="saveCurrentStarterDraft"
+        />
+        <footer class="cards-foot" data-testid="shortcuts-footer">{{ t('shortcutWorkspace.footerCards', { n: starterCards.length }, starterCards.length) }}</footer>
+      </div>
     </div>
   </section>
 </template>
 <style scoped>
-.shortcut-workspace{container:shortcut-workspace/inline-size;display:flex;flex-direction:column;height:100%;min-height:0;min-width:0;color:var(--el-text-color-primary);background:var(--el-bg-color)}button{font:inherit}button:disabled{cursor:not-allowed;opacity:.5}button:focus-visible{outline:2px solid var(--el-color-primary);outline-offset:-2px}.workspace-header{display:flex;align-items:center;gap:10px;min-height:50px;box-sizing:border-box;padding:8px 16px;border-bottom:1px solid var(--el-border-color-light);flex:none}.workspace-breadcrumb{display:flex;align-items:center;gap:8px;min-width:0;flex:1;overflow:auto;scrollbar-width:none;font-size:12px;white-space:nowrap}.workspace-breadcrumb>button{flex:none;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:4px 0;border:0;background:none;color:var(--el-text-color-secondary);cursor:pointer}.workspace-breadcrumb>button.active,.workspace-breadcrumb strong{font-weight:550;color:var(--el-text-color-primary)}.workspace-breadcrumb strong{overflow:hidden;text-overflow:ellipsis}.workspace-breadcrumb .workspace-back,.workspace-close{display:grid;place-items:center;flex:none;width:28px;height:28px;padding:0;border:0;border-radius:7px;background:none;color:var(--el-text-color-secondary);cursor:pointer}.workspace-back:hover,.workspace-close:hover{background:var(--el-fill-color-light)}.crumb-separator{font-size:10px;flex:none;color:var(--el-text-color-placeholder)}.workspace-layout{display:grid;position:relative;grid-template-columns:190px minmax(0,1fr);flex:1;min-height:0}.workspace-nav{padding:17px 10px;border-right:1px solid var(--el-border-color-light);background:var(--el-fill-color-lighter);min-width:0;overflow:auto;overscroll-behavior:contain}.workspace-nav-title,.workspace-private-label{padding:0 10px 12px;font-size:10px;color:var(--el-text-color-placeholder);letter-spacing:.4px}.workspace-private-label{padding-top:19px;padding-bottom:8px;border-top:1px solid var(--el-border-color-light);margin-top:12px}.workspace-tree-folder{display:flex;align-items:center;gap:7px;min-height:35px;width:100%;padding:8px 9px;border:0;border-radius:7px;background:none;font-size:12px;color:var(--el-text-color-regular);text-align:left;cursor:pointer}.workspace-tree-folder.root{font-weight:550}.workspace-tree-folder>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.workspace-tree-folder>.el-icon{flex:none;color:var(--el-text-color-secondary)}.workspace-tree-folder.selected{background:var(--el-color-primary-light-9);color:var(--el-color-primary)}.workspace-tree-folder:not(.selected):hover{background:var(--el-fill-color-light)}.workspace-system-folders{padding-left:14px}.source-lock{margin-left:auto;flex:none;font-size:11px;color:var(--el-text-color-placeholder)}.workspace-nav-hint{margin:24px 10px 0;font-size:10px;line-height:1.8;color:var(--el-text-color-placeholder)}.workspace-content{min-width:0;min-height:0;display:flex;flex-direction:column;overflow:hidden}.workspace-content>.shortcuts-panel{flex:1}.workspace-presets{margin:0 0 20px}.preset-heading{display:flex;align-items:center;gap:10px;margin-bottom:10px}.preset-heading strong{font-size:11px;font-weight:550;color:var(--el-text-color-secondary)}.preset-heading small{font-size:10px;color:var(--el-text-color-placeholder)}.workspace-preset-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.workspace-preset{display:flex;align-items:center;gap:10px;min-width:0;min-height:82px;padding:13px;border:1px solid var(--el-border-color-light);border-radius:10px;background:var(--el-fill-color-lighter);color:var(--el-text-color-primary);text-align:left;cursor:pointer}.workspace-preset:hover{border-color:var(--pg-accent-line)}.preset-symbol{flex:none;font-size:25px;color:var(--el-color-primary)}.workspace-preset>span{display:flex;flex-direction:column;gap:5px;min-width:0}.workspace-preset strong{font-size:13px;font-weight:550}.workspace-preset small{font-size:10px;line-height:1.65;color:var(--el-text-color-secondary)}.workspace-private-heading{margin-top:22px;padding-top:17px;border-top:1px solid var(--el-border-color-light);font-size:11px;font-weight:550;color:var(--el-text-color-secondary)}.workspace-information{flex:1;min-height:0;min-width:0;display:flex;overflow:hidden}.workspace-information :deep(.information-library){height:100%;max-height:none;min-height:0;width:100%;border:0;flex:1;border-radius:0}.workspace-information :deep(.information-main),.workspace-information :deep(.information-item-content){min-width:0}.workspace-information :deep(.information-selection){flex-wrap:wrap}.workspace-directory-toggle{display:none}.workspace-nav-backdrop{display:none}
-@container shortcut-workspace (max-width:760px){.workspace-layout{grid-template-columns:minmax(0,1fr)}.workspace-nav{display:none}.workspace-nav.mobile-open{display:block;position:absolute;z-index:7;inset:0 auto 0 0;width:min(270px,calc(100% - 28px));box-sizing:border-box;background:var(--el-bg-color);box-shadow:12px 0 30px rgb(0 0 0 / 10%)}.workspace-nav-backdrop{display:block;position:absolute;z-index:6;inset:0;background:rgb(0 0 0 / 15%)}.workspace-directory-toggle{display:flex;align-items:center;gap:5px;flex:none;padding:5px 7px;border:1px solid var(--el-border-color-light);border-radius:6px;background:var(--el-bg-color);color:var(--el-text-color-secondary);font-size:11px;cursor:pointer}.workspace-information :deep(.information-library.picker .information-tree){display:block;flex-basis:160px;width:160px}.workspace-information :deep(.information-toolbar){flex-wrap:wrap;padding:10px}.workspace-information :deep(.information-search){flex:1;min-width:100px}.workspace-information :deep(.information-viewbar){flex-wrap:wrap;gap:8px}.workspace-information :deep(.information-item time){display:none}.workspace-information :deep(.information-results.grid){grid-template-columns:minmax(0,1fr)}.workspace-information :deep(.information-selection){gap:6px;padding:10px}.workspace-information :deep(.information-selection .selection-copy){flex-basis:100%}.workspace-information :deep(.information-selection>.el-button){margin-left:0}}
-@container shortcut-workspace (max-width:460px){.workspace-header{padding-inline:10px;gap:7px}.workspace-directory-toggle>span{display:none}.workspace-breadcrumb{gap:6px}.workspace-breadcrumb>button{max-width:105px}.workspace-preset-grid{grid-template-columns:minmax(0,1fr)}.workspace-preset{min-height:66px}.workspace-information :deep(.information-library.picker .information-tree){display:none}.workspace-information :deep(.information-search){min-width:0}}
+.shortcut-workspace { container: shortcut-workspace / inline-size; display: flex; flex-direction: column; height: 100%; min-height: 0; min-width: 0; color: var(--el-text-color-primary); background: var(--el-bg-color); }
+/* The bar, as on 25 and 41: pills on the left, the part's buttons and close on the right. */
+.head { flex: none; display: flex; align-items: center; gap: 4px; height: 44px; padding: 0 8px 0 12px; box-sizing: border-box; border-bottom: 1px solid var(--el-border-color-extra-light); }
+.head :deep(.pg-iconbtn:not(:hover, .is-active)) { color: var(--el-text-color-secondary); }
+.pills { min-width: 0; overflow: hidden; }
+.gap { flex: 1 1 auto; }
+.content { flex: 1 1 auto; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.content > .shortcuts-panel { flex: 1 1 auto; }
+
+/* The information library brings its own search and tree (board 48); here it
+   only fills the space under the bar. */
+.workspace-information { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
+.workspace-information :deep(.information-library) { flex: 1 1 auto; }
+.workspace-cards { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.cards-content { flex: 1; min-height: 0; overflow-y: auto; padding: 8px; }
+.cards-draft-foot { flex: none; padding: 12px 8px; }
+.cards-search-row { flex: none; display: flex; align-items: center; gap: 8px; height: 40px; padding: 0 8px 0 12px; border-bottom: 1px solid var(--el-border-color-extra-light); box-sizing: border-box; }
+.cards-search-row > svg { flex: none; width: 16px; height: 16px; color: var(--el-text-color-secondary); }
+.cards-search-row input { flex: 1; min-width: 0; height: 28px; padding: 0; border: 0; outline: 0; background: transparent; color: var(--el-text-color-primary); font: inherit; font-size: var(--pg-font-aux); line-height: var(--pg-line-aux); }
+.cards-search-row input::placeholder { color: var(--el-text-color-placeholder); }
+.cards-search-row:focus-within { box-shadow: inset 0 calc(-1 * 2px) 0 var(--pg-accent-line); }
+.cards-error { margin: 0; padding: 8px 16px; color: var(--pg-danger-text); font-size: var(--pg-font-note); line-height: var(--pg-line-note); }
+.cards-foot { flex: none; display: flex; align-items: center; height: 36px; padding: 0 16px; border-top: 1px solid var(--el-border-color-extra-light); box-sizing: border-box; color: var(--el-text-color-secondary); font-size: var(--pg-font-note); line-height: var(--pg-line-note); }
+@container shortcut-workspace (max-width: 460px) {
+  .head { padding: 0 4px 0 8px; gap: 2px; }
+  .head :deep(.pill) { padding: 0 8px; }
+}
 </style>

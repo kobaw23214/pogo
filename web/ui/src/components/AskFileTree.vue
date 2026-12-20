@@ -30,7 +30,7 @@ const nodeKey = (n: (typeof tree.value.roots)[number]) => `${n.dir ? "d" : "f"}:
   margin-bottom: 6px;
   padding: 4px;
   border: 1px solid var(--el-border-color-extra-light);
-  border-radius: 8px;
+  border-radius: var(--pg-radius-control);
   background: var(--el-fill-color-lighter);
   display: flex;
   flex-direction: column;

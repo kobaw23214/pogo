@@ -119,7 +119,7 @@ func TestDownloadReceiptsStampActualResultsWithoutForcingCitationRewrite(t *test
 					answer += " [1](#cite:S1)"
 				}
 				client := &fakeClient{responses: []llm.Response{downloadReceiptCall(), downloadReceiptAnswer(answer)}}
-				a := New(Config{Client: client, Registry: tools.NewRegistry(&tools.Browser{Link: link}), Citations: true})
+				a := newWithEvidence(Config{Client: client, Registry: tools.NewRegistry(&tools.Browser{Link: link}), Citations: true})
 				events := citeRun(t, a, "检查本次下载状态")
 				if len(eventsOf(events, EventSteer)) != 0 || client.callCount() != 2 || link.calls != 1 {
 					t.Fatalf("status receipt caused an unnecessary rewrite/retry: model=%d, tool=%d", client.callCount(), link.calls)
@@ -146,7 +146,7 @@ func TestDownloadReceiptsStampActualResultsWithoutForcingCitationRewrite(t *test
 				if json.Unmarshal(result.Source, &persisted) != nil || persisted != *ends[0].Source {
 					t.Fatalf("source persistence differs from emitted source: %s", result.Source)
 				}
-				restored := New(Config{Client: &fakeClient{}, Registry: tools.NewRegistry(), Citations: true})
+				restored := newWithEvidence(Config{Client: &fakeClient{}, Registry: tools.NewRegistry(), Citations: true})
 				restored.SetMessages(a.Messages())
 				if got, ok := restored.sources.Get("S1"); !ok || *got != persisted {
 					t.Fatalf("refresh lost receipt identity: %+v", got)
@@ -163,7 +163,7 @@ func TestDownloadReceiptRejectsInventedCitationAndKeepsCorrectedAnswer(t *testin
 		downloadReceiptAnswer("下载被拒绝，文件未保存。[1](#cite:S84)"),
 		downloadReceiptAnswer("下载被大小限制拒绝，文件未保存。[1](#cite:S1)"),
 	}}
-	a := New(Config{Client: client, Registry: tools.NewRegistry(&tools.Browser{Link: link}), Citations: true})
+	a := newWithEvidence(Config{Client: client, Registry: tools.NewRegistry(&tools.Browser{Link: link}), Citations: true})
 	events := citeRun(t, a, "检查本次下载状态")
 	steers := eventsOf(events, EventSteer)
 	if len(steers) != 1 || client.callCount() != 3 || link.calls != 1 {

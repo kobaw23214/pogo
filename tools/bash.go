@@ -19,7 +19,7 @@ import (
 // unattended server agent needs a ceiling more than it needs the flexibility.
 const DefaultBashTimeout = 120 * time.Second
 
-// MaxBashTimeout is the ceiling on the timeout argument. Ten minutes, chosen to
+// MaxBashTimeout is the foreground ceiling and the default background ceiling. Ten minutes, chosen to
 // match the longest thing a declared tool is allowed to ask for in practice
 // (mal.decompile's manifest asks for 600s) while staying far below
 // MaxSynthTimeout, which is the loader's outer bound rather than a working
@@ -30,6 +30,18 @@ const DefaultBashTimeout = 120 * time.Second
 // command for as long as it liked.
 const MaxBashTimeout = 600 * time.Second
 
+const envBackgroundBashMaxTimeout = "POGO_BACKGROUND_BASH_MAX_TIMEOUT"
+
+// A session runner reads its deployment limit when it opens. Invalid limits
+// keep the normal ten-minute ceiling rather than granting a longer execution.
+func configuredBackgroundBashMaxTimeout() time.Duration {
+	limit, err := time.ParseDuration(strings.TrimSpace(os.Getenv(envBackgroundBashMaxTimeout)))
+	if err != nil || limit <= 0 {
+		return MaxBashTimeout
+	}
+	return min(limit, 24*time.Hour)
+}
+
 type Bash struct {
 	// Jobs is a host-owned session runner; nil preserves the foreground-only tool.
 	Jobs  *ShellJobRunner
@@ -38,7 +50,7 @@ type Bash struct {
 	// ProtectionManifest adds managed document mounts to the normal sandbox
 	// without changing its network policy or its existing filesystem grants.
 	ProtectionManifest string
-	// Timeout overrides DefaultBashTimeout when non-zero.
+	// Timeout overrides the mode's default when non-zero.
 	Timeout time.Duration
 	// Guard catches accidental directory escapes and Git operations in a child.
 	// Main sessions leave it nil; OS sandboxing is a separate control.
@@ -47,6 +59,9 @@ type Bash struct {
 	// DefaultSpillDir; New sets it and adds it to the readable roots, which is
 	// what makes the path in the note one the model can actually open.
 	SpillDir string
+	// Slots is where a foreground command waits for room to run
+	// (command_slots.go); nil runs it at once.
+	Slots *CommandSlots
 }
 
 type bashArgs struct {
@@ -59,6 +74,14 @@ type bashArgs struct {
 	RunInBackground bool    `json:"run_in_background,omitempty" description:"Launch a managed background command and return a task ID immediately"`
 	YieldAfter      float64 `json:"yield_after,omitempty" description:"Optional seconds to wait before returning a running task ID; does not change the hard timeout"`
 	Description     string  `json:"description,omitempty" description:"Short description for a background command"`
+	// Escalate is the reason a command needs more than the conversation's
+	// boundary. Declared only where escalation exists (CommandScope.CanEscalate).
+	Escalate string `json:"escalate,omitempty" description:"Why this command needs to run outside the conversation's boundary"`
+
+	// ceiling, when set, is the process's hard deadline in place of the time
+	// limit. Only the session's job runner sets it, for a foreground command it
+	// may take over at that limit instead of stopping it (handoff.go).
+	ceiling time.Duration
 }
 
 func (*Bash) Name() string { return "bash" }
@@ -84,18 +107,55 @@ func (*Bash) Name() string { return "bash" }
 // chaining sentence stays because `cd` is still the only answer for the rest of what
 // does not persist: environment variables, an activated virtualenv, a shell function.
 func (t *Bash) Description() string {
-	desc := fmt.Sprintf(
-		"Execute a bash command in the working directory. Returns combined stdout and stderr. "+
-			"Output is truncated to the last %d lines or %dKB, whichever is hit first; when truncated, the full "+
-			"output is written to a temp file whose path is reported. Optionally provide a timeout in seconds (default %.0f). "+
-			"Each call is a fresh shell: cd and environment variables do not carry over. To run somewhere else, "+
-			"pass workdir rather than prefixing cd; for anything else that does not persist, chain it into the one "+
-			"command (. venv/bin/activate && pytest).",
-		MaxLines, MaxBytes/1024, DefaultBashTimeout.Seconds())
+	desc := fmt.Sprintf("Run bash in a fresh shell (foreground default %.0fs). Return the last %d lines or %dKB of combined stdout/stderr. Truncated output includes the full log path. "+
+		"Use workdir to change directory. Chain setup with commands that need it (. venv/bin/activate && pytest).",
+		t.timeLimit(bashArgs{}).Seconds(), MaxLines, MaxBytes/1024)
 	if t.Jobs != nil {
-		desc += " Use run_in_background=true for a long command, or yield_after (seconds) to wait briefly before handing the same process to the background. Continue only independent work while it runs; commands can still change shared files. The hard timeout is unchanged. Use shell_tasks, shell_output and shell_stop to manage this session's jobs."
+		desc += fmt.Sprintf(" For delayed work, run one command such as {\"command\":\"sleep 60 && date\",\"run_in_background\":true}. "+
+			"The default background timeout is %gs. Completion returns here. Use shell_task to list, read or stop tasks.",
+			t.timeLimit(bashArgs{RunInBackground: true}).Seconds())
 	}
-	desc += " Keep generated searches and retry loops bounded. A timeout terminates the process; inspect its output and any partial effects before changing or repeating the command."
+	desc += " Keep generated searches and retry loops bounded."
+	if t.Jobs != nil {
+		desc += fmt.Sprintf(" A foreground command still running at its timeout is not stopped. You get a background task ID. "+
+			"It can run for %.0f seconds total. Use shell_task action=stop to end it earlier. Explicit background tasks stop at their timeout.", MaxBashTimeout.Seconds())
+	} else {
+		desc += " A timeout terminates the process."
+	}
+	desc += " After timeout, inspect output and partial effects before retrying or changing the command."
+	if !t.Scope.Refuses() {
+		desc += currentShellInventory(t.Scope).summary()
+	}
+	if t.Scope != nil && !t.Scope.Refuses() {
+		inside, beyond := "with the network", "the account's other projects"
+		switch {
+		case t.Scope.Egress != "" && !t.Scope.Network:
+			inside, beyond = "with the network only to the hosts this instance allows (package registries and code hosting), through a proxy that answers any other host with 403",
+				"the account's other projects, or another host"
+		case !t.Scope.Network:
+			inside, beyond = "without the network", "the account's other projects, or the network"
+		}
+		home := t.Scope.Home
+		if home == "" {
+			home = t.Scope.Cwd
+		}
+		desc += fmt.Sprintf(" Commands use bash and default to the working directory %q, with HOME=%q and TMPDIR=/tmp, %s. Host paths are accessible only when mounted into this conversation's boundary. Files in HOME survive between calls while its backing directory is retained. Check these current paths when reusing commands from earlier sessions.", t.Scope.Cwd, home, inside)
+		desc += " For local project commits, use project_git when offered. It supplies the commit identity. A write to .git/config can report 'Device or resource busy' when the sandbox mounts it read-only; do not change global settings to work around that error."
+		if t.Scope.Tmp != "" {
+			desc += " Files in /tmp also survive between calls while its backing directory is retained."
+		} else {
+			desc += " Each call gets a fresh /tmp."
+		}
+		desc += " Each call has its own PID namespace. Local PIDs and /proc refer to that call's namespace, and detached local child processes share the call's sandbox lifetime. Processes reached over SSH belong to the remote host."
+		if t.Scope.CanEscalate && !t.Scope.Network {
+			// With the network the default mode asks as it does without a
+			// boundary (web/policy.go, quietInsideLocked).
+			desc += " Inside it they run without asking."
+		}
+		if t.Scope.CanEscalate {
+			desc += " If a command needs more (" + beyond + "), set escalate to the reason; this conversation's approval rules decide whether confirmation is needed."
+		}
+	}
 	return desc
 }
 
@@ -163,16 +223,31 @@ func (*Bash) ExecutionMode() ExecutionMode { return Sequential }
 // one — and requiring it here would mean every single call carrying a redundant "."
 // and every existing transcript becoming invalid against the schema.
 func (t *Bash) InputSchema() map[string]any {
+	maxTimeout := MaxBashTimeout
+	timeoutHelp := "Timeout in seconds; omit or use 0 for the default. Maximum 600 seconds."
+	if t.Jobs != nil {
+		backgroundLimit := t.timeoutCap(true)
+		maxTimeout = max(MaxBashTimeout, backgroundLimit)
+		// The two limits differ only where a deployment sets its own background
+		// limit; otherwise naming both would repeat one number on every request.
+		timeoutHelp = fmt.Sprintf("Total seconds, including waits. Omit for the default. Maximum %g.", MaxBashTimeout.Seconds())
+		if backgroundLimit != MaxBashTimeout {
+			timeoutHelp = fmt.Sprintf("Total seconds, including waits. Omit for the default. Maximum %g with run_in_background=true, otherwise %g.",
+				backgroundLimit.Seconds(), MaxBashTimeout.Seconds())
+		}
+	}
 	props := map[string]any{
 		"command": prop("string", "Bash command to execute"),
-		"workdir": prop("string", "Directory to run in, relative to the working directory or "+
-			"absolute. Defaults to the working directory; use this instead of a cd prefix."),
-		"timeout": map[string]any{"type": "number", "minimum": 0, "maximum": MaxBashTimeout.Seconds(), "description": "Timeout in seconds; omit or use 0 for the default. Positive values are capped at 600 seconds."},
+		"workdir": prop("string", "Relative or absolute directory (default working directory)"),
+		"timeout": map[string]any{"type": "number", "minimum": 0, "maximum": maxTimeout.Seconds(), "description": timeoutHelp},
 	}
 	if t.Jobs != nil {
 		props["run_in_background"] = prop("boolean", "Return a managed task ID immediately; completion is reported automatically")
 		props["yield_after"] = prop("number", "Seconds to wait before handing the same process to the background (greater than 0, at most 600); hard timeout is unchanged")
 		props["description"] = prop("string", "Short description for the background task")
+	}
+	if t.Scope != nil && t.Scope.CanEscalate {
+		props["escalate"] = prop("string", "Why the command needs access beyond this conversation's boundary. Confirmation follows this conversation's approval rules")
 	}
 	return object([]string{"command"}, props)
 }
@@ -188,6 +263,13 @@ func (t *Bash) Schema() map[string]any {
 			delete(props, "run_in_background")
 			delete(props, "yield_after")
 			delete(props, "description")
+		}
+	}
+	if props, ok := schema["properties"].(map[string]any); ok {
+		if t.Scope != nil && t.Scope.CanEscalate {
+			props["escalate"] = t.InputSchema()["properties"].(map[string]any)["escalate"]
+		} else {
+			delete(props, "escalate")
 		}
 	}
 	return schema
@@ -212,6 +294,9 @@ func (t *Bash) ExecuteStreaming(ctx context.Context, raw json.RawMessage, onPart
 	if a.YieldAfter < 0 || a.YieldAfter > MaxBashTimeout.Seconds() || math.IsNaN(a.YieldAfter) || math.IsInf(a.YieldAfter, 0) {
 		return Result{}, errors.New("yield_after must be between 0 and 600 seconds")
 	}
+	if err := t.checkEscalate(a); err != nil {
+		return Result{}, err
+	}
 	if a.RunInBackground || a.YieldAfter > 0 {
 		if t.Jobs == nil {
 			return Result{}, errors.New("background shell execution is unavailable in this session")
@@ -232,12 +317,56 @@ func (t *Bash) ExecuteStreaming(ctx context.Context, raw json.RawMessage, onPart
 		a.Workdir = dir
 		return t.Jobs.dispatch(ctx, t, a, onPartial)
 	}
+	// A slot first (command_slots.go): waiting for one comes before the
+	// command's own time limit starts, and stopping the run stops the wait.
+	// Given back when the command ends — or when the runner takes it over as
+	// a background job, which counts against the background's own limits.
+	release, err := t.Slots.take(ctx, onPartial)
+	if err != nil {
+		return Result{}, err
+	}
+	defer release()
+	if t.Jobs != nil {
+		// Still a foreground command, and it costs what one always did; the
+		// runner is there for the moment it reaches its time limit.
+		return t.Jobs.foreground(ctx, t, a, onPartial)
+	}
 	return t.executeCommand(ctx, a, onPartial, nil)
+}
+
+// Only commands deliberately launched as managed background work have the
+// background budget. A later yield or timeout handoff keeps its original one.
+func (t *Bash) timeoutCap(background bool) time.Duration {
+	if background && t.Jobs != nil && t.Jobs.backgroundMaxTimeout > 0 {
+		return t.Jobs.backgroundMaxTimeout
+	}
+	return MaxBashTimeout
+}
+
+func (t *Bash) timeLimit(a bashArgs) time.Duration {
+	limit := t.timeoutCap(a.RunInBackground)
+	if a.Timeout > 0 {
+		// Clamp seconds before converting: a very large input overflows a duration.
+		return max(time.Nanosecond, time.Duration(min(a.Timeout, limit.Seconds())*float64(time.Second)))
+	}
+	if a.RunInBackground {
+		if t.Timeout > 0 {
+			return min(t.Timeout, limit)
+		}
+		return min(MaxBashTimeout, limit)
+	}
+	if t.Timeout > 0 {
+		return t.Timeout
+	}
+	return DefaultBashTimeout
 }
 
 func (t *Bash) executeCommand(ctx context.Context, a bashArgs, onPartial func(Partial), rawOutput io.Writer) (Result, error) {
 	if strings.TrimSpace(a.Command) == "" {
 		return Result{}, fmt.Errorf("command must not be empty")
+	}
+	if err := t.checkEscalate(a); err != nil {
+		return Result{}, err
 	}
 	// Checked before anything runs, and before the timeout is even resolved: a
 	// refused command must leave no trace at all.
@@ -257,33 +386,17 @@ func (t *Bash) executeCommand(ctx context.Context, a bashArgs, onPartial func(Pa
 		return Result{}, err
 	}
 
-	timeout := t.Timeout
-	if timeout == 0 {
-		timeout = DefaultBashTimeout
-	}
-	if a.Timeout > 0 {
-		timeout = time.Duration(a.Timeout * float64(time.Second))
-		// Clamped, which it was not before. The model chose this number, and
-		// the ceiling in DefaultBashTimeout's comment — "an unattended server
-		// agent needs a ceiling more than it needs the flexibility" — was one
-		// the model could raise without limit. SynthTool already holds itself to
-		// exactly this standard from the other side: its timeout comes from the
-		// manifest and the loader refuses anything outside 1..MaxSynthTimeout,
-		// so the model cannot touch it at all.
-		//
-		// The <= 0 arm is not defensive padding: a large enough seconds value
-		// overflows int64 nanoseconds and lands negative, and a negative
-		// duration makes context.WithTimeout expire immediately — so before this,
-		// asking for a very long timeout produced "timed out after -922337
-		// seconds" instead of a long-running command.
-		if timeout > MaxBashTimeout || timeout <= 0 {
-			timeout = MaxBashTimeout
-		}
+	timeout := t.timeLimit(a)
+	// The process's own deadline is the time limit, unless the runner has
+	// taken that decision on itself and left only the ceiling here.
+	deadline := timeout
+	if a.ceiling > 0 {
+		deadline = a.ceiling
 	}
 
 	// CommandContext ties the child process to the cancellation chain, so Ctrl-C
 	// on the agent kills the command instead of orphaning it.
-	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	runCtx, cancel := context.WithTimeout(ctx, deadline)
 	defer cancel()
 
 	// The command string is passed as a single argv element to bash -c, never
@@ -299,20 +412,40 @@ func (t *Bash) executeCommand(ctx context.Context, a bashArgs, onPartial func(Pa
 	//
 	// Isolation or host-protection failures must surface before execution. A
 	// refused capability has no command exit code and never falls back unconfined.
-	wrap := wrapCommand
+	// Under the limits on what one command may take of the machine
+	// (command_limits.go).
+	limits := commandLimitsForModel()
+	wrap := func(cmd *exec.Cmd) error { return wrapCommandLimited(cmd, inheritedCommandProtection(cmd), limits) }
 	if t.ProtectionManifest != "" {
-		wrap = func(cmd *exec.Cmd) error { return wrapCommandWithProtection(cmd, t.ProtectionManifest) }
+		wrap = func(cmd *exec.Cmd) error { return wrapCommandLimited(cmd, t.ProtectionManifest, limits) }
 	}
 	if t.Scope != nil {
 		scope := *t.Scope
+		scope.Limits = limits
 		if scope.ProtectionManifest == "" {
 			scope.ProtectionManifest = t.ProtectionManifest
+		}
+		if strings.TrimSpace(a.Escalate) != "" {
+			// Authorized by the conversation's approval rules: the network,
+			// and the account workspace writable. Still
+			// the scope: other accounts and the server stay out of reach.
+			scope.Network = true
+			if scope.WideCwd != "" {
+				scope.Wide = func() bool { return true }
+			}
 		}
 		wrap = func(cmd *exec.Cmd) error { return WrapScopedCommand(cmd, &scope) }
 	}
 	if err := wrap(cmd); err != nil {
 		return commandUnavailableResult(err)
 	}
+	// What makes looking not write (commandReadEnv). Both sandboxes clear the
+	// environment and set their own, with it in; this is for no sandbox at
+	// all, where the command inherits the server's.
+	if cmd.Env == nil {
+		cmd.Env = os.Environ()
+	}
+	cmd.Env = append(cmd.Env, commandReadEnv()...)
 	// Kill the whole process group, not just bash.
 	//
 	// The default behaviour signals the direct child only, so `sleep 45` inside
@@ -325,7 +458,7 @@ func (t *Bash) executeCommand(ctx context.Context, a bashArgs, onPartial func(Pa
 	// stubborn grandchild might still hold open.
 	cmd.WaitDelay = 2 * time.Second
 	capture := newOutputCapture(t.SpillDir, "bash", cancel)
-	if t.Scope != nil {
+	if t.Scope != nil && !t.Scope.SpillToHost {
 		capture, err = newScopedOutputCapture(t.Scope.Cwd, "bash", cancel)
 		if err != nil {
 			return Result{}, err
@@ -371,30 +504,41 @@ func (t *Bash) executeCommand(ctx context.Context, a bashArgs, onPartial func(Pa
 	// Details travel with the error too: a failed command's exit code and output
 	// are exactly what the UI needs to show.
 	fail := func(status string) (Result, error) {
-		// A sandbox denial reaches us as the command's own "permission denied",
-		// which reads to a model like a broken tool and earns a verbatim retry.
-		// Naming the boundary turns it into information it can act on — pick a
-		// different path, or say the networked step needs a human. Only on
-		// failure: a successful command whose output happens to contain those
-		// words is not a denial.
-		if t.Scope != nil {
-			note += "\n[session sandbox] Only this session's workspace and private temporary directories are writable; other users' files and host agent state are not mounted."
-		} else if ann := annotateSandboxFailure(output); ann != "" {
-			note += ann
+		// Scoped execution is recorded in Details and described by the tool.
+		// A process exit alone does not identify a sandbox denial, especially
+		// when stderr came from a remote command such as ssh.
+		if t.Scope == nil {
+			if ann := annotateSandboxFailure(output); ann != "" {
+				note += ann
+			}
 		}
 		return Result{Details: details}, errors.New(withStatus(output, note, status))
 	}
 	switch {
 	case sink.output.Err() != nil:
 		return fail(sink.output.Err().Error())
+	case errors.Is(context.Cause(ctx), errTimeLimit):
+		// The runner stopped it at its time limit because it could not take it
+		// over (handoff.go). To the caller that is the timeout it always was.
+		details.TimedOut = true
+		return fail(fmt.Sprintf("Command timed out after %.0f seconds", timeout.Seconds()))
 	case ctx.Err() != nil:
 		return fail("Command aborted")
 	case errors.Is(runCtx.Err(), context.DeadlineExceeded):
 		details.TimedOut = true
-		return fail(fmt.Sprintf("Command timed out after %.0f seconds", timeout.Seconds()))
+		return fail(fmt.Sprintf("Command timed out after %.0f seconds", deadline.Seconds()))
 	case runErr != nil:
 		var exit *exec.ExitError
 		if errors.As(runErr, &exit) {
+			// Annotate the host's error only. The session stream and the
+			// background task's saved log remain the original process bytes.
+			if !k.Truncated {
+				if name := missingShellDependency(a.Command, output, exit.ExitCode()); name != "" {
+					if hint := shellMissingHint(t.Scope, name); hint != "" {
+						note += "\n" + hint
+					}
+				}
+			}
 			return fail(fmt.Sprintf("Command exited with code %d", exit.ExitCode()))
 		}
 		return fail(runErr.Error())
@@ -411,4 +555,13 @@ func withStatus(output, note, status string) string {
 		return status
 	}
 	return output + note + "\n\n" + status
+}
+
+// checkEscalate refuses a request to leave a boundary that does not exist or
+// does not allow it, before anything else is looked at.
+func (t *Bash) checkEscalate(a bashArgs) error {
+	if strings.TrimSpace(a.Escalate) != "" && (t.Scope == nil || !t.Scope.CanEscalate) {
+		return errors.New("escalate is not available here: this conversation's commands have no boundary to step outside")
+	}
+	return nil
 }

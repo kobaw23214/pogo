@@ -2,7 +2,6 @@ package webservice
 
 import (
 	"context"
-	"strings"
 	"time"
 )
 
@@ -17,7 +16,8 @@ func (m *Manager) DeleteService(ctx context.Context, scope Scope, id string) err
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if scope.Owner == "" || scope.Session == "" || strings.ContainsRune(scope.Owner+scope.Session, 0) || !operationName.MatchString(id) {
+	scope, err := checkScope(scope)
+	if err != nil || !operationName.MatchString(id) {
 		return Fail("INVALID_ARGUMENT", "a trusted conversation scope and service ID are required")
 	}
 	m.mu.Lock()
@@ -30,7 +30,7 @@ func (m *Manager) DeleteService(ctx context.Context, scope Scope, id string) err
 		m.mu.Unlock()
 		return nil // A repeated DELETE has no additional effects.
 	}
-	if r.Owner != scope.Owner || r.Session != scope.Session || m.disk.Deleted[scopeKey(scope)] || m.disk.DeletedOwners[scope.Owner] {
+	if !owns(scope, r) || m.fencedLocked(scope) {
 		m.mu.Unlock()
 		return Fail("NOT_FOUND", "service not found")
 	}
@@ -58,6 +58,7 @@ func (m *Manager) DeleteService(ctx context.Context, scope Scope, id string) err
 	if cancel := m.launchCancel[id]; cancel != nil {
 		cancel()
 	}
+	m.cancelDataLocked(id, true)
 	for key, grant := range m.grants {
 		if grant.ServiceID == id {
 			delete(m.grants, key)

@@ -135,7 +135,11 @@ func TestAgentWorkflowRepeatCancellationDoesNotStartQueuedItems(t *testing.T) {
 	h, _ := awGraphModelHarness(t, "", false)
 	a := awTestAgent(t, h, "迭代取消验收")
 	source := h.studioConversationAs(aliceToken, a.ID)
-	body := awCodeStep("body", "javascript", "async function main(inputs) { await new Promise(r => setTimeout(r, 1000)); return {value: inputs.value}; }", map[string]af.CodeBinding{"value": {Type: "number", Source: "iteration.item"}}, map[string]af.ValueSchema{"value": {Type: "number"}})
+	// The sandbox gives JavaScript no timers (workflowcode/README.md): a
+	// setTimeout here failed the item at once, and the test passed only when
+	// its cancel beat that failure. Atomics.wait blocks without spinning, so
+	// both items are still running when the cancel lands.
+	body := awCodeStep("body", "javascript", "async function main(inputs) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000); return {value: inputs.value}; }", map[string]af.CodeBinding{"value": {Type: "number", Source: "iteration.item"}}, map[string]af.ValueSchema{"value": {Type: "number"}})
 	d := awCreateCodeDefinition(t, h, a, af.Definition{Name: "取消逐项执行", Steps: []af.Step{{ID: "each", Kind: "iteration", Iteration: &af.IterationSpec{Items: af.CodeBinding{Type: "array", Value: json.RawMessage(`[1,2,3,4,5,6]`)}, Body: &body, Concurrency: 2}}}}, "repeat-cancel-create")
 	run := awStartCodeTrial(t, h, a, d, source, map[string]string{}, "repeat-cancel-start")
 	deadline := time.Now().Add(5 * time.Second)
@@ -358,7 +362,7 @@ func (c *awRepeatAgentClient) Stream(ctx context.Context, _ string, history []ll
 		}
 		return call("write", map[string]string{"path": "item.md", "content": fmt.Sprintf("item-%d / REPEAT-SOURCE-934", c.index)})
 	case 3:
-		return call("bash", map[string]string{"command": fmt.Sprintf("printf 'approval-check-repeat-%d'", c.index)})
+		return call("bash", map[string]string{"command": fmt.Sprintf("printf 'approval-check-repeat-%d' | tee /dev/null", c.index)})
 	case 4:
 		if !strings.Contains(all, fmt.Sprintf("approval-check-repeat-%d", c.index)) {
 			return llm.Response{}, fmt.Errorf("actual gated tool did not complete")
@@ -428,7 +432,7 @@ func TestAgentWorkflowRepeatAgentItemsKeepSessionsApprovalsAndArtifactsSeparate(
 		if item.Status != af.Completed || item.Artifact != "item.md" || item.ArtifactSHA256 == "" {
 			t.Fatal("item artifact lost", item)
 		}
-		actual, err := h.mgr.awReadArtifact(run.ID, awRepeatArtifactID("each", i))
+		actual, err := h.mgr.awReadArtifact(run.ID, awRepeatArtifactID("each", 0, i))
 		if err != nil || !strings.Contains(string(actual), fmt.Sprintf("item-%d", i+1)) {
 			t.Fatal("same named artifacts overwrote another item", string(actual), err)
 		}

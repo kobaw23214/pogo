@@ -19,7 +19,7 @@ export const agentWorkflowUpdatesKey: InjectionKey<Readonly<Ref<AgentWorkflowUpd
 export function liveAgentWorkflowUpdate(event: AgentEvent, delivery?: { sessionId: string | null; replay: boolean }): AgentWorkflowUpdate | null {
   if (!delivery?.sessionId || delivery.replay || event.type !== "tool_end" || event.is_error || !event.seq || !isAgentWorkflowDetails(event.details)) return null;
   const detail = event.details;
-  const actions: Record<string, readonly string[]> = { edit: ["create", "patch", "archive", "delete"], enable: ["enable", "disable"], run: ["trial", "start", "cancel", "retry"] };
+  const actions: Record<string, readonly string[]> = { edit: ["create", "patch", "archive", "delete", "restore", "import_template"], enable: ["enable", "disable"], run: ["trial", "start", "cancel", "retry"] };
   if (!detail.group || event.name !== `agent_workflow_${detail.group}` || !actions[detail.group]?.includes(detail.action) || detail.result.ok !== true) return null;
   const workflow = detail.result.workflow as Record<string, unknown> | undefined;
   const run = detail.result.run as Record<string, unknown> | undefined;

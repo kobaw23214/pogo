@@ -14,7 +14,7 @@ import (
 // grow the base64 payload.
 func TestRunMessageResolvesImagesForTheWireOnly(t *testing.T) {
 	client := &fakeClient{}
-	a := New(Config{
+	a := newWithEvidence(Config{
 		Client: client,
 		Registry: tools.NewRegistry(),
 		ImageResolver: func(ref string) (string, bool) {
@@ -55,7 +55,7 @@ func TestResolveImagesLeavesUnresolvableBlocksAlone(t *testing.T) {
 		{Type: llm.BlockImage, ImageRef: "gone"},
 		{Type: llm.BlockText, Text: "hi"},
 	}}}
-	a := New(Config{
+	a := newWithEvidence(Config{
 		Client:   &fakeClient{},
 		Registry: tools.NewRegistry(),
 		ImageResolver: func(ref string) (string, bool) {
@@ -81,7 +81,7 @@ func TestResolveImagesReturnsInputWhenNothingToResolve(t *testing.T) {
 	msgs := []llm.Message{{Role: llm.RoleUser, Content: []llm.Block{
 		{Type: llm.BlockText, Text: "plain"},
 	}}}
-	a := New(Config{
+	a := newWithEvidence(Config{
 		Client:        &fakeClient{},
 		Registry:      tools.NewRegistry(),
 		ImageResolver: func(string) (string, bool) { return "data:,x", true },
@@ -94,7 +94,7 @@ func TestResolveImagesReturnsInputWhenNothingToResolve(t *testing.T) {
 // Run stays the text-only entry point it always was, delegating to RunMessage.
 func TestRunStillAcceptsPlainText(t *testing.T) {
 	client := &fakeClient{}
-	a := New(Config{Client: client, Registry: tools.NewRegistry()})
+	a := newWithEvidence(Config{Client: client, Registry: tools.NewRegistry()})
 	for range drain(a.Run(context.Background(), "hello")) {
 	}
 	seen := client.lastSeen()

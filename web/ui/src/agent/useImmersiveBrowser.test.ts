@@ -133,11 +133,30 @@ describe("shared immersive conversation controller", () => {
     expect(f.manualExit).toHaveBeenCalledTimes(1);
   });
 
-  it("automatically restores the workflow conversation for attention without taking canvas focus", async () => {
-    const f = mount({ fullscreen: false }); f.controller.enter();
-    const original = f.mainRef.value;
-    f.controller.minimize(); await flush();
+  it("opens the workflow canvas with just the restore button, and lets the user open the chat", async () => {
+    const f = mount({ fullscreen: false });
     fakeDocument.activeElement = f.canvas;
+    f.controller.enter({ startMinimized: true });
+    expect(f.controller.active.value).toBe(true);
+    expect(f.controller.chatVisible.value).toBe(false);
+    expect(f.controller.restoreVisible.value).toBe(true);
+    expect(f.controller.minimized.value).toBe(true);
+    await flush();
+    expect(fakeDocument.activeElement).toBe(f.canvas);
+    await f.controller.restore();
+    expect(f.controller.chatVisible.value).toBe(true);
+    expect(fakeDocument.activeElement).toBe(f.composer);
+    f.controller.exit(false);
+    f.controller.enter({ startMinimized: true });
+    expect(f.controller.chatVisible.value).toBe(false);
+    expect(f.controller.restoreVisible.value).toBe(true);
+  });
+
+  it("automatically restores the workflow conversation for attention without taking canvas focus", async () => {
+    const f = mount({ fullscreen: false });
+    fakeDocument.activeElement = f.canvas;
+    f.controller.enter({ startMinimized: true });
+    const original = f.mainRef.value;
     await f.controller.restore(false); await flush();
     expect(f.controller.chatVisible.value).toBe(true);
     expect(f.controller.minimized.value).toBe(false);

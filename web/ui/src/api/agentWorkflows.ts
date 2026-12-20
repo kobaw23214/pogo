@@ -29,12 +29,15 @@ export interface AgentWorkflowFrozenShortcut { id: string; title: string; versio
 export interface AgentWorkflowFrozenFile { path: string; name: string; size: number; sha256: string }
 export interface AgentWorkflowNodeResources { skills?: AgentWorkflowFrozenSkill[]; shortcuts?: AgentWorkflowFrozenShortcut[]; files?: AgentWorkflowFrozenFile[] }
 export interface AgentWorkflowRunResources { version: 1; nodes: Record<string, AgentWorkflowNodeResources> }
+export type AgentWorkflowStartMode = "manual" | "dataflow";
 export type AgentWorkflowToolApprovalMode = "standard" | "strict" | "auto";
 export interface AgentWorkflowDefinition {
   id: string; agent_id?: string; name: string; description?: string; revision: number; definition_hash: string;
-  enabled_version?: string; archived?: boolean; deleted?: boolean; tool_approval_mode?: AgentWorkflowToolApprovalMode; inputs?: AgentWorkflowInput[]; steps: AgentWorkflowStep[]; graph?: AgentWorkflowDAG; created_at?: number; updated_at?: number;
+  enabled_version?: string; enabled_start_mode?: AgentWorkflowStartMode; start_mode?: AgentWorkflowStartMode; archived?: boolean; deleted?: boolean; tool_approval_mode?: AgentWorkflowToolApprovalMode; inputs?: AgentWorkflowInput[]; steps: AgentWorkflowStep[]; graph?: AgentWorkflowDAG; created_at?: number; updated_at?: number;
 }
-export interface AgentWorkflowStepRun { step_id: string; status: string; summary?: string; artifact?: string; feedback?: string; session_id?: string; active_run_id?: string; started_at?: number; finished_at?: number; branch?: "true" | "false"; output?: Record<string,unknown>; code_inputs?: Record<string,unknown>; code_execution?: AgentWorkflowCodeExecution; attempts?: AgentWorkflowCodeAttempt[]; fallback_used?: boolean; repeat?: AgentWorkflowRepeatRun }
+export interface AgentWorkflowStepRun { step_id: string; status: string; summary?: string; artifact?: string; feedback?: string; session_id?: string; active_run_id?: string; started_at?: number; finished_at?: number; branch?: "true" | "false"; output?: Record<string,unknown>; code_inputs?: Record<string,unknown>; code_execution?: AgentWorkflowCodeExecution; attempts?: AgentWorkflowCodeAttempt[]; fallback_used?: boolean; repeat?: AgentWorkflowRepeatRun;
+  /** Written by "continue from where it stopped" only: times the step was put back, the conversation a graph node goes on in, and conversations of earlier attempts. */
+  resumed?: number; resume_session_id?: string; earlier_session_ids?: string[] }
 export interface AgentWorkflowRun {
   id: string; workflow_id: string; agent_id: string; status: string; trial?: boolean; version_id?: string;
   source_session_id?: string; execution_session_id?: string; inputs?: Record<string, string>; steps?: AgentWorkflowStepRun[];
@@ -42,12 +45,14 @@ export interface AgentWorkflowRun {
   cancel_requested?: boolean; definition: AgentWorkflowDefinition;
   resources?: AgentWorkflowRunResources;
   node_test?: { step_id: string; inputs: Record<string,unknown> };
+  /** The step "continue from where it stopped" would go on from, by the server's rules; absent when it cannot. */
+  resume_from?: string;
 }
 export interface AgentWorkflowRunStatusItem {
   id: string; workflow_id: string; name: string; status: "queued" | "running" | "waiting_confirmation";
-  cancel_requested: boolean; created_at: number; updated_at: number;
+  cancel_requested: boolean; created_at: number; started_at?: number; updated_at: number;
 }
-export interface AgentWorkflowCapabilities { read?: boolean; edit?: boolean; enable?: boolean; run?: boolean; confirm?: boolean; tools?: string[]; missing_tools?: string[]; reason?: string; max_steps?: number; max_parallel_nodes?: number; tool_approval_modes?: AgentWorkflowToolApprovalMode[]; default_tool_approval_mode?: AgentWorkflowToolApprovalMode }
+export interface AgentWorkflowCapabilities { read?: boolean; edit?: boolean; enable?: boolean; run?: boolean; confirm?: boolean; tools?: string[]; missing_tools?: string[]; reason?: string; max_steps?: number; max_parallel_nodes?: number; template_version?: number; tool_approval_modes?: AgentWorkflowToolApprovalMode[]; default_tool_approval_mode?: AgentWorkflowToolApprovalMode }
 export interface AgentWorkflowVersionSummary {
   version_id: string; revision: number; name: string; updated_at: number; step_count: number;
   is_current_draft: boolean; is_enabled: boolean; sources: string[];
@@ -55,15 +60,24 @@ export interface AgentWorkflowVersionSummary {
 export interface AgentWorkflowDiagnostic { code?: string; severity?: string; step_id?: string; field_path?: string; message: string; fix_hint?: string }
 export interface AgentWorkflowPosition { x: number; y: number }
 export interface AgentWorkflowViewport { x: number; y: number; zoom: number }
+export type AgentWorkflowPortSide = "left" | "right" | "top" | "bottom";
+export type AgentWorkflowEdgePorts = Record<string, { source: AgentWorkflowPortSide; target: AgentWorkflowPortSide }>;
 export interface AgentWorkflowLayout {
   workflow_id: string; layout_revision: number; definition_revision: number;
-  positions: Record<string, AgentWorkflowPosition>; viewport?: AgentWorkflowViewport;
+  positions: Record<string, AgentWorkflowPosition>; viewport?: AgentWorkflowViewport; edge_ports?: AgentWorkflowEdgePorts;
 }
 export interface AgentWorkflowLayoutSave {
   request_id: string; expected_layout_revision: number; expected_definition_revision: number;
-  positions: Record<string, AgentWorkflowPosition>; viewport?: AgentWorkflowViewport;
+  positions: Record<string, AgentWorkflowPosition>; viewport?: AgentWorkflowViewport; edge_ports?: AgentWorkflowEdgePorts;
+}
+export interface AgentWorkflowTemplate {
+  format: "pogo.workflow-template";
+  version: 1;
+  workflow: Pick<AgentWorkflowDefinition, "name" | "description" | "inputs" | "steps" | "graph" | "tool_approval_mode" | "start_mode">;
+  layout?: Pick<AgentWorkflowLayout, "positions" | "edge_ports">;
 }
 export interface AgentWorkflowResponse {
+  template_json?: string;
   agent_id?: string; run_status?: AgentWorkflowRunStatusItem[];
   ok: boolean; workflows?: AgentWorkflowDefinition[]; workflow?: AgentWorkflowDefinition; runs?: AgentWorkflowRun[]; run?: AgentWorkflowRun;
   capabilities?: AgentWorkflowCapabilities; diagnostics?: AgentWorkflowDiagnostic[]; valid?: boolean; definition_hash?: string;
@@ -71,6 +85,8 @@ export interface AgentWorkflowResponse {
   versions?: AgentWorkflowVersionSummary[]; version?: AgentWorkflowVersionSummary; enabled_version?: AgentWorkflowVersionSummary;
   has_more?: boolean; next_before_revision?: number;
   resources?: AgentWorkflowResourceCatalog;
+  /** 彻底删除 (purge, purge_removed): what went, and what could not with why. */
+  purged?: string[]; failed?: { workflow_id: string; status: number; error: string }[];
 }
 function path(agentId: string, group?: "read" | "edit" | "enable" | "run" | "confirm") {
   if (!validAgentWorkflowId(agentId)) throw new Error("Agent scope is required");

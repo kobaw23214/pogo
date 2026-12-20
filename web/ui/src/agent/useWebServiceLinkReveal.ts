@@ -6,10 +6,11 @@ export interface WebServiceRevealHandle {
   readyFor(sessionId: string): boolean;
   reveal(serviceId: string, sessionId?: string): Promise<WebServiceRecord | null>;
 }
-interface Context { sessionId: string | null; displaySessionId: string | null; switching: boolean; widget: WebServiceRevealHandle | null; surfaceReady?: boolean; restoreSurface?: () => Promise<void> }
+interface Context { sessionId: string | null; displaySessionId: string | null; switching: boolean; widget: WebServiceRevealHandle | null }
 
-/** Parent stream readiness precedes a child's prop/context update. Consume the
- * URL intent only after that child has revealed the same owner-bound scope. */
+/** The panel knows the conversation's services a moment after the conversation
+ * is on the page. The URL's intent is consumed only once the panel has shown
+ * the service for the same owner-bound scope. */
 export function useWebServiceLinkReveal(link: WebServiceLink, context: () => Context) {
   const revealed = ref(false);
   watch([
@@ -18,8 +19,7 @@ export function useWebServiceLinkReveal(link: WebServiceLink, context: () => Con
     () => context().switching,
     () => context().widget,
     () => { const state = context(); return !!state.sessionId && !!state.widget?.readyFor(state.sessionId); },
-    () => context().surfaceReady ?? true,
-  ] as const, async ([sid, display, switching, widget, ready, surfaceReady], _previous, onCleanup) => {
+  ] as const, async ([sid, display, switching, widget, ready], _previous, onCleanup) => {
     if (revealed.value || !link.present || !link.serviceId || !sid || sid !== link.sessionId || sid !== display || switching || !widget || !ready) return;
     let cancelled = false;
     onCleanup(() => { cancelled = true; });
@@ -27,14 +27,10 @@ export function useWebServiceLinkReveal(link: WebServiceLink, context: () => Con
       const state = context();
       return !cancelled && state.sessionId === sid && state.displaySessionId === sid && !state.switching && state.widget === widget && widget.readyFor(sid);
     };
-    if (!surfaceReady) {
-      await context().restoreSurface?.();
-      if (!current() || context().surfaceReady === false) return;
-    }
     await nextTick();
-    if (!current() || context().surfaceReady === false) return;
+    if (!current()) return;
     await widget.reveal(link.serviceId, sid);
-    if (current() && context().surfaceReady !== false) revealed.value = true;
+    if (current()) revealed.value = true;
   }, { flush: "post", immediate: true });
   return revealed;
 }

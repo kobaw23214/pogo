@@ -57,7 +57,7 @@ func TestSentinelPreparingReceiptFailureBlocksAutoCompaction(t *testing.T) {
 	if err := os.WriteFile(badParent, []byte("not a directory"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	_, err := s.startPreparedInput("new sentinel observation", nil, nil, "", "", mcpobserve.Metadata{}, "", context.Background(), func() error { return b.admission("preparing") })
+	_, err := s.startPreparedInput("new sentinel observation", nil, nil, "", "", mcpobserve.Metadata{}, "", context.Background(), func() error { return b.admission("preparing") }, nil)
 	if err == nil {
 		t.Fatal("failed preparing receipt did not reject admission")
 	}

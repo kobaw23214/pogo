@@ -37,9 +37,12 @@ const (
 	// EventSteer reports a message the caller queued mid-run, at the moment it
 	// enters the conversation. The loop does not announce the run's opening prompt
 	// — the caller already has that — but a steering message is delivered at a
-	// time only the loop knows. The loop itself uses the same event for the soft
-	// turn cap's checkpoint notice (softcap.go): it too is a user-role message
-	// landing mid-run at a time only the loop knows.
+	// time only the loop knows. The loop itself uses the same event for its own
+	// notices (notify) — the soft turn cap's checkpoint (softcap.go), the
+	// reminders at the finish, word that a reply was cut off: each too is a
+	// user-role message landing mid-run at a time only the loop knows. Either
+	// way Message is the message as the history holds it, with whose it is
+	// (llm.Message.Origin) where that is known.
 	EventSteer EventKind = "steer"
 	// EventToolResults carries the aggregated user message of one tool batch —
 	// every tool_result of one assistant message, in call order — exactly as it
@@ -49,6 +52,22 @@ const (
 	// copy would be noise.
 	EventToolResults EventKind = "tool_results"
 	EventAgentEnd    EventKind = "agent_end"
+	// EventRetry reports that the loop discarded a reply that was cut off and is
+	// about to ask the model again (cutoff.go); Retry says which attempt this is
+	// and how long the loop waits first. It is for display only — the notice the
+	// model reads travels as EventSteer, which is what reaches the transcript —
+	// and it is the loop-level sibling of the client's own llm.Options.OnRetry,
+	// which reports the retries of a request that had shown nothing yet.
+	EventRetry EventKind = "retry"
+	// EventImagesRetired reports that the request about to be sent stopped
+	// carrying a batch of older images as pixels (image_budget.go), with
+	// ImagesRetired naming them. Display only, like EventRetry: the transcript
+	// keeps every image, and a consumer may ignore the event.
+	EventImagesRetired EventKind = "images_retired"
+	// EventFinishReview reports the progress of one round of the optional
+	// review at the finish (finishreview.go): that it started, and how it
+	// ended. Display only; the findings reach the model as a notice.
+	EventFinishReview EventKind = "finish_review"
 )
 
 type Event struct {
@@ -58,7 +77,8 @@ type Event struct {
 	// fragment.
 	Text string
 
-	// Message is set for EventMessage.
+	// Message is set for EventMessage, EventToolResults and EventSteer: the
+	// message exactly as it was appended to the history.
 	Message llm.Message
 	// CitationRepair reports an optional final-answer rewrite without adding
 	// diagnostic text or source identities to the model conversation.
@@ -126,6 +146,17 @@ type Event struct {
 
 	// Turn is the 1-based turn index for EventTurnStart.
 	Turn int
+
+	// ImagesRetired is set on EventImagesRetired.
+	ImagesRetired *ImageRetirement
+	// FinishReview is set on EventFinishReview.
+	FinishReview *FinishReview
+
+	// Retry is set on EventRetry: Kind is which cut-off this was, Attempt counts
+	// the cut-offs in a row so far, Max is how many the loop asks again after,
+	// Delay is the wait before the next request and Reason says what cut the
+	// reply off.
+	Retry *llm.RetryInfo
 
 	// ContextEdit is set on EventTurnStart when this turn's prompt had old tool
 	// results cleared out of it, and nil otherwise — most turns clear nothing, and a

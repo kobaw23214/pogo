@@ -443,7 +443,7 @@ func TestMCPSteerRunningTask(t *testing.T) {
 	// Turn one asks for bash, which standard policy gates — the run stays in
 	// flight, which is the state steering exists for.
 	ts := newMCPServer(t, func(int) (llm.Response, error) {
-		return toolTurn("bash", `{"command":"echo hi"}`), nil
+		return toolTurn("bash", `{"command":"echo hi | tee /dev/null"}`), nil
 	}, "")
 
 	cs := connectStreamable(t, ts.URL, "test-token")
@@ -847,7 +847,7 @@ func TestMCPContinueReappliesPolicy(t *testing.T) {
 		if turn == 1 {
 			return textTurn("first done"), nil
 		}
-		return toolTurn("bash", `{"command":"echo hi"}`), nil
+		return toolTurn("bash", `{"command":"echo hi | tee /dev/null"}`), nil
 	})
 	srv, err := NewServer(h.mgr, ServerOptions{Token: h.token, MCP: &MCPOptions{}})
 	if err != nil {
@@ -951,7 +951,7 @@ func TestMCPApproveGateRemote(t *testing.T) {
 	ts := newMCPServer(t, func(int) (llm.Response, error) {
 		turn++
 		if turn == 1 {
-			return toolTurn("bash", `{"command":"echo hi"}`), nil
+			return toolTurn("bash", `{"command":"echo hi | tee /dev/null"}`), nil
 		}
 		return textTurn("approved and done"), nil
 	}, "")

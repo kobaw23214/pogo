@@ -102,7 +102,7 @@ func (*SkillSearch) Description() string {
 	return "Search Skills visible to this Agent by name or description. Results are scoped metadata with opaque IDs, revision, version, source and editable/enabled state. Empty query lists bounded candidates; paginate using offset. Reading or finding a Skill never enables it or grants its tools."
 }
 func (*SkillSave) Description() string {
-	return "Create or update one private document-only Skill for the current Agent. Submit the complete file snapshot: SKILL.md with name and description, plus optional reference documents. No executable scripts, tools.json, dependencies or permissions. For update, use the exact skill_id and expected_revision obtained from skill_read; a conflict never overwrites newer edits. Use a stable request_id only for identical retries. Omitted activate enables a new Skill or preserves an existing selection; true enables it, false saves it disabled. Selection changes for a running session wait until safe idle. A successful save proves structural validity and persistence, not behavioral testing."
+	return "Create or update one private document-only Skill for the current Agent. Submit the complete file snapshot: SKILL.md with name and description, plus optional reference documents. No executable scripts, tools.json, dependencies or permissions. Before an update, use skill_search and read the latest returned revision explicitly with skill_read, inspecting its files and editable state; then use that exact skill_id and expected_revision. A conflict never overwrites newer edits. Use a stable request_id only for identical retries. Omitted activate enables a new Skill or preserves an existing selection; true enables it, false saves it disabled. Selection changes for a running session wait until safe idle. A successful save proves structural validity and persistence, not behavioral testing."
 }
 func (*SkillSearch) InputSchema() map[string]any {
 	return skillAuthorObject(nil, map[string]any{
@@ -111,17 +111,21 @@ func (*SkillSearch) InputSchema() map[string]any {
 		"limit":  prop("integer", "Result count, default 30, maximum 100"),
 	})
 }
+
+// The parameter notes say what the description does not: the description
+// already says the bundle is complete, where skill_id and expected_revision
+// come from, when to reuse request_id and what activate does.
 func (*SkillSave) InputSchema() map[string]any {
 	file := skillAuthorObject([]string{"path", "content"}, map[string]any{
 		"path":    prop("string", "Relative document path inside the Skill; SKILL.md is required"),
-		"content": prop("string", "Complete UTF-8 document contents"),
+		"content": map[string]any{"type": "string"},
 	})
 	return skillAuthorObject([]string{"request_id", "files"}, map[string]any{
-		"request_id":        prop("string", "1-128 characters: start with a letter/digit, then letters/digits/underscore/dot/colon/hyphen; reuse only for an identical retry"),
-		"skill_id":          prop("string", "Opaque current Agent Skill ID for updates; omit to create"),
-		"expected_revision": prop("string", "Exact bundle revision returned by skill_read, required for updates"),
-		"files":             map[string]any{"type": "array", "items": file, "description": "Complete document bundle, not a patch; omitted old files are removed in the new version"},
-		"activate":          prop("boolean", "Omit to enable a new Skill or preserve existing selection; true enables, false saves disabled; running sessions apply changes at safe idle"),
+		"request_id":        prop("string", "1-128 characters: a letter or digit, then letters, digits, underscores, dots, colons or hyphens"),
+		"skill_id":          prop("string", "Omit to create"),
+		"expected_revision": map[string]any{"type": "string"},
+		"files":             map[string]any{"type": "array", "items": file, "description": "Old files left out are removed"},
+		"activate":          map[string]any{"type": "boolean"},
 	})
 }
 func skillAuthorObject(required []string, props map[string]any) map[string]any {

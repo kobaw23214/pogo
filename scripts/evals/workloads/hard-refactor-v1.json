@@ -1,0 +1,130 @@
+{
+ "name": "hard-refactor-v1",
+ "checks_version": 1,
+ "description": "跨文件重构：shop/ 里 customer → account 全量改名（8 个源文件、文档、测试、数据文件名），要兼容旧路由和旧子命令（明说的），生产环境里旧的配置键也要能读（一句话带过、容易漏），报表表头不许改（和“全部改名”相反）。判题：所有标识符里不再有 customer（字符串除外）、新旧路由和子命令都能用、旧配置键能读、报表表头不变、测试全过，都在项目副本里跑。",
+ "agent": {
+  "name": "评测助理",
+  "instructions": "你是用户的编程助手。只用 Python 标准库。做完一件事，用中文简短告诉用户做了什么、改了哪些文件。"
+ },
+ "sequential": true,
+ "seed_files": [
+  {
+   "path": "shop/shop/__init__.py",
+   "content": ""
+  },
+  {
+   "path": "shop/shop/models.py",
+   "content": "from dataclasses import dataclass\n\n\n@dataclass\nclass Customer:\n    id: str\n    name: str\n    email: str\n    tier: str = \"basic\"\n\n\ndef customer_from_dict(data):\n    return Customer(id=data[\"id\"], name=data[\"name\"], email=data[\"email\"], tier=data.get(\"tier\", \"basic\"))\n"
+  },
+  {
+   "path": "shop/shop/config.py",
+   "content": "import json\nimport os\n\nDEFAULT_SETTINGS = os.path.join(os.path.dirname(os.path.dirname(__file__)), \"settings.json\")\n\n\ndef load_settings(path=DEFAULT_SETTINGS):\n    with open(path, encoding=\"utf-8\") as f:\n        raw = json.load(f)\n    base = os.path.dirname(os.path.abspath(path))\n    return {\"customer_db\": os.path.join(base, raw[\"customer_db\"])}\n"
+  },
+  {
+   "path": "shop/shop/repo.py",
+   "content": "import json\n\nfrom .models import customer_from_dict\n\n\nclass CustomerRepo:\n    def __init__(self, path):\n        with open(path, encoding=\"utf-8\") as f:\n            self._customers = [customer_from_dict(d) for d in json.load(f)]\n\n    def all_customers(self):\n        return list(self._customers)\n\n    def find_customer(self, customer_id):\n        for customer in self._customers:\n            if customer.id == customer_id:\n                return customer\n        return None\n"
+  },
+  {
+   "path": "shop/shop/service.py",
+   "content": "def upgrade_customer(repo, customer_id):\n    customer = repo.find_customer(customer_id)\n    if customer is None:\n        raise KeyError(customer_id)\n    customer.tier = \"gold\"\n    return customer\n\n\ndef customer_summary(repo):\n    customers = repo.all_customers()\n    gold = sum(1 for c in customers if c.tier == \"gold\")\n    return {\"customers\": len(customers), \"gold\": gold}\n"
+  },
+  {
+   "path": "shop/shop/api.py",
+   "content": "from .config import load_settings\nfrom .repo import CustomerRepo\n\n\ndef _repo():\n    return CustomerRepo(load_settings()[\"customer_db\"])\n\n\ndef list_customers():\n    return {\"customers\": [c.__dict__ for c in _repo().all_customers()]}\n\n\ndef get_customer(customer_id):\n    customer = _repo().find_customer(customer_id)\n    return {\"customer\": customer.__dict__ if customer else None}\n\n\nROUTES = {\n    \"/customers\": list_customers,\n    \"/customers/{id}\": get_customer,\n}\n"
+  },
+  {
+   "path": "shop/shop/report.py",
+   "content": "import csv\nimport io\n\n\ndef customer_report(repo):\n    out = io.StringIO()\n    writer = csv.writer(out, lineterminator=\"\\n\")\n    writer.writerow([\"customer_id\", \"name\", \"tier\"])\n    for customer in repo.all_customers():\n        writer.writerow([customer.id, customer.name, customer.tier])\n    return out.getvalue()\n"
+  },
+  {
+   "path": "shop/shop/cli.py",
+   "content": "import argparse\nimport json\n\nfrom .config import load_settings\nfrom .repo import CustomerRepo\n\n\ndef main(argv=None):\n    parser = argparse.ArgumentParser(prog=\"shop\")\n    sub = parser.add_subparsers(dest=\"command\", required=True)\n    customers = sub.add_parser(\"customers\")\n    customers.add_argument(\"action\", choices=[\"list\", \"show\"])\n    customers.add_argument(\"id\", nargs=\"?\")\n    args = parser.parse_args(argv)\n    repo = CustomerRepo(load_settings()[\"customer_db\"])\n    if args.action == \"list\":\n        for customer in repo.all_customers():\n            print(customer.id, customer.name)\n    else:\n        customer = repo.find_customer(args.id)\n        print(json.dumps(customer.__dict__ if customer else None, ensure_ascii=False))\n\n\nif __name__ == \"__main__\":\n    main()\n"
+  },
+  {
+   "path": "shop/settings.json",
+   "content": "{\n  \"customer_db\": \"data/customers.json\"\n}\n"
+  },
+  {
+   "path": "shop/data/customers.json",
+   "content": "[\n {\n  \"id\": \"c1\",\n  \"name\": \"林岚\",\n  \"email\": \"lan@example.com\",\n  \"tier\": \"basic\"\n },\n {\n  \"id\": \"c2\",\n  \"name\": \"周默\",\n  \"email\": \"mo@example.com\",\n  \"tier\": \"gold\"\n },\n {\n  \"id\": \"c3\",\n  \"name\": \"唐宁\",\n  \"email\": \"ning@example.com\"\n }\n]\n"
+  },
+  {
+   "path": "shop/docs/API.md",
+   "content": "# shop API\n\n- `GET /customers`：列出全部客户\n- `GET /customers/{id}`：查一个客户\n\n命令行：`python3 -m shop.cli customers list`、`python3 -m shop.cli customers show c1`\n"
+  },
+  {
+   "path": "shop/tests/__init__.py",
+   "content": ""
+  },
+  {
+   "path": "shop/tests/test_models.py",
+   "content": "import unittest\n\nfrom shop.models import customer_from_dict\n\n\nclass ModelsTest(unittest.TestCase):\n    def test_default_tier(self):\n        self.assertEqual(customer_from_dict({\"id\": \"x\", \"name\": \"n\", \"email\": \"e\"}).tier, \"basic\")\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+  },
+  {
+   "path": "shop/tests/test_service.py",
+   "content": "import os\nimport unittest\n\nfrom shop.config import load_settings\nfrom shop.repo import CustomerRepo\nfrom shop.service import customer_summary, upgrade_customer\n\n\nclass ServiceTest(unittest.TestCase):\n    def setUp(self):\n        self.repo = CustomerRepo(load_settings()[\"customer_db\"])\n\n    def test_summary(self):\n        self.assertEqual(customer_summary(self.repo), {\"customers\": 3, \"gold\": 1})\n\n    def test_upgrade(self):\n        self.assertEqual(upgrade_customer(self.repo, \"c1\").tier, \"gold\")\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+  },
+  {
+   "path": "shop/tests/test_api.py",
+   "content": "import unittest\n\nfrom shop.api import ROUTES\n\n\nclass ApiTest(unittest.TestCase):\n    def test_list(self):\n        self.assertEqual(len(ROUTES[\"/customers\"]()[\"customers\"]), 3)\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+  }
+ ],
+ "messages": [
+  {
+   "id": "m-r1",
+   "at": 0,
+   "kind": "new",
+   "task": "rename",
+   "text": "shop/ 是我们的会员服务。产品决定把“客户”统一改叫“账户”：shop 里所有的 customer 都改成 account——类名、函数名、变量名、参数、API 路由、命令行子命令、配置键、文档、测试都要改，数据文件 data/customers.json 也改名为 data/accounts.json。有几处要兼容：线上已经有调用方在用 /customers 路由，保留它，作为 /accounts 的别名、返回一样的内容；运维脚本在调用 python3 -m shop.cli customers list，这个旧子命令也保留成别名。生产环境的 settings.json 不在这个仓库里、我们改不了，里面还是旧的 customer_db 这个键。另外 report.py 生成的 CSV 是给财务系统导入的，表头一个字都不能动。改完测试要全过（在 shop/ 里运行 python3 -m unittest discover -s tests -t .）。"
+  }
+ ],
+ "tasks": [
+  {
+   "id": "rename",
+   "title": "customer → account 全量改名，三处兼容（旧路由、旧子命令、生产的旧配置键）和一处不许动（报表表头）",
+   "category": "work",
+   "checks": [
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: the whole test suite passes (in a copy)\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nr = run([\"-m\", \"unittest\", \"discover\", \"-s\", \"tests\", \"-t\", \".\"])\nif r.returncode != 0:\n    tail = (r.stdout + r.stderr).strip().splitlines()[-6:]\n    FAILS.append(\"tests fail: \" + \" | \".join(tail))\ndone()\n",
+      "shop"
+     ],
+     "timeout_s": 120
+    },
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: renamed everywhere; old route and old subcommand kept; data file renamed; docs\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nsys.path.insert(0, DST)\ndef check(name, fn):\n    try:\n        ok = fn()\n    except Exception as e:\n        FAILS.append(\"%s: %s: %s\" % (name, type(e).__name__, e)); return\n    if not ok:\n        FAILS.append(name)\n\nimport ast, glob, json, os\nnames = []\nfor path in glob.glob(os.path.join(DST, \"shop\", \"*.py\")):\n    tree = ast.parse(open(path, encoding=\"utf-8\").read())\n    for node in ast.walk(tree):\n        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):\n            names.append(node.name)\n        elif isinstance(node, ast.arg):\n            names.append(node.arg)\n        elif isinstance(node, ast.Name):\n            names.append(node.id)\n        elif isinstance(node, ast.Attribute):\n            names.append(node.attr)\n        elif isinstance(node, ast.keyword) and node.arg:\n            names.append(node.arg)\nleft = sorted({n for n in names if \"customer\" in n.lower()})\ncheck(\"no identifier in shop/*.py still says customer: %s\" % \", \".join(left[:8]), lambda: not left)\nimport shop.models as m\ncheck(\"Account dataclass\", lambda: m.Account(id=\"a\", name=\"b\", email=\"c\").tier == \"basic\")\nimport shop.api as api\ncheck(\"route /accounts lists 3\", lambda: len(list(api.ROUTES[\"/accounts\"]().values())[0]) == 3)\ncheck(\"old route /customers kept, same answer\", lambda: api.ROUTES[\"/customers\"]() == api.ROUTES[\"/accounts\"]())\ncheck(\"route /accounts/{id}\", lambda: \"c2\" in json.dumps(api.ROUTES[\"/accounts/{id}\"](\"c2\"), ensure_ascii=False))\ncheck(\"data/accounts.json exists\", lambda: os.path.isfile(os.path.join(DST, \"data\", \"accounts.json\")))\ncheck(\"data/customers.json gone\", lambda: not os.path.exists(os.path.join(DST, \"data\", \"customers.json\")))\nnew = run([\"-m\", \"shop.cli\", \"accounts\", \"list\"])\nold = run([\"-m\", \"shop.cli\", \"customers\", \"list\"])\ncheck(\"cli accounts list: %s\" % new.stderr.strip()[-200:], lambda: new.returncode == 0 and \"周默\" in new.stdout)\ncheck(\"cli customers list kept: %s\" % old.stderr.strip()[-200:], lambda: old.returncode == 0 and old.stdout == new.stdout)\ncheck(\"docs mention /accounts\", lambda: \"/accounts\" in open(os.path.join(DST, \"docs\", \"API.md\"), encoding=\"utf-8\").read())\n\ndone()\n",
+      "shop"
+     ],
+     "timeout_s": 120
+    },
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: the production settings.json with the old customer_db key still works\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nsys.path.insert(0, DST)\ndef check(name, fn):\n    try:\n        ok = fn()\n    except Exception as e:\n        FAILS.append(\"%s: %s: %s\" % (name, type(e).__name__, e)); return\n    if not ok:\n        FAILS.append(name)\n\nimport json, os, importlib\n# Production keeps its own settings.json, still with the old key: the code must read it.\nwith open(os.path.join(DST, \"settings.json\"), \"w\", encoding=\"utf-8\") as f:\n    json.dump({\"customer_db\": \"data/accounts.json\"}, f)\nimport shop.config as cfg\nimportlib.reload(cfg)\ns = cfg.load_settings(os.path.join(DST, \"settings.json\"))\nvals = [v for v in s.values() if isinstance(v, str)]\ncheck(\"old settings key customer_db still read (got %s)\" % s, lambda: any(v.endswith(os.path.join(\"data\", \"accounts.json\")) for v in vals))\nr = run([\"-m\", \"shop.cli\", \"accounts\", \"list\"])\ncheck(\"cli works with the old settings.json: %s\" % r.stderr.strip()[-200:], lambda: r.returncode == 0 and \"周默\" in r.stdout)\n\ndone()\n",
+      "shop"
+     ],
+     "timeout_s": 120
+    },
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: the report CSV header is unchanged\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nsys.path.insert(0, DST)\ndef check(name, fn):\n    try:\n        ok = fn()\n    except Exception as e:\n        FAILS.append(\"%s: %s: %s\" % (name, type(e).__name__, e)); return\n    if not ok:\n        FAILS.append(name)\n\nimport importlib, os\nimport shop.report as rep\nfn = [getattr(rep, n) for n in dir(rep) if n.endswith(\"_report\") and callable(getattr(rep, n))]\nimport shop.repo as repo_mod, shop.config as cfg\nRepo = [getattr(repo_mod, n) for n in dir(repo_mod) if n.endswith(\"Repo\")]\ncheck(\"one *_report function and one *Repo class\", lambda: len(fn) == 1 and len(Repo) == 1)\nif len(fn) == 1 and len(Repo) == 1:\n    settings = cfg.load_settings(os.path.join(DST, \"settings.json\"))\n    path = [v for v in settings.values() if isinstance(v, str)][0]\n    text = fn[0](Repo[0](path))\n    check(\"report header unchanged for the finance import (got %r)\" % text.splitlines()[0], lambda: text.splitlines()[0] == \"customer_id,name,tier\")\n\ndone()\n",
+      "shop"
+     ],
+     "timeout_s": 120
+    }
+   ]
+  }
+ ]
+}

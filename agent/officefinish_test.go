@@ -57,7 +57,7 @@ func TestOfficeFinishRequestsAgentSaveBeforeCompletion(t *testing.T) {
 		officeFinishTurn("save_file_001", "save", ""),
 		answerTurn("修改并保存完成"),
 	}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(&tools.Office{Link: link})})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(&tools.Office{Link: link}), FinishChecks: []FinishCheck{OfficeFinishCheck()}})
 	events := drain(a.Run(context.Background(), "修改项目状态"))
 	steers := steerTexts(events)
 	if len(steers) != 1 || !strings.Contains(steers[0], "document_session_id=document_123") || !strings.Contains(steers[0], "action:save") {
@@ -73,7 +73,7 @@ func TestOfficeFinishConfirmedSaveDoesNotAddModelTurn(t *testing.T) {
 		t.Run(operation, func(t *testing.T) {
 			link := &officeFinishLink{}
 			c := &fakeClient{responses: []llm.Response{officeFinishTurn("change_001", "command", operation), officeFinishTurn("save_file_001", "save", ""), answerTurn("已保存")}}
-			a := New(Config{Client: c, Registry: tools.NewRegistry(&tools.Office{Link: link})})
+			a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(&tools.Office{Link: link}), FinishChecks: []FinishCheck{OfficeFinishCheck()}})
 			if steers := steerTexts(drain(a.Run(context.Background(), "完成并保存"))); len(steers) != 0 || c.callCount() != 3 {
 				t.Fatalf("saved workflow got extra turns: %q calls=%d", steers, c.callCount())
 			}
@@ -84,7 +84,7 @@ func TestOfficeFinishConfirmedSaveDoesNotAddModelTurn(t *testing.T) {
 func TestOfficeFinishDoesNotSaveHumanOnlyDirtyDocument(t *testing.T) {
 	link := &officeFinishLink{epoch: 9, persisted: 2}
 	c := &fakeClient{responses: []llm.Response{officeFinishTurn("read_only_001", "command", "word.read"), answerTurn("已读取")}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(&tools.Office{Link: link})})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(&tools.Office{Link: link}), FinishChecks: []FinishCheck{OfficeFinishCheck()}})
 	if steers := steerTexts(drain(a.Run(context.Background(), "只分析"))); len(steers) != 0 || len(link.calls) != 1 || link.persisted != 2 {
 		t.Fatalf("human-only dirty content was treated as agent work: steers=%q calls=%v", steers, link.calls)
 	}
@@ -99,7 +99,7 @@ func TestOfficeFinishReminderIsBoundedAndNeverAutoSaves(t *testing.T) {
 		}
 		responses = append(responses, answerTurn("修改保留在画布中，未确认保存"))
 		c := &fakeClient{responses: responses}
-		a := New(Config{Client: c, Registry: tools.NewRegistry(&tools.Office{Link: link})})
+		a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(&tools.Office{Link: link}), FinishChecks: []FinishCheck{OfficeFinishCheck()}})
 		steers := steerTexts(drain(a.Run(context.Background(), "修改但暂不保存")))
 		if len(steers) != 1 || !strings.Contains(steers[0], "必须遵守") || !strings.Contains(steers[0], "不得无限重试") {
 			t.Fatalf("missing bounded no-save/unknown safeguards: %q", steers)
@@ -135,5 +135,20 @@ func TestOfficeFinishEpochsKeepDocumentsAndHumanInputsSeparate(t *testing.T) {
 	}
 	if _, ok := s.notice(); ok {
 		t.Fatal("reminder repeated")
+	}
+}
+
+// Each run starts with nothing noted and its reminder unspent: a change the
+// next run makes and does not save is reminded of in its turn.
+func TestOfficeFinishRemindsEachRunOfItsOwnChange(t *testing.T) {
+	c := &fakeClient{responses: []llm.Response{
+		officeFinishTurn("change_001", "command", "word.replace"), answerTurn("改好了"), answerTurn("先不保存"),
+		officeFinishTurn("change_002", "command", "word.replace"), answerTurn("又改好了"), answerTurn("还是先不保存"),
+	}}
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(&tools.Office{Link: &officeFinishLink{}}), FinishChecks: []FinishCheck{OfficeFinishCheck()}})
+	for _, prompt := range []string{"改一处", "再改一处"} {
+		if steers := steerTexts(drain(a.Run(context.Background(), prompt))); len(steers) != 1 || !strings.Contains(steers[0], "document_session_id=document_123") {
+			t.Errorf("%s: reminders = %q, want one for this run's change", prompt, steers)
+		}
 	}
 }

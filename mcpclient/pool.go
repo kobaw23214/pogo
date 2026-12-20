@@ -91,6 +91,9 @@ type Pool struct {
 	mu     sync.Mutex
 	conns  map[string]*conn
 	closed bool
+	// elicitor answers a server's requests for input (elicit.go); nil
+	// declares none.
+	elicitor Elicitor
 }
 
 // NewPool starts an empty pool; Reconcile fills it. A nil logger takes
@@ -142,9 +145,39 @@ func (p *Pool) Reconcile(ctx context.Context, cfg Config) {
 			continue
 		}
 		c := newConn(ctx, name, desired[name], p.logger)
+		c.elicitor = p.elicitor
 		p.conns[name] = c
 		go c.run()
 	}
+}
+
+// Reconnect drops one server's connection and dials it again at once.
+//
+// The keeper retries on its own, backing off up to backoffCap between
+// attempts. This is for the operator who has just fixed what was wrong — put
+// the command on PATH, set the variable, started the other side — and should
+// not have to wait out a backoff to learn whether it worked.
+//
+// It reports whether the pool holds a connection by that name: a server that
+// is disabled, or not in the configuration, has none to redial. The new
+// connection starts over as "connecting", with the old one's configuration.
+func (p *Pool) Reconnect(ctx context.Context, name string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return false
+	}
+	old, ok := p.conns[name]
+	if !ok {
+		return false
+	}
+	p.logger.Info("mcp server connection closing", "server", name, "reason", "reconnect requested")
+	old.stop()
+	c := newConn(ctx, name, old.cfg, p.logger)
+	c.elicitor = p.elicitor
+	p.conns[name] = c
+	go c.run()
+	return true
 }
 
 // WaitReady blocks until every currently configured server's first connect
@@ -336,6 +369,12 @@ type conn struct {
 	catalogUpdated  time.Time
 	catalogStale    bool
 	listedVersion   uint64
+
+	// elicitor answers the server's requests for input; inflight is the
+	// calls open on it, for an older server's request to find its own
+	// (elicit.go).
+	elicitor Elicitor
+	inflight inflightSet
 }
 
 func newConn(ctx context.Context, name string, cfg *ServerConfig, logger *slog.Logger) *conn {
@@ -419,7 +458,7 @@ func (c *conn) connect() (*mcp.ClientSession, error) {
 	if err != nil {
 		return nil, err
 	}
-	client := mcp.NewClient(&mcp.Implementation{Name: "pogo"}, &mcp.ClientOptions{
+	opts := &mcp.ClientOptions{
 		KeepAlive:                 keepAliveInterval,
 		KeepAliveFailureThreshold: keepAliveThreshold,
 		// The handler runs on the SDK's dispatch and blocks later
@@ -432,7 +471,9 @@ func (c *conn) connect() (*mcp.ClientSession, error) {
 			default:
 			}
 		},
-	})
+	}
+	c.elicitationClientOptions(opts)
+	client := mcp.NewClient(&mcp.Implementation{Name: "pogo"}, opts)
 	sctx, cancel := context.WithTimeout(c.ctx, c.cfg.StartupTimeout())
 	defer cancel()
 	cs, err := client.Connect(sctx, transport, nil)
@@ -586,7 +627,9 @@ func (c *conn) setConnected(cs *mcp.ClientSession) {
 func (c *conn) setDisconnected(err error) {
 	msg := "connection lost"
 	if err != nil {
-		msg = err.Error()
+		// The message is about to be a status, on its way to a browser, and
+		// a log line: the address in it must not carry a credential (redact.go).
+		msg = c.redact(err.Error())
 	}
 	c.mu.Lock()
 	// A first failed attempt arrives in StateConnecting; everything after is

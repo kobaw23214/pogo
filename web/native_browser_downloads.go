@@ -184,13 +184,10 @@ func (d *nativeBrowserDownloadStore) remember(item nativeBrowserDownload) {
 
 func (b *nativeBrowser) Downloads(ctx context.Context) (nativeBrowserDownloadList, error) {
 	b.mu.Lock()
-	created, closed, profileErr := b.created, b.closed, b.profileError
+	created, closed := b.created, b.closed
 	b.mu.Unlock()
 	if b.downloads == nil {
 		return nativeBrowserDownloadList{Downloads: []nativeBrowserDownload{}, Supported: false, MaxFileBytes: nativeDownloadLimit, MaxTotalBytes: nativeDownloadTotalLimit}, nil
-	}
-	if profileErr != nil {
-		return b.downloads.snapshot(), profileErr
 	}
 	if closed {
 		return b.downloads.snapshot(), errors.New("browser session is closed")
@@ -546,6 +543,13 @@ func (d *nativeBrowserDownloadStore) importFile(ctx context.Context, item native
 	} else if !os.IsNotExist(err) {
 		return AttachmentMeta{}, err
 	}
+	// An import already registered before the namespace change may be retried
+	// after restart. Preserve that exact attachment, including Office edits.
+	legacyPath := legacyUploadsDir + strings.TrimPrefix(meta.Path, UploadsDir)
+	if info, err := root.Lstat(legacyPath); err == nil && info.Mode().IsRegular() && browserDownloadInLedger(root, d.session.ID, legacyPath) {
+		meta.Path, meta.Size = legacyPath, info.Size()
+		return meta, nil
+	}
 	if err := file.Sync(); err != nil {
 		return AttachmentMeta{}, err
 	}
@@ -579,21 +583,10 @@ func (d *nativeBrowserDownloadStore) registerFile(root *os.Root, meta Attachment
 	return nil
 }
 
-func browserDownloadLedgerName(sid string) string {
-	return path.Join(UploadsDir, attachCacheDir, "sessions", sid+".json")
-}
 func browserDownloadInLedger(root *os.Root, sid, rel string) bool {
 	uploadLedgerMu.Lock()
 	defer uploadLedgerMu.Unlock()
-	raw, err := root.ReadFile(browserDownloadLedgerName(sid))
-	if err != nil {
-		return false
-	}
-	var paths []string
-	if json.Unmarshal(raw, &paths) != nil {
-		return false
-	}
-	for _, item := range paths {
+	for _, item := range uploadLedgerIn(root, sid) {
 		if item == rel {
 			return true
 		}
@@ -603,9 +596,9 @@ func browserDownloadInLedger(root *os.Root, sid, rel string) bool {
 func browserDownloadLedger(root *os.Root, sid, rel string) error {
 	uploadLedgerMu.Lock()
 	defer uploadLedgerMu.Unlock()
-	name := browserDownloadLedgerName(sid)
+	name := uploadLedgerName(sid)
 	var paths []string
-	if raw, err := root.ReadFile(name); err == nil {
+	if raw, err := readBeneath(root, name, uploadLedgerMaxBytes); err == nil {
 		if json.Unmarshal(raw, &paths) != nil {
 			return errors.New("attachment ledger is invalid")
 		}

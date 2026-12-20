@@ -20,8 +20,6 @@ export interface BrowserDownload {
 
 export interface NativeBrowserState {
   backend: "native";
-  /** Desktop sessions only expose their human surface in the trusted app shell. */
-  display_mode?: "desktop";
   control: "agent" | "human";
   url: string;
   title: string;
@@ -136,7 +134,6 @@ export interface NativeBrowserPick {
   url: string;
   title: string;
   viewport: NativeBrowserViewport;
-  observation_scope?: "native-dom-accessibility";
   element: { ref: string; tag: string; role: string; name: string; text: string; rect: NativeBrowserRect; frame_url?: string; fallback?: "frame" | "shadow" } | null;
 }
 
@@ -144,7 +141,7 @@ export interface NativeBrowserPick {
  * be active when an asynchronous hit test returns. */
 export function nativePickMatches(pick: NativeBrowserPick, frame: { version: string; tab_id: string; viewport: NativeBrowserViewport }): boolean {
   if (!pick || !frame.version || pick.version !== frame.version || pick.tab_id !== frame.tab_id || !pick.viewport || ![pick.viewport.width, pick.viewport.height].every((value) => Number.isFinite(value) && value > 0) || pick.viewport.width !== frame.viewport.width || pick.viewport.height !== frame.viewport.height || typeof pick.url !== "string" || typeof pick.title !== "string") return false;
-  if (pick.observation_scope !== undefined && pick.observation_scope !== "native-dom-accessibility") return false;
+  if ("observation_scope" in pick) return false;
   const element = pick.element;
   return element === null || !!element && /^p[1-9]\d{0,15}$/.test(element.ref) && [element.tag, element.role, element.name, element.text].every((value) => typeof value === "string") && (element.frame_url === undefined || typeof element.frame_url === "string") && (element.fallback === undefined || ["frame", "shadow"].includes(element.fallback)) && !!readRect(element.rect) && !!nativeDisplayRect(element.rect, frame.viewport, frame.viewport);
 }
@@ -165,10 +162,6 @@ export function nativeElementPick(pick: NativeBrowserPick, state?: NativeBrowser
   lines[1] = `observation_ref: ${element.ref}\nreference_kind: read-only observation; not an executable target or selector\nreference_hint: Locate this element again with a fresh browser snapshot or find before acting.\nbrowser_tab: ${clean(pick.tab_id, 256)}\nframe_version: ${clean(pick.version, 256)}`;
   if (element.frame_url) lines.splice(-1, 0, `frame_url: ${clean(element.frame_url, 2000)}`);
   if (element.fallback) lines.splice(-1, 0, `observation_scope: ${element.fallback} container`);
-  if (pick.observation_scope === "native-dom-accessibility") lines.splice(-1, 0,
-    "observation_scope: native-dom-accessibility",
-    "observation_details: Native DOM tag, accessible role/name/description and element geometry only; not complete visible page text. Form values were not read.",
-  );
   // A pane can display a non-active tab. Use that bound document's own icon,
   // never the browser-wide active tab or a newer navigation's metadata.
   // Sampling a selection screenshot can advance its visual revision beyond

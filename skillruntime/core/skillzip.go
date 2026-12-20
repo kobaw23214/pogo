@@ -17,24 +17,24 @@ import (
 func InspectSkillZIP(archive string) (bool, error) {
 	zr, err := zip.OpenReader(archive)
 	if err != nil {
-		return false, fmt.Errorf("not a readable Skill ZIP: %w", err)
+		return false, fmt.Errorf("技能文件不是可读取的 ZIP 压缩包：%w", err)
 	}
 	defer zr.Close()
 	if len(zr.File) > MaxArchiveFiles {
-		return false, errors.New("Skill ZIP has too many entries")
+		return false, errors.New("技能压缩包包含过多条目")
 	}
 	entries := map[string]*zip.File{}
 	tops := map[string]bool{}
 	for _, file := range zr.File {
 		name := strings.TrimSuffix(file.Name, "/")
 		if name == "" || path.Clean(name) != name || strings.ContainsAny(name, "\\:\x00") || strings.HasPrefix(name, "/") || name == ".." || strings.HasPrefix(name, "../") {
-			return false, errors.New("Skill ZIP contains an unsafe path")
+			return false, errors.New("技能压缩包包含不安全的路径")
 		}
 		if file.Mode()&(^file.Mode().Perm()) != 0 && !file.FileInfo().IsDir() {
-			return false, errors.New("Skill ZIP may contain only regular files and directories")
+			return false, errors.New("技能压缩包只能包含普通文件和目录")
 		}
 		if _, exists := entries[name]; exists {
-			return false, errors.New("Skill ZIP contains duplicate paths")
+			return false, errors.New("技能压缩包包含重复的路径")
 		}
 		entries[name] = file
 		tops[strings.SplitN(name, "/", 2)[0]] = true
@@ -48,11 +48,11 @@ func InspectSkillZIP(archive string) (bool, error) {
 	}
 	entry := entries[prefix+"SKILL.md"]
 	if entry == nil || entry.FileInfo().IsDir() {
-		return false, errors.New("Skill ZIP 必须在根目录包含 SKILL.md，或只包含一个同名 Skill 文件夹；请重新打包为标准 Skill ZIP")
+		return false, errors.New("技能 ZIP 必须在根目录包含 SKILL.md，或只包含一个同名技能文件夹；请重新打包为标准技能 ZIP")
 	}
 	for name := range entries {
 		if path.Base(name) == "SKILL.md" && name != prefix+"SKILL.md" {
-			return false, errors.New("一个 ZIP 只能包含一个 Skill；其他说明请放入 references/*.md")
+			return false, errors.New("一个 ZIP 只能包含一个技能；其他说明请放入 references/*.md")
 		}
 	}
 	r, err := entry.Open()
@@ -72,7 +72,7 @@ func InspectSkillZIP(archive string) (bool, error) {
 	}
 	manifest := entries[prefix+ManifestFileName]
 	if manifest != nil && manifest.FileInfo().IsDir() {
-		return false, errors.New("pogo-skill.json must be a regular file")
+		return false, errors.New("pogo-skill.json 必须是普通文件")
 	}
 	return manifest != nil, nil
 }
@@ -93,7 +93,7 @@ type SkillZIPPeek struct {
 func PeekSkillZIP(archive string) (SkillZIPPeek, error) {
 	zr, err := zip.OpenReader(archive)
 	if err != nil {
-		return SkillZIPPeek{}, fmt.Errorf("not a readable Skill ZIP: %w", err)
+		return SkillZIPPeek{}, fmt.Errorf("技能文件不是可读取的 ZIP 压缩包：%w", err)
 	}
 	defer zr.Close()
 	topsWithManifest := map[string]bool{}
@@ -122,7 +122,7 @@ func PeekSkillZIP(archive string) (SkillZIPPeek, error) {
 			continue
 		}
 		if file.FileInfo().IsDir() {
-			return SkillZIPPeek{}, errors.New("pogo-skill.json must be a regular file")
+			return SkillZIPPeek{}, errors.New("pogo-skill.json 必须是普通文件")
 		}
 		r, err := file.Open()
 		if err != nil {

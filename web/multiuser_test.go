@@ -124,7 +124,7 @@ func newMultiuserHarness(t *testing.T, respond func(int) (llm.Response, error), 
 	h.mgr = mgr
 	t.Cleanup(mgr.Close)
 
-	srv, err := NewServer(mgr, ServerOptions{Token: h.token})
+	srv, err := NewServer(mgr, ServerOptions{Token: h.token, AgentDeleteKeySHA256: testAgentDeleteDigest})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +146,7 @@ func (h *muHarness) armUsers(users map[string]userRecord) {
 	h.psrv.auth.mu.Lock()
 	defer h.psrv.auth.mu.Unlock()
 	h.psrv.auth.users = users
-	h.psrv.auth.path = "test-users.json"
+	h.psrv.auth.path = filepath.Join(h.t.TempDir(), "test-users.json")
 }
 
 // doAs issues a request with one user's credential.
@@ -323,6 +323,8 @@ func TestMultiuserAdminGateOnOperatorEndpoints(t *testing.T) {
 		{http.MethodGet, "/api/mcp", ""},
 		{http.MethodPost, "/api/skills/upload", ""},
 		{http.MethodPut, "/api/sandbox", "{}"},
+		{http.MethodPut, "/api/workflow-settings", "{}"},
+		{http.MethodPut, "/api/assistant-settings", `{"max_running":25}`},
 	} {
 		resp := h.doAs(alice, check.method, check.path, check.body)
 		resp.Body.Close()

@@ -1,39 +1,45 @@
 <script lang="ts">
-/** Vetted brand palette. Agent colors outside this set fall back to the first entry. */
-export const AVATAR_COLORS = ['#5965e8', '#e8734a', '#2fa37c', '#d9a036', '#c65d8f', '#4a90c2'] as const;
-/** Consistent glyph set for agents. Unknown names fall back to "spark". */
-export const AVATAR_ICONS = ['spark', 'search', 'pen', 'code', 'compass', 'chart'] as const;
-export type AvatarIcon = (typeof AVATAR_ICONS)[number];
+import { AGENT_ICONS, type AgentIcon } from './agentIcons';
+import { AGENT_COLOR_IDS } from '@/theme/agentColors';
+/** The colours an Agent can be given, in the editor's order (theme/agentColors.ts). Others are drawn as the first. */
+export const AVATAR_COLORS = AGENT_COLOR_IDS;
+/** The marks an Agent can be given (agentIcons.ts). Unknown names are drawn as "spark". */
+export const AVATAR_ICONS = AGENT_ICONS;
+export type AvatarIcon = AgentIcon;
 </script>
 
 <script setup lang="ts">
 import { computed } from 'vue';
-import { Icon } from '@iconify/vue';
+import { Icon } from '@iconify/vue/offline';
 import { starterIconFor } from './starterIcons';
-const customGlyph = computed(() => props.icon.startsWith('ui_') ? starterIconFor(props.icon) : null);
+import { agentIconDrawing } from './agentIcons';
+import { agentColour, agentColourVar } from '@/theme/agentColors';
 
 const props = withDefaults(
   defineProps<{
     icon: string;
+    /** What the Agent stores: one of AVATAR_COLORS. What is painted is that colour's step for the skin in use. */
     color: string;
     size?: number;
+    /** The corner and the glyph's size, when the place it sits in sets them (the top bar: 22 with 6; the Studio's card: 40 with an 8 corner and a 20 glyph); otherwise both follow `size`. */
+    radius?: number;
+    /** The glyph's size, when the place sets one (boards 08 and 09: 14 in 22, 22 in 44). */
+    glyph?: number;
   }>(),
-  { size: 44 },
+  { size: 44, radius: undefined, glyph: undefined },
 );
 
-const resolvedColor = computed(() =>
-  (AVATAR_COLORS as readonly string[]).includes(props.color) ? props.color : AVATAR_COLORS[0],
-);
-const resolvedIcon = computed<AvatarIcon>(() =>
-  (AVATAR_ICONS as readonly string[]).includes(props.icon) ? (props.icon as AvatarIcon) : 'spark',
-);
-const glyph = computed(() => Math.max(12, Math.round(props.size * 0.56)));
-const corner = computed(() => Math.max(8, Math.round(props.size * 0.3)));
+// An icon from the shared library (ui_…) is drawn from its path; every other name is one of the Agent's own marks.
+const customGlyph = computed(() => props.icon.startsWith('ui_') ? starterIconFor(props.icon) : null);
+const drawing = computed(() => agentIconDrawing(props.icon));
+const glyph = computed(() => props.glyph ?? Math.max(12, Math.round(props.size * 0.56)));
+const corner = computed(() => props.radius ?? Math.max(8, Math.round(props.size * 0.3)));
+// The tile is 8% of the colour over whatever it sits on; the mark is the colour itself.
 const boxStyle = computed(() => ({
   width: `${props.size}px`,
   height: `${props.size}px`,
-  color: resolvedColor.value,
-  background: `${resolvedColor.value}14`,
+  color: agentColourVar(agentColour(props.color)),
+  background: 'color-mix(in srgb, currentColor 8%, transparent)',
   borderRadius: `${corner.value}px`,
 }));
 </script>
@@ -41,45 +47,7 @@ const boxStyle = computed(() => ({
 <template>
   <span class="agent-avatar" :style="boxStyle" aria-hidden="true">
     <Icon v-if="customGlyph" :icon="customGlyph" :width="glyph" :height="glyph" />
-    <svg
-      v-else
-      :width="glyph"
-      :height="glyph"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      stroke-width="1.8"
-      stroke-linecap="round"
-      stroke-linejoin="round"
-    >
-      <template v-if="resolvedIcon === 'spark'">
-        <path d="M12 4.2c.55 3.9 2 5.35 5.9 5.9-3.9.55-5.35 2-5.9 5.9-.55-3.9-2-5.35-5.9-5.9 3.9-.55 5.35-2 5.9-5.9Z" />
-        <circle cx="18.6" cy="5.6" r="1.15" fill="currentColor" stroke="none" />
-      </template>
-      <template v-else-if="resolvedIcon === 'search'">
-        <circle cx="11" cy="11" r="6.2" />
-        <path d="m15.7 15.7 4.1 4.1" />
-      </template>
-      <template v-else-if="resolvedIcon === 'pen'">
-        <path d="M4.8 19.2 5.9 15 15.7 5.2a2.05 2.05 0 0 1 2.9 0l.2.2a2.05 2.05 0 0 1 0 2.9L9 18.1l-4.2 1.1Z" />
-        <path d="m13.9 7 3.1 3.1" />
-      </template>
-      <template v-else-if="resolvedIcon === 'code'">
-        <path d="m8.6 8.2-4 3.8 4 3.8" />
-        <path d="m15.4 8.2 4 3.8-4 3.8" />
-        <path d="M13.1 5.6 10.9 18.4" />
-      </template>
-      <template v-else-if="resolvedIcon === 'compass'">
-        <circle cx="12" cy="12" r="8.1" />
-        <path d="m14.9 9.1-1.6 4.2-4.2 1.6 1.6-4.2 4.2-1.6Z" />
-      </template>
-      <template v-else>
-        <path d="M4.5 19.5h15" />
-        <path d="M8 16.5v-4" />
-        <path d="M12 16.5V8.5" />
-        <path d="M16 16.5v-6.5" />
-      </template>
-    </svg>
+    <component :is="drawing" v-else :width="glyph" :height="glyph" />
   </span>
 </template>
 
@@ -90,7 +58,7 @@ const boxStyle = computed(() => ({
   justify-content: center;
   flex: none;
 }
-.agent-avatar svg {
+.agent-avatar :deep(svg) {
   display: block;
 }
 </style>

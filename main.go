@@ -19,6 +19,8 @@ import (
 	"github.com/yosukeno/pogo/agent"
 	"github.com/yosukeno/pogo/analyze"
 	"github.com/yosukeno/pogo/config"
+	"github.com/yosukeno/pogo/internal/buildinfo"
+	"github.com/yosukeno/pogo/latencyprobe"
 	"github.com/yosukeno/pogo/llm"
 	"github.com/yosukeno/pogo/mcpclient"
 	"github.com/yosukeno/pogo/memory"
@@ -34,15 +36,19 @@ import (
 // printer. Keeping both languages at the definition site is what stops them from
 // drifting apart when a flag changes.
 
-// accountUtility reports whether argv is one of the users.json helpers —
-// flags that answer and exit before any configuration is consulted.
-func accountUtility(argv []string) bool {
+// standaloneUtility reports whether argv contains a helper that answers and
+// exits without needing configuration.
+func standaloneUtility(argv []string) bool {
 	for _, a := range argv {
-		if a == "-gen-token" || a == "--gen-token" || a == "-hash-password" || a == "--hash-password" {
+		if a == "-gen-token" || a == "--gen-token" || a == "-hash-password" || a == "--hash-password" || a == "-version" || a == "--version" {
 			return true
 		}
 	}
 	return false
+}
+
+func writeVersion(w io.Writer) {
+	fmt.Fprintln(w, buildinfo.Current().Version)
 }
 
 func main() {
@@ -51,10 +57,10 @@ func main() {
 	// effect. Warnings are collected rather than printed, because stdout may be a
 	// JSONL stream and this runs before we know.
 	configWarnings, err := config.Load()
-	// The account utilities need no configuration — and needing one would be a
+	// The version and account utilities need no configuration — needing one would be a
 	// chicken-and-egg for a first-time operator creating users before any
 	// provider exists. Peek, don't parse: flag values are not read yet.
-	if err != nil && !accountUtility(os.Args[1:]) {
+	if err != nil && !standaloneUtility(os.Args[1:]) {
 		fmt.Fprintln(os.Stderr, "pogo:", err)
 		os.Exit(2)
 	}
@@ -107,9 +113,14 @@ func main() {
 		retries = flag.Int("retries", llm.DefaultMaxRetries,
 			"Retries (`n`) per LLM call on 429/5xx. -1 disables them."+
 				"\n每次 LLM 调用在 429/5xx 时的重试次数，-1 关闭")
-		stagnationThreshold = flag.Int("stagnation-threshold", 3,
-			"Stop after this many identical tool results (`n`). 0 to disable."+
-				"\n连续相同工具结果达到此次数后停止，0 禁用")
+		stagnationThreshold = flag.Int("stagnation-threshold", agent.DefaultStagnationThreshold,
+			"After this many identical rounds in a row (`n`), the same calls with the same arguments and results,\n"+
+				"tell the model it is repeating itself; twice as many end the run. 0 to disable."+
+				"\n连续这么多轮完全相同（调用、参数、结果都相同）就提醒模型它在重复；达到两倍就结束运行。0 禁用")
+		toolFailureLimit = flag.Int("tool-failure-limit", agent.DefaultToolFailureLimit,
+			"After this many failed calls in a row of one tool (`n`), whatever their arguments, tell the model to stop\n"+
+				"retrying it; twice as many end the run. A command that exits non-zero does not count. 0 to disable."+
+				"\n同一个工具连续失败达到此次数（不论参数），提醒模型别再重试；达到两倍就结束运行。命令正常跑完但退出码非 0 不算。0 禁用")
 		tokenBudget = flag.Int64("token-budget", 0,
 			"Maximum total tokens (`n`) for this run. 0 means unlimited."+
 				"\n本次运行的最大总 token 数，0 表示无限制")
@@ -124,13 +135,30 @@ func main() {
 				"\n本次运行的最大墙钟时间，0 表示无限制")
 		contextEdit = flag.String("context-edit", "auto",
 			"Drop old tool results from the prompt once it passes this size: `auto` "+
-				"(four fifths of the model's window), off, or a token count."+
-				"\n超过该大小后丢弃旧的工具输出：auto（模型窗口的五分之四）、off 关闭、或给 token 数")
+				"(max(W/2, auto compaction point-131,072)), off, or a token count. "+
+				"W defaults to the full model window; providers.json working_window may lower it. "+
+				"Only unknown, unconfigured windows fall back to 200,000. Clearing is reversible."+
+				"\n超过该大小后丢弃旧的工具输出：auto（max(W/2, 自动压缩点-131,072)）、off 关闭、或给 token 数。"+
+				"W 默认用满模型窗口，可用 providers.json 的 working_window 调低；两者均未声明才回退到 20 万。清理可逆")
 		compact = flag.String("compact", "off",
-			"Arm automatic compaction between runs: `off` (manual /compact only, the default), "+
-				"auto, auto:N% or auto:N (a token count). See docs/auto-compact.md."+
-				"\n在运行之间启用自动压缩：off（仅手动 /compact，默认）、auto、auto:N% 或 auto:N（token 数）。"+
+			"Arm automatic compaction between runs: `off` (manual /compact only), "+
+				"auto (min(max(9W/10, W-65,536), L-max(16,384, min(L/10, 65,536)))), auto:N% (of W) "+
+				"or auto:N (a token count). The default is off on the command line and auto under -web. "+
+				"L is the model window, or W if unknown; bounded headroom covers a reply and the next run's growth. "+
+				"See docs/auto-compact.md."+
+				"\n在运行之间启用自动压缩：off（仅手动 /compact）、auto（min(max(9W/10, W-65,536), L-max(16,384, min(L/10, 65,536)))）、"+
+				"auto:N%（W 的百分比）或 auto:N（token 数）。L 为模型窗口，未知时用 W；固定余量留给回复和下一轮增长。命令行默认 off，-web 默认 auto。"+
 				"见 docs/auto-compact.md")
+		experiment = flag.String("experiment", "",
+			"Switch on trial behaviours by name, comma-separated: "+strings.Join(agent.ExperimentNames(), ", ")+". "+
+				"Each is off by default and exists to be measured against the default; see docs/experiments.md."+
+				"\n按名字打开试验中的做法，逗号分隔。每一项默认关闭，只用来和默认做法对比；见 docs/experiments.md")
+		compactIdle = flag.Bool("compact-idle", true,
+			"Under -web, run an automatic compaction as soon as a run ends, for a conversation someone has open, "+
+				"instead of making the next message wait for it. -compact-idle=false keeps only the check before a run. "+
+				"Has no effect when -compact is off. See docs/auto-compact.md."+
+				"\n-web 下，有人开着的对话在一次运行结束后就做自动压缩，不让下一条消息等它；"+
+				"-compact-idle=false 只保留开跑前的检查。-compact 为 off 时无效。见 docs/auto-compact.md")
 		serve = flag.Bool("web", false,
 			"Serve the browser UI, the interactive front end."+
 				"\n启动浏览器界面（交互使用的入口）")
@@ -141,8 +169,25 @@ func main() {
 			"Proxy non-API routes to a vite dev server at this `url`."+
 				"\n把非 API 路由反代到 vite 开发服务器")
 		gateTimeout = flag.Duration("gate-timeout", web.DefaultGateTimeout,
-			"How long (`dur`) a tool call waits for approval before being refused."+
-				"\n工具调用等待人工审批的时长，超时按拒绝处理")
+			"How long (`dur`) a tool call waits for approval before being refused, in a run nobody is in"+
+				"\n(a scheduled task, a workflow, or any conversation under -unattended). A conversation a person is in waits for them."+
+				"\n无人在场的运行里，工具调用等待确认的时长，超时按拒绝处理；有人在场的对话一直等人")
+		unattended = flag.Bool("unattended", false,
+			"With -web, treat every conversation as one nobody is in: confirmation cards expire after"+
+				"\n-gate-timeout and are refused, as in a scheduled task. For evaluations and tests.")
+		runIdleTimeout = flag.Duration("run-idle-timeout", web.DefaultRunIdleTimeout,
+			"With -web, stop a run that has shown no activity for this long (`dur`) while nobody was"+
+				"\nbeing waited on for an approval or an answer. 0 turns the rule off."+
+				"\n-web 下，一次运行连续这么久没有任何进展、且没有在等人确认或回答时就停止；0 关闭这条规则")
+		runTimeout = flag.Duration("run-timeout", web.DefaultRunTimeout,
+			"With -web, the longest one run may last (`dur`), in wall clock."+
+				"\n-web 下一次运行的时长上限（墙钟）")
+		verifyFinish = flag.Bool("verify-finish", false,
+			"Send the completion audit: one reminder a run gets, at the moment the model tries to finish, when it\n"+
+				"changed files with write or edit and no command has succeeded since. Off by default; with -web it\n"+
+				"turns the audit on for every conversation, and an Agent can turn it on for its own."+
+				"\n发收尾提醒：这次运行用 write 或 edit 改了文件、之后没有任何成功的命令，模型准备结束时"+
+				"\n提醒一次“完成审计”。默认关；-web 下打开是对所有会话生效，单个 Agent 也可以自己打开")
 		noCitations = flag.Bool("no-citations", false,
 			"Do not stamp tool results with source labels, and do not ask the model to cite them."+
 				"\n不给工具结果盖来源编号，也不要求模型在回答里标注出处")
@@ -190,6 +235,27 @@ func main() {
 		analyzeOutput = flag.String("analyze-output", "",
 			"Write analysis output to the specified file instead of stdout."+
 				"\n将分析输出写入指定文件而非标准输出")
+		analyzeLatency = flag.String("analyze-latency", "",
+			"Report model-call latency for every session under `dir`, searched recursively (the word sessions means your own history): per model, how long a step, the call alone, the first token and the tools took, plus prompt size and cache share. Reads timings and counts only, never message text."+
+				"\n统计目录（含子目录）下所有会话的模型调用耗时，传 sessions 表示自己的历史：按模型给出一步、模型调用本身、首字、工具的耗时，以及请求大小和缓存命中；只读时间和计数，不读消息内容")
+		analyzeDays = flag.Int("analyze-days", 0,
+			"With -analyze-latency or -analyze-tool-errors: only calls from the last N days. 0 means all."+
+				"\n配合 -analyze-latency 或 -analyze-tool-errors：只统计最近 N 天，0 表示全部")
+		analyzeCacheLifetime = flag.Duration("analyze-cache-lifetime", analyze.DefaultCacheLifetime,
+			"With -analyze-latency: how long a provider is taken to keep a prompt prefix after its last use. A call that missed the cache after a longer pause is filed as idle rather than under whatever changed."+
+				"\n配合 -analyze-latency：按服务商把提示词前缀保留多久来算；停顿超过它之后没命中缓存的调用记为“停顿”，不记到变了的那一层头上")
+		analyzeToolErrors = flag.String("analyze-tool-errors", "",
+			"Report tool-call errors for every session under `dir`, searched recursively (the word sessions means your own history): per model and tool, how many calls failed and in which way — invalid arguments, cut off, unknown tool, denied, timed out, stopped by the sandbox, aborted, or failed on its own. Reads the text of failed results only to sort them; prints none of it."+
+				"\n统计目录（含子目录）下所有会话的工具调用报错，传 sessions 表示自己的历史：按模型和工具给出失败次数和种类（参数不合法、被截断、工具不存在、被拒绝、超时、沙箱拦截、被中止、工具自身失败）；只为分类读取失败结果的文字，不输出")
+		latencyProbe = flag.Bool("latency-probe", false,
+			"Measure how long -model takes to its first token and exit: one short question sent bare, with the system prompt, with the default tools declared natively, and with the same tools written into the prompt. Makes real model calls; -analyze-format json prints JSON."+
+				"\n实测 -model 的首字时间并退出：同一个短问题分别以直接问、带系统提示词、原生声明默认工具、工具写进提示词四种形态发送并对比。会真实调用模型；-analyze-format json 输出 JSON")
+		latencyProbeRounds = flag.Int("latency-probe-rounds", 3,
+			"With -latency-probe: how many times each shape is sent (1-20)."+
+				"\n配合 -latency-probe：每种形态发送几次（1–20）")
+		latencyProbeEfforts = flag.String("latency-probe-efforts", "",
+			"With -latency-probe: comma-separated reasoning_effort values to compare on a planning request, e.g. low,high,max. Empty skips the comparison."+
+				"\n配合 -latency-probe：用一个规划类请求对比这些 reasoning_effort 档位，如 low,high,max；留空则不比")
 		manageSchedule = flag.Bool("schedule", false,
 			"Manage scheduled jobs: -schedule <list|add|remove|enable|disable|run-now|logs> [args]."+
 				"\n管理定时任务：-schedule <list|add|remove|enable|disable|run-now|logs> [参数]")
@@ -227,8 +293,24 @@ func main() {
 	genToken := flag.Bool("gen-token", false,
 		"Print a random fixed access token for a users.json account, then exit."+
 			"\n生成一个固定访问令牌（粘进 users.json 账号行的 \"token\" 字段）后退出")
+	version := flag.Bool("version", false,
+		"Print the version (vYY.M.D-rc.N for a release build, the day it was built and which build of that day it is; v1.0.0-dev otherwise) and exit."+
+			"\n打印版本号后退出")
 	flag.Usage = usage
 	flag.Parse()
+
+	if *version {
+		writeVersion(os.Stdout)
+		return
+	}
+
+	// A name -experiment does not know is refused here, before anything runs:
+	// a comparison that believes it switched something on must have.
+	experiments, err := agent.ParseExperiments(*experiment)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "pogo: -experiment:", err)
+		os.Exit(2)
+	}
 
 	// -hash-password: the users.json helper. Read from stdin so the password
 	// never lands in shell history or process listings.
@@ -377,6 +459,27 @@ func main() {
 		}
 		return
 	}
+	if *analyzeLatency != "" {
+		if err := analyzeLatencyDir(*analyzeLatency, *analyzeDays, *analyzeCacheLifetime, *analyzeFormat, *analyzeOutput); err != nil {
+			fmt.Fprintf(os.Stderr, "pogo: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if *analyzeToolErrors != "" {
+		if err := analyzeToolErrorsDir(*analyzeToolErrors, *analyzeDays, *analyzeFormat, *analyzeOutput); err != nil {
+			fmt.Fprintf(os.Stderr, "pogo: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if *latencyProbe {
+		if err := runLatencyProbe(*model, *latencyProbeRounds, *latencyProbeEfforts, *analyzeFormat); err != nil {
+			fmt.Fprintf(os.Stderr, "pogo: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if *serve {
 		modelName := *model
 		if modelName == "" {
@@ -384,12 +487,17 @@ func main() {
 		}
 		if err := serveWeb(webOptions{
 			listen: *listen, dev: *webDev, model: modelName, cwd: *cwd,
-			maxTurns: *maxTurns, retries: *retries, gateTimeout: *gateTimeout,
+			maxTurns: *maxTurns, retries: *retries, gateTimeout: *gateTimeout, unattended: *unattended,
+			runTimeout: *runTimeout, runIdleTimeout: *runIdleTimeout,
 			stagnationThreshold: *stagnationThreshold, tokenBudget: *tokenBudget,
-			costBudget: *costBudget, timeBudget: *timeBudget,
+			toolFailureLimit: *toolFailureLimit,
+			costBudget:       *costBudget, timeBudget: *timeBudget,
 			contextEdit: *contextEdit,
-			compact:     *compact,
+			compact:     webCompactSpec(*compact, flagWasSet("compact")),
+			compactIdle: *compactIdle,
+			experiments: experiments,
 			citations:   !*noCitations,
+			audit:       *verifyFinish,
 			followups:   *followups,
 			skills:      skillOpts,
 			memory:      memOpts,
@@ -407,10 +515,13 @@ func main() {
 		maxRuns:             *maxRuns,
 		evaluate:            *evaluate,
 		stagnationThreshold: *stagnationThreshold, tokenBudget: *tokenBudget,
-		costBudget: *costBudget, timeBudget: *timeBudget,
+		toolFailureLimit: *toolFailureLimit,
+		costBudget:       *costBudget, timeBudget: *timeBudget,
 		contextEdit: *contextEdit,
 		compact:     *compact,
+		experiments: experiments,
 		citations:   !*noCitations,
+		audit:       *verifyFinish,
 		skills:      skillOpts,
 		memory:      memOpts,
 	}
@@ -480,9 +591,12 @@ type options struct {
 	softTurns           int
 	maxRuns             int
 	stagnationThreshold int
+	toolFailureLimit    int
 	tokenBudget         int64
 	costBudget          float64
 	timeBudget          time.Duration
+	// experiments are the trial behaviours -experiment named.
+	experiments agent.Experiments
 	// contextEdit is the raw -context-edit spec. It is resolved against the model's
 	// window in run(), which is the first place both are known.
 	contextEdit string
@@ -491,6 +605,10 @@ type options struct {
 	compact  string
 	quiet    bool
 	evaluate bool
+	// audit is -verify-finish: whether a run that changed files and ran
+	// nothing since gets the completion audit when the model tries to finish
+	// (agent/verifyfinish.go). Off unless asked for.
+	audit bool
 	// citations is the positive form of -no-citations: whether tool results are
 	// stamped with source labels and the model is asked to cite them.
 	citations bool
@@ -581,16 +699,16 @@ func run(o options) error {
 		return err
 	}
 
-	// Resolved here because "auto" means half this model's window, and the model is
-	// only settled after -resume has had its say about which one to use.
-	editCfg, err := agent.ParseContextEdit(o.contextEdit, cfg.ContextWindow)
+	// Resolved here because "auto" follows this model's working window, and the
+	// model is only settled after -resume has had its say about which one to use.
+	editCfg, err := agent.ParseContextEdit(o.contextEdit, cfg.ContextWindow, cfg.WorkingWindow)
 	if err != nil {
 		return err
 	}
 
 	// Same place, same reason: the compaction threshold is a function of the
-	// window of the model -resume settled on.
-	compactCfg, err := agent.ParseCompactSpec(o.compact, cfg.ContextWindow)
+	// working window of the model -resume settled on.
+	compactCfg, err := agent.ParseCompactSpec(o.compact, cfg.ContextWindow, cfg.WorkingWindow)
 	if err != nil {
 		return err
 	}
@@ -700,6 +818,11 @@ func run(o options) error {
 	var runtimePrompt func() string
 	if child, ok := gate.(*childGate); ok {
 		toolOpts.FileAccess = child.fd.FileAccess()
+		if toolOpts.FileAccess != nil {
+			// The trusted gate supplies the working boundary, never the
+			// parent's transcript, attachment resolvers or memory grants.
+			toolOpts.FileAccess.Workspace = &tools.WorkspaceContext{Type: "inherited", Role: "subagent"}
+		}
 		if toolOpts.Guard != nil {
 			toolOpts.Guard.FileAccess = toolOpts.FileAccess
 		}
@@ -734,9 +857,16 @@ func run(o options) error {
 			return err
 		}
 	}
+	if !toolOpts.ReadOnly && tools.BuiltinSelected(toolOpts.Enabled, "bash") && !toolOpts.Scope.Refuses() {
+		tools.InitShellInventory()
+	}
+	registry := tools.New(toolOpts)
+	if access := toolOpts.FileAccess; access != nil && access.Workspace != nil {
+		access.Workspace.ToolNames = func() []string { return tools.WorkspaceToolNames(registry.Get) }
+	}
 	agentCfg := agent.Config{
 		Client:           client,
-		Registry:         tools.New(toolOpts),
+		Registry:         registry,
 		SystemPrompt:     agent.SystemPrompt(cwd, sections...),
 		RuntimePrompt:    runtimePrompt,
 		MaxTurns:         o.maxTurns,
@@ -746,14 +876,21 @@ func run(o options) error {
 		// channel. The terminal keeps no gate, which is what keeps -p scriptable.
 		Gate:                gate,
 		StagnationThreshold: o.stagnationThreshold,
+		ToolFailureLimit:    o.toolFailureLimit,
 		TokenBudget:         o.tokenBudget,
 		CostBudget:          o.costBudget,
 		Price:               cfg.Price,
 		TimeBudget:          o.timeBudget,
 		ContextEdit:         editCfg,
 		Compact:             compactCfg,
+		Experiments:         o.experiments,
 		Citations:           o.citations,
-		Cwd:                 cwd,
+		VerifyFinish:        o.audit,
+		// The checks on an answer's evidence and citations at the finish of a
+		// run (agent.EvidenceFinishChecks): this host's runs read saved
+		// results and cite them.
+		FinishChecks: agent.EvidenceFinishChecks(),
+		Cwd:          cwd,
 	}
 	a := agent.New(agentCfg)
 
@@ -1148,6 +1285,9 @@ func newClient(model string, retries int) (llm.Client, config.Resolved, error) {
 		ExtraBody:     cfg.ExtraBody,
 		Compatibility: cfg.Compatibility,
 		MaxRetries:    retries,
+
+		StreamIdleTimeout:     cfg.StreamIdleTimeout,
+		ResponseHeaderTimeout: cfg.ResponseHeaderTimeout,
 		// Retries are announced so a rate-limited turn looks like waiting rather
 		// than hanging.
 		OnRetry: func(r llm.RetryInfo) {
@@ -1167,7 +1307,9 @@ func printModels(current string) {
 		if len(m.Aliases) > 0 {
 			notes = append(notes, strings.Join(m.Aliases, ", "))
 		}
-		if !config.Configured(m.Provider) {
+		if config.Placeholder(m.Provider) {
+			notes = append(notes, "placeholder: connect a model service first")
+		} else if !config.Configured(m.Provider) {
 			notes = append(notes, config.KeyEnv(m.Provider)+" not set")
 		}
 		if m.SubagentModel != "" {
@@ -1539,6 +1681,88 @@ func analyzeSessionFile(path, format, outputPath string) error {
 		fmt.Println(output)
 	}
 
+	return nil
+}
+
+// runLatencyProbe measures the configured model's first-token time in a few
+// request shapes. Progress goes to stderr so stdout holds only the report.
+func runLatencyProbe(model string, rounds int, efforts, format string) error {
+	if rounds < 1 || rounds > 20 {
+		return fmt.Errorf("-latency-probe-rounds must be between 1 and 20")
+	}
+	if format != "text" && format != "json" {
+		return fmt.Errorf("invalid format %q: use 'text' or 'json'", format)
+	}
+	cfg, err := config.Resolve(model)
+	if err != nil {
+		return err
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		cwd = "."
+	}
+	var levels []string
+	if strings.TrimSpace(efforts) != "" {
+		levels = strings.Split(efforts, ",")
+	}
+	report, err := latencyprobe.Run(context.Background(), latencyprobe.Options{
+		Config: cfg, Rounds: rounds, Efforts: levels, Cwd: cwd,
+		Progress: func(line string) { fmt.Fprintln(os.Stderr, line) },
+	})
+	if err != nil {
+		return err
+	}
+	if format == "json" {
+		out, err := latencyprobe.FormatJSON(report)
+		if err != nil {
+			return err
+		}
+		fmt.Println(out)
+		return nil
+	}
+	fmt.Println(latencyprobe.FormatText(report))
+	return nil
+}
+
+// analyzeLatencyDir reports where model-call time went across a directory of
+// sessions. It shares the format and output flags with the other reports.
+func analyzeLatencyDir(dir string, days int, cacheLifetime time.Duration, format, outputPath string) error {
+	if dir == "sessions" {
+		dir = session.DefaultDir()
+	}
+	if days < 0 {
+		return fmt.Errorf("-analyze-days must not be negative")
+	}
+	if cacheLifetime <= 0 {
+		return fmt.Errorf("-analyze-cache-lifetime must be positive")
+	}
+	var since int64
+	if days > 0 {
+		since = time.Now().AddDate(0, 0, -days).UnixMilli()
+	}
+	report, err := analyze.AnalyzeLatencyWith(dir, since, analyze.LatencyOptions{CacheLifetime: cacheLifetime})
+	if err != nil {
+		return fmt.Errorf("failed to analyze sessions: %w", err)
+	}
+	var output string
+	switch format {
+	case "json":
+		if output, err = analyze.FormatLatencyJSON(report); err != nil {
+			return fmt.Errorf("failed to format JSON: %w", err)
+		}
+	case "text":
+		output = analyze.FormatLatencyText(report)
+	default:
+		return fmt.Errorf("invalid format %q: use 'text' or 'json'", format)
+	}
+	if outputPath != "" {
+		if err := os.WriteFile(outputPath, []byte(output), 0o644); err != nil {
+			return fmt.Errorf("failed to write output file: %w", err)
+		}
+		fmt.Printf("Analysis written to %s\n", outputPath)
+		return nil
+	}
+	fmt.Println(output)
 	return nil
 }
 

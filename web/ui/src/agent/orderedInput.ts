@@ -1,16 +1,17 @@
 import type { Block, MessageInputPart, OfficeReferenceSnapshot } from "@/api/types";
+import type { UploadedFile } from "./attachmentRefs";
 import { parsePageElementBlocks, type ElementCardData, type ElementPick } from "./elementPicker";
 import { elementComposerPart, fileComposerPart, skillComposerPart, mcpComposerPart, shortcutComposerPart, officeComposerPart, normalizeComposerParts, type ComposerPart } from "./composerParts";
 import { cloneInputParts, officeSnapshotText } from "./shortcutStructure";
 import type { CiteFavicons } from "./citeFavicon";
 import { elementPageFavicon } from "./elementPageIcon";
 import { referenceFavicon, snapshotReferenceFavicon } from "./referenceFavicon";
-import { mcpInvocationText } from "./mcpInvocation";
+import { mcpInvocationText, methodReference } from "./mcpInvocation";
 
 export type OrderedDisplayPart =
   | { type: "text"; text: string }
   | { type: "skill"; name: string }
-  | { type: "mcp"; server: string; name: string }
+  | { type: "mcp"; server: string; name: string; plugin_id?: string }
   | { type: "shortcut"; id: string; title: string; content: string; icon?: string; language?: string; parts?: MessageInputPart[] }
   | { type: "office"; office: OfficeReferenceSnapshot }
   | { type: "element"; card: ElementCardData; block: string }
@@ -43,7 +44,7 @@ export function orderedDisplayParts(blocks: readonly Block[]): OrderedDisplayPar
       result.push({ type: "shortcut", id: value.id, title: value.title, content: value.text, ...(value.icon ? { icon: value.icon } : {}), ...(value.language ? { language: value.language } : {}), ...(value.parts ? { parts: cloneInputParts(value.parts) } : {}) });
       if (value.parts?.length && Number.isInteger(value.block_count) && value.block_count! > 0) index += Math.min(value.block_count!, blocks.length - index - 1);
     } else if (block.type === "text" && block.input_office) result.push({ type: "office", office: block.input_office });
-    else if (block.type === "text" && block.input_mcp) result.push({ type: "mcp", server: block.input_mcp.server, name: block.input_mcp.name });
+    else if (block.type === "text" && block.input_mcp) result.push({ type: "mcp", ...methodReference(block.input_mcp) });
     else if (block.type === "text") result.push(...(block.input_skill ? [{ type: "skill" as const, name: block.input_skill }] : orderedTextParts(block.text, block.input_element ? block.input_element_favicon : undefined)));
     else if (block.type === "file") result.push({ type: "file", path: block.file_path, name: block.file_name || baseName(block.file_path) });
     else if (block.type === "image") result.push({ type: "image", path: block.image_ref, name: block.image_name || baseName(block.image_ref) });
@@ -57,7 +58,7 @@ export function inputPartsBlocks(parts: readonly MessageInputPart[], files: Read
   return parts.flatMap((part): Block[] => {
     if (part.type === "element") { const favicon = referenceFavicon(part.favicon); return [{ type: "text", text: part.text, input_element: true, ...(favicon ? { input_element_favicon: favicon } : {}) }]; }
     if (part.type === "skill") return [{ type: "text", text: `/skill:${part.name} `, input_skill: part.name }];
-    if (part.type === "mcp") return [{ type: "text", text: `${mcpInvocationText(part.server, part.name)} `, input_mcp: { server: part.server, name: part.name } }];
+    if (part.type === "mcp") return [{ type: "text", text: `${mcpInvocationText(part.server, part.name, part.plugin_id)} `, input_mcp: methodReference(part) }];
     if (part.type === "office") return [{ type: "text", text: officeSnapshotText(part.office), input_office: JSON.parse(JSON.stringify(part.office)) }];
     if (part.type === "shortcut") {
       const children = part.parts?.length ? inputPartsBlocks(part.parts, files) : [];
@@ -65,7 +66,8 @@ export function inputPartsBlocks(parts: readonly MessageInputPart[], files: Read
     }
     if (part.type === "text") return [{ type: "text", text: part.text }];
     const file = files.get(part.path);
-    return file?.image && !part.as_file ? [{ type: "image", image_ref: part.path, image_name: file.name }] : [{ type: "file", file_path: part.path, file_name: file?.name || baseName(part.path) }];
+    const receipt = part.attachment_id ? { attachment_id: part.attachment_id } : {};
+    return file?.image && !part.as_file ? [{ type: "image", image_ref: part.path, image_name: file.name, ...receipt }] : [{ type: "file", file_path: part.path, file_name: file?.name || baseName(part.path), ...receipt }];
   });
 }
 
@@ -95,7 +97,7 @@ export function blocksComposerParts(blocks: readonly Block[], keyForPath: (path:
   return normalizeComposerParts(orderedDisplayParts(blocks).map((part): ComposerPart => {
     if (part.type === "text") return { type: "text", text: part.text };
     if (part.type === "skill") return skillComposerPart(part.name);
-    if (part.type === "mcp") return mcpComposerPart(part.server, part.name);
+    if (part.type === "mcp") return mcpComposerPart(part.server, part.name, part.plugin_id);
     if (part.type === "shortcut") return shortcutComposerPart(part);
     if (part.type === "office") return officeComposerPart(part.office);
     if (part.type === "element") return elementComposerPart(pickFromDisplay(part));
@@ -104,7 +106,7 @@ export function blocksComposerParts(blocks: readonly Block[], keyForPath: (path:
 }
 
 /** Only the parent resolves pending uploads; a missing file must never vanish. */
-export function composerInputParts(parts: readonly ComposerPart[], pathsForKey: (key: string) => (string | { path: string; as_file?: boolean })[], prefix = ""): MessageInputPart[] {
+export function composerInputParts(parts: readonly ComposerPart[], pathsForKey: (key: string) => (string | UploadedFile)[], prefix = ""): MessageInputPart[] {
   const result: MessageInputPart[] = prefix ? [{ type: "text", text: prefix }] : [];
   for (const part of parts) {
     if (part.type === "text") result.push({ type: "text", text: part.text });
@@ -113,7 +115,7 @@ export function composerInputParts(parts: readonly ComposerPart[], pathsForKey: 
       result.push({ type: "element", text: part.text, ...(favicon ? { favicon } : {}) });
     }
     else if (part.type === "skill") result.push({ type: "skill", name: part.name });
-    else if (part.type === "mcp") result.push({ type: "mcp", server: part.server, name: part.name });
+    else if (part.type === "mcp") result.push({ type: "mcp", ...methodReference(part) });
     else if (part.type === "office") result.push({ type: "office", office: JSON.parse(JSON.stringify(part.office)) });
     else if (part.type === "shortcut") result.push({ type: "shortcut", shortcut_id: part.shortcutId, title: part.title, text: part.text, ...(part.parts?.length ? { parts: cloneInputParts(part.parts) } : {}), ...(part.icon ? { icon: part.icon } : {}), ...(part.language ? { language: part.language } : {}) });
     else {

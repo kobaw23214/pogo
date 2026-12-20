@@ -3,6 +3,7 @@ export default {
   messages: {
     "zh-CN": {
       sandbox: "沙箱预览",
+      staticNote: "静态预览已禁用脚本和外部资源。下载会保留原始 HTML，请确认来源可信后再打开。",
       load: "加载预览",
       source: "源码",
       refresh: "刷新",
@@ -14,6 +15,7 @@ export default {
     },
     en: {
       sandbox: "Sandboxed preview",
+      staticNote: "This static preview blocks scripts and external resources. Downloads keep the original HTML. Open them only if you trust the source.",
       load: "Load preview",
       source: "Source",
       refresh: "Refresh",

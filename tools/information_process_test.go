@@ -7,18 +7,22 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/yosukeno/pogo/information"
+	"github.com/yosukeno/pogo/internal/workspacepaths"
 )
 
 // Actual CLI children, the actual model wire protocol, actual retained history
@@ -29,7 +33,8 @@ func TestInformationActualChildProcessesForegroundBackgroundAndRetained(t *testi
 	}
 	store, cwd := informationFixture(t)
 	const fact = "information-real-child-7319"
-	asset, err := store.PutAsset("shared.csv", "", strings.NewReader("name,value\n"+fact+",1\n"), 4096)
+	const csv = "name,value\n" + fact + ",1\n"
+	asset, err := store.PutAsset("shared.csv", "", strings.NewReader(csv), 4096)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,10 +48,17 @@ func TestInformationActualChildProcessesForegroundBackgroundAndRetained(t *testi
 	}
 	var mu sync.Mutex
 	requests := 0
-	var problems []string
+	var problems, observations []string
 	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		var request map[string]any
+		var request struct {
+			Tools    json.RawMessage `json:"tools"`
+			Messages []struct {
+				Role       string          `json:"role"`
+				ToolCallID string          `json:"tool_call_id"`
+				Content    json.RawMessage `json:"content"`
+			} `json:"messages"`
+		}
 		if json.Unmarshal(body, &request) != nil {
 			http.Error(w, "bad request", 400)
 			return
@@ -54,20 +66,24 @@ func TestInformationActualChildProcessesForegroundBackgroundAndRetained(t *testi
 		mu.Lock()
 		requests++
 		n := requests
-		toolJSON, _ := json.Marshal(request["tools"])
-		if !strings.Contains(string(toolJSON), `"name":"information"`) {
+		if !strings.Contains(string(request.Tools), `"name":"information"`) {
 			problems = append(problems, "child lost library tool")
 		}
-		messageJSON, _ := json.Marshal(request["messages"])
-		if n%2 == 0 && (!strings.Contains(string(messageJSON), fact) || !strings.Contains(string(messageJSON), asset.SHA256)) {
-			problems = append(problems, "real information read did not reach model")
-			if messages, ok := request["messages"].([]any); ok {
-				for _, message := range messages {
-					if fields, ok := message.(map[string]any); ok && fields["role"] == "tool" {
-						t.Logf("information child request %d tool result: %v", n, fields["content"])
-					}
+		if n%2 == 0 {
+			// A retained session also contains the earlier child's tool result.
+			// Its current read must independently carry the file to the model.
+			callID := fmt.Sprintf("information-%d", n-1)
+			var observation string
+			for _, message := range request.Messages {
+				if message.Role == "tool" && message.ToolCallID == callID {
+					_ = json.Unmarshal(message.Content, &observation)
+					break
 				}
 			}
+			if !strings.Contains(observation, fact) || !strings.Contains(observation, asset.SHA256) {
+				problems = append(problems, fmt.Sprintf("%s missing fact or digest in tool result: %s", callID, observation))
+			}
+			observations = append(observations, observation)
 		}
 		mu.Unlock()
 		var delta map[string]any
@@ -132,7 +148,8 @@ func TestInformationActualChildProcessesForegroundBackgroundAndRetained(t *testi
 	if _, err = retainedCall(t, continued, subagentArgs{Action: "continue", AgentID: completed.Details.AgentID, Task: "Try a different owner."}); err == nil {
 		t.Fatal("retained child crossed changed information scope")
 	}
-	files, err := filepath.Glob(filepath.Join(cwd, "uploads", "information", "*", "shared.csv"))
+	workspace := os.DirFS(cwd)
+	files, err := fs.Glob(workspace, workspacepaths.UploadsDir+"/information/*/shared.csv")
 	wantCopies := 4
 	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
 		wantCopies = 1
@@ -141,14 +158,19 @@ func TestInformationActualChildProcessesForegroundBackgroundAndRetained(t *testi
 		t.Fatalf("actual child asset copies=%v %v", files, err)
 	}
 	for _, path := range files {
-		data, err := os.ReadFile(path)
-		if err != nil || !strings.Contains(string(data), fact) {
-			t.Fatal("bad actual child copy")
+		data, err := fs.ReadFile(workspace, path)
+		if err != nil || string(data) != csv {
+			t.Fatalf("bad actual child copy %s: %v", path, err)
 		}
 	}
 	mu.Lock()
 	defer mu.Unlock()
 	if requests != 8 || len(problems) > 0 {
 		t.Fatalf("real model requests=%d problems=%v", requests, problems)
+	}
+	for i, observation := range observations {
+		if !slices.ContainsFunc(files, func(path string) bool { return strings.Contains(observation, strconv.Quote(path)) }) {
+			t.Fatalf("information-%d returned no path matching a verified workspace copy: %s", 2*i+1, observation)
+		}
 	}
 }

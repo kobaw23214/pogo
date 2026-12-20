@@ -12,7 +12,7 @@ import (
 
 func TestDurableSteeringWaitsForPersistenceBeforeCallingModel(t *testing.T) {
 	c := &fakeClient{}
-	a := New(Config{Client: c, Registry: tools.NewRegistry()})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry()})
 	m := llm.UserText("steer")
 	m.InboxID = "receipt"
 	m.RunID = "run"
@@ -40,7 +40,7 @@ func TestDurableSteeringWaitsForPersistenceBeforeCallingModel(t *testing.T) {
 
 func TestDurableSteeringPersistenceFailureStopsBeforeModel(t *testing.T) {
 	c := &fakeClient{}
-	a := New(Config{Client: c, Registry: tools.NewRegistry()})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry()})
 	m := llm.UserText("steer")
 	m.InboxID = "receipt"
 	events := a.RunMessageWithPending(context.Background(), llm.UserText("first"), []llm.Message{m})

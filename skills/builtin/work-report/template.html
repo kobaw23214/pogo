@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>本周工作报表</title>
+<style>
+  :root {
+    --paper: #f7f6f2;
+    --surface: #ffffff;
+    --sunken: #f1efe9;
+    --ink: #1d1c1a;
+    --muted: #67635c;
+    --faint: #8f8a81;
+    --line: #e5e2da;
+    --accent: #4b57d6;
+    --accent-soft: #eceefc;
+    --ok: #2c7a4b;
+    --ok-soft: #e6f3eb;
+    --warn: #9a5b00;
+    --warn-soft: #fbf0dc;
+    --bad: #b4321f;
+    --bad-soft: #fbe7e3;
+    --info: #2f64b8;
+    --info-soft: #e6eefb;
+    --radius: 14px;
+    --shadow: 0 1px 2px rgba(30, 28, 24, .05), 0 6px 20px rgba(30, 28, 24, .05);
+    color-scheme: light dark;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --paper: #131312;
+      --surface: #1b1b19;
+      --sunken: #232320;
+      --ink: #edebe6;
+      --muted: #aaa59c;
+      --faint: #858077;
+      --line: #2f2e2a;
+      --accent: #9199ff;
+      --accent-soft: #23264a;
+      --ok: #6cc893;
+      --ok-soft: #17301f;
+      --warn: #f0b45c;
+      --warn-soft: #3a2c14;
+      --bad: #ff8a75;
+      --bad-soft: #3d1d17;
+      --info: #82aaf5;
+      --info-soft: #1b2840;
+      --shadow: none;
+    }
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font: 15px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans", sans-serif;
+    font-feature-settings: "tnum" 1;
+  }
+  .page { max-width: 880px; margin: 0 auto; padding: 44px 28px 56px; }
+  .masthead { padding-bottom: 26px; margin-bottom: 26px; border-bottom: 1px solid var(--line); }
+  .eyebrow { margin: 0 0 10px; color: var(--accent); font-size: 12px; font-weight: 650; letter-spacing: .14em; text-transform: uppercase; }
+  h1 { margin: 0; font-size: 30px; line-height: 1.25; letter-spacing: -.01em; font-weight: 720; }
+  .meta { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 10px 0 0; color: var(--muted); font-size: 13px; }
+  .meta span { white-space: nowrap; }
+  .lead { margin: 18px 0 0; font-size: 17px; line-height: 1.7; max-width: 46em; }
+  h2 { display: flex; align-items: center; gap: 10px; margin: 0 0 14px; font-size: 17px; line-height: 1.4; font-weight: 680; }
+  h2 .count { min-width: 24px; padding: 1px 8px; border-radius: 999px; background: var(--sunken); color: var(--muted); font-size: 12px; font-weight: 600; text-align: center; }
+  h3 { margin: 18px 0 8px; color: var(--muted); font-size: 13px; font-weight: 650; letter-spacing: .02em; }
+  h3:first-child { margin-top: 0; }
+  section { margin: 0 0 30px; }
+  .card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); }
+  .padded { padding: 18px 20px; }
+  .padded .item { padding: 10px 0; }
+
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin: 0 0 30px; }
+  .stat { display: flex; flex-direction: column; gap: 2px; padding: 16px 18px; }
+  .stat-value { font-size: 28px; line-height: 1.15; font-weight: 720; letter-spacing: -.01em; }
+  .stat-label { color: var(--muted); font-size: 13px; }
+  .stat-note { color: var(--faint); font-size: 12px; }
+
+  .items { list-style: none; margin: 0; padding: 0; }
+  .item { display: flex; gap: 12px; align-items: flex-start; padding: 14px 18px; border-top: 1px solid var(--line); }
+  .item:first-child { border-top: 0; }
+  .item-main { min-width: 0; flex: 1; }
+  .item-title { margin: 0; font-weight: 620; overflow-wrap: anywhere; }
+  .item-text { margin: 3px 0 0; color: var(--muted); overflow-wrap: anywhere; }
+  .item-meta { margin: 4px 0 0; color: var(--faint); font-size: 12.5px; }
+  .pill { flex: none; display: inline-block; margin-top: 2px; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 620; line-height: 1.6; white-space: nowrap; background: var(--sunken); color: var(--muted); }
+  .pill.ok { background: var(--ok-soft); color: var(--ok); }
+  .pill.warn { background: var(--warn-soft); color: var(--warn); }
+  .pill.bad { background: var(--bad-soft); color: var(--bad); }
+  .pill.info { background: var(--info-soft); color: var(--info); }
+  .attention { border-color: color-mix(in srgb, var(--warn) 35%, var(--line)); }
+  .empty { margin: 0; padding: 14px 18px; color: var(--muted); }
+
+  .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { padding: 10px 14px; text-align: left; vertical-align: top; border-top: 1px solid var(--line); }
+  thead th { border-top: 0; color: var(--muted); font-size: 12.5px; font-weight: 620; background: var(--sunken); white-space: nowrap; }
+  thead th:first-child { border-top-left-radius: calc(var(--radius) - 1px); }
+  thead th:last-child { border-top-right-radius: calc(var(--radius) - 1px); }
+  td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  tbody tr:hover td { background: color-mix(in srgb, var(--sunken) 55%, transparent); }
+  tfoot td { font-weight: 650; border-top: 2px solid var(--line); }
+
+  .bars { display: flex; align-items: flex-end; gap: 10px; height: 150px; padding: 18px 20px 0; }
+  .bar { flex: 1; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; height: 100%; min-width: 0; }
+  .bar-fill { width: 100%; max-width: 44px; height: var(--h); min-height: 2px; border-radius: 6px 6px 2px 2px; background: var(--accent); }
+  .bar-value { margin-bottom: 4px; color: var(--muted); font-size: 12px; }
+  .bar-labels { display: flex; gap: 10px; padding: 8px 20px 16px; border-top: 1px solid var(--line); margin-top: 0; }
+  .bar-labels span { flex: 1; min-width: 0; color: var(--faint); font-size: 12px; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .meters { display: grid; gap: 14px; }
+  .meter-head { display: flex; justify-content: space-between; gap: 12px; font-size: 13.5px; }
+  .meter-head span:last-child { color: var(--muted); white-space: nowrap; }
+  .meter { height: 8px; margin-top: 6px; border-radius: 999px; background: var(--sunken); overflow: hidden; }
+  .meter > span { display: block; height: 100%; width: var(--v); border-radius: inherit; background: var(--ok); }
+  .meter.warn > span { background: var(--warn); }
+  .meter.bad > span { background: var(--bad); }
+
+  .note { margin: 10px 2px 0; color: var(--faint); font-size: 12.5px; }
+  .colophon { margin-top: 40px; padding-top: 18px; border-top: 1px solid var(--line); color: var(--faint); font-size: 12.5px; }
+
+  @media (max-width: 600px) {
+    body { font-size: 14.5px; }
+    .page { padding: 28px 16px 40px; }
+    h1 { font-size: 24px; }
+    .lead { font-size: 16px; }
+    .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    .stat { padding: 13px 14px; }
+    .stat-value { font-size: 23px; }
+    .item { padding: 13px 14px; gap: 6px 10px; flex-wrap: wrap; }
+    .padded .item { padding: 10px 0; }
+    .item-main { flex-basis: 100%; }
+    .padded { padding: 15px 14px; }
+    th, td { padding: 9px 11px; }
+    th:first-child, td:first-child { min-width: 7em; }
+    .bars { gap: 6px; padding: 14px 12px 0; height: 130px; }
+    .bar-labels { gap: 6px; padding: 8px 12px 14px; }
+  }
+
+  @media print {
+    :root { --paper: #fff; --surface: #fff; --shadow: none; }
+    body { background: #fff; color: #000; font-size: 11pt; }
+    .page { max-width: none; padding: 0; }
+    .card { box-shadow: none; }
+    section, .card, .stat, tr { break-inside: avoid; }
+    h2 { break-after: avoid; }
+    .table-wrap { overflow: visible; }
+    tbody tr:hover td { background: none; }
+    .pill, .bar-fill, .meter > span, thead th { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  }
+  @page { margin: 16mm 14mm; }
+</style>
+</head>
+<body>
+<!-- report:start -->
+<main class="page">
+  <header class="masthead">
+    <p class="eyebrow">工作报表 · 我的助理</p>
+    <h1>本周工作报表</h1>
+    <p class="meta"><span>2026-11-30 – 2026-12-04</span><span>统计于 2026-12-04 17:30</span><span>时间按 Asia/Shanghai</span></p>
+    <p class="lead">这周主要在两件事上：官网首页改版上线，以及把每日 IOC 扩线做成固定流程。周报模板也整理好了。</p>
+  </header>
+
+  <div class="stats">
+    <div class="stat card"><span class="stat-value">12</span><span class="stat-label">活跃的会话</span><span class="stat-note">新开 5 场</span></div>
+    <div class="stat card"><span class="stat-value">38</span><span class="stat-label">发出的请求</span><span class="stat-note">含交给 Agent 的 6 件</span></div>
+    <div class="stat card"><span class="stat-value">21</span><span class="stat-label">写过的文件</span><span class="stat-note">在 7 场会话里</span></div>
+    <div class="stat card"><span class="stat-value">4 / 6</span><span class="stat-label">交出的活做完</span><span class="stat-note">还开着 2 件</span></div>
+  </div>
+
+  <section>
+    <h2>需要你处理 <span class="count">2</span></h2>
+    <ul class="items card attention">
+      <li class="item">
+        <span class="pill warn">等你确认</span>
+        <div class="item-main">
+          <p class="item-title">IOC 研判 — 整理本周扩线结果</p>
+          <p class="item-text">要写入 reports/ioc-week49.md，停在写文件前的确认上。</p>
+          <p class="item-meta">今天 16:12 · 在这场会话里确认</p>
+        </div>
+      </li>
+      <li class="item">
+        <span class="pill info">等你决定</span>
+        <div class="item-main">
+          <p class="item-title">写作 — 季度复盘提纲</p>
+          <p class="item-text">Agent 在问：要不要把第三季度的数据也放进去。</p>
+          <p class="item-meta">今天 11:05 · 交出的活 w12</p>
+        </div>
+      </li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>没在正常运行 <span class="count">1</span></h2>
+    <ul class="items card">
+      <li class="item">
+        <span class="pill bad">失败</span>
+        <div class="item-main">
+          <p class="item-title">定时任务「每日 IOC 扩线」· IOC 研判</p>
+          <p class="item-text">最近一次 12-04 09:00 失败：上游接口限流（429）。</p>
+          <p class="item-meta">前一次 12-03 09:00 正常</p>
+        </div>
+      </li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>做完的事</h2>
+    <div class="card padded">
+      <h3>网站</h3>
+      <ul class="items">
+        <li class="item"><span class="pill ok">完成</span><div class="item-main"><p class="item-title">官网首页改版</p><p class="item-text">新版本 v26.12.3 已换上，旧版留作退回点。</p></div></li>
+      </ul>
+      <h3>写作</h3>
+      <ul class="items">
+        <li class="item"><span class="pill ok">完成</span><div class="item-main"><p class="item-title">周报模板</p><p class="item-text">整理成三段：本周做了什么、卡在哪、下周打算。</p></div></li>
+        <li class="item"><span class="pill ok">完成</span><div class="item-main"><p class="item-title">季度复盘提纲（第一版）</p><p class="item-text">还差第三季度数据，见上面“需要你处理”。</p></div></li>
+      </ul>
+    </div>
+  </section>
+
+  <section>
+    <h2>定时任务、工作流和 Web 服务</h2>
+    <div class="card table-wrap">
+      <table>
+        <thead><tr><th scope="col">名称</th><th scope="col">类型</th><th scope="col" class="num">运行</th><th scope="col">最近一次</th></tr></thead>
+        <tbody>
+          <tr><td>每日 IOC 扩线</td><td>定时任务</td><td class="num">5</td><td><span class="pill bad">失败</span></td></tr>
+          <tr><td>新邮件分拣</td><td>监听</td><td class="num">23</td><td><span class="pill ok">正常</span></td></tr>
+          <tr><td>官网</td><td>Web 服务</td><td class="num">2 个新版本</td><td><span class="pill ok">在用 v26.12.3</span></td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>按天的模型调用</h2>
+    <div class="card">
+      <div class="bars" role="img" aria-label="按天的模型调用：周一 64，周二 92，周三 118，周四 80，周五 58">
+        <div class="bar"><span class="bar-value">64</span><span class="bar-fill" style="--h: 54%"></span></div>
+        <div class="bar"><span class="bar-value">92</span><span class="bar-fill" style="--h: 78%"></span></div>
+        <div class="bar"><span class="bar-value">118</span><span class="bar-fill" style="--h: 100%"></span></div>
+        <div class="bar"><span class="bar-value">80</span><span class="bar-fill" style="--h: 68%"></span></div>
+        <div class="bar"><span class="bar-value">58</span><span class="bar-fill" style="--h: 49%"></span></div>
+      </div>
+      <div class="bar-labels" aria-hidden="true"><span>周一</span><span>周二</span><span>周三</span><span>周四</span><span>周五</span></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>模型额度</h2>
+    <div class="card padded meters">
+      <div><div class="meter-head"><span>智谱 · 5 小时窗口</span><span>36%</span></div><div class="meter"><span style="--v: 36%"></span></div></div>
+      <div><div class="meter-head"><span>阿里云 · 每周</span><span>82% · 过了提醒线</span></div><div class="meter warn"><span style="--v: 82%"></span></div></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>数字</h2>
+    <div class="card table-wrap">
+      <table>
+        <thead><tr><th scope="col">指标</th><th scope="col" class="num">数值</th></tr></thead>
+        <tbody>
+          <tr><td>活跃的会话（新开）</td><td class="num">12（5）</td></tr>
+          <tr><td>发出的请求</td><td class="num">38</td></tr>
+          <tr><td>写过或改过的文件</td><td class="num">21</td></tr>
+          <tr><td>模型调用</td><td class="num">412</td></tr>
+          <tr><td>输入 / 缓存读 / 输出 token</td><td class="num">2,039,402 / 1,531,840 / 66,415</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="note">请求数和文件数按最新的 60 场会话计。</p>
+  </section>
+
+  <footer class="colophon">数字由 Pogo 统计，文字由我的助理整理。</footer>
+</main>
+<!-- report:end -->
+</body>
+</html>

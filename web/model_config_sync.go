@@ -84,3 +84,12 @@ func (m *Manager) syncModelConfigs() []string {
 	}
 	return nil
 }
+
+// onPlaceholderModel reports whether this conversation's model is one of the
+// installation's stand-in provider (config.Provider.Placeholder): a run on it
+// could only wait for an address that answers nothing.
+func (s *Session) onPlaceholderModel() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cfg.Placeholder
+}

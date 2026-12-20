@@ -34,12 +34,20 @@ type managedMemoryCatalog struct {
 	Scopes               []managedMemoryScope `json:"scopes"`
 	AutoGenerate         bool                 `json:"auto_generate"`
 	AutoGenerateEditable bool                 `json:"auto_generate_editable"`
+	// Consolidate is the automatic memory consolidation (memory_consolidate.go).
+	Consolidate bool `json:"consolidate"`
 }
 
 func (s *Server) memoryManagementRoutes() {
 	s.mux.HandleFunc("GET /api/memory/catalog", s.handleMemoryCatalog)
 	s.mux.HandleFunc("PUT /api/memory/notes", s.handleManagedMemoryNote)
 	s.mux.HandleFunc("DELETE /api/memory/notes", s.handleManagedMemoryNote)
+	// The 记忆与偏好 page (memory_settings.go).
+	s.mux.HandleFunc("GET /api/memory/overview", s.handleMemoryOverview)
+	s.mux.HandleFunc("PUT /api/memory/paused", s.handlePutMemoryPaused)
+	s.mux.HandleFunc("PUT /api/memory/global", s.handlePutMemoryGlobal)
+	s.mux.HandleFunc("DELETE /api/memory/preferences", s.handleMemoryPreferenceDelete)
+	s.mux.HandleFunc("POST /api/memory/clear", s.handleMemoryClear)
 }
 
 func (s *Server) managedMemoryScopes(w http.ResponseWriter, r *http.Request) ([]managedMemoryScope, bool) {
@@ -87,12 +95,12 @@ func (s *Server) managedMemoryScopes(w http.ResponseWriter, r *http.Request) ([]
 		}
 	}
 
-	// Ready definitions are available to ordinary users before their first chat.
-	// Other definitions are operator-visible, but old directories under this
-	// owner's root remain manageable even after a definition is unpublished or
-	// deleted. Such directories reveal only the owner's own previously saved data.
+	// The caller's Agents are available before their first chat (memoryAgents).
+	// An unpublished Agent previously used here remains manageable while the
+	// definition exists and this owner's directory holds notes. Deleted and
+	// unknown Agents never appear, even if startup could not back them up.
 	agents := map[string]string{}
-	for _, definition := range s.mgr.studio.list(s.adminRequest(r)) {
+	for _, definition := range s.memoryAgents(r) {
 		if validAgentDirName(definition.ID) {
 			agents[definition.ID] = definition.Name
 		}
@@ -102,7 +110,11 @@ func (s *Server) managedMemoryScopes(w http.ResponseWriter, r *http.Request) ([]
 			for _, entry := range entries {
 				if entry.IsDir() && validAgentDirName(entry.Name()) {
 					if _, known := agents[entry.Name()]; !known {
-						agents[entry.Name()] = entry.Name()
+						if a, exists := s.mgr.studio.get(entry.Name()); exists {
+							if dir, err := tools.Resolve(base, memory.ProjectDir(filepath.Join(base, "agents", entry.Name()))); err == nil && memoryDirHolds(dir) {
+								agents[entry.Name()] = a.Name
+							}
+						}
 					}
 				}
 			}
@@ -115,11 +127,66 @@ func (s *Server) managedMemoryScopes(w http.ResponseWriter, r *http.Request) ([]
 	sort.Strings(ids)
 	for _, id := range ids {
 		root, err := tools.Resolve(base, memory.ProjectDir(filepath.Join(base, "agents", id)))
-		if err == nil {
+		if err == nil && tools.RealAt(base, root) {
 			add("agent:"+id, memory.ScopeAgent, id, agents[id], root)
 		}
 	}
 	return result, true
+}
+
+// memoryAgents is whose memory the caller's memory page lists by name.
+//
+// With accounts it is the caller's own Agents (the operators' older ones too
+// for an administrator; a draft is the administrators' to see, as it always
+// was), and the published Agents of other accounts that a conversation of the
+// caller's is with: those were reached by their link, so the caller holds
+// their id and may read their name already. It is never every Agent on the
+// server. That is what this was, and it gave each account the id and the name
+// of every other account's published Agents — an administrator their drafts
+// too — when a published Agent is to be "in nobody else's list"
+// (studio_owners.go) and its id is the link that opens it.
+//
+// Without accounts every Agent is the operator's, as before.
+func (s *Server) memoryAgents(r *http.Request) []studioAgent {
+	admin := s.adminRequest(r)
+	viewer, scoped := s.ownerScope(r)
+	if !scoped {
+		return s.mgr.studio.list(admin)
+	}
+	out := []studioAgent{}
+	listed := map[string]bool{}
+	for _, a := range s.mgr.studio.listOwned(viewer, admin) {
+		if admin || a.Status == "ready" {
+			listed[a.ID] = true
+			out = append(out, a)
+		}
+	}
+	for _, ref := range s.mgr.studio.ownerConversations(&viewer) {
+		if listed[ref.AgentID] || s.mgr.studio.isSuper(ref.AgentID) {
+			continue
+		}
+		listed[ref.AgentID] = true
+		if a, ok := s.mgr.studio.get(ref.AgentID); ok && a.Status == "ready" {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// memoryDirHolds reports whether a memory directory holds anything a person
+// or a session left there: any entry that is not hidden (kept versions of
+// deleted notes are, and are not reachable without their note).
+func memoryDirHolds(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if !strings.HasPrefix(e.Name(), ".") {
+			return true
+		}
+	}
+	return false
 }
 
 func memorySamePath(a, b string) bool {
@@ -152,7 +219,8 @@ func (s *Server) handleMemoryCatalog(w http.ResponseWriter, r *http.Request) {
 		})
 		scopes[i].Notes = notes
 	}
-	writeJSON(w, http.StatusOK, managedMemoryCatalog{Scopes: scopes, AutoGenerate: s.mgr.MemoryAutoEnabled(), AutoGenerateEditable: s.adminRequest(r)})
+	writeJSON(w, http.StatusOK, managedMemoryCatalog{Scopes: scopes, AutoGenerate: s.mgr.MemoryAutoEnabled(), AutoGenerateEditable: s.adminRequest(r),
+		Consolidate: s.mgr.MemoryConsolidateEnabled()})
 }
 
 func (s *Server) handleManagedMemoryNote(w http.ResponseWriter, r *http.Request) {
@@ -161,9 +229,11 @@ func (s *Server) handleManagedMemoryNote(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var root string
+	var agentID string
 	for _, candidate := range scopes {
 		if candidate.ID == r.URL.Query().Get("scope_id") && candidate.Writable {
 			root = candidate.Directory
+			agentID = candidate.AgentID
 			break
 		}
 	}
@@ -173,11 +243,18 @@ func (s *Server) handleManagedMemoryNote(w http.ResponseWriter, r *http.Request)
 	}
 	unlock := memory.LockNoteRoot(root)
 	defer unlock()
+	if agentID != "" {
+		if _, exists := s.mgr.studio.get(agentID); !exists {
+			writeErr(w, http.StatusNotFound, ErrNotFound)
+			return
+		}
+	}
 	switch r.Method {
 	case http.MethodPut:
 		var input struct {
 			Path             string          `json:"path"`
 			Type             memory.NoteType `json:"type"`
+			Description      *string         `json:"description,omitempty"`
 			Content          string          `json:"content"`
 			ExpectedModified *string         `json:"expected_modified,omitempty"`
 			CreateOnly       bool            `json:"create_only,omitempty"`
@@ -193,11 +270,18 @@ func (s *Server) handleManagedMemoryNote(w http.ResponseWriter, r *http.Request)
 		if !managedMemoryVersionMatches(w, root, path, input.ExpectedModified, input.CreateOnly) {
 			return
 		}
-		note, err := memory.SaveNote(root, memory.Note{Path: path, Type: input.Type, Content: input.Content, Origin: "manual"}, true)
+		next := memory.Note{Path: path, Type: input.Type, Content: input.Content, Origin: "manual"}
+		if input.Description != nil {
+			// Sent means meant, an empty summary included.
+			next.Description, next.ExactDescription = *input.Description, true
+		}
+		note, err := memory.SaveNoteWithinBudget(root, next, true)
 		if err != nil {
 			writeMemoryError(w, err)
 			return
 		}
+		// Saved by a person on the memory page: reviewed.
+		s.mgr.markReviewed(root, note)
 		writeJSON(w, http.StatusOK, note)
 	case http.MethodDelete:
 		query := r.URL.Query()
@@ -213,6 +297,7 @@ func (s *Server) handleManagedMemoryNote(w http.ResponseWriter, r *http.Request)
 			writeMemoryError(w, err)
 			return
 		}
+		s.mgr.forgetReviewed(root, query.Get("path"))
 		writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)

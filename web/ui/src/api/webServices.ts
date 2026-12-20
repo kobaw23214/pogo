@@ -1,21 +1,9 @@
-import { gt } from "@/i18n";
-
 export const webServiceStates = ["preparing", "starting", "ready", "degraded", "reconciling", "stopping", "stopped", "expired", "failed", "interrupted"] as const;
 export type WebServiceState = typeof webServiceStates[number];
 export interface WebServiceSpec {
   name: string; display_name?: string; project_root: string; profile: "python-web" | "node-web"; start_argv: string[]; health_path?: string;
 }
 export const MAX_WEBSITE_SECONDS = 9223372036;
-export interface WebsitePolicy {
-  default_lease_seconds: number; max_per_session: number; max_per_user: number; max_total: number;
-  internal_port: number; cpus: number; memory_mib: number;
-}
-export interface WebsiteRestart { service_id: string; name: string; state: string; operation_id?: string; error?: { code: string; message: string } }
-export interface WebsiteSettingsState {
-  settings: WebsitePolicy; profiles: string[]; usage: { total: number; users: Record<string, number>; sessions: Record<string, number> }; restarting: WebsiteRestart[];
-}
-export interface WebsiteSettingsResponse { state: WebsiteSettingsState; available_profiles: string[] }
-export interface WebsiteSettingsUpdate { settings: WebsitePolicy; effects: { immediate: string[]; restart_required: string[] }; restarted: WebsiteRestart[] }
 export interface WebsiteQuota { session: { current: number; limit: number }; user: { current: number; limit: number }; total: { current: number; limit: number } }
 export interface WebServiceRecord {
   service_id: string; generation: number; revision: number; state: WebServiceState;
@@ -26,6 +14,11 @@ export interface WebServiceRecord {
   operation_status?: string; operation_error?: { code: string; message: string };
   /** Optional for old records; validate before offering a fresh lease. */
   spec?: unknown;
+  /** Set on the record of a standing service: it belongs to the account, not to a conversation. */
+  unit?: string;
+  last_health_check?: { checked_at: string; relative_path?: string; upstream_status?: number; gateway_status?: number; result?: string };
+  storage?: { runtime_bytes?: number; data_bytes?: number; checked_at?: string };
+  created_at?: string;
 }
 export interface WebServiceGrant {
   service_id: string; generation: number; grant_id: string; preview_url: string;
@@ -46,10 +39,14 @@ export function pendingWebServiceOpen(value: unknown, record: WebServiceRecord, 
 }
 export interface WebServiceLog {
   generation: number; from_cursor: string; next_cursor: string; text: string; truncated: boolean; eof: boolean;
+  /** Of a service's log, where its runner tells runs apart: which run, when it began, and (of the current one) whether the one before is kept. */
+  run?: "current" | "previous"; started_at?: string; has_previous?: boolean;
+  /** Of a page read from the end of a run, where the platform reads a log so: that it was (`from_cursor` is then where its text begins), and the cursor that reads the lines before it, none where it begins where the run does. */
+  tail?: boolean; before_cursor?: string;
 }
 export interface WebServiceChange { sessionId: string; record: WebServiceRecord }
 export interface DeletedWebService { sessionId: string; serviceId: string }
-export interface OpenWebServiceRequest { sessionId: string; serviceId: string; label: string; open: boolean }
+export interface OpenWebServiceRequest { sessionId: string; serviceId: string; label: string; open: boolean; /** It became a standing service: the unit is what is opened. */ unitId?: string }
 export const validWebServiceId = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value);
 export function isWebServiceRecord(value: unknown): value is WebServiceRecord {
   if (!value || typeof value !== "object") return false;
@@ -79,15 +76,6 @@ export function reusableWebServiceSpec(record: WebServiceRecord): WebServiceSpec
     ...(typeof spec.health_path === "string" ? { health_path: spec.health_path } : {}) };
 }
 
-export function websiteError(cause: unknown): string {
-  const issue = cause as Error & { code?: string; details?: { details?: { scope?: string; current?: number; limit?: number } } };
-  if (issue?.code === "SERVICE_DELETE_PENDING") return gt("webServices.deletePending");
-  const quota = issue?.details?.details;
-  if (issue?.code === "QUOTA_EXCEEDED" && quota && ["session", "user", "total"].includes(quota.scope || "")) {
-    return gt(`websiteSettings.quota_${quota.scope}`, { current: quota.current, limit: quota.limit });
-  }
-  return issue?.message || gt("webServices.actionFailed");
-}
 export function webServiceRecoveryIssue(record: WebServiceRecord): "webServices.waitForStop" | "webServices.missingSpec" | "" {
   if (webServiceRunning(record)) return "webServices.waitForStop";
   return reusableWebServiceSpec(record) ? "" : "webServices.missingSpec";
@@ -102,9 +90,9 @@ export function validWebServiceGrant(value: unknown, record: WebServiceRecord): 
     if (!["http:", "https:"].includes(u.protocol) || u.username || u.password || u.search || u.hash ||
       Date.parse(g.grant_expires_at) <= Date.now() || Date.parse(g.grant_expires_at) > Date.parse(g.lease_expires_at)) return false;
     const domainPreview = u.pathname === "/" && /^[a-f0-9]{48}\.[A-Za-z0-9.-]+$/.test(u.hostname);
-    // A path website keeps its canonical address even when the workbench is
-    // opened at an administrator-configured alias. Cross-origin embedding is
-    // accepted only with the gateway's explicit, authenticated parent list.
+    // A path website can use the workbench's administrator-configured alias.
+    // Cross-origin embedding is accepted only with the gateway's explicit,
+    // authenticated parent list.
     // Legacy receipts remain same-origin only; never infer trust from a URL.
     const pathPreview = allowedWebsiteParent(g, u.origin) &&
       /^\/_pogo\/web\/[a-f0-9]{48}\/$/.test(u.pathname) && g.preview_url === `${u.origin}${u.pathname}`;
@@ -112,13 +100,13 @@ export function validWebServiceGrant(value: unknown, record: WebServiceRecord): 
   } catch { return false; }
 }
 
-function allowedWebsiteParent(grant: WebServiceGrant, websiteOrigin: string): boolean {
-  if (typeof location === "undefined") return false;
-  if (websiteOrigin === location.origin) return true;
+function websiteParentMode(grant: WebServiceGrant, websiteOrigin: string): "same" | "alias" | "separate" | undefined {
+  if (typeof location === "undefined") return;
+  if (websiteOrigin === location.origin) return "same";
   const parents = grant.allowed_parent_origins;
   if (grant.canonical_origin !== websiteOrigin || !Array.isArray(parents) || !parents.length || parents.length > 256 ||
-    !parents.includes(websiteOrigin) || !parents.includes(location.origin)) return false;
-  return parents.every(value => {
+    !parents.includes(location.origin)) return;
+  const validParents = parents.every(value => {
     if (typeof value !== "string") return false;
     try {
       const parsed = new URL(value);
@@ -126,4 +114,28 @@ function allowedWebsiteParent(grant: WebServiceGrant, websiteOrigin: string): bo
         !parsed.username && !parsed.password && !parsed.search && !parsed.hash && parsed.pathname === "/";
     } catch { return false; }
   });
+  if (!validParents) return;
+  if (parents.includes(websiteOrigin)) return "alias";
+  const website = new URL(websiteOrigin);
+  if (website.protocol === location.protocol && website.port !== location.port) return "separate";
+}
+
+function allowedWebsiteParent(grant: WebServiceGrant, websiteOrigin: string): boolean {
+  return websiteParentMode(grant, websiteOrigin) !== undefined;
+}
+
+// The page browser follows the workbench hostname. Shared links and container
+// browsers continue to use the gateway's canonical preview_url.
+export function websitePageAddress(grant: WebServiceGrant): string {
+  try {
+    const website = new URL(grant.preview_url);
+    if (!/^\/_pogo\/web\/[a-f0-9]{48}\/$/.test(website.pathname) || grant.preview_url !== `${website.origin}${website.pathname}`) return grant.preview_url;
+    const mode = websiteParentMode(grant, website.origin);
+    if (mode === "alias") return `${location.origin}${website.pathname}`;
+    if (mode === "separate" && location.hostname !== website.hostname) {
+      website.hostname = location.hostname;
+      return website.href;
+    }
+  } catch { /* An untrusted or unavailable address retains its original value. */ }
+  return grant.preview_url;
 }

@@ -5,7 +5,7 @@
 | 用途 | 命令 |
 | --- | --- |
 | HTTP / HTTPS | `curl`、`wget` |
-| SSH 与文件传输 | `ssh`、`scp`、`sftp` |
+| SSH 与文件传输 | `ssh`、`scp`、`sftp`、`sshpass` |
 | PostgreSQL | `psql` |
 | MySQL / MariaDB | `mysql`、`mariadb`（发行版 MariaDB 客户端） |
 | ClickHouse 原生协议 | `clickhouse-client` |
@@ -13,6 +13,10 @@
 | 网络诊断 | `ping`、`ip`、`nc`、`dig`、`traceroute`、`openssl` |
 
 安装由 `scripts/install-network-clients.sh` 统一实现。ClickHouse 使用官方签名的 LTS 仓库，client 与 common-static 固定为同一版本；构建参数 `POGO_CLICKHOUSE_CLIENT_VERSION` 可选择经过验证的新版本。版本更新应重新检查目标数据库的认证与协议兼容性。
+
+## SSH 密码认证
+
+主容器和普通会话终端可用 `sshpass -V` 检查安装。密钥登录仍可直接使用 `ssh`。需要密码自动化时，优先使用 `sshpass -f` 读取当前账号专用、权限为 `0600` 的密码文件，避免将密码写入聊天或命令行。首次连接请先核对服务器主机密钥。
 
 ## ClickHouse 客户端兼容回退
 
@@ -31,7 +35,7 @@ Docker Compose 默认保留 `POGO_SANDBOX=enforce`，并设置 `POGO_SANDBOX_NET
 
 联网开关属于部署级策略，不是地址白名单，也不是某个会话的审批开关。连接外部服务不需要向外发布主容器的 SSH 或数据库端口；目标服务仍需正确监听，并允许连接来源和认证账号。容器内 `localhost` 指容器自己；访问宿主机需使用可达地址或适当的 `host.docker.internal` 映射。
 
-联网不会自动授予凭据。SSH 密钥、已核对的主机身份、数据库账号和 TLS 证书需单独提供给使用者。普通沙箱默认不会继承模型密钥或 SSH agent 环境；额外环境变量必须由部署者显式加入 `POGO_SANDBOX_ENV`。不要把数据库服务器、SSH 服务端或宿主机 Docker socket 加入主容器来代替客户端。
+联网不会自动授予凭据。SSH 密钥、已核对的主机身份、数据库账号和 TLS 证书需单独提供给使用者。例外是公司自己的 CA：离线包放进 `init/ca` 的证书，curl、Python、pip、git、Node 在两种沙箱里都自动认（见 [security.md](security.md) 的沙箱一节）。普通沙箱默认不会继承模型密钥或 SSH agent 环境；额外环境变量必须由部署者显式加入 `POGO_SANDBOX_ENV`。不要把数据库服务器、SSH 服务端或宿主机 Docker socket 加入主容器来代替客户端。
 
 独立 Skill Runtime 的包声明、绑定授权和执行器目前均只允许 `network: none`，不继承上述普通 Bash 联网开关。它能看见只读系统目录里的客户端程序，但不能因此连接网络；无须扩大独立 Skill 的系统配置挂载。详见 [独立 Skill 网络权限](skill-network-permissions.md)。
 

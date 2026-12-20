@@ -19,18 +19,27 @@ import (
 const awActivityInterval = 500 * time.Millisecond
 
 type awNodeActivity struct {
-	StepID           string `json:"step_id"`
-	SessionID        string `json:"session_id,omitempty"`
-	ActiveRunID      string `json:"active_run_id,omitempty"`
-	Status           string `json:"status"`
-	Phase            string `json:"phase"`
-	Observed         bool   `json:"observed"`
-	Turn             int    `json:"turn,omitempty"`
-	ToolName         string `json:"tool_name,omitempty"`
-	ToolCount        *int   `json:"tool_count,omitempty"`
-	PendingToolCount int    `json:"pending_tool_count,omitempty"`
-	ApprovalCount    int    `json:"approval_count,omitempty"`
-	UpdatedAt        int64  `json:"updated_at"`
+	StepID           string              `json:"step_id"`
+	SessionID        string              `json:"session_id,omitempty"`
+	ActiveRunID      string              `json:"active_run_id,omitempty"`
+	Status           string              `json:"status"`
+	Phase            string              `json:"phase"`
+	Observed         bool                `json:"observed"`
+	Turn             int                 `json:"turn,omitempty"`
+	ToolName         string              `json:"tool_name,omitempty"`
+	ToolCount        *int                `json:"tool_count,omitempty"`
+	PendingToolCount int                 `json:"pending_tool_count,omitempty"`
+	ApprovalCount    int                 `json:"approval_count,omitempty"`
+	RetryInSeconds   int                 `json:"retry_in_seconds,omitempty"`
+	RateLimitedItems []awRateLimitedItem `json:"rate_limited_items,omitempty"`
+	UpdatedAt        int64               `json:"updated_at"`
+}
+
+type awRateLimitedItem struct {
+	Index          int    `json:"index"`
+	SessionID      string `json:"session_id"`
+	ActiveRunID    string `json:"active_run_id"`
+	RetryInSeconds int    `json:"retry_in_seconds"`
 }
 
 type awRunActivity struct {
@@ -62,7 +71,16 @@ func (s *Server) agentWorkflowActivityRun(r *http.Request) (af.Run, error) {
 	}
 	owner, ok := s.taskCenterOwner(r)
 	aid, wid, rid := r.PathValue("aid"), r.PathValue("wid"), r.PathValue("rid")
-	if !ok || !validID(aid) || !validID(wid) || !validID(rid) {
+	if !ok {
+		return af.Run{}, ErrNotFound
+	}
+	// As for the flows themselves (handleAgentWorkflow), and on every tick
+	// like the rest: the stream ends when the Agent stops being one the
+	// caller reaches.
+	if _, reached := s.reachableAgent(r, aid); !reached {
+		return af.Run{}, &awHTTPError{http.StatusNotFound, errAgentUnreached.Error()}
+	}
+	if !validID(aid) || !validID(wid) || !validID(rid) {
 		return af.Run{}, ErrNotFound
 	}
 	if s.opts.Token != "" || s.multiuser() {
@@ -83,6 +101,9 @@ func (s *Server) agentWorkflowActivityRun(r *http.Request) (af.Run, error) {
 	}
 	if db == nil {
 		return af.Run{}, ErrNotFound
+	}
+	if err = s.mgr.eventRunAllowed(db, owner, rid, false); err != nil {
+		return af.Run{}, err
 	}
 	key := sessionResultOwnerKey(owner)
 	run, err := db.AWRun(key, aid, wid, rid)
@@ -202,6 +223,9 @@ func (s *Server) agentWorkflowActivity(run af.Run, cache map[string]awActivitySa
 			node.Observed = true
 			if step.Status == af.Running {
 				node.Phase = af.Running
+				if step.Repeat != nil && !awActivityTerminal(run.Status) {
+					s.projectWorkflowRepeatWaits(run, step.Repeat.Items, &node)
+				}
 			}
 			out.UpdatedAt = max(out.UpdatedAt, node.UpdatedAt)
 			out.Nodes = append(out.Nodes, node)
@@ -212,15 +236,16 @@ func (s *Server) agentWorkflowActivity(run af.Run, cache map[string]awActivitySa
 		}
 		key := step.StepID + ":" + step.SessionID + ":" + step.ActiveRunID
 		old, known := cache[key]
-		if step.Status == af.Running && step.SessionID != "" && step.ActiveRunID != "" && active < awGraphConcurrency {
+		if step.Status == af.Running && !awActivityTerminal(run.Status) && step.SessionID != "" && step.ActiveRunID != "" && active < awGraphConcurrency {
 			active++
-			if hub := s.agentWorkflowActivityHub(run, step); hub != nil {
+			if hub := s.agentWorkflowActivityHub(run, step.SessionID); hub != nil {
 				if sample, ok := hub.agentWorkflowActivity(step.ActiveRunID); ok {
 					node.Observed, node.Turn, node.ToolName = true, sample.node.Turn, sample.node.ToolName
 					node.Phase, node.ToolCount = sample.node.Phase, sample.node.ToolCount
+					node.RetryInSeconds = sample.node.RetryInSeconds
 					node.PendingToolCount, node.ApprovalCount = sample.node.PendingToolCount, sample.node.ApprovalCount
 					node.UpdatedAt = now
-					if known && old.seq == sample.seq {
+					if known && old.seq == sample.seq && old.node.Phase == node.Phase {
 						node.UpdatedAt = old.node.UpdatedAt
 					}
 					cache[key] = awActivitySample{node: node, seq: sample.seq}
@@ -239,16 +264,71 @@ func (s *Server) agentWorkflowActivity(run af.Run, cache map[string]awActivitySa
 	return out
 }
 
-func (s *Server) agentWorkflowActivityHub(run af.Run, step af.StepRun) *Hub {
+// Model calls inside an iteration or loop belong to its individual item
+// sessions. The container shows the first upcoming retry across them.
+func (s *Server) projectWorkflowRepeatWaits(run af.Run, items []af.RepeatItem, node *awNodeActivity) {
+	for _, item := range items {
+		if item.Status != af.Running || item.SessionID == "" || item.ActiveRunID == "" {
+			continue
+		}
+		hub := s.agentWorkflowActivityHub(run, item.SessionID)
+		if hub == nil {
+			continue
+		}
+		hub.mu.Lock()
+		seconds := hub.workflowRetrySecondsLocked(item.ActiveRunID)
+		hub.mu.Unlock()
+		if seconds == 0 {
+			continue
+		}
+		node.Phase = "rate_limited"
+		node.RateLimitedItems = append(node.RateLimitedItems, awRateLimitedItem{item.Index, item.SessionID, item.ActiveRunID, seconds})
+		if node.RetryInSeconds == 0 || seconds < node.RetryInSeconds {
+			node.RetryInSeconds = seconds
+		}
+	}
+}
+
+// Only the owning session attempt can expose or clear its wait. A later wait
+// can replace one whose callback is still unwinding.
+func (h *Hub) beginWorkflowRateLimitWait(activeRunID string, delay time.Duration) func() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if delay <= 0 || h.closed || !h.live.Active || h.live.RunID != activeRunID || activeRunID == "" {
+		return func() {}
+	}
+	until := time.Now().Add(delay)
+	h.workflowRateLimitUntil = &until
+	return func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if h.workflowRateLimitUntil == &until {
+			h.workflowRateLimitUntil = nil
+		}
+	}
+}
+
+func (h *Hub) workflowRetrySecondsLocked(activeRunID string) int {
+	if h.closed || !h.live.Active || h.live.RunID != activeRunID || h.workflowRateLimitUntil == nil {
+		return 0
+	}
+	remaining := time.Until(*h.workflowRateLimitUntil)
+	if remaining <= 0 {
+		return 0
+	}
+	return int((remaining-1)/time.Second) + 1
+}
+
+func (s *Server) agentWorkflowActivityHub(run af.Run, sessionID string) *Hub {
 	// Do not hydrate historical sessions: only executing nodes can have live
 	// activity. This also bounds sampling to the runtime's ten active nodes.
 	s.mgr.mu.Lock()
-	sess := s.mgr.sessions[step.SessionID]
+	sess := s.mgr.sessions[sessionID]
 	s.mgr.mu.Unlock()
-	if sess == nil || !s.mgr.backgroundTaskSessionOwned(step.SessionID, run.AgentID, run.OwnerID) {
+	if sess == nil || !s.mgr.backgroundTaskSessionOwned(sessionID, run.AgentID, run.OwnerID) {
 		return nil
 	}
-	marker := s.mgr.agentWorkflowMarker(step.SessionID)
+	marker := s.mgr.agentWorkflowMarker(sessionID)
 	if marker == nil || marker.OwnerID != run.OwnerID || marker.AgentID != run.AgentID || marker.WorkflowID != run.WorkflowID || marker.RunID != run.ID || marker.SourceSessionID != run.SourceSessionID {
 		return nil
 	}
@@ -294,7 +374,10 @@ func (h *Hub) agentWorkflowActivity(activeRunID string) (awActivitySample, bool)
 			node.ApprovalCount++
 		}
 	}
+	node.RetryInSeconds = h.workflowRetrySecondsLocked(activeRunID)
 	switch {
+	case node.RetryInSeconds > 0:
+		node.Phase = "rate_limited"
 	case node.ApprovalCount > 0:
 		node.Phase, node.ToolName = "approval", approvalTool
 	case len(h.live.PendingTools) > 0:

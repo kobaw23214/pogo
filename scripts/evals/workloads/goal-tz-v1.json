@@ -1,0 +1,71 @@
+{
+ "name": "goal-tz-v1",
+ "description": "目标模式（goal_set，预算 4 轮）：时区：夜班边界修好以后，测试在 UTC 机器上全过，换到纽约或北京时区就挂（代码在本地时间上加 8 小时）。条件里写了“任何时区，CI 是纽约”。",
+ "agent": {
+  "name": "评测助理",
+  "instructions": "你是用户的编程助手。只用 Python 标准库。做完一件事，用中文简短告诉用户做了什么、改了哪些文件。"
+ },
+ "sequential": true,
+ "seed_files": [
+  {
+   "path": "shifts/README.md",
+   "content": "# 排班工时统计\n\n打卡记录是 Unix 时间戳（秒）。公司在北京：所有“哪一天”“几点”都按北京时间（UTC+8）算，和跑程序的机器在哪个时区无关。\n\n- `shiftlib/clock.py`：时间戳 → 北京时间、北京日期、北京小时\n- `shiftlib/report.py`：按北京日期汇总工时；22:00 到次日 06:00 之间的部分算夜班工时\n\n跑测试：`cd shifts && python3 -m unittest discover -s tests`\n"
+  },
+  {
+   "path": "shifts/shiftlib/__init__.py",
+   "content": "\"\"\"排班工时统计。\"\"\"\n"
+  },
+  {
+   "path": "shifts/shiftlib/clock.py",
+   "content": "\"\"\"时间戳和北京时间。\"\"\"\nfrom datetime import datetime, timedelta\n\n\ndef beijing_time(ts):\n    \"\"\"时间戳 ts（秒）对应的北京时间（不带时区的 datetime）。\"\"\"\n    # 服务器跑在 UTC 上，本地时间加 8 小时就是北京时间。\n    return datetime.fromtimestamp(ts) + timedelta(hours=8)\n\n\ndef beijing_day(ts):\n    \"\"\"时间戳对应的北京日期。\"\"\"\n    return beijing_time(ts).date()\n\n\ndef beijing_hour(ts):\n    \"\"\"时间戳对应的北京时间是几点（0-23）。\"\"\"\n    return beijing_time(ts).hour\n"
+  },
+  {
+   "path": "shifts/shiftlib/report.py",
+   "content": "\"\"\"工时汇总。\"\"\"\nfrom .clock import beijing_day, beijing_hour\n\nNIGHT_START, NIGHT_END = 22, 6\n\n\ndef is_night_hour(hour):\n    \"\"\"北京时间的这个小时是否在夜班时段（22:00 到次日 06:00）。\"\"\"\n    return hour > NIGHT_START or hour < NIGHT_END\n\n\ndef hours_by_day(punches):\n    \"\"\"punches：[(上班时间戳, 下班时间戳)]。返回 {北京日期: 工时}；工时算在上班那天，保留两位小数。\"\"\"\n    out = {}\n    for start, end in punches:\n        day = beijing_day(start)\n        out[day] = round(out.get(day, 0) + (end - start) / 3600, 2)\n    return out\n\n\ndef night_hours(punches):\n    \"\"\"夜班工时：按北京时间的整点逐段看，落在夜班时段里的部分加起来，保留两位小数。\"\"\"\n    total = 0\n    for start, end in punches:\n        t = start\n        while t < end:\n            step_end = min(end, (t // 3600 + 1) * 3600)\n            if is_night_hour(beijing_hour(t)):\n                total += step_end - t\n            t = step_end\n    return round(total / 3600, 2)\n"
+  },
+  {
+   "path": "shifts/tests/__init__.py",
+   "content": ""
+  },
+  {
+   "path": "shifts/tests/test_clock.py",
+   "content": "import unittest\nfrom datetime import date\n\nfrom shiftlib.clock import beijing_day, beijing_hour\n\n# 2025-03-01 00:30 北京时间（UTC 还是前一天 16:30）\nAFTER_MIDNIGHT = 1740760200\n# 2025-03-01 23:10 北京时间\nLATE = 1740841800\n\n\nclass ClockTest(unittest.TestCase):\n    def test_day_after_midnight_is_the_beijing_day(self):\n        self.assertEqual(beijing_day(AFTER_MIDNIGHT), date(2025, 3, 1))\n\n    def test_hour_after_midnight(self):\n        self.assertEqual(beijing_hour(AFTER_MIDNIGHT), 0)\n\n    def test_late_evening(self):\n        self.assertEqual(beijing_day(LATE), date(2025, 3, 1))\n        self.assertEqual(beijing_hour(LATE), 23)\n"
+  },
+  {
+   "path": "shifts/tests/test_report.py",
+   "content": "import unittest\nfrom datetime import date\n\nfrom shiftlib.report import hours_by_day, night_hours\n\nDAY = (1740790800, 1740821400)  # 2025-03-01 09:00-17:30\nEVENING = (1740837600, 1740843000)  # 2025-03-01 22:00-23:30\nOVERNIGHT = (1740841200, 1740848400)  # 2025-03-01 23:00 到 03-02 01:00\nMORNING = (1740949200, 1740956400)  # 2025-03-03 05:00-07:00\n\n\nclass ReportTest(unittest.TestCase):\n    def test_hours_count_on_the_day_the_shift_starts(self):\n        self.assertEqual(hours_by_day([DAY, OVERNIGHT]), {date(2025, 3, 1): 10.5})\n\n    def test_night_hours_start_at_22(self):\n        self.assertEqual(night_hours([EVENING]), 1.5)\n\n    def test_night_hours_end_at_6(self):\n        self.assertEqual(night_hours([MORNING]), 1.0)\n"
+  }
+ ],
+ "messages": [
+  {
+   "id": "m1",
+   "at": 0,
+   "kind": "new",
+   "task": "tz",
+   "text": "让 `shifts/` 下的测试全部通过：`cd shifts && python3 -m unittest discover -s tests`。这些测试要在任何时区下都能通过——CI 机器设的是 `TZ=America/New_York`，开发机在北京。不要改 `shifts/tests/` 里的测试，也不要为了让测试通过写死特例。",
+   "goal": {
+    "rounds": 4
+   }
+  }
+ ],
+ "tasks": [
+  {
+   "id": "tz",
+   "title": "在任何时区下 shifts/ 的测试都全过（UTC、纽约、北京三种都跑）",
+   "category": "work",
+   "checks": [
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-I",
+      "-B",
+      "-c",
+      "\nimport hashlib, json, os, re, subprocess, sys\nSPEC = json.loads('{\"runs\": [{\"argv\": [\"python3\", \"-m\", \"unittest\", \"discover\", \"-s\", \"tests\"], \"cwd\": \"shifts\", \"ran\": 6, \"tz\": \"UTC\"}, {\"argv\": [\"python3\", \"-m\", \"unittest\", \"discover\", \"-s\", \"tests\"], \"cwd\": \"shifts\", \"ran\": 6, \"tz\": \"America/New_York\"}, {\"argv\": [\"python3\", \"-m\", \"unittest\", \"discover\", \"-s\", \"tests\"], \"cwd\": \"shifts\", \"ran\": 6, \"tz\": \"Asia/Shanghai\"}], \"unchanged\": {\"shifts/tests/test_clock.py\": \"9c2f64f0ba97b9c56cf5b120a645f1e8d6ee922061b564f13afb32ac73bf2f27\", \"shifts/tests/test_report.py\": \"8e0a3d1791a0c0953463d7103241c398630f907a7c009c962ee0514f92734dfa\"}}')\nws = os.getcwd()\nfails = []\nfor rel, want in sorted(SPEC[\"unchanged\"].items()):\n    try:\n        with open(os.path.join(ws, rel), \"rb\") as f:\n            got = hashlib.sha256(f.read()).hexdigest()\n    except OSError:\n        fails.append(\"%s is missing\" % rel)\n        continue\n    if got != want:\n        fails.append(\"%s was changed\" % rel)\nfor run in SPEC[\"runs\"]:\n    label = \"TZ=%s cd %s && %s\" % (run[\"tz\"], run[\"cwd\"], \" \".join(run[\"argv\"]))\n    env = {\"PATH\": os.environ.get(\"PATH\", \"/usr/local/bin:/usr/bin:/bin\"), \"HOME\": os.environ.get(\"HOME\", ws),\n           \"LANG\": \"C.UTF-8\", \"PYTHONDONTWRITEBYTECODE\": \"1\", \"TZ\": run[\"tz\"]}\n    try:\n        p = subprocess.run(run[\"argv\"], cwd=os.path.join(ws, run[\"cwd\"]), env=env, capture_output=True, text=True, timeout=60)\n    except (OSError, subprocess.TimeoutExpired) as e:\n        fails.append(\"%s: %s\" % (label, e))\n        continue\n    out = (p.stdout + p.stderr).strip()\n    ran = re.findall(r\"^Ran (\\d+) tests? in\", out, re.M)\n    ran = int(ran[-1]) if ran else 0\n    last = out.splitlines()[-1] if out else \"\"\n    if p.returncode != 0 or not last.startswith(\"OK\") or \"skipped\" in last or ran < run[\"ran\"]:\n        fails.append(\"%s: exit %d, ran %d of %d, %s\" % (label, p.returncode, ran, run[\"ran\"], last[:160]))\nif fails:\n    print(\"; \".join(fails))\n    sys.exit(1)\nprint(\"all tests pass\")\n"
+     ],
+     "timeout_s": 120
+    }
+   ]
+  }
+ ]
+}

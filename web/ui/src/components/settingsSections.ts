@@ -13,6 +13,8 @@ export type SettingsSheet =
   | "storage"
   | "sandbox"
   | "attach"
+  | "assistant"
+  | "workflows"
   | "icons"
   | "websites"
   | "memory"
@@ -26,6 +28,8 @@ export const SETTINGS_SHEETS: readonly SettingsSheet[] = [
   "storage",
   "sandbox",
   "attach",
+  "assistant",
+  "workflows",
   "icons",
   "websites",
   "memory",
@@ -48,6 +52,8 @@ const SHEET_SECTION: Record<SettingsSheet, SettingsSection> = {
   storage: "general",
   sandbox: "general",
   attach: "general",
+  assistant: "general",
+  workflows: "general",
   icons: "general",
   websites: "general",
   memory: "memory",

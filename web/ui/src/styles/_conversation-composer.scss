@@ -1,0 +1,202 @@
+@mixin input-card {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  border: 1px solid var(--el-border-color);
+  border-radius: var(--pg-radius-bubble);
+  padding: 14px 16px 8px;
+  background: var(--el-bg-color-overlay);
+  // Fit the controls to the card's width even when the window is wide.
+  container: composer / inline-size;
+  box-shadow: var(--pg-shadow-float);
+  transition:
+    border-color var(--pg-transition),
+    box-shadow var(--pg-transition);
+
+  &:focus-within {
+    border-color: var(--el-border-color-hover);
+    box-shadow: var(--pg-shadow-float), var(--pg-ring);
+  }
+
+  textarea {
+    display: block;
+    width: 100%;
+    min-height: 26px;
+    max-height: min(40dvh, 260px);
+    resize: none;
+    border: 0;
+    background: transparent;
+    padding: 0;
+    font-family: inherit;
+    font-size: 1rem;
+    line-height: 1.625rem;
+    color: var(--el-text-color-primary);
+    outline: none;
+
+    /* The grey text is one line, cut with an ellipsis. The box takes the
+       height of what is typed, not of its grey text, so a second line of it
+       was drawn into the box's padding and cut in half — a room's "对大家说，
+       或者 @ 一个 Agent 把事交给它" on a phone. The cut is asked of the box
+       while the grey text shows — a browser draws a textarea's placeholder
+       by the textarea's own white-space and text-overflow, not by
+       ::placeholder's — and of nothing once something is typed, which
+       wraps and grows the box as before. */
+    &:placeholder-shown {
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+    }
+
+    /* And the grey text's own box is one clipped line (both are needed: the
+       box's rules alone let it run on under the send button). */
+    &::placeholder {
+      color: var(--el-text-color-placeholder);
+      opacity: 1;
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+    }
+  }
+}
+
+@mixin input-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  min-height: 32px;
+  margin: 10px -8px 0;
+}
+
+@mixin inline-document {
+  :deep(.inline-composer) {
+    font-size: 1rem;
+    line-height: 1.625rem;
+  }
+
+  :deep(.inline-composer .inline-composer-document) {
+    min-height: 26px;
+    max-height: min(40dvh, 260px);
+    line-height: 1.625rem;
+  }
+
+  :deep(.inline-composer .inline-composer-document p) {
+    min-height: 26px;
+  }
+}
+
+@mixin tool-button {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: var(--pg-radius-control);
+  background: transparent;
+  color: var(--el-text-color-secondary);
+  cursor: pointer;
+
+  &:hover {
+    background: var(--el-fill-color-light);
+    color: var(--el-text-color-primary);
+  }
+
+  &[aria-pressed="true"] { background: var(--el-fill-color); color: var(--el-text-color-primary); }
+  &:disabled { background: transparent; color: var(--el-text-color-disabled); cursor: default; }
+  &:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: -2px; }
+}
+
+@mixin follow-up-button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--el-border-color);
+  border-radius: var(--pg-radius-control);
+  background: transparent;
+  color: var(--el-text-color-primary);
+  font: inherit;
+  font-size: 0.8125rem;
+  line-height: 1.25rem;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+
+  kbd {
+    padding: 0 5px;
+    border: 1px solid var(--el-border-color-light);
+    border-radius: 4px;
+    font: inherit;
+    font-size: 0.75rem;
+    line-height: 1.125rem;
+    font-weight: 400;
+    color: var(--el-text-color-secondary);
+  }
+
+  &:hover:not(:disabled) {
+    background: var(--el-fill-color-light);
+  }
+
+  &:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--el-color-primary);
+    outline-offset: 1px;
+  }
+}
+
+@mixin send-button {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  margin-left: 4px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--pg-radius-control);
+  background: var(--el-fill-color-dark);
+  color: var(--el-bg-color);
+  cursor: pointer;
+  transition:
+    background var(--pg-transition),
+    color var(--pg-transition),
+    transform var(--pg-transition);
+
+  &.ready:not(:disabled),
+  &.stop {
+    background: var(--pg-solid);
+    color: var(--pg-on-solid);
+  }
+
+  &.ready:hover:not(:disabled),
+  &.stop:hover {
+    background: var(--pg-solid-hover);
+  }
+
+  &:active:not(:disabled) {
+    transform: scale(0.97);
+  }
+
+  &:disabled {
+    cursor: not-allowed;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--el-color-primary);
+    outline-offset: 2px;
+  }
+}
+
+@mixin compact-send-button {
+  width: 44px;
+  height: 44px;
+  margin-left: 0;
+  border-radius: var(--pg-radius-bubble);
+}

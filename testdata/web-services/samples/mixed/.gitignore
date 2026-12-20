@@ -1,0 +1,5 @@
+/target/
+/data/
+/frontend/node_modules/
+/frontend/reports/
+/src/main/resources/static/

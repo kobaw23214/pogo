@@ -1,8 +1,6 @@
 # 原生浏览器单一路径迁移
 
-> 2026-10-12 历史定位：本文保留 2026-10-06 至 10-08 的迁移、Docker 与 Electron 阶段记录。下文的“唯一桌面 Chromium”、会话级共享租约及“最新部署”均指当时版本，不是 W2 当前默认。W2 源码采用 Docker 内同一真实 Chromium Page：每个会话拥有私有 profile，同会话 Sheet 共享网站登录态，每张 Sheet 绑定独立原生窗口与 Wayland output，接管按页生效；实时画面经 VP8 / Go-Pion WebRTC，截图只用于工具证据和元素引用。当前链路、退役范围和验收边界见 [Wayland browser-use 单一路径](browser-wayland.md)；是否正式发布以本次最终验收记录为准。
-
-本机 2026-10-08 已进一步切换为唯一的桌面 Chromium 路径，旧托管 worker 停止且无自动回退；browser-use 工具契约继续复用。当前部署事实见 [Pogo Desktop 本机部署记录](desktop-browser-release.md)。
+> 2026-10-12 历史定位：本文保留 2026-10-06 至 10-08 的浏览器迁移与 Docker 部署记录。下文的会话级共享租约及“最新部署”均指当时版本，不是 W2 当前默认。W2 源码采用 Docker 内同一真实 Chromium Page：每个会话拥有私有 profile，同会话 Sheet 共享网站登录态，每张 Sheet 绑定独立原生窗口与 Wayland output，接管按页生效；实时画面经 VP8 / Go-Pion WebRTC，截图只用于工具证据和元素引用。当前链路、退役范围和验收边界见 [Wayland browser-use 单一路径](browser-wayland.md)；是否正式发布以本次最终验收记录为准。
 
 源码收敛日期：2026-10-06。本文说明当前实现及发布要求；源码和本地验证不代表运行中的 Docker 服务已更新。
 

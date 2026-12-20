@@ -1,5 +1,6 @@
 // Candidate-only Studio acceptance. The recorder owns private judge state and
 // raw worker acknowledgements; application SSE is never promoted to that ledger.
+import { readAgentDeleteKey } from '../../scripts/agent-delete-key.cjs';
 import assert from 'node:assert/strict';
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -156,7 +157,7 @@ export function redactReport(value, secrets = []) {
   // decoded strings so quoted/newline-bearing credentials are covered too.
   const scrubString = text => pattern ? text.split(marker).map(part => part.replace(pattern, marker)).join(marker) : text;
   const scrub = (item, key = '') => {
-    if (/^(lease_token|authorization|cookie|set-cookie|password|admin_token)$/i.test(key)) return marker;
+    if (/^(lease_token|authorization|cookie|set-cookie|password|credential|admin_token)$/i.test(key)) return marker;
     if (typeof item === 'string') return scrubString(item);
     if (Array.isArray(item)) return item.map(child => scrub(child));
     if (item && typeof item === 'object') return Object.fromEntries(Object.entries(item).map(([name, child]) => [scrubString(name), scrub(child, name)]));
@@ -182,16 +183,17 @@ export async function runAcceptance(config) {
   assert.ok(['smoke', 'model'].includes(mode), 'Mode must be smoke or model');
   assert.ok(tasks.length && tasks.every(id => ALLOWED_TASKS.has(id)), 'Unknown or empty task selection');
   assert.ok(config.password && config.recorderToken, 'Candidate login and recorder credentials are required');
+  const deleteKey = readAgentDeleteKey();
   await mkdir(config.output, { mode: 0o700 }); // No recursive: never overwrite an existing run.
   const request = config.fetch ?? fetch;
-  const secrets = [config.password, config.recorderToken];
+  const secrets = [config.password, config.recorderToken, deleteKey];
   const report = { schema_version: 1, kind: 'browser-use-v2-studio-candidate-acceptance', mode, model: mode === 'model' ? 'glm-5.3' : null, seed: config.seed ?? 20261012, started_at: new Date().toISOString(), app: base, recorder: recorder, budgets: BUDGETS, budget_enforcement: 'External SSE monitor plus recorder step limit; in-flight model usage can overrun. Any actual overrun fails.', tool_boundary: 'Only browser selected; protected read/ls/find/grep/todo/subagent/analyze_image can remain registered. Only browser and exact builtin Skill read are accepted; SSE cancellation cannot undo a tool already started.', evidence_boundary: 'Private recorder raw worker ACK ledger is judge evidence. Filtered application SSE carries run lifecycle, actual usage, final answer and tool receipts, not judge authority.', ui_layout_test: false, tasks: [], checks: [], passed: false };
   let cookie = '', agentID;
   const clean = value => redactReport(value, secrets);
   async function json(origin, route, body, method = body === undefined ? 'GET' : 'POST') {
     const headers = origin === base ? { Cookie: cookie, Origin: base } : { Authorization: `Bearer ${config.recorderToken}` };
     if (body !== undefined) headers['Content-Type'] = 'application/json';
-    const response = await request(origin + route, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(65000) });
+    const response = await request(origin + route, { method, redirect: body?.credential ? 'error' : 'follow', headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(65000) });
     if (!response.ok) throw new Error(`${origin === base ? 'App' : 'Recorder'} ${method} ${route} returned ${response.status}`);
     return response.status === 204 ? null : response.json();
   }
@@ -341,7 +343,7 @@ export async function runAcceptance(config) {
   } catch (error) { report.error = error.message; }
   finally {
     if (agentID) {
-      try { await app(`/api/manage/agents/${agentID}`, undefined, 'DELETE'); report.agent_deleted = true; }
+      try { await app(`/api/manage/agents/${agentID}`, { credential: deleteKey }, 'DELETE'); report.agent_deleted = true; }
       catch (error) { report.agent_delete_error = error.message; report.passed = false; }
     }
     report.finished_at = new Date().toISOString();

@@ -9,7 +9,7 @@ import (
 )
 
 func publishMaterialization(root *os.Root, staging, destination string) error {
-	parent, err := root.Open("uploads/information")
+	parent, err := root.Open(materializedUploadsDir)
 	if err != nil {
 		return err
 	}

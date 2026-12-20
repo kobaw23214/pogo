@@ -15,7 +15,7 @@ func TestExplicitUnlimitedTurnsPassesDefaultCapAndFinishes(t *testing.T) {
 		responses[i] = toolCalls("step")
 	}
 	client := &fakeClient{responses: responses}
-	a := New(Config{Client: client, Registry: tools.NewRegistry(&fakeTool{name: "step"}), SoftTurns: 100})
+	a := newWithEvidence(Config{Client: client, Registry: tools.NewRegistry(&fakeTool{name: "step"}), SoftTurns: 100})
 	a.SetUnlimitedTurns()
 	end := endOf(t, drain(a.Run(context.Background(), "complete all steps")))
 	if end.EndReason != EndCompleted || end.Err != nil || client.callCount() != len(responses)+1 {
@@ -38,7 +38,7 @@ func TestExplicitUnlimitedTurnsStillCancelsPastDefaultCap(t *testing.T) {
 			cancel()
 		}
 	}}
-	a := New(Config{Client: client, Registry: tools.NewRegistry(&fakeTool{name: "step"})})
+	a := newWithEvidence(Config{Client: client, Registry: tools.NewRegistry(&fakeTool{name: "step"})})
 	a.SetUnlimitedTurns()
 	end := endOf(t, drain(a.Run(ctx, "continue until cancelled")))
 	if end.EndReason != EndAborted || client.callCount() != DefaultMaxTurns+10 {
@@ -47,16 +47,16 @@ func TestExplicitUnlimitedTurnsStillCancelsPastDefaultCap(t *testing.T) {
 }
 
 func TestUnlimitedIsExplicitAndFiniteSetterRestoresCap(t *testing.T) {
-	a := New(Config{MaxTurns: 0, Client: &fakeClient{}, Registry: tools.NewRegistry()})
+	a := newWithEvidence(Config{MaxTurns: 0, Client: &fakeClient{}, Registry: tools.NewRegistry()})
 	if a.maxTurns.Load() != DefaultMaxTurns {
 		t.Fatal("ordinary zero changed meaning")
 	}
-	a = New(Config{MaxTurns: -1, Client: &fakeClient{}, Registry: tools.NewRegistry()})
+	a = newWithEvidence(Config{MaxTurns: -1, Client: &fakeClient{}, Registry: tools.NewRegistry()})
 	if a.maxTurns.Load() != DefaultMaxTurns {
 		t.Fatal("ordinary negative enabled unlimited")
 	}
 	client := &fakeClient{responses: []llm.Response{toolCalls("step"), toolCalls("step"), toolCalls("step"), toolCalls("step")}}
-	a = New(Config{Client: client, Registry: tools.NewRegistry(&fakeTool{name: "step"})})
+	a = newWithEvidence(Config{Client: client, Registry: tools.NewRegistry(&fakeTool{name: "step"})})
 	a.SetUnlimitedTurns()
 	a.SetMaxTurns(3)
 	if a.effectiveTurnLimit() != -1 {
@@ -70,7 +70,7 @@ func TestUnlimitedIsExplicitAndFiniteSetterRestoresCap(t *testing.T) {
 }
 
 func TestExplicitSessionTurnLimitSurvivesDefaultUpdates(t *testing.T) {
-	a := New(Config{MaxTurns: 300, Client: &fakeClient{}, Registry: tools.NewRegistry()})
+	a := newWithEvidence(Config{MaxTurns: 300, Client: &fakeClient{}, Registry: tools.NewRegistry()})
 	a.SetTurnLimitOverride(75)
 	a.SetMaxTurns(2)
 	if a.effectiveTurnLimit() != 75 {

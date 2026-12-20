@@ -1,24 +1,44 @@
 <script setup lang="ts">
-import { computed, inject, ref, useId } from "vue";
+import { vTip } from "@/components/base/tip";
+import { computed, inject, ref, useId, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import Chevron from "./Chevron.vue";
-import CiteSourceIcon from "./CiteSourceIcon.vue";
+import PgButton from "./base/PgButton.vue";
+import BlockGlyph from "./blocks/BlockGlyph.vue";
 import { citePresentation } from "@/agent/citePresentation";
+import { summarizeSource } from "@/agent/citeSummary";
 import { canJumpToCite, jumpToCite } from "@/agent/citeJump";
 import { citeNavigationKey } from "@/agent/citeNavigation";
-import { safeSourceURL, sourceIdentity, sourcePreview } from "@/agent/citePreview";
+import { useFullContent } from "@/agent/fullContent";
+import { safeSourceURL, sourcePreview } from "@/agent/citePreview";
+import { sourceCallKey, sourceCallTitle } from "@/agent/sourceCalls";
+import { useToolIdentityCatalog } from "@/agent/toolIdentity";
 import type { CiteSource } from "@/api/types";
 
-const props = defineProps<{ source: CiteSource; num?: number; context?: string }>();
+/**
+ * One source in the list at the end of an answer (ui-details 19): a row 36
+ * high — its number, what it is, its name, and on the right what kind of
+ * thing it is and where ("文件 · 第 4 行"). `lit` is set while the reader
+ * points at its marker in the answer. Pressing the row opens what was read
+ * there, with the ways to open the source itself.
+ */
+const props = defineProps<{ source: CiteSource; num?: number; context?: string; lit?: boolean }>();
 const { t, locale } = useI18n();
 const navigation = inject(citeNavigationKey, null);
 const root = ref<HTMLElement | null>(null);
 const open = ref(false);
+// A recorded result a lite snapshot shortened is fetched whole when its row
+// opens (agent/fullContent.ts); the preview follows the source it is given.
+const fullContent = useFullContent();
+watch(open, (value) => {
+  if (value && props.source.call_id && fullContent?.resultClipped(props.source.call_id)) void fullContent.complete({ calls: [props.source.call_id] }).catch(() => {});
+});
 const bodyId = `source-evidence-${useId()}`;
 const presentation = computed(() => citePresentation(props.source));
+// A tool source says what its call read, in the words of its step's row.
+const sourceCalls = inject(sourceCallKey, undefined);
+const toolCatalog = useToolIdentityCatalog();
+const summary = computed(() => summarizeSource(props.source, sourceCallTitle(props.source, sourceCalls, toolCatalog.value)));
 const sourceURL = computed(() => safeSourceURL(props.source));
-const sourceTitle = computed(() => sourceURL.value ? sourceIdentity(props.source).title : presentation.value.title);
-const publisher = computed(() => sourceURL.value ? new URL(sourceURL.value).host.replace(/^www\./i, "") : "");
 // Like the inline card, this only selects an unmodified recorded passage by
 // word overlap. A preview does not certify that the answer is supported.
 // Uncited records have no answer context and simply show their opening text.
@@ -61,7 +81,7 @@ function openFile() {
 </script>
 
 <template>
-  <div ref="root" class="source-row" :class="{ expanded: open }">
+  <div ref="root" class="source-row" :class="{ expanded: open, lit }">
     <button
       type="button"
       class="source-summary"
@@ -71,104 +91,201 @@ function openFile() {
       @click="open = !open"
     >
       <span class="source-number" :class="{ uncited: num === undefined }" aria-hidden="true">{{ num ?? '·' }}</span>
-      <CiteSourceIcon class="source-glyph" :source="source" />
-      <span class="source-identity">
-        <span class="source-title">{{ sourceTitle }}</span>
-        <span v-if="publisher" class="source-publisher">{{ publisher }}</span>
-        <span v-if="presentation.location" class="source-location">{{ t('cite.readRange', { range: presentation.location.replace(/^:/, '') }) }}</span>
-      </span>
-      <Chevron class="source-chevron" :open="open" />
+      <BlockGlyph class="source-glyph" :name="summary.glyph" />
+      <span class="source-title" :class="{ mono: summary.mono }">{{ summary.title }}</span>
+      <span class="source-meta">{{ summary.meta }}</span>
     </button>
     <div v-if="open" :id="bodyId" class="source-evidence">
       <div class="excerpt-label">{{ excerptLabel }}</div>
       <div v-if="preview?.text" class="source-excerpt" :class="{ 'source-output': outputExcerpt }">{{ preview.text }}</div>
       <p v-else class="source-note">{{ t("cite.noExcerpt") }}</p>
       <p v-if="preview?.text && !preview.matched" class="source-note">{{ t("cite.fallbackExcerpt") }}</p>
-      <p v-if="recordedAt" class="source-note source-time">{{ t("cite.capturedAt", { time: recordedAt }) }}</p>
-      <div v-if="source.error || source.exit_code !== undefined" class="source-result">
-        <span v-if="source.exit_code !== undefined" :class="{ 'source-error': source.exit_code !== 0 }">{{ t('cite.exitCode', { code: source.exit_code }) }}</span>
-        <span v-else-if="source.error" class="source-error">{{ t('cite.toolError') }}</span>
-      </div>
+      <p v-if="recordedAt" class="source-note">{{ t("cite.capturedAt", { time: recordedAt }) }}</p>
+      <p v-if="summary.failure" class="source-note source-error">{{ summary.failure }}</p>
+      <p v-else-if="source.error" class="source-note source-error">{{ t('cite.toolError') }}</p>
       <div v-if="sourceURL || fileAvailable() || recordAvailable()" class="source-actions">
-        <a v-if="sourceURL" class="source-action source-primary" :href="sourceURL" target="_blank" rel="noopener noreferrer">{{ t("cite.openSource") }} <span aria-hidden="true">↗</span></a>
-        <button v-else-if="fileAvailable()" type="button" class="source-action source-primary" :title="t(source.type === 'information' ? 'cite.informationVersionHint' : 'cite.currentFileHint')" @click="openFile">{{ t(source.type === 'information' ? 'cite.openInformationVersion' : presentation.location ? "cite.openLocation" : "cite.openFile") }}</button>
-        <button v-if="recordAvailable()" type="button" class="source-action" @click="locateRecord">{{ t("cite.viewRecord") }}</button>
+        <a v-if="sourceURL" class="source-link" :href="sourceURL" target="_blank" rel="noopener noreferrer">{{ t("cite.openSource") }} <span aria-hidden="true">↗</span></a>
+        <PgButton v-else-if="fileAvailable()" variant="text" size="sm" v-tip="t(source.type === 'information' ? 'cite.informationVersionHint' : 'cite.currentFileHint')" @click="openFile">{{ t(source.type === 'information' ? 'cite.openInformationVersion' : presentation.location ? "cite.openLocation" : "cite.openFile") }}</PgButton>
+        <PgButton v-if="recordAvailable()" variant="text" size="sm" @click="locateRecord">{{ t("cite.viewRecord") }}</PgButton>
       </div>
-      <p v-if="fileAvailable() && !sourceURL" class="source-note">{{ t(source.type === 'information' ? 'cite.informationVersionHint' : "cite.currentFileHint") }}</p>
     </div>
   </div>
 </template>
 
 <style scoped lang="scss">
-.source-row { min-width: 0; }
+.source-row {
+  min-width: 0;
+}
+
+/* 36 high: number, icon, name; what and where on the right. */
 .source-summary {
   display: flex;
-  align-items: flex-start;
-  gap: 8px;
+  align-items: center;
+  gap: 10px;
   width: 100%;
-  min-height: 42px;
-  padding: 10px 5px;
+  min-height: 36px;
+  padding: 0 8px;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--pg-radius-control);
   background: transparent;
   color: var(--el-text-color-primary);
   font: inherit;
-  font-size: 12px;
-  line-height: 1.6;
+  font-size: var(--pg-font-aux);
+  line-height: var(--pg-line-aux);
   text-align: start;
   cursor: pointer;
-  &:hover { background: var(--el-fill-color-extra-light); }
+  transition: background-color var(--pg-transition);
+
+  &:hover {
+    background: var(--el-fill-color-lighter);
+    transition-duration: 0s;
+  }
+
+  /* The list sits in a card that clips nothing, but a ring outside a row
+     would run into its neighbours. */
+  &:focus-visible {
+    outline-offset: -2px;
+  }
 }
-.source-summary:focus-visible, .source-action:focus-visible { outline: 2px solid var(--pg-link-color, var(--el-color-primary)); outline-offset: 2px; }
-.source-number { flex: 0 0 18px; text-align: center; color: var(--el-text-color-secondary); font-size: 11px; font-variant-numeric: tabular-nums; }
-.source-number.uncited { color: var(--el-text-color-placeholder); }
-.source-glyph { flex: 0 0 15px; width: 15px; height: 15px; margin-top: 2px; color: var(--pg-link-color, var(--el-color-primary)); }
-.source-identity { display: flex; flex: 1; flex-wrap: wrap; align-items: baseline; gap: 1px 7px; min-width: 0; }
-.source-title { overflow-wrap: anywhere; }
-.source-publisher { flex-basis: 100%; color: var(--el-text-color-secondary); font-size: 11px; overflow-wrap: anywhere; }
-.source-location { white-space: nowrap; color: var(--el-text-color-secondary); font-size: 11px; font-variant-numeric: tabular-nums; }
-.source-chevron { flex: 0 0 12px; width: 12px; height: 12px; margin-top: 3px; color: var(--el-text-color-secondary); }
-.source-evidence { margin: 0 5px 12px 49px; min-width: 0; }
-.excerpt-label { margin-bottom: 5px; color: var(--el-text-color-secondary); font-size: 11px; }
+
+.lit .source-summary,
+.expanded .source-summary {
+  background: var(--el-fill-color-lighter);
+}
+
+/* The same tag as the marker in the answer, and dark while that marker is pointed at. */
+.source-number {
+  flex: none;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: var(--pg-radius-tag);
+  background: var(--el-fill-color-light);
+  color: var(--el-text-color-regular);
+  font-size: var(--pg-font-note);
+  font-weight: 500;
+  line-height: 1.125rem;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  transition: background-color var(--pg-transition), color var(--pg-transition);
+
+  &.uncited {
+    background: transparent;
+    color: var(--el-text-color-placeholder);
+  }
+}
+
+.lit .source-number {
+  background: var(--pg-solid);
+  color: var(--pg-on-solid);
+}
+
+.source-glyph {
+  flex: none;
+  font-size: 1rem;
+  color: var(--el-text-color-secondary);
+}
+
+.source-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+
+  &.mono {
+    font-family: var(--pg-mono);
+    font-weight: 400;
+  }
+}
+
+.source-meta {
+  flex: none;
+  max-width: 45%;
+  overflow: hidden;
+  color: var(--el-text-color-secondary);
+  font-size: var(--pg-font-note);
+  line-height: var(--pg-line-note);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+/* What was read there, under the row, from the name's edge. */
+.source-evidence {
+  min-width: 0;
+  margin: 4px 8px 12px 62px;
+}
+
+.excerpt-label {
+  margin-bottom: 4px;
+  color: var(--el-text-color-secondary);
+  font-size: var(--pg-font-note);
+  line-height: var(--pg-line-note);
+}
+
 .source-excerpt {
   max-height: 240px;
   overflow: auto;
   overscroll-behavior: contain;
-  padding: 9px 11px;
-  border-left: 2px solid var(--el-border-color);
-  background: var(--el-fill-color-extra-light);
+  padding: 8px 10px;
+  border-radius: var(--pg-radius-control);
+  background: var(--el-fill-color-lighter);
   color: var(--el-text-color-regular);
-  font-size: 12px;
-  line-height: 1.75;
+  font-size: var(--pg-font-aux);
+  line-height: var(--pg-line-aux);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.source-output { font-family: var(--pg-mono); font-size: 11px; }
-.source-note { margin: 5px 0 0; color: var(--el-text-color-secondary); font-size: 10px; line-height: 1.6; }
-.source-time { margin-top: 8px; }
-.source-result { margin-top: 5px; color: var(--el-text-color-secondary); font-size: 11px; }
-.source-error { color: var(--el-color-danger); }
-.source-actions { display: flex; flex-wrap: wrap; gap: 6px 12px; margin-top: 10px; }
-.source-action {
+
+.source-output {
+  font-family: var(--pg-mono);
+  font-size: var(--pg-font-note);
+  line-height: var(--pg-line-note);
+}
+
+.source-note {
+  margin: 6px 0 0;
+  color: var(--el-text-color-secondary);
+  font-size: var(--pg-font-note);
+  line-height: var(--pg-line-note);
+}
+
+.source-error {
+  color: var(--pg-danger-text);
+}
+
+.source-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  margin-top: 8px;
+}
+
+.source-link {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  min-height: 28px;
-  padding: 2px 0;
-  border: 0;
-  border-radius: 3px;
-  background: transparent;
-  color: var(--el-text-color-secondary);
-  font: inherit;
-  font-size: 11px;
+  height: 28px;
+  color: var(--pg-link-color);
+  font-size: var(--pg-font-aux);
+  line-height: var(--pg-line-aux);
   text-decoration: none;
-  cursor: pointer;
-  &:hover { text-decoration: underline; text-underline-offset: 3px; }
+
+  &:hover {
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
 }
-.source-primary { color: var(--pg-link-color, var(--el-color-primary)); }
-@media (max-width: 480px) {
-  .source-evidence { margin-left: 23px; }
-  .source-actions { gap: 6px 14px; }
-  .source-action { min-height: 36px; }
+
+@media (max-width: 600px) {
+  .source-summary {
+    min-height: 44px;
+  }
+
+  .source-evidence {
+    margin-left: 8px;
+  }
 }
 </style>

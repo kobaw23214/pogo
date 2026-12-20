@@ -33,6 +33,31 @@ func validationCode(err error) string {
 	return ""
 }
 
+func TestCompileNamesInvalidNodeFields(t *testing.T) {
+	cases := []struct {
+		name    string
+		change  func(*Node)
+		problem string
+	}{
+		{"icon", func(n *Node) { n.Icon = "📖" }, `icon "📖" is not allowed: use a name of letters, digits, underscores or hyphens that starts with a letter (at most 64), or omit it`},
+		{"language", func(n *Node) { n.Language = "latex" }, `language "latex" is not one of text, go, ts, java, c, python, rust, sql, yara, css, xml, json, shell, bash, yaml, yml, properties, markdown; omit it for plain text`},
+		{"empty title", func(n *Node) { n.Title = "  " }, "title is empty"},
+		{"long title", func(n *Node) { n.Title = strings.Repeat("题", 121) }, "title is 121 characters; at most 120"},
+		{"empty parts", func(n *Node) { n.Parts = nil }, "parts is empty"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			node := Node{LocalID: "sdpa_root", Title: "Attention", Parts: []Part{{Kind: "text", Text: "formula"}}}
+			tc.change(&node)
+			_, err := Compile(context.Background(), "owned", Graph{RootID: node.LocalID, Nodes: []Node{node}}, noReference)
+			want := `INVALID_NODE: node "sdpa_root": ` + tc.problem
+			if err == nil || err.Error() != want {
+				t.Fatalf("got %v, want %s", err, want)
+			}
+		})
+	}
+}
+
 func TestCompileOrderedNewAndFrozenNestedReferences(t *testing.T) {
 	const page = "<page-element source=\"Example\" url=\"https://example.invalid/\">\nelement: button \"查询\"\n</page-element>"
 	office := &inputref.OfficeSnapshot{Path: "uploads/synthetic.xlsx", Title: "选区", Editor: "cell", Sheet: "S1", Range: "A1:B2", Text: "单元格内容", CanvasVersion: "canvas-1"}

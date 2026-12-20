@@ -32,6 +32,16 @@ type SynthInfo struct {
 	// Registered reports whether the model sees this tool as a first-class
 	// call. The catalog holds every declared tool either way.
 	Registered bool `json:"registered"`
+	// Undeclared reports a registered tool kept only so that older calls to
+	// it still run: it is never declared to a model (x-pogo-declared false).
+	Undeclared bool `json:"undeclared,omitempty"`
+}
+
+// synthAction is one action of an action tool (x-pogo-actions).
+type synthAction struct {
+	exec     synthExec
+	required []string
+	renderer string
 }
 
 // synthExec is the validated run spec behind a SynthTool.
@@ -69,6 +79,9 @@ type SynthDetails struct {
 type SynthTool struct {
 	info SynthInfo
 	exec synthExec
+	// actions, when set, replaces exec: the call's "action" argument picks
+	// the command (x-pogo-actions).
+	actions map[string]synthAction
 	// identity is the owning skill's trusted identity, bound by the manifest
 	// loader from its SynthSource — never reverse-looked-up from a runtime
 	// name, so a session built before a skill reload keeps the identity its
@@ -82,6 +95,13 @@ type SynthTool struct {
 	// ProtectionManifest is the trusted Web session's document registry. It
 	// does not alter a manifest tool's ordinary command or sandbox permissions.
 	ProtectionManifest string
+	// Scope, when set, is the conversation's per-session command boundary:
+	// the declared command runs inside it, like the conversation's bash.
+	// Nil keeps the generic sandbox.
+	Scope *CommandScope
+	// Slots is where the command waits for room to run, like the bash
+	// tool's (command_slots.go); nil runs it at once.
+	Slots *CommandSlots
 }
 
 // WithWorkspace returns a session-local copy bound to its working and output
@@ -96,6 +116,10 @@ func (t *SynthTool) WithWorkspace(cwd, spillDir string) *SynthTool {
 
 func (t *SynthTool) Name() string        { return t.info.WireName }
 func (t *SynthTool) Description() string { return t.info.Description }
+
+// Undeclared reports a manifest tool kept registered but never declared
+// (x-pogo-declared false): the old name of something an action tool now does.
+func (t *SynthTool) Undeclared() bool { return t.info.Undeclared }
 
 // SkillIdentity reports the identity the loader bound to this tool, for the
 // MCP layer and tests that need to present provenance without re-deriving it.
@@ -165,7 +189,16 @@ func (t *SynthTool) Execute(ctx context.Context, raw json.RawMessage) (res Resul
 		return Result{}, err
 	}
 
-	argv, err := t.buildArgv(args)
+	run, renderer := t.exec, t.info.Renderer
+	if t.actions != nil {
+		action, rest, err := t.selectAction(args)
+		if err != nil {
+			span.End("error", "validation_error")
+			return Result{}, err
+		}
+		run, renderer, args = action.exec, action.renderer, rest
+	}
+	argv, err := buildArgvFrom(run, args)
 	if err != nil {
 		span.End("error", "validation_error")
 		return Result{}, err
@@ -174,10 +207,18 @@ func (t *SynthTool) Execute(ctx context.Context, raw json.RawMessage) (res Resul
 	// The loader guarantees a sane timeout; the guard is for direct
 	// construction, where zero would mean "expire before starting" rather
 	// than "no limit".
-	timeout := t.exec.timeout
+	timeout := run.timeout
 	if timeout <= 0 {
 		timeout = DefaultSynthTimeout
 	}
+	// A slot first, like the bash tool's (command_slots.go): the wait comes
+	// before the tool's own time limit starts.
+	release, err := t.Slots.take(ctx, nil)
+	if err != nil {
+		span.End("error", "configuration_error")
+		return Result{}, err
+	}
+	defer release()
 	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
 	defer cancel()
 	// Same process-group discipline as bash: a decompiler that spawns workers
@@ -189,9 +230,23 @@ func (t *SynthTool) Execute(ctx context.Context, raw json.RawMessage) (res Resul
 	// the harness. It matters more here than it looks, because these are the
 	// tools the approval gate waves through — a manifest's readOnlyHint makes one
 	// permanently unreviewed, so the gate is not what stands behind them.
-	wrap := wrapCommand
+	// Under the limits on what one command may take of the machine
+	// (command_limits.go), like the bash tool's.
+	limits := commandLimitsForModel()
+	wrap := func(cmd *exec.Cmd) error { return wrapCommandLimited(cmd, inheritedCommandProtection(cmd), limits) }
 	if t.ProtectionManifest != "" {
-		wrap = func(cmd *exec.Cmd) error { return wrapCommandWithProtection(cmd, t.ProtectionManifest) }
+		wrap = func(cmd *exec.Cmd) error { return wrapCommandLimited(cmd, t.ProtectionManifest, limits) }
+	}
+	if t.Scope != nil {
+		// The conversation's own boundary, without its escalation: a declared
+		// tool has no way to ask, and its network is the boundary's.
+		scope := *t.Scope
+		scope.CanEscalate, scope.Wide = false, nil
+		scope.Limits = limits
+		if scope.ProtectionManifest == "" {
+			scope.ProtectionManifest = t.ProtectionManifest
+		}
+		wrap = func(cmd *exec.Cmd) error { return WrapScopedCommand(cmd, &scope) }
 	}
 	if err := wrap(cmd); err != nil {
 		span.End("error", "configuration_error")
@@ -209,7 +264,7 @@ func (t *SynthTool) Execute(ctx context.Context, raw json.RawMessage) (res Resul
 	runErr := cmd.Run()
 	details := SynthDetails{
 		Tool: t.info.WireName, Skill: t.info.Skill, Argv: argv,
-		Renderer: t.info.Renderer, DurationMS: time.Since(started).Milliseconds(),
+		Renderer: renderer, DurationMS: time.Since(started).Milliseconds(),
 		ExitCode: cmd.ProcessState.ExitCode(),
 	}
 
@@ -227,7 +282,7 @@ func (t *SynthTool) Execute(ctx context.Context, raw json.RawMessage) (res Resul
 		return fail("Tool call aborted")
 	case errors.Is(runCtx.Err(), context.DeadlineExceeded):
 		details.TimedOut = true
-		return fail(fmt.Sprintf("Tool call timed out after %d seconds", t.exec.timeout))
+		return fail(fmt.Sprintf("Tool call timed out after %d seconds", timeout))
 	case runErr != nil:
 		var exit *exec.ExitError
 		if errors.As(runErr, &exit) {
@@ -247,9 +302,50 @@ func (t *SynthTool) Execute(ctx context.Context, raw json.RawMessage) (res Resul
 // time — an argv that reorders itself between identical calls is a testing
 // nightmare and a reproducibility bug.
 func (t *SynthTool) buildArgv(args map[string]json.RawMessage) ([]string, error) {
-	argv := append([]string{}, t.exec.argv...)
-	names := make([]string, 0, len(t.exec.argMap))
-	for name := range t.exec.argMap {
+	return buildArgvFrom(t.exec, args)
+}
+
+// selectAction picks the command an action tool's call runs, and returns the
+// arguments without "action". An argument the chosen action does not take is
+// refused rather than dropped, and so is a missing one it requires.
+func (t *SynthTool) selectAction(args map[string]json.RawMessage) (synthAction, map[string]json.RawMessage, error) {
+	names := make([]string, 0, len(t.actions))
+	for name := range t.actions {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var name string
+	if raw, ok := args["action"]; !ok || json.Unmarshal(raw, &name) != nil || name == "" {
+		return synthAction{}, nil, fmt.Errorf("field \"action\" is required: one of %s", strings.Join(names, ", "))
+	}
+	action, ok := t.actions[name]
+	if !ok {
+		return synthAction{}, nil, fmt.Errorf("action %q is not one of %s", name, strings.Join(names, ", "))
+	}
+	rest := make(map[string]json.RawMessage, len(args))
+	for key, raw := range args {
+		if key == "action" || jsonKind(raw) == "null" {
+			continue
+		}
+		if _, used := action.exec.argMap[key]; !used {
+			return synthAction{}, nil, fmt.Errorf("field %q is not used by action %q", key, name)
+		}
+		rest[key] = raw
+	}
+	for _, r := range action.required {
+		if _, ok := rest[r]; !ok {
+			return synthAction{}, nil, fmt.Errorf("action %q requires field %q", name, r)
+		}
+	}
+	return action, rest, nil
+}
+
+// buildArgvFrom is buildArgv for a given command: a single tool's, or the
+// one its call's action picked.
+func buildArgvFrom(run synthExec, args map[string]json.RawMessage) ([]string, error) {
+	argv := append([]string{}, run.argv...)
+	names := make([]string, 0, len(run.argMap))
+	for name := range run.argMap {
 		names = append(names, name)
 	}
 	sort.Strings(names)
@@ -258,7 +354,7 @@ func (t *SynthTool) buildArgv(args map[string]json.RawMessage) ([]string, error)
 		if !present || jsonKind(raw) == "null" {
 			continue
 		}
-		m := t.exec.argMap[name]
+		m := run.argMap[name]
 		switch m.Kind {
 		case "presence":
 			var b bool
@@ -357,10 +453,16 @@ func (t *SynthTool) expandSkillDir(dir string) {
 	if dir == "" {
 		return
 	}
-	for i, a := range t.exec.argv {
-		if strings.Contains(a, SkillDirToken) {
-			t.exec.argv[i] = strings.ReplaceAll(a, SkillDirToken, dir)
+	expand := func(argv []string) {
+		for i, a := range argv {
+			if strings.Contains(a, SkillDirToken) {
+				argv[i] = strings.ReplaceAll(a, SkillDirToken, dir)
+			}
 		}
+	}
+	expand(t.exec.argv)
+	for _, a := range t.actions {
+		expand(a.exec.argv)
 	}
 }
 

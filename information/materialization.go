@@ -10,9 +10,12 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+
+	"github.com/yosukeno/pogo/internal/workspacepaths"
 )
 
 const maxMaterializationCandidates = 128
+const materializedUploadsDir = workspacepaths.UploadsDir + "/information"
 
 // MaterializedAsset distinguishes a borrowed public file from this batch's new
 // staged copy. Path is not published until Commit. Never delete Path on failure:
@@ -98,11 +101,9 @@ func (s *Store) BeginMaterialization(workspace string, legacyPaths ...string) (*
 		m.Rollback()
 		return nil, err
 	}
-	for _, prefix := range []string{"uploads", "uploads/information"} {
-		if err = mkdir(root, prefix); err != nil {
-			m.Rollback()
-			return nil, err
-		}
+	if err = mkdir(root, materializedUploadsDir); err != nil {
+		m.Rollback()
+		return nil, err
 	}
 	return m, nil
 }
@@ -161,8 +162,9 @@ func materializationKey(asset Asset) string {
 	return hex.EncodeToString(sum[:])
 }
 func materializationPath(p, name string) bool {
-	parts := strings.Split(p, "/")
-	return len(parts) == 4 && parts[0] == "uploads" && parts[1] == "information" && idShape.MatchString(parts[2]) && parts[3] == name && name == safeName(name)
+	rel, ok := workspacepaths.SplitUpload(p)
+	parts := strings.Split(rel, "/")
+	return ok && len(parts) == 3 && parts[0] == "information" && idShape.MatchString(parts[1]) && parts[2] == name && name == safeName(name)
 }
 
 // IsMaterializedAssetPath recognizes the workspace-level copy namespace. It is
@@ -282,7 +284,7 @@ func (m *Materialization) MaterializeAsset(handle string) (MaterializedAsset, er
 	if m.reusable {
 		seen := map[string]bool{}
 		for _, candidate := range append(append([]string(nil), candidates.Paths...), m.legacy...) {
-			if seen[candidate] || !materializationPath(candidate, asset.Name) {
+			if seen[candidate] || !strings.HasPrefix(candidate, materializedUploadsDir+"/") || !materializationPath(candidate, asset.Name) {
 				continue
 			}
 			seen[candidate] = true
@@ -298,8 +300,8 @@ func (m *Materialization) MaterializeAsset(handle string) (MaterializedAsset, er
 	if err != nil {
 		return MaterializedAsset{}, err
 	}
-	staging := "uploads/information/.pending-" + id
-	destination := "uploads/information/" + id
+	staging := materializedUploadsDir + "/.pending-" + id
+	destination := materializedUploadsDir + "/" + id
 	if err = m.root.Mkdir(staging, 0700); err != nil {
 		return MaterializedAsset{}, err
 	}
@@ -405,7 +407,7 @@ func (m *Materialization) Commit() error {
 		m.finish()
 		return nil
 	}
-	if parent, err := m.root.Open("uploads/information"); err == nil {
+	if parent, err := m.root.Open(materializedUploadsDir); err == nil {
 		err = parent.Sync()
 		parent.Close()
 		if err != nil {

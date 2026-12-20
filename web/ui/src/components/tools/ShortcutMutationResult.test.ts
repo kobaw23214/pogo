@@ -35,8 +35,8 @@ describe("compact shortcut operation results", () => {
   });
   it("distinguishes preview from success and lists exact kept/removed IDs, with no apply button or API", async () => {
     setLocale("zh-CN"); const fetch = vi.fn(); vi.stubGlobal("fetch", fetch); const html = await render(ShortcutMutationResult, { details: preview() });
-    expect(html).toContain('data-saved="false"'); expect(html).toContain("仅预览，尚未修改快捷方式"); expect(html).toContain("1 组重复项，可移除 1 项");
-    for (const token of ["合成数据库", "保留", "sh_keep", "移除", "sh_remove"]) expect(html).toContain(token);
+    expect(html).toContain('data-saved="false"'); expect(html).toContain("仅预览，尚未修改快捷方式"); expect(html).toContain("1 组重复项，可删除 1 项");
+    for (const token of ["合成数据库", "保留", "sh_keep", "删除", "sh_remove"]) expect(html).toContain(token);
     expect(html).not.toContain("已保存修改"); expect(html).not.toContain("<button"); expect(fetch).not.toHaveBeenCalled();
     const none = await render(ShortcutMutationResult, { details: { ...preview(), plan: { id: "sm_empty", revision: 4, groups: [], removals: 0 } } }); expect(none).toContain("未发现完全相同的重复快捷方式"); expect(none).not.toContain('data-testid="shortcut-merge-plan"');
   });

@@ -44,6 +44,23 @@ func nativeCatalogHTTP(t *testing.T, h *harness, sid string) []string {
 	}
 	return names
 }
+func TestStudioToolPolicyShellInventoryFollowsBash(t *testing.T) {
+	h, _ := newStudioHarness(t, []llm.Response{textTurn("unused")})
+	a := postStudioAgent(t, h, studioAgentCapsBody("Shell inventory", "ready", map[string]any{"tools": []string{}}), 201)
+	sid := startStudioConversation(t, h, a.ID)
+	for _, selected := range [][]string{{"bash"}, {}, {"bash"}} {
+		a = patchStudioPolicy(t, h, a, map[string]any{"tools": selected})
+		state := syncStudioToolsHTTP(t, h, a.ID, sid)
+		for _, names := range [][]string{state.Tools, nativeCatalogHTTP(t, h, sid)} {
+			for _, tool := range []string{"bash", tools.ShellDescribeName} {
+				if slices.Contains(names, tool) != slices.Contains(selected, "bash") {
+					t.Fatalf("tools=%v for selection %v", names, selected)
+				}
+			}
+		}
+	}
+}
+
 func TestStudioToolPolicyIdleRealCreateRemoveAndNoHistoryRewrite(t *testing.T) {
 	h, capture := newStudioHarness(t, []llm.Response{toolTurn(tools.ShortcutManageName, `{"action":"create","request_id":"owned-native-policy","root_id":"root","nodes":[{"local_id":"root","title":"Created after sync","parts":[{"kind":"text","text":"synthetic test"}]}]}`), textTurn("saved"), textTurn("revoked")})
 	a := postStudioAgent(t, h, studioAgentCapsBody("Original", "ready", map[string]any{"tools": []string{"read"}}), 201)

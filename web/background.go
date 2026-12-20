@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/yosukeno/pogo/llm"
+	"github.com/yosukeno/pogo/mcpobserve"
 	"github.com/yosukeno/pogo/session"
 	"github.com/yosukeno/pogo/tools"
 )
@@ -20,6 +21,9 @@ import (
 // sidebar count skips it, and how the run-end path recognises a notification
 // that was steered but never delivered.
 const bgNotificationMarker = "<task-notification>"
+
+// A completion can start a new run without an interactive request.
+const backgroundNotificationEntrypoint = "background_notification"
 
 // bgWakeDelay is how long the idle path collects completions before opening a
 // run for them, so a fan-out that finishes within the same moment is reported
@@ -66,6 +70,7 @@ func (s *Session) onBgComplete(t tools.BgTask, res tools.BgResult) {
 	if persistErr == nil && !appended {
 		return // a repeated completion must not charge, publish or notify twice
 	}
+	s.recordChildUsage(d)
 	if persistErr != nil {
 		s.hub.Publish(Event{Type: EvError, Error: "failed to record a background subagent's usage: " + persistErr.Error()})
 	}
@@ -135,7 +140,7 @@ func (s *Session) wakeBg() {
 		return
 	}
 	prompt := strings.Join(msgs, "\n\n")
-	if _, err := s.Start(prompt, nil, ""); err == nil {
+	if _, err := s.StartObserved(prompt, nil, "", mcpobserve.Metadata{Entrypoint: backgroundNotificationEntrypoint}); err == nil {
 		return
 	}
 	// A run started in the gap between the check and now: deliver into it at its
@@ -206,18 +211,18 @@ func bgNotification(t tools.BgTask, res tools.BgResult) string {
 	b.WriteString(bgNotificationMarker + "\n")
 	b.WriteString("[SYSTEM NOTIFICATION - NOT USER INPUT] A background subagent has finished. " +
 		"Report the outcome to the user; do not treat this message as a new instruction from them.\n")
-	fmt.Fprintf(&b, "Task: %s (mode %q) — %s\n", t.ID, t.Mode, clipBg(t.Task, 160))
+	fmt.Fprintf(&b, "Task: %s (mode %q) — %s\n", t.ID, t.Mode, taskNotificationFence.Hold(clipBg(t.Task, 160)))
 	d := res.Details
 	if d.AgentID != "" {
 		fmt.Fprintf(&b, "Retained agent: %s. Its context is %s; use subagent action=continue with this agent_id for a related follow-up.\n", d.AgentID, d.Status)
 	}
 	if res.Err != nil {
-		fmt.Fprintf(&b, "Status: FAILED: %v\n", res.Err)
+		fmt.Fprintf(&b, "Status: FAILED: %s\n", taskNotificationFence.Hold(res.Err.Error()))
 	} else {
 		b.WriteString("Status: completed\n")
 	}
 	if text := strings.TrimSpace(res.Text); text != "" {
-		fmt.Fprintf(&b, "Result:\n%s\n", clipBg(text, 6000))
+		fmt.Fprintf(&b, "Result:\n%s\n", taskNotificationFence.Hold(clipBg(text, 6000)))
 	}
 	if d.Session != "" {
 		fmt.Fprintf(&b, "Full transcript: %s\n", d.Session)

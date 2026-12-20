@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { effectScope, nextTick, reactive, type Ref } from 'vue';
-import type { AgentWorkflowDAG, AgentWorkflowDefinition, AgentWorkflowRun, AgentWorkflowViewport } from '@/api/agentWorkflows';
+import type { AgentWorkflowDAG, AgentWorkflowDefinition, AgentWorkflowEdgePorts, AgentWorkflowRun, AgentWorkflowViewport } from '@/api/agentWorkflows';
 import type { AgentWorkflowNodeActivity } from '@/agent/agentWorkflowActivity';
 import { defaultWorkflowRepeat, workflowNodeCount } from '@/agent/agentWorkflowRepeat';
 import { workflowCanvasVisibleRect } from '@/agent/agentWorkflowGraph';
@@ -8,7 +8,7 @@ import { workflowCanvasVisibleRect } from '@/agent/agentWorkflowGraph';
 const host = vi.hoisted(() => ({
   mounted: [] as (() => void)[], cleanup: [] as (() => void)[], setViewport: vi.fn(),
   viewport: { x: -210, y: 80, zoom: 0.8 },
-  connect: undefined as ((connection: { source: string; target: string; sourceHandle?: string }) => void) | undefined,
+  connect: undefined as ((connection: { source: string; target: string; sourceHandle?: string; targetHandle?: string }) => void) | undefined,
   edgeClick: undefined as ((event: { edge: { source: string; target: string; data?: { branch?: 'true' | 'false' } } }) => void) | undefined,
   nodes: {} as Record<string, { position: { x: number; y: number }; dimensions: { width: number; height: number } }>,
 }));
@@ -27,11 +27,13 @@ interface Controller {
   canAdd:Ref<boolean>;
   frame: Ref<{ clientWidth: number; clientHeight: number } | null>;
   flowNodes: Ref<{ id: string; position: { x: number; y: number }; data: { updated?: boolean; activity?: AgentWorkflowNodeActivity }; draggable: boolean }[]>;
+  flowEdges: Ref<{ source: string; target: string; sourceHandle: string; targetHandle: string; data: { branch?: 'true' | 'false' } }[]>;
   initialView(): Promise<void>;
   focusNode(id: string): Promise<void>;
   changeView(action: 'fit' | 'in' | 'out'): Promise<void>;
   arrange(): Promise<void>;
-  insertAfter(id: string): void;
+  insertOnEdge(source: string, target: string, branch?: string): void;
+  navigateToStep(event: Event): void;
   selectedConnection: Ref<{ source: string; target: string } | undefined>;
   removeConnection(): void;
 }
@@ -39,7 +41,7 @@ const scopes: ReturnType<typeof effectScope>[] = [];
 const definition = (): AgentWorkflowDefinition => ({ id: 'flow-a', agent_id: 'agent-a', name: 'Research', revision: 1, definition_hash: 'a'.repeat(64), steps: [{ id: 'facts', kind: 'agent', task: 'Read facts', output_file: 'facts.md' }] });
 const flush = async () => { for (let i = 0; i < 5; i++) await Promise.resolve(); await nextTick(); };
 function mount(run: AgentWorkflowRun | null = null) {
-  const props = reactive({ definition: definition(), run, visible: true, positions: {}, viewport: { ...host.viewport }, editable: !run, selectedId: 'facts', updatedIds: [] as string[], activities: {} as Record<string, AgentWorkflowNodeActivity>, insets: { top: 88, left: 72, right: 16, bottom: 64 } });
+  const props = reactive({ definition: definition(), run, visible: true, positions: {}, edgePorts: {} as AgentWorkflowEdgePorts, viewport: { ...host.viewport }, editable: !run, selectedId: 'facts', updatedIds: [] as string[], activities: {} as Record<string, AgentWorkflowNodeActivity>, insets: { top: 88, left: 72, right: 16, bottom: 64 } });
   const scope = effectScope(), emit = vi.fn(); scopes.push(scope);
   const c = scope.run(() => (AgentWorkflowCanvas as unknown as { setup(props: unknown, context: unknown): Controller }).setup(props, { emit, expose() {} }))!;
   c.frame.value = { clientWidth: 1000, clientHeight: 700 };
@@ -62,6 +64,48 @@ afterEach(() => {
 });
 
 describe('workflow canvas background workspace', () => {
+  it('reroutes an existing wire through selected sides without editing the workflow or adding an edge', async () => {
+    const { c, props, emit } = mount();
+    host.connect!({ source: '__input', sourceHandle: 'out-bottom', target: 'facts', targetHandle: 'in-top' });
+    expect(emit).not.toHaveBeenCalledWith('graph', expect.anything());
+    const ports = { '__input::facts': { source: 'bottom', target: 'top' } } as const;
+    expect(emit).toHaveBeenCalledWith('edgePorts', ports);
+    props.edgePorts = ports; await flush();
+    expect(c.flowEdges.value.filter(edge => edge.target === 'facts')).toMatchObject([{ sourceHandle: 'out-bottom', targetHandle: 'in-top' }]);
+    await c.arrange();
+    expect(emit).not.toHaveBeenCalledWith('edgePorts', {});
+    expect(c.flowEdges.value.find(edge => edge.target === 'facts')).toMatchObject({ sourceHandle: 'out-bottom', targetHandle: 'in-top' });
+    expect(emit).toHaveBeenCalledWith('positions', expect.objectContaining({ __input: expect.anything(), facts: expect.anything() }));
+  });
+
+  it('routes a conditional port on any side without losing its branch when adding or inserting', async () => {
+    const { c, props, emit } = mount();
+    props.definition = { ...definition(), steps: [{ id: 'gate', kind: 'condition' }, { id: 'facts', kind: 'confirm' }],
+      graph: { version: 1, edges: [{ source: '__input', target: 'gate' }, { source: 'gate', branch: 'true', target: 'facts' }, { source: 'facts', target: '__output' }] } };
+    await flush();
+    host.connect!({ source: 'gate', sourceHandle: 'false-top', target: 'facts', targetHandle: 'in-bottom' });
+    const edge = { source: 'gate', branch: 'false', target: 'facts' } as const;
+    const graph = emit.mock.calls.find(([name]) => name === 'graph')![1] as AgentWorkflowDAG;
+    expect(graph.edges).toContainEqual(edge);
+    const ports = { 'gate:false:facts': { source: 'top', target: 'bottom' } } as const;
+    expect(emit).toHaveBeenCalledWith('edgePorts', ports);
+    props.edgePorts = ports; props.definition = { ...props.definition, graph }; await flush();
+    expect(c.flowEdges.value.find(item => item.data.branch === 'false')).toMatchObject({ sourceHandle: 'false-top', targetHandle: 'in-bottom' });
+    c.insertOnEdge('gate', 'facts', 'false');
+    expect(emit).toHaveBeenCalledWith('insert', 'gate', edge);
+    emit.mockClear();
+    host.connect!({ source: 'gate', sourceHandle: 'out-bottom', target: 'facts', targetHandle: 'in-top' });
+    host.connect!({ source: 'facts', sourceHandle: 'out-top', target: '__input', targetHandle: 'in-top' });
+    host.connect!({ source: 'facts', sourceHandle: 'out-left', target: 'gate', targetHandle: 'in-right' });
+    expect(emit).not.toHaveBeenCalled();
+  });
+
+  it('chooses facing ports when unpinned nodes are stacked vertically', async () => {
+    const { c, props } = mount();
+    props.positions = { __input: { x: 10, y: 350 }, facts: { x: 10, y: 20 } }; await flush();
+    expect(c.flowEdges.value.find(e => e.target === 'facts')).toMatchObject({ sourceHandle: 'out-top', targetHandle: 'in-bottom' });
+  });
+
   it('adds a new route through a port gesture and removes only an explicitly selected connection', async () => {
     const { c, props, emit } = mount();
     props.definition = { ...definition(), steps: [...definition().steps, { id: 'report', kind: 'agent', task: 'Summarize' }] }; await flush();
@@ -91,8 +135,20 @@ describe('workflow canvas background workspace', () => {
   it('removes insertion affordances when repeat bodies bring the canvas to 200 nodes',async()=>{
     const{c,props,emit}=mount();props.definition={...definition(),steps:[{id:'batch',kind:'iteration',...defaultWorkflowRepeat('iteration')},...Array.from({length:198},(_,i)=>({id:`n${i}`,kind:'confirm' as const,prompt:'Confirm'}))]};await flush();
     expect(workflowNodeCount(props.definition)).toBe(200);expect(props.definition.steps).toHaveLength(199);expect(c.canAdd.value).toBe(false);expect(c.flowNodes.value.every(node=>!(node.data as {canInsert?:boolean}).canInsert)).toBe(true);
-    emit.mockClear();c.insertAfter('batch');expect(emit).not.toHaveBeenCalled();
+    emit.mockClear();c.insertOnEdge('batch', 'n0');expect(emit).not.toHaveBeenCalled();
     props.definition={...props.definition,steps:props.definition.steps.slice(0,-1)};await flush();expect(c.canAdd.value).toBe(true);
+  });
+
+  it('opens the chosen step for inspection and lets the same step be chosen again', () => {
+    const { c, emit } = mount();
+    const select = { value: 'facts' };
+    const event = { target: select } as unknown as Event;
+    c.navigateToStep(event);
+    expect(emit).toHaveBeenCalledWith('navigate', 'facts');
+    expect(select.value).toBe('');
+    select.value = 'facts';
+    c.navigateToStep(event);
+    expect(emit.mock.calls.filter(([name]) => name === 'navigate')).toHaveLength(2);
   });
 
   it('updates live activity without refitting, rearranging or changing the selected node', async () => {
@@ -151,7 +207,13 @@ describe('workflow canvas background workspace', () => {
       expect(node.x + node.width).toBeLessThanOrEqual(area.x + area.width);
       expect(node.y + node.height).toBeLessThanOrEqual(area.y + area.height);
     }
-    await c.arrange(); c.insertAfter('facts');
+    const initial = c.flowNodes.value.map(node => ({ ...node.position }));
+    await c.arrange(); c.insertOnEdge('facts', '__output');
+    const arranged = c.flowNodes.value.map(node => ({ ...node.position }));
+    expect(arranged).not.toEqual(initial);
+    props.run = { ...props.run!, updated_at: 3000 };
+    await flush();
+    expect(c.flowNodes.value.map(node => node.position)).toEqual(arranged);
     expect(emit).not.toHaveBeenCalled();
     expect(c.flowNodes.value.every(node => !(node as { draggable: boolean }).draggable)).toBe(true);
   });

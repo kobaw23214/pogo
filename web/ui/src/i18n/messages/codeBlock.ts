@@ -3,8 +3,8 @@ export default {
   messages: {
     "zh-CN": {
       lineCount: "{n} 行",
-      output: "output",
-      text: "text",
+      output: "输出",
+      text: "文本",
     },
     en: {
       lineCount: "{n} lines",

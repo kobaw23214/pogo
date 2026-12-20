@@ -41,10 +41,14 @@ func (g *childGate) fileAccessPrompt(cwd string) string {
 	if access == nil {
 		return ""
 	}
-	if access.FullAccess() {
-		return fmt.Sprintf("Inherited file access: the parent's full access currently allows ordinary project files throughout the account workspace %q, including sibling Agent projects. Relative paths still start from %q. Only tools actually granted to this child may run; an explore child remains read-only. Every tool call rechecks the parent's current policy.", access.Root, cwd)
+	guide := ""
+	if access.Workspace != nil {
+		guide = "\n" + tools.WorkspaceGuide + " Use the supplied relative paths for files, not a parent session's attachment IDs."
 	}
-	return fmt.Sprintf("Inherited file access: ordinary project files are limited to %q and explicit readable roots. The parent's current policy is checked again before every tool call.", cwd)
+	if access.FullAccess() {
+		return fmt.Sprintf("Inherited file access: the parent's full access currently allows ordinary project files throughout the account workspace %q, including sibling Agent projects. Relative paths still start from %q. Only tools actually granted to this child may run; an explore child remains read-only. Every tool call rechecks the parent's current policy.", access.Root, cwd) + guide
+	}
+	return fmt.Sprintf("Inherited file access: ordinary project files are limited to %q and explicit readable roots. The parent's current policy is checked again before every tool call.", cwd) + guide
 }
 
 // Review implements agent.ToolGate.

@@ -53,7 +53,7 @@ Windows 常规全量测试包含现有 POSIX / WSL、路径与 PTY 失败；Wind
 
 Kimi K3 分别承担存储、埋点、前端实现；埋点 Worker 在全量 Windows 检查后达到时间上限，由主 Agent 接手复核、补充异常与关联修复。GLM-5.3 运行既定 Linux 检查并汇总结果。主 Agent 检查真实退出码、JSONL 测试事件、关键代码与浏览器行为，未以 Worker 外层完成状态代替验收。
 
-完整本地证据目录：`C:/Users/14777/AppData/Local/Temp/pogo-mcp-phase2-20260921-031147/`。包括 `baseline.json`、`source-audit.json`、源码和 dist 备份、`linux-full.jsonl`、`linux-race.jsonl`、各检查的独立 `.exit`、前端检查日志、临时协议实例日志与构建产物。
+完整本地证据目录：`%USERPROFILE%/AppData/Local/Temp/pogo-mcp-phase2-20260921-031147/`。包括 `baseline.json`、`source-audit.json`、源码和 dist 备份、`linux-full.jsonl`、`linux-race.jsonl`、各检查的独立 `.exit`、前端检查日志、临时协议实例日志与构建产物。
 
 按开始时文件哈希比较，既有源码修改限于本阶段指定的 11 个文件；没有删除既有文件。新增监控包 / UI / 验收测试和文档单独列在审计清单中。已有工作区修改、既有删除状态与无关文件保持原样；没有提交 Git。内嵌前端更新保留已有哈希资产，最终 index 指向新构建。
 

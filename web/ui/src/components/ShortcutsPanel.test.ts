@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { webcrypto } from "node:crypto";
 import type { ComposerPart } from "@/agent/composerParts";
-import { effectScope, nextTick, reactive, watch, type Ref } from "vue";
+import { createSSRApp, defineComponent, effectScope, nextTick, reactive, watch, type Ref } from "vue";
+import { renderToString } from "vue/server-renderer";
 import { ShortcutsAPIError, type ShortcutSnapshot, type ShortcutsView } from "@/api/shortcuts";
 import { shortcutDraftSourceKey, type ShortcutDraftSource } from "@/agent/shortcutDraftSource";
+import type { ShortcutItemRow, ShortcutRow } from "@/agent/shortcutRows";
 
 const host = vi.hoisted(() => ({ list: vi.fn(), save: vi.fn(), assets: vi.fn(), resolveStarter: vi.fn(), success: vi.fn(), skills: vi.fn(), sourceKey: null as unknown, readSource: null as (() => unknown) | null, cleanups: [] as (() => void)[] }));
 vi.mock("vue", async original => {
@@ -20,16 +22,26 @@ vi.mock("@/api/client", async original => {
 vi.mock("./studio/StarterIconPicker.vue", () => ({ default: {} }));
 import ShortcutsPanel from "./ShortcutsPanel.vue";
 import ShortcutEditorDialog from "./ShortcutEditorDialog.vue";
+import { loadMath } from "./markdownMath";
 interface Controller {
   draftParts: Ref<ComposerPart[]>;
   uploading: Ref<boolean>;
-  view: Ref<ShortcutsView | null>; loading: Ref<boolean>; editing: Ref<boolean>; editingExisting: Ref<boolean>; saving: Ref<boolean>; saveError: Ref<string>; deleteError: Ref<string>; draft: Ref<ShortcutSnapshot>; contentMode: Ref<"edit" | "preview">; draftLanguage: Ref<string>; query: Ref<string>; visible: Ref<{ item: ShortcutSnapshot; titleSegments: { text: string; match: boolean }[]; previewSegments: { text: string; match: boolean }[] }[]>; deleteTarget: Ref<ShortcutSnapshot | null>; formError: Ref<string>;
+  view: Ref<ShortcutsView | null>; loading: Ref<boolean>; editing: Ref<boolean>; editingExisting: Ref<boolean>; saving: Ref<boolean>; saveError: Ref<string>; deleteError: Ref<string>; draft: Ref<ShortcutSnapshot>; contentMode: Ref<"edit" | "preview">; draftLanguage: Ref<string>; query: Ref<string>; rows: Ref<ShortcutRow[]>; deleteTarget: Ref<ShortcutSnapshot | null>; formError: Ref<string>;
+  previewMath: Ref<Map<string, string | null>>;
   resolveReference(id: string): Promise<ShortcutSnapshot>; openAdd(): void; openEdit(item: ShortcutSnapshot): void; insert(item: ShortcutSnapshot): void; importSourceDraft(): Promise<void>; saveDraft(): Promise<void>; askDelete(item: ShortcutSnapshot): void; remove(): Promise<void>;
 }
 const scopes: ReturnType<typeof effectScope>[] = [];
 const item = (id = "one", content = "原始资料"): ShortcutSnapshot => ({ id, title: `标题 ${id}`, content, icon: "" });
 const view = (agent_id = "agent-a", revision = 3, shortcuts = [item()]): ShortcutsView => ({ scope_id: "scope-" + agent_id, agent_id, revision, shortcuts });
+/** A shortcut's row of the panel's list, by position. */
+function itemRow(c: Controller, index: number): ShortcutItemRow { const row = c.rows.value[index]; if (row?.kind !== "item") throw new Error(`row ${index} is not a shortcut`); return row; }
 async function flush() { for (let i = 0; i < 6; i++) await Promise.resolve(); await nextTick(); }
+async function renderPanel(controller: Controller) {
+  // Keep the real panel/row template. Closed dialogs and action menus are
+  // unrelated to the preview, and the controller already has its HTTP data.
+  const closed = defineComponent({ render: () => null });
+  return renderToString(createSSRApp({ ...ShortcutsPanel, setup: () => ({ ...controller, ShortcutEditorDialog: closed, ConfirmDialog: closed, InformationPickerDialog: closed, PgMenu: closed, PgButton: closed, PgIconButton: closed }) }));
+}
 function mount(agentId = "agent-a", sessionId = "") {
   const props = reactive({ agentId, sessionId, disabled: false }); const emit = vi.fn();
   const scope = effectScope(); scopes.push(scope);
@@ -56,6 +68,33 @@ beforeEach(() => { vi.stubGlobal("window", { addEventListener: vi.fn(), removeEv
 afterEach(() => { for (const fn of host.cleanups.splice(0)) fn(); for (const scope of scopes.splice(0)) scope.stop(); vi.unstubAllGlobals(); });
 
 describe("Reference shortcut panel", () => {
+  it("shows delimiter-free TeX while KaTeX loads, then reactively typesets the row inline", async () => {
+    const { controller: c } = mount(); await flush();
+    c.view.value = view("agent-a", 1, [{ id: "math", title: "公式资料", content: String.raw`$$\frac{x}{y}$$ 与 $z^2$` }]);
+    expect(c.previewMath.value.get(String.raw`\frac{x}{y}`)).toBeNull();
+    const pending = await renderPanel(c);
+    expect(pending).toContain('class="preview-tex"'); expect(pending).toContain(String.raw`\frac{x}{y}`);
+    expect(pending).not.toContain("$$"); expect(pending).not.toContain('class="katex"');
+    await loadMath();
+    expect(c.previewMath.value.get(String.raw`\frac{x}{y}`)).toContain('class="katex"');
+    const rendered = await renderPanel(c);
+    expect(rendered).toContain('class="preview-math"'); expect(rendered).toContain('class="katex"');
+    expect(rendered).not.toContain("$$"); expect(rendered).not.toContain("katex-display");
+  });
+  it("escapes rejected TeX and keeps search marks and reference pieces alongside formulas", async () => {
+    await loadMath();
+    const { controller: c } = mount(); await flush();
+    c.view.value = view("agent-a", 1, [{ id: "math", title: "资料", content: "", parts: [
+      { type: "text", text: String.raw`**关键词** $$\frac{<script>$$` },
+      { type: "shortcut", shortcut_id: "child", title: "内层资料", text: "引用正文" },
+    ] }]);
+    const html = await renderPanel(c);
+    expect(html).toContain('class="preview-tex"'); expect(html).toContain("&lt;script&gt;"); expect(html).not.toContain("<script>");
+    expect(html).toMatch(/class="ref"[^>]*>内层资料<\/span>/); expect(html).not.toContain("$$");
+    c.query.value = "关键词";
+    const search = await renderPanel(c);
+    expect(search).toMatch(/<mark[^>]*>关键词<\/mark>/); expect(search).toContain('class="preview-tex"'); expect(search).not.toContain("$$");
+  });
   it("opens and saves the real shared editor on ordinary HTTP without dropping mixed references", async () => {
     expect(globalThis.crypto).not.toHaveProperty("randomUUID");
     const { controller: c } = mount("agent-a", "session-a"); await flush(); c.openAdd();
@@ -88,10 +127,10 @@ describe("Reference shortcut panel", () => {
     const source = { ...item("starter_source", "首页流程关键词"), source: "starter" as const };
     host.list.mockResolvedValueOnce({ ...view(), starter_shortcuts: [source] });
     const { controller: c, emit } = mount(); await flush();
-    expect(c.visible.value.map(entry => entry.item.id)).toEqual(["one", "starter_source"]);
+    expect(c.rows.value.map(row => row.key)).toEqual(["s:one", "s:starter_source"]);
     c.query.value = "关键词";
-    expect(c.visible.value).toHaveLength(1);
-    expect(c.visible.value[0].previewSegments.some(segment => segment.match && segment.text === "关键词")).toBe(true);
+    expect(c.rows.value).toHaveLength(1);
+    expect(itemRow(c, 0).preview.some(piece => piece.match && piece.text === "关键词")).toBe(true);
     c.askDelete(source); expect(c.deleteTarget.value).toBeNull();
     c.insert(source);
     expect(emit).toHaveBeenCalledWith("insert", expect.objectContaining({ id: source.id, source: "starter", content: source.content }));
@@ -193,16 +232,17 @@ describe("Reference shortcut panel", () => {
     const { controller: c } = mount(); await flush();
     c.view.value = view("agent-a", 1, [item("late", "前言".repeat(200) + " <script>检索[+]</script> 后文")]);
     c.query.value = "检索[+]";
-    expect(c.visible.value).toHaveLength(1);
-    expect(c.visible.value[0].previewSegments.some(part => part.match && part.text === "检索[+]")).toBe(true);
-    c.query.value = "does not exist"; expect(c.visible.value).toHaveLength(0);
-    c.query.value = ""; expect(c.visible.value).toHaveLength(1); expect(c.visible.value[0].previewSegments.every(part => !part.match)).toBe(true);
+    expect(c.rows.value).toHaveLength(1);
+    expect(itemRow(c, 0).preview.some(piece => piece.match && piece.text === "检索[+]")).toBe(true);
+    c.query.value = "does not exist"; expect(c.rows.value).toHaveLength(0);
+    c.query.value = ""; expect(c.rows.value).toHaveLength(1); expect(itemRow(c, 0).preview.every(piece => !piece.match)).toBe(true);
   });
   it("searches frozen nested and Office bodies while keeping unfiltered summaries compact", async () => {
     const { controller: c } = mount(); await flush();
     c.view.value = view("agent-a", 1, [{ id: "outer", title: "外层", content: "〔内层资料〕〔选区〕", parts: [{ type: "shortcut", shortcut_id: "inner", title: "内层", text: "深层独有检索", language: "text" }, { type: "office", office: { path: "uploads/a.xlsx", title: "a.xlsx", editor: "cell", text: "Office独有数据", canvas_version: "v1" } }] }]);
-    expect(c.visible.value[0].previewSegments.map(part => part.text).join("")).toBe("〔内层资料〕〔选区〕");
-    for (const query of ["深层独有", "Office独有"]) { c.query.value = query; expect(c.visible.value).toHaveLength(1); expect(c.visible.value[0].previewSegments.some(part => part.match && part.text === query)).toBe(true); }
+    // Unfiltered, the second line names what the shortcut holds; their bodies stay out of it.
+    expect(itemRow(c, 0).preview).toEqual([{ text: "内层", ref: true }, { text: "a.xlsx", ref: true }]);
+    for (const query of ["深层独有", "Office独有"]) { c.query.value = query; expect(c.rows.value).toHaveLength(1); expect(itemRow(c, 0).preview.some(piece => piece.match && piece.text === query)).toBe(true); }
   });
   it("inserts a detached saved snapshot without saving or sending anything", async () => {
     const { controller: c, emit } = mount(); await flush();
@@ -244,7 +284,7 @@ describe("Reference shortcut panel", () => {
   it("does not re-create an edited card deleted elsewhere and searches the full content", async () => {
     const { controller: c } = mount(); await flush(); c.openEdit(item()); c.view.value = view("agent-a", 9, [item("different", "埋在正文中的关键词")]);
     await c.saveDraft(); expect(host.save).not.toHaveBeenCalled(); expect(c.saveError.value).toBe("shortcuts.itemDeleted");
-    c.query.value = "关键词"; expect(c.visible.value.map(value => value.item.id)).toEqual(["different"]);
+    c.query.value = "关键词"; expect(c.rows.value.map(row => row.key)).toEqual(["s:different"]);
   });
   it("deletes by stable identity, preserves concurrent additions and blocks empty/oversize content", async () => {
     const { controller: c } = mount(); await flush(); c.askDelete(item()); c.view.value = view("agent-a", 10, [item("new"), item()]); await c.remove();

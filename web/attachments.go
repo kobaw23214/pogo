@@ -1,15 +1,16 @@
 // Session attachments: uploaded files land in the session's own workspace,
-// under uploads/, where the read tools can reach them (a path the session
+// under .pogo/uploads/, where the read tools can reach them (a path the session
 // already guards) and the file tree can show them. What an attachment is:
 // images the model may see natively, documents the docs skill parses, and
 // audio/video the browser can preview — the store's job is naming, validation
-// and the per-file metadata cache under uploads/.cache/ (hidden from listings).
+// and the per-file metadata cache under .pogo/uploads/.cache/ (hidden from listings).
 package web
 
 import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"io"
@@ -21,7 +22,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/yosukeno/pogo/internal/workspacepaths"
 	"github.com/yosukeno/pogo/prefs"
+	"github.com/yosukeno/pogo/tools"
 
 	_ "image/jpeg"
 	_ "image/png"
@@ -34,16 +37,17 @@ const (
 	// in effectiveAttachMaxMB.
 	attachMaxBytes = 25 << 20
 	// UploadsDir is the session-relative directory every attachment lands in.
-	UploadsDir = "uploads"
+	UploadsDir       = workspacepaths.UploadsDir
+	legacyUploadsDir = workspacepaths.LegacyUploadsDir
 	// attachCacheDir holds per-file metadata and description caches, hidden
 	// from the file tree the way .git is.
 	attachCacheDir = ".cache"
 )
 
-// attachTextExts are the document and text types the docs skill knows how to
-// read, plus the plain text a read tool handles without any skill. An upload
-// outside both lists is refused with the list, so a mis-aimed drag of a
-// 2 GB binary fails at the door with an explanation rather than inside a run.
+// attachDocExts are the document types the docs skill knows how to read.
+// An upload that no group's kind fits is refused with the allowlist, so a
+// mis-aimed drag of a 2 GB binary fails at the door with an explanation
+// rather than inside a run.
 var attachDocExts = map[string]string{
 	".pdf":  "pdf",
 	".doc":  "doc", // legacy OLE Word: read with antiword, not the docx scripts
@@ -57,12 +61,11 @@ var attachMediaExts = map[string]string{
 	".mp4": "video", ".webm": "video", ".mov": "video",
 }
 
-var attachTextExts = map[string]bool{
-	".txt": true, ".md": true, ".json": true, ".xml": true, ".html": true,
-	".htm": true, ".yaml": true, ".yml": true, ".log": true, ".ini": true,
-	".conf": true, ".py": true, ".go": true, ".js": true, ".ts": true,
-	".sh": true, ".sql": true,
-}
+// attachTextExts are the extensions an upload is read as text by: every one
+// of the text group's (attachGroups). It used to be a shorter list of its
+// own, so a .rs or a .toml the settings let through was refused a step later,
+// by a message that listed it among the allowed.
+var attachTextExts = groupExts("text")
 
 // imageExts maps a sniffed image content type to its storage extension; SVG
 // stays out (script-in-a-document, and no provider here accepts it). Gif and
@@ -77,8 +80,11 @@ var attachImageExts = map[string]string{
 }
 
 // attachGroups are the configurable classes the settings dialog offers. The
-// allowlist is a subset chosen by group toggles or per-extension. Text, code
-// and binaries are opt-in.
+// allowlist is a subset chosen by group toggles or per-extension. Every group
+// but binaries is on by default: text and code too since 2026-11-15
+// (walkthrough 9), a note, a log or a script being the files most often
+// handed over. An administrator can still turn any of them off; a saved
+// choice is a list of its own and does not follow the default.
 type AttachGroup struct {
 	ID   string   `json:"id"`
 	Exts []string `json:"exts"`
@@ -116,24 +122,27 @@ var attachGroups = []AttachGroup{
 
 // attachBinaryExts is the binary group as a set — the branch saveAttachment
 // classifies by (stored as-is, announced by path, no parsing).
-var attachBinaryExts = func() map[string]bool {
+var attachBinaryExts = groupExts("binary")
+
+// groupExts is one group's extensions as a set.
+func groupExts(id string) map[string]bool {
+	out := map[string]bool{}
 	for _, g := range attachGroups {
-		if g.ID == "binary" {
-			out := make(map[string]bool, len(g.Exts))
+		if g.ID == id {
 			for _, e := range g.Exts {
 				out[e] = true
 			}
-			return out
 		}
 	}
-	return nil
-}()
+	return out
+}
 
-// defaultAttachExts is the allowlist with no override: image, office and media.
+// defaultAttachExts is the allowlist with no override: every group but the
+// binaries.
 func defaultAttachExts() []string {
 	var out []string
 	for _, g := range attachGroups {
-		if g.ID == "image" || g.ID == "office" || g.ID == "media" {
+		if g.ID != "binary" {
 			out = append(out, g.Exts...)
 		}
 	}
@@ -241,7 +250,8 @@ func effectiveAttachMaxMB(override int) int {
 // AttachmentMeta is what the composer learns about an upload and what the
 // transcript's file blocks carry.
 type AttachmentMeta struct {
-	// Path is session-workspace relative ("uploads/report.docx") — the one
+	AttachmentID string `json:"attachment_id,omitempty"`
+	// Path is session-workspace relative (".pogo/uploads/report.docx") — the one
 	// spelling the read tools, the file tree and the message note all share.
 	Path string `json:"path"`
 	Name string `json:"name"`
@@ -297,13 +307,17 @@ func sanitizeRelDir(dir string) (string, error) {
 
 // saveAttachment validates and stores one upload in the session's workspace.
 // The name is sanitised to a single path element; subdir (already sanitised,
-// "" for a flat upload) is the folder tree under uploads/ the file keeps —
+// "" for a flat upload) is the folder tree under .pogo/uploads/ the file keeps —
 // folder uploads preserve their structure rather than flattening, because a
 // workspace that can ls a tree beats 200 colliding files named main.go. A
 // collision gets a numeric suffix rather than an overwrite, because two
 // uploads named "报告.docx" in one session are two different files the user
 // meant to keep.
-func saveAttachment(cwd, subdir, name, mime string, allowed map[string]bool, maxBytes int64, r io.Reader) (AttachmentMeta, error) {
+func saveAttachment(files *tools.Files, cwd, subdir, name, mime string, allowed map[string]bool, maxBytes int64, r io.Reader) (AttachmentMeta, error) {
+	return saveSessionAttachment(files, "", cwd, subdir, name, mime, allowed, maxBytes, r)
+}
+
+func saveSessionAttachment(files *tools.Files, sid, cwd, subdir, name, mime string, allowed map[string]bool, maxBytes int64, r io.Reader) (AttachmentMeta, error) {
 	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
 	if err != nil {
 		return AttachmentMeta{}, err
@@ -323,17 +337,37 @@ func saveAttachment(cwd, subdir, name, mime string, allowed map[string]bool, max
 	if subdir != "" {
 		dir = filepath.Join(dir, filepath.FromSlash(subdir))
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	// The directory is a path in the workspace, and a command of the
+	// conversation's own can have left a symbolic link anywhere on it. Followed,
+	// the upload would be written wherever the link leads, with the server's
+	// permissions: checked before anything is created, links followed.
+	if !tools.Confined(cwd, dir) {
+		return AttachmentMeta{}, errUploadsOutside
+	}
+	// Through files: with handles, a directory swapped for a link after the
+	// check above leads nowhere outside (Session.filesAt).
+	if err := files.MkdirAll(dir, 0o755); err != nil {
 		return AttachmentMeta{}, err
 	}
+	// Lstat, and a create that fails on anything already there: a link left
+	// under the name, dangling or not, is a name taken, never a place to
+	// write through.
 	final := base + ext
 	for i := 2; ; i++ {
-		if _, err := os.Stat(filepath.Join(dir, final)); os.IsNotExist(err) {
+		if _, err := files.Lstat(filepath.Join(dir, final)); os.IsNotExist(err) {
 			break
 		}
 		final = fmt.Sprintf("%s-%d%s", base, i, ext)
 	}
-	if err := os.WriteFile(filepath.Join(dir, final), data, 0o644); err != nil {
+	f, err := files.OpenFile(filepath.Join(dir, final), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return AttachmentMeta{}, err
+	}
+	_, err = f.Write(data)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
 		return AttachmentMeta{}, err
 	}
 	meta.Name = final
@@ -343,6 +377,9 @@ func saveAttachment(cwd, subdir, name, mime string, allowed map[string]bool, max
 	// same content anywhere in the session share one description cache.
 	sum := sha256.Sum256(data)
 	cacheMeta(sum, cwd, meta)
+	if sid != "" {
+		meta.AttachmentID = attachmentRefID(sid, meta.Path, sum)
+	}
 	return meta, nil
 }
 
@@ -394,51 +431,80 @@ func classifyAttachmentData(name string, data []byte, allowed, textExts map[stri
 // cosmetic (the file works; only previews lose a dimension), so they are
 // swallowed — same trade as the description cache.
 func cacheMeta(sum [32]byte, cwd string, meta AttachmentMeta) {
-	dir := filepath.Join(cwd, UploadsDir, attachCacheDir)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return
-	}
 	raw, err := json.Marshal(meta)
 	if err != nil {
 		return
 	}
-	_ = os.WriteFile(filepath.Join(dir, hex.EncodeToString(sum[:])+".json"), raw, 0o644)
+	// Through the working directory's handle, as a new file renamed into
+	// place: neither .cache nor the entry's own name is a link the write
+	// follows (uploads_gc.go).
+	_ = writeWorkspaceCache(cwd, path.Join(UploadsDir, attachCacheDir, hex.EncodeToString(sum[:])+".json"), raw)
 }
+
+// errUploadsOutside refuses an upload whose directory leads out of the
+// workspace through a symbolic link.
+var errUploadsOutside = errors.New("附件目录经过符号链接通到了工作区之外，无法保存；请把它恢复成工作区里的普通目录")
 
 // attachAbs resolves a session-relative attachment path to an absolute one,
 // refusing anything that tries to leave the workspace — the same coarse
 // sandbox the file tools apply, arrived at from the upload side.
+//
+// That includes leaving it through a symbolic link, as the file tools' guard
+// does. The path was only checked by its spelling: a link a command of the
+// conversation's own left in the workspace ("uploads/x.png" pointing at
+// another account's picture, or "uploads" itself pointing at another
+// account's directory) was followed by everything that reads an attachment —
+// a picture was sent to the model whole, a file was described or copied into
+// a room — and by the clean-up that deletes one.
 func attachAbs(cwd, rel string) (string, error) {
-	clean := path.Clean("/" + rel)
-	clean = strings.TrimPrefix(clean, "/")
-	if clean == "" || strings.HasPrefix(clean, "..") {
-		return "", fmt.Errorf("bad attachment path %q", rel)
+	clean, err := attachRel(rel)
+	if err != nil {
+		return "", err
 	}
 	abs := filepath.Join(cwd, filepath.FromSlash(clean))
 	// Belt over braces: the join above is already inside cwd.
-	if !withinRoot(cwd, abs) {
+	if !withinRoot(cwd, abs) || !tools.Confined(cwd, abs) {
 		return "", fmt.Errorf("attachment escapes the workspace: %q", rel)
 	}
 	return abs, nil
 }
 
-// attachmentURL is the bytes' content hash, used only to key description
-// caches — attachments are addressed by path everywhere else.
-func attachmentHash(cwd, rel string) (string, error) {
-	abs, err := attachAbs(cwd, rel)
+// attachRel is a session-relative attachment path in its one clean spelling:
+// slash-separated, with no way up out of the working directory.
+func attachRel(rel string) (string, error) {
+	clean := path.Clean("/" + rel)
+	clean = strings.TrimPrefix(clean, "/")
+	if clean == "" || strings.HasPrefix(clean, "..") {
+		return "", fmt.Errorf("bad attachment path %q", rel)
+	}
+	return clean, nil
+}
+
+// attachmentHash is the hexadecimal content hash used by description caches.
+func attachmentHash(files *tools.Files, cwd, rel string) (string, error) {
+	sum, err := attachmentDigest(files, cwd, rel)
 	if err != nil {
 		return "", err
 	}
-	f, err := os.Open(abs)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func attachmentDigest(files *tools.Files, cwd, rel string) (sum [32]byte, err error) {
+	abs, err := attachAbs(cwd, rel)
 	if err != nil {
-		return "", err
+		return sum, err
+	}
+	f, err := files.Open(abs)
+	if err != nil {
+		return sum, err
 	}
 	defer f.Close()
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
-		return "", err
+		return sum, err
 	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	h.Sum(sum[:0])
+	return sum, nil
 }
 
 // withinRoot reports whether p is root or inside it, on the same clean-join
@@ -464,7 +530,7 @@ func sanitizeName(s string) string {
 	}, s)
 	s = strings.TrimLeft(s, ".")
 	if len(s) > 80 {
-		s = s[:80]
+		s = strings.ToValidUTF8(s[:80], "")
 	}
 	return s
 }
@@ -526,7 +592,7 @@ func fileKindByExt(ext string) string {
 // --- HTTP ---
 
 // handleSessionAttach accepts one file under multipart field "file" and lands
-// it in the session's workspace uploads/. The session is the scope: a file
+// it in the session's workspace .pogo/uploads/. The session is the scope: a file
 // uploaded into one conversation belongs to that conversation's working
 // directory, where its read tools and file tree already operate.
 func (s *Server) handleSessionAttach(w http.ResponseWriter, r *http.Request) {
@@ -565,7 +631,7 @@ func (s *Server) handleSessionAttach(w http.ResponseWriter, r *http.Request) {
 	}
 	defer f.Close()
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
-	// "dir" is the folder-tree half of a folder upload (uploads/<dir>/<file>);
+	// "dir" is the folder-tree half of a folder upload (.pogo/uploads/<dir>/<file>);
 	// absent for a plain one. It is client-supplied path material, so it goes
 	// through sanitizeRelDir before anything is joined to it — the per-request
 	// gate the traversal CVEs in other upload stacks were missing.
@@ -575,8 +641,10 @@ func (s *Server) handleSessionAttach(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	meta, err := saveAttachment(sess.cwd, subdir, fhs[0].Filename, fhs[0].Header.Get("Content-Type"),
+	files := sess.filesAt(sess.cwd)
+	meta, err := saveSessionAttachment(files, sess.ID, sess.cwd, subdir, fhs[0].Filename, fhs[0].Header.Get("Content-Type"),
 		effectiveAttachExts(p.AttachmentExts), maxBytes, f)
+	files.Close()
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -584,6 +652,9 @@ func (s *Server) handleSessionAttach(w http.ResponseWriter, r *http.Request) {
 	// The ledger is how Delete attributes this file to the session even if it
 	// never reaches a message; sent attachments the transcript remembers too.
 	noteSessionUpload(sess.cwd, sess.ID, meta.Path)
+	// A group conversation also remembers who uploaded it: a chat line may
+	// only take back with it the files its author brought.
+	sess.noteRoomUpload(meta.Path, callerName(r))
 	if err := sess.registerManagedOfficeAttachment(meta.Path); err != nil {
 		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("附件已保存，但文档修改登记尚未完成，请重新读取附件列表后重试：%w", err))
 		return
@@ -609,6 +680,12 @@ func (s *Server) handleSessionAttachments(w http.ResponseWriter, r *http.Request
 	}
 	refs, _ := sessionUploadRefs(sess.Path())
 	paths := append(refs, sessionUploadLedger(sess.cwd, sess.ID)...)
+	// Expose the version actually sent, without re-hashing every attachment
+	// on every listing. read verifies those bytes again on use.
+	ids := make(map[string]string)
+	for _, ref := range sess.ReadAttachments() {
+		ids[ref.Path] = ref.ID
+	}
 	seen := map[string]bool{}
 	list := []AttachmentMeta{}
 	for _, rel := range paths {
@@ -616,10 +693,11 @@ func (s *Server) handleSessionAttachments(w http.ResponseWriter, r *http.Request
 			continue
 		}
 		seen[rel] = true
-		meta, ok := attachmentMetaFor(sess.cwd, rel)
+		meta, ok := sess.attachmentMeta(rel)
 		if !ok {
 			continue
 		}
+		meta.AttachmentID = ids[rel]
 		list = append(list, meta)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"attachments": list})
@@ -629,12 +707,12 @@ func (s *Server) handleSessionAttachments(w http.ResponseWriter, r *http.Request
 // filesystem: size and mtime from stat, kind from the same extension tables
 // saveAttachment classifies with. Image pixel dimensions stay uncached reads
 // the listing does not need — the composer thumbnails by path regardless.
-func attachmentMetaFor(cwd, rel string) (AttachmentMeta, bool) {
+func attachmentMetaFor(files *tools.Files, cwd, rel string) (AttachmentMeta, bool) {
 	abs, err := attachAbs(cwd, rel)
 	if err != nil {
 		return AttachmentMeta{}, false
 	}
-	st, err := os.Stat(abs)
+	st, err := files.Stat(abs)
 	if err != nil || st.IsDir() {
 		return AttachmentMeta{}, false
 	}

@@ -612,3 +612,17 @@ func TestInboxIsolationAndInvalidInput(t *testing.T) {
 		t.Fatal("ordinary paths must remain text", err)
 	}
 }
+
+func TestInboxStartFailureNoteCarriesReason(t *testing.T) {
+	if got := inboxStartFailureNote(nil); got != "尚未开始执行，请点击发送重试。" {
+		t.Fatalf("nil error note = %q", got)
+	}
+	got := inboxStartFailureNote(errors.New("Skill 配置尚未同步：private storage must not traverse symlinks"))
+	if !strings.Contains(got, "private storage must not traverse symlinks") || !strings.HasSuffix(got, "请点击发送重试。") {
+		t.Fatalf("note lost the reason: %q", got)
+	}
+	long := inboxStartFailureNote(errors.New(strings.Repeat("长", 1000)))
+	if n := len([]rune(long)); n > 330 {
+		t.Fatalf("note not bounded: %d runes", n)
+	}
+}

@@ -49,3 +49,20 @@ func (t *informationProtectedFileTool) Execute(ctx context.Context, raw json.Raw
 	}
 	return t.Tool.Execute(ctx, raw)
 }
+
+// Preimage keeps the library out of a write's preview as Execute keeps it out
+// of the write: a file there is not one a write replaces.
+func (t *informationProtectedFileTool) Preimage(path string, limit int) (string, bool) {
+	inner, ok := t.Tool.(Preimager)
+	if !ok {
+		return "", false
+	}
+	target := path
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(t.cwd, target)
+	}
+	if within(filepath.Clean(target), filepath.Clean(t.root)) || within(canonical(target), canonical(t.root)) {
+		return "", false
+	}
+	return inner.Preimage(path, limit)
+}

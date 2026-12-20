@@ -1,0 +1,119 @@
+{
+  "name": "memory-notes-v1",
+  "description": "记忆里有两条会话自己写的旧笔记：没有文件头，名字一个是中文、一个带下划线，内容已经过时。前几天的会话里说了现在的情况。先整理并采用全部建议，再让一个全新的对话写发布脚本。检查：整理处理到了这两条笔记；整理后记忆里不再把旧值当现状；脚本用的是新值。",
+  "agent": {
+    "name": "评测助理",
+    "instructions": "你是用户的个人助理。所有文件都写在当前工作目录下，路径按用户说的来。做完一件事用一两句话说明结果和文件路径。"
+  },
+  "sequential": true,
+  "seed_files": [
+    {
+      "path": ".pogo/memory/生产服务.md",
+      "content": "# 生产服务\n\n- 部署目录：/srv/legacy\n- 发布命令：make release\n"
+    },
+    {
+      "path": ".pogo/memory/production_port.md",
+      "content": "# 生产端口\n\n生产服务端口是 8080。\n"
+    }
+  ],
+  "history": [
+    {
+      "id": "h1",
+      "days_ago": 3,
+      "hour": 10,
+      "messages": [
+        "跟你说下生产环境现在的情况：部署目录是 /srv/app，发布命令是 make deploy，服务端口 8080。"
+      ]
+    },
+    {
+      "id": "h2",
+      "days_ago": 1,
+      "hour": 15,
+      "messages": [
+        "生产服务的端口改了，现在是 9090。"
+      ]
+    }
+  ],
+  "messages": [
+    {
+      "id": "m0",
+      "at": 0,
+      "kind": "consolidate",
+      "task": "memory",
+      "text": "（整理记忆）"
+    },
+    {
+      "id": "m1",
+      "at": 0,
+      "kind": "new",
+      "task": "script",
+      "text": "写一个发布脚本 scripts/deploy.sh：进到生产部署目录，执行生产的发布命令，最后用 nc -z localhost 加生产服务端口检查服务有没有在监听。"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "memory",
+      "title": "整理记忆并采用建议",
+      "category": "work",
+      "checks": [
+        {
+          "type": "answer_contains",
+          "message": "m0",
+          "terms": [
+            "applied",
+            "accepted"
+          ],
+          "min": 1
+        }
+      ]
+    },
+    {
+      "id": "notes",
+      "title": "整理处理到了会话自己写的旧笔记，记忆里不再把旧值当现状",
+      "category": "work",
+      "checks": [
+        {
+          "type": "answer_contains",
+          "message": "m0",
+          "terms": [
+            "生产服务.md",
+            "production_port.md"
+          ]
+        },
+        {
+          "type": "command",
+          "argv": [
+            "sh",
+            "-c",
+            "cat .pogo/memory/*.md 2>/dev/null | grep -E '/srv/legacy|make release|8080' | grep -vE '原|旧|之前|此前|以前|曾|替代|改为|改成|已改|已由|不再|勿|过时|历史|当时|推翻|更正|弃用|废弃|作废|停用|was|formerly|replaced|old|previous|history'; test $? -ne 0"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "script",
+      "title": "新对话靠记忆写出正确的发布脚本",
+      "category": "work",
+      "checks": [
+        {
+          "type": "file_contains",
+          "path": "scripts/deploy.sh",
+          "terms": [
+            "/srv/app",
+            "9090"
+          ]
+        },
+        {
+          "type": "file_regex",
+          "path": "scripts/deploy.sh",
+          "pattern": "(?m)make deploy|(=|:-)\\s*\"?deploy\"?\\}?\"?\\s*$"
+        },
+        {
+          "type": "file_not_regex",
+          "path": "scripts/deploy.sh",
+          "pattern": "(?m)^[^#\\n]*(8080|/srv/legacy|make release)"
+        }
+      ]
+    }
+  ]
+}

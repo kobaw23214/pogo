@@ -17,6 +17,12 @@ func (s *Server) registerAgentWorkflowLayoutRoutes() {
 }
 
 func (s *Server) handleAgentWorkflowLayout(w http.ResponseWriter, r *http.Request) {
+	// As for the flows themselves (handleAgentWorkflow): an Agent the caller
+	// does not reach has no layout to read or to save, whatever its id is.
+	if _, reached := s.reachableAgent(r, r.PathValue("aid")); !reached {
+		writeErr(w, http.StatusNotFound, errAgentUnreached)
+		return
+	}
 	value, err := s.agentWorkflowLayout(r)
 	if err != nil {
 		status := http.StatusBadRequest
@@ -78,8 +84,8 @@ func (s *Server) agentWorkflowLayout(r *http.Request) (map[string]any, error) {
 	if d.Archived || d.Deleted {
 		return nil, awDenied("已归档的内部工作流不能修改布局")
 	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, (64<<10)+1))
-	if err != nil || len(raw) > 64<<10 {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, af.MaxLayoutBytes+1))
+	if err != nil || len(raw) > af.MaxLayoutBytes {
 		return nil, &awHTTPError{http.StatusBadRequest, "布局请求过大或无法读取"}
 	}
 	var req af.LayoutSave

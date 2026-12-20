@@ -17,7 +17,7 @@ describe("shared tool header", () => {
     const html = await renderHeader(presentToolCall(call));
     expect(html).toContain('data-tool-kind="read"');
     expect(html).toContain('data-tool-state="running"');
-    expect(html).toContain("读取文件"); expect(html).toContain("文件.txt"); expect(html).toContain("执行中");
+    expect(html).toContain(">读取<"); expect(html).toContain("文件.txt"); expect(html).toContain("执行中");
     expect(html).toContain("<svg"); expect(html).not.toContain("aria-expanded");
   });
 
@@ -61,17 +61,33 @@ describe("shared tool header", () => {
   it("renders the same header in a tool call and retains citation anchors and its result", async () => {
     const settled = { ...call, running: false, result: { call_id: call.callId, text: "saved output", duration_ms: 20, source: { label: "S1" } } } as TimelineCall;
     const html = await renderToString(createSSRApp({ render: () => h(ToolCall, { call: settled, runActive: false }) }).use(i18n));
-    expect(html).toContain('data-cite="S1"'); expect(html).toContain('data-tool-kind="read"'); expect(html).toContain("20ms"); expect(html).toContain("saved output");
+    expect(html).toContain('data-cite="S1"'); expect(html).toContain('data-tool-kind="read"'); expect(html).not.toContain("20ms"); expect(html).toContain("saved output");
     const bodyOnly = await renderToString(createSSRApp({ render: () => h(ToolCall, { call: settled, runActive: false, headerless: true }) }).use(i18n));
     expect(bodyOnly).not.toContain("tool-call-header"); expect(bodyOnly).toContain("saved output");
   });
 
-  it("makes file tool paths open in the workspace without linking other arguments", async () => {
-    const editCall: TimelineCall = { callId: "edit-1", name: "edit", args: { path: "artifacts/html-demo.html" }, running: false, orphaned: false };
-    const html = await renderToString(createSSRApp({ render: () => h(ToolCall, { call: editCall, runActive: false }) }).use(i18n));
+  it.each(["write", "edit"])("links the path after a successful %s", async name => {
+    const fileCall: TimelineCall = { callId: "file-1", name, args: { path: "artifacts/html-demo.html" }, running: false, orphaned: false, result: { call_id: "file-1", text: "File saved" } };
+    const html = await renderToString(createSSRApp({ render: () => h(ToolCall, { call: fileCall, runActive: false }) }).use(i18n));
     expect(html).toContain('data-open-file="artifacts/html-demo.html"');
     expect(html).toContain("在工作区打开 artifacts/html-demo.html");
+  });
 
+  it.each<[string, Partial<TimelineCall>]>([
+    ["before execution", {}],
+    ["while waiting for approval", { gate: { gate_id: "approval", call_id: "write-1", tool: "write", deadline: 60000 } }],
+    ["while running", { running: true }],
+    ["after interruption", { orphaned: true }],
+    ["after failure", { result: { call_id: "write-1", text: "Write failed", is_error: true } }],
+    ["after denial", { result: { call_id: "write-1", text: "The user rejected this call", is_error: true } }],
+  ])("shows a write path as plain text %s", async (_label, state) => {
+    const writeCall: TimelineCall = { callId: "write-1", name: "write", args: { path: "artifacts/html-demo.html" }, running: false, orphaned: false, ...state };
+    const html = await renderToString(createSSRApp({ render: () => h(ToolCall, { call: writeCall, runActive: true, layered: true }) }).use(i18n));
+    expect(html).toContain("artifacts/html-demo.html");
+    expect(html).not.toContain("data-open-file");
+  });
+
+  it("keeps command arguments unlinked", async () => {
     const bashCall: TimelineCall = { callId: "bash-1", name: "bash", args: { command: "pwd" }, running: false, orphaned: false };
     const bash = await renderToString(createSSRApp({ render: () => h(ToolCall, { call: bashCall, runActive: false }) }).use(i18n));
     expect(bash).not.toContain("data-open-file");

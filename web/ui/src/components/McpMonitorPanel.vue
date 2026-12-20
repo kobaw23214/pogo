@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { vTip } from "@/components/base/tip";
 import { getLocale } from "@/i18n";
 // MCP call monitor panel ("调用监控"), embedded by SettingsDialog as its own
 // sheet. Unlike the legacy inbound HTTP diagnostics (McpLogsPanel), this page
@@ -14,7 +15,7 @@ import { getLocale } from "@/i18n";
 // as success.
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { Refresh } from "@element-plus/icons-vue";
+import { Refresh } from "@/components/icons/lineIcons";
 import { api } from "@/api/client";
 import {
   asMonitorBridge,
@@ -450,7 +451,7 @@ onBeforeUnmount(() => {
         v-model="filter.direction"
         :empty-values="[null, undefined]"
         size="small"
-        style="width: 150px"
+        style="width: 170px"
         :aria-label="t('mcpMonitor.colDirection')"
         @change="refresh"
       >
@@ -461,7 +462,7 @@ onBeforeUnmount(() => {
       <el-select
         v-model="filter.window"
         size="small"
-        style="width: 130px"
+        style="width: 160px"
         :aria-label="t('mcpMonitor.timeWindow')"
         data-testid="mcp-time-window"
         @change="refresh"
@@ -472,7 +473,7 @@ onBeforeUnmount(() => {
         v-model="filter.status"
         :empty-values="[null, undefined]"
         size="small"
-        style="width: 120px"
+        style="width: 150px"
         :aria-label="t('mcpMonitor.colStatus')"
         data-testid="mcp-status-filter"
         @change="refresh"
@@ -512,7 +513,7 @@ onBeforeUnmount(() => {
         v-model="filter.entrypoint"
         :empty-values="[null, undefined]"
         size="small"
-        style="width: 130px"
+        style="width: 170px"
         :aria-label="t('mcpMonitor.fEntrypoint')"
         @change="refresh"
       >
@@ -605,9 +606,9 @@ onBeforeUnmount(() => {
           <span class="mm-row-main">
           <span class="mm-time">{{ fmtTime(call.started_at) }}</span>
           <span class="mm-direction" :class="call.direction">{{ directionLabel(call.direction) }}</span>
-          <span class="mm-server" :title="call.server"><McpMatchText :text="field(call.server)" :queries="highlightQueries('server')" /></span>
-          <span class="mm-tool" :title="call.tool || call.wire_tool"><McpMatchText :text="field(call.tool || call.wire_tool)" :queries="highlightQueries('tool')" /></span>
-          <span v-if="scope === 'global'" class="mm-agent" :class="{ unknown: !call.agent_id }" :title="call.agent_id || t('mcpMonitor.agentUnknownHint')"><McpMatchText :text="agentLabel(call)" :queries="highlightQueries()" /></span>
+          <span class="mm-server" v-tip="call.server"><McpMatchText :text="field(call.server)" :queries="highlightQueries('server')" /></span>
+          <span class="mm-tool" v-tip="call.tool || call.wire_tool"><McpMatchText :text="field(call.tool || call.wire_tool)" :queries="highlightQueries('tool')" /></span>
+          <span v-if="scope === 'global'" class="mm-agent" :class="{ unknown: !call.agent_id }" v-tip="call.agent_id || t('mcpMonitor.agentUnknownHint')"><McpMatchText :text="agentLabel(call)" :queries="highlightQueries()" /></span>
           <span class="mm-status" :class="statusClass(call.status)">
             {{ statusLabel(call.status) }}
           </span>
@@ -616,10 +617,10 @@ onBeforeUnmount(() => {
           </span>
           <span class="mm-spacer" />
           <span class="mm-duration">{{ durationText(call) }}</span>
-          <span class="mm-client" :title="clientSessionText(call)"><McpMatchText :text="clientSessionText(call)" :queries="highlightQueries()" /></span>
+          <span class="mm-client" v-tip="clientSessionText(call)"><McpMatchText :text="clientSessionText(call)" :queries="highlightQueries()" /></span>
           </span>
           <span v-if="matchingContext(call).length" class="mm-match-context" data-testid="mcp-match-context"><span v-for="text in matchingContext(call)" :key="text"><McpMatchText :text="text" :queries="highlightQueries()" /></span></span>
-          <span v-if="mcpCallFailed(call)" class="mm-row-reason" data-testid="mcp-error-summary" :title="failureSummary(call)"><span class="mm-reason-text"><McpMatchText :text="failureSummary(call)" :queries="highlightQueries()" /></span><code v-if="call.error_code" class="mm-reason-code"><McpMatchText :text="call.error_code" :queries="highlightQueries()" /></code></span>
+          <span v-if="mcpCallFailed(call)" class="mm-row-reason" data-testid="mcp-error-summary" v-tip="failureSummary(call)"><span class="mm-reason-text"><McpMatchText :text="failureSummary(call)" :queries="highlightQueries()" /></span><code v-if="call.error_code" class="mm-reason-code"><McpMatchText :text="call.error_code" :queries="highlightQueries()" /></code></span>
         </button>
         <div v-if="calls.length" class="mm-list-foot">
           <span v-if="stats" class="mm-total">{{ t("mcpMonitor.listTotal", { total: stats.total }) }}</span>
@@ -702,11 +703,11 @@ onBeforeUnmount(() => {
 }
 .mm-subtitle {
   margin: 0;
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--el-text-color-secondary);
 }
 .mm-groups {
-  font-size: 12px;
+  font-size: 0.75rem;
   summary { cursor: pointer; padding: 4px 0; }
   table { width: 100%; border-collapse: collapse; text-align: left; }
   th, td { padding: 3px 8px; border-bottom: 1px solid var(--el-border-color-lighter); }
@@ -722,22 +723,22 @@ onBeforeUnmount(() => {
   flex-direction: column;
   padding: 6px 10px;
   border: 1px solid var(--el-border-color-lighter);
-  border-radius: 6px;
+  border-radius: var(--pg-radius-tag);
   min-width: 72px;
 }
 .mm-stat-label {
-  font-size: 11px;
+  font-size: var(--pg-font-note);
   color: var(--el-text-color-secondary);
 }
 .mm-stat-value {
-  font-size: 15px;
+  font-size: 0.9375rem;
   font-weight: 600;
-  &.running { color: var(--el-color-primary); }
-  &.ok { color: var(--el-color-success); }
-  &.error { color: var(--el-color-danger); }
+  &.running { color: var(--pg-accent-text); }
+  &.ok { color: var(--pg-success-text); }
+  &.error { color: var(--pg-danger-text); }
 }
 .mm-notice {
-  font-size: 12px;
+  font-size: 0.75rem;
   padding: 4px 8px;
   border-radius: 4px;
   background: var(--el-color-info-light-9);
@@ -755,22 +756,22 @@ onBeforeUnmount(() => {
 }
 .mm-spacer { flex: 1; }
 .mm-auto {
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--el-text-color-secondary);
 }
 .mm-corr {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 12px;
-  color: var(--el-color-primary);
+  font-size: 0.75rem;
+  color: var(--pg-accent-text);
 }
 .mm-error {
-  font-size: 12px;
+  font-size: 0.75rem;
   padding: 6px 8px;
   border-radius: 4px;
   background: var(--el-color-danger-light-9);
-  color: var(--el-color-danger);
+  color: var(--pg-danger-text);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -795,10 +796,10 @@ onBeforeUnmount(() => {
   padding: 24px 0;
   text-align: center;
   color: var(--el-text-color-secondary);
-  font-size: 13px;
+  font-size: 0.8125rem;
 }
 .mm-empty-hint {
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--el-text-color-secondary);
 }
 .mm-row {
@@ -812,7 +813,7 @@ onBeforeUnmount(() => {
   border-radius: 4px;
   background: transparent;
   font: inherit;
-  font-size: 12px;
+  font-size: 0.75rem;
   text-align: left;
   cursor: pointer;
   color: var(--el-text-color-primary);
@@ -822,8 +823,8 @@ onBeforeUnmount(() => {
 .mm-row-main { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .mm-row-reason { display: flex; align-items: flex-start; gap: 8px; min-width: 0; color: var(--el-text-color-regular); line-height: 1.55; }
 .mm-reason-text { flex: 1; min-width: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
-.mm-reason-code { flex: 0 1 auto; max-width: 42%; font-size: 10px; color: var(--el-color-danger); overflow-wrap: anywhere; }
-.mm-match-context { display: flex; flex-wrap: wrap; gap: 3px 10px; color: var(--el-text-color-secondary); font-size: 11px; overflow-wrap: anywhere; }
+.mm-reason-code { flex: 0 1 auto; max-width: 42%; font-size: var(--pg-font-note); color: var(--pg-danger-text); overflow-wrap: anywhere; }
+.mm-match-context { display: flex; flex-wrap: wrap; gap: 3px 10px; color: var(--el-text-color-secondary); font-size: var(--pg-font-note); overflow-wrap: anywhere; }
 .mm-match-context > span { min-width: 0; }
 .mm-time {
   flex-shrink: 0;
@@ -834,7 +835,7 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
   padding: 0 6px;
   border-radius: 3px;
-  font-size: 11px;
+  font-size: var(--pg-font-note);
   &.inbound { background: var(--el-color-success-light-9); color: var(--el-color-success-dark-2); }
   &.outbound { background: var(--el-color-primary-light-9); color: var(--el-color-primary-dark-2); }
 }
@@ -848,7 +849,7 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
   padding: 0 6px;
   border-radius: 3px;
-  font-size: 11px;
+  font-size: var(--pg-font-note);
   &.ok { background: var(--el-color-success-light-9); color: var(--el-color-success-dark-2); }
   &.running { background: var(--el-color-primary-light-9); color: var(--el-color-primary-dark-2); }
   &.error, &.timeout { background: var(--el-color-danger-light-9); color: var(--el-color-danger-dark-2); }
@@ -856,8 +857,8 @@ onBeforeUnmount(() => {
 }
 .mm-running-badge {
   flex-shrink: 0;
-  font-size: 11px;
-  color: var(--el-color-primary);
+  font-size: var(--pg-font-note);
+  color: var(--pg-accent-text);
 }
 .mm-duration {
   flex-shrink: 0;
@@ -878,11 +879,11 @@ onBeforeUnmount(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--el-color-primary);
+  color: var(--pg-accent-text);
   &.unknown { color: var(--el-text-color-placeholder); }
 }
 .mm-agent-id { display: block; margin-top: 3px; color: var(--el-text-color-secondary); overflow-wrap: anywhere; }
-.mm-technical summary { cursor: pointer; color: var(--el-text-color-secondary); font-size: 12px; padding: 10px 0; }
+.mm-technical summary { cursor: pointer; color: var(--el-text-color-secondary); font-size: 0.75rem; padding: 10px 0; }
 .mm-list-foot {
   display: flex;
   align-items: center;
@@ -890,7 +891,7 @@ onBeforeUnmount(() => {
   padding: 6px 4px;
 }
 .mm-total {
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--el-text-color-secondary);
 }
 .mm-detail {
@@ -910,19 +911,19 @@ onBeforeUnmount(() => {
 }
 .mm-detail-title {
   font-weight: 600;
-  font-size: 13px;
+  font-size: 0.8125rem;
 }
 .mm-detail-loading {
   padding: 12px 0;
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--el-text-color-secondary);
 }
-.mm-failure { margin: 10px 0 14px; padding: 11px 12px; border: 1px solid var(--el-color-danger-light-7); border-radius: 9px; background: var(--el-color-danger-light-9); font-size: 12px; line-height: 1.65; overflow-wrap: anywhere; }
-.mm-failure h3 { margin: 0 0 6px; color: var(--el-color-danger); font-size: 12px; font-weight: 600; }
+.mm-failure { margin: 10px 0 14px; padding: 11px 12px; border: 1px solid var(--el-color-danger-light-7); border-radius: var(--pg-radius-control); background: var(--el-color-danger-light-9); font-size: 0.75rem; line-height: 1.65; overflow-wrap: anywhere; }
+.mm-failure h3 { margin: 0 0 6px; color: var(--pg-danger-text); font-size: 0.75rem; font-weight: 600; }
 .mm-failure p { margin: 0 0 7px; white-space: pre-wrap; }
 .mm-failure p:last-child { margin-bottom: 0; }
 .mm-failure-missing, .mm-failure-source, .mm-failure small { color: var(--el-text-color-secondary); }
-.mm-failure-source { font-size: 11px; }
+.mm-failure-source { font-size: var(--pg-font-note); }
 .mm-failure-code { display: flex; flex-wrap: wrap; gap: 4px 8px; }
 .mm-failure-code span { color: var(--el-text-color-secondary); }
 .mm-failure :deep(.el-button) { padding: 0; height: auto; margin-top: 2px; }
@@ -935,7 +936,7 @@ onBeforeUnmount(() => {
 .mm-field {
   display: flex;
   gap: 8px;
-  font-size: 12px;
+  font-size: 0.75rem;
   dt {
     flex-shrink: 0;
     width: 92px;
@@ -957,22 +958,22 @@ onBeforeUnmount(() => {
 .compact {
   .mm-subtitle { line-height: 1.6; }
   .mm-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
-  .mm-stat { min-width: 0; padding: 7px 8px; border-radius: 9px; }
-  .mm-stat-label { white-space: nowrap; font-size: 10px; }
-  .mm-stat-value { font-size: 16px; margin-top: 3px; }
+  .mm-stat { min-width: 0; padding: 7px 8px; border-radius: var(--pg-radius-control); }
+  .mm-stat-label { white-space: nowrap; font-size: var(--pg-font-note); }
+  .mm-stat-value { font-size: 1rem; margin-top: 3px; }
   .mm-toolbar { gap: 6px; }
   .mm-toolbar > :deep(.el-select), .mm-toolbar > :deep(.el-input) { flex: 1 1 calc(50% - 3px); min-width: 0; width: calc(50% - 3px) !important; }
   .mm-toolbar > :deep(.mm-search) { flex-basis: 100%; width: 100% !important; }
   .mm-toolbar > .mm-spacer { display: none; }
   .mm-toolbar > :deep(.el-button) { margin-left: auto; }
   .mm-list { gap: 7px; }
-  .mm-row { gap: 8px; padding: 11px; border: 1px solid var(--el-border-color-lighter); border-radius: 10px; }
+  .mm-row { gap: 8px; padding: 11px; border: 1px solid var(--el-border-color-lighter); border-radius: var(--pg-radius-card); }
   .mm-row-main { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "tool status" "server duration" "time time"; gap: 5px 10px; }
-  .mm-tool { grid-area: tool; max-width: none; font-size: 13px; font-weight: 600; }
+  .mm-tool { grid-area: tool; max-width: none; font-size: 0.8125rem; font-weight: 600; }
   .mm-server { grid-area: server; max-width: none; color: var(--el-text-color-secondary); }
   .mm-status { grid-area: status; justify-self: end; }
   .mm-duration { grid-area: duration; justify-self: end; }
-  .mm-time { grid-area: time; white-space: normal; font-size: 11px; }
+  .mm-time { grid-area: time; white-space: normal; font-size: var(--pg-font-note); }
   .mm-row .mm-direction, .mm-row .mm-running-badge, .mm-row .mm-spacer, .mm-row .mm-client { display: none; }
   .mm-body.detail-open .mm-list { display: none; }
   .mm-detail { flex: 1; width: 100%; border: 0; padding: 0 2px; }

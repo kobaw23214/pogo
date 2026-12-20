@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -279,6 +281,103 @@ func TestDockerStorageMeasurementFailureWarnsAndRecovers(t *testing.T) {
 				t.Fatalf("successful retry failed to recover warning: %+v %v", status, err)
 			}
 		})
+	}
+}
+
+// meterDeletes is a Docker that has its own way with the removal of meters.
+type meterDeletes struct {
+	http.RoundTripper
+	remove func(r *http.Request) (*http.Response, error)
+}
+
+func (m meterDeletes) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "-meter-") {
+		return m.remove(r)
+	}
+	return m.RoundTripper.RoundTrip(r)
+}
+
+func meters(f *fakeDocker) (names []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for name := range f.containers {
+		if strings.Contains(name, "-meter-") {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// The volumes of a meter whose removal was confirmed too late are not in use for
+// ever: stopping the service waits for them, with the lifecycle lock held, and
+// its data is not deleted before.
+func TestDockerStorageMeterRemovedLateLetsGoOfItsVolumes(t *testing.T) {
+	r, f := newFakeDocker(t)
+	rec := startStorageFixture(t, r, runnerRecord())
+	_, _, work, _, data := r.names(rec)
+	plain := r.http.Transport
+	// It is removed, which is said only after the runner has stopped waiting.
+	r.http.Transport = meterDeletes{plain, func(r *http.Request) (*http.Response, error) {
+		res, err := plain.RoundTrip(r.Clone(context.WithoutCancel(r.Context())))
+		if err == nil {
+			res.Body.Close()
+		}
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	}}
+	if _, err := r.measureVolumes(context.Background(), rec, []storageMount{{work, "/meter/0", r.labels(rec, true)}, {data, "/meter/1", r.labels(rec, false)}}); err == nil {
+		t.Fatal("the late removal went unnoticed")
+	}
+	r.http.Transport = plain
+	if left := meters(f); len(left) != 0 || !r.storageVolumeBusy(work) || !r.storageVolumeBusy(data) {
+		t.Fatalf("%v %t %t", left, r.storageVolumeBusy(work), r.storageVolumeBusy(data))
+	}
+	if err := r.ReconcileStorage(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if r.storageVolumeBusy(work) || r.storageVolumeBusy(data) || len(r.storageMeterVolumes) != 0 {
+		t.Errorf("%v %v", r.storageVolumes, r.storageMeterVolumes)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := r.Stop(ctx, rec); err != nil {
+		t.Errorf("stop: %v", err)
+	}
+	if err := r.DeleteData(context.Background(), rec); err != nil {
+		t.Errorf("delete data: %v", err)
+	}
+}
+
+// While a meter is there, or while it measures, its volumes are in use.
+func TestDockerStorageMeterThatIsThereKeepsItsVolumes(t *testing.T) {
+	r, f := newFakeDocker(t)
+	rec := startStorageFixture(t, r, runnerRecord())
+	_, _, work, _, _ := r.names(rec)
+	mounts := []storageMount{{work, "/meter/0", r.labels(rec, true)}}
+	plain := r.http.Transport
+	r.http.Transport = meterDeletes{plain, func(*http.Request) (*http.Response, error) { return nil, errors.New("refused") }}
+	if _, err := r.measureVolumes(context.Background(), rec, mounts); err == nil {
+		t.Fatal("the removal was refused, and it went unnoticed")
+	}
+	for range 2 {
+		if err := r.ReconcileStorage(context.Background()); err == nil {
+			t.Error("a meter is left, and it went unnoticed")
+		}
+		if len(meters(f)) == 0 || !r.storageVolumeBusy(work) {
+			t.Fatalf("%v %v", meters(f), r.storageVolumes)
+		}
+	}
+	// One that has begun since is not taken for one that is gone.
+	r.storageMu.Lock()
+	r.storageMeters["measuring"], r.storageMeterVolumes["measuring"] = true, []string{"volume"}
+	r.storageVolumes["volume"]++
+	r.storageMu.Unlock()
+	r.http.Transport = plain
+	if err := r.ReconcileStorage(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(meters(f)) != 0 || r.storageVolumeBusy(work) || !r.storageVolumeBusy("volume") {
+		t.Errorf("%v %v", meters(f), r.storageVolumes)
 	}
 }
 

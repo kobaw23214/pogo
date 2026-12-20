@@ -1,10 +1,11 @@
-import raw from "@iconify-json/vscode-icons/icons.json?raw";
+import data from "virtual:pogo-file-icons";
+import { DECLARATION_ICON, DEFAULT_ICON, DOTENV_ICON, EXT_ALIAS, EXT_GROUPS, NAME_CONTAINS, SPECIAL_NAMES, TSCONFIG_ICON } from "./fileIconTables";
 
-// Per-file-type icons for the workspace panel, backed by the vscode-icons
-// set (Iconify data, MIT). The whole 3.6MB collection ships as a raw string
-// and is parsed once at module load — importing it as a JSON module instead
-// would make vue-tsc crawl (literal type for 1500+ icons) and tree-shaking
-// per-icon is impossible for a lookup table driven by runtime filenames.
+// Per-file-type icons for the workspace panel, from the vscode-icons set
+// (Iconify data, MIT). Only the icons the rules in fileIconTables.ts can
+// resolve to are bundled — the build picks them out of the 3.7 MB collection —
+// so a type without a rule, or with an extension that is not listed there,
+// shows the generic file icon.
 
 export interface FileIcon {
   body: string;
@@ -12,23 +13,13 @@ export interface FileIcon {
   height: number;
 }
 
-interface IconifyJSON {
-  icons: Record<string, { body: string; width?: number; height?: number }>;
-  width?: number;
-  height?: number;
-}
-
-const data = JSON.parse(raw) as IconifyJSON;
-const SET_W = data.width ?? 24;
-const SET_H = data.height ?? 24;
-
 function icon(name: string): FileIcon | null {
   const i = data.icons[name];
   if (!i) return null;
-  return { body: i.body, width: i.width ?? SET_W, height: i.height ?? SET_H };
+  return { body: i.body, width: i.width ?? data.width, height: i.height ?? data.height };
 }
 
-const DEFAULT_FILE = icon("default-file")!;
+const DEFAULT_FILE = icon(DEFAULT_ICON)!;
 
 // Yellow folders (flat-color-icons, MIT) — inlined, only two icons needed.
 // The user asked for the classic yellow folder instead of vscode-icons' tan.
@@ -80,11 +71,17 @@ export const terminalIcon: FileIcon = {
 
 // Workspace / monitor icon (Resource Library/ts-work-space.svg): the dock
 // rail's "files" sheet — a desktop monitor with an orange content bar. Like
-// the yellow folder it replaces, the fills are hardcoded so the icon keeps its
-// look in every rail state (the folder never followed currentColor either).
+// the yellow folder it replaces, it does not follow currentColor, so it keeps
+// its look in every rail state (the folder never followed it either).
+//
+// The monitor's body is the skin's ink rather than a fixed near-black: it was
+// #211B13, which is Paper's ink to within a shade and nothing at all on a dark
+// skin, where the button showed its orange bar and no monitor (2026-12-03;
+// the drawing itself is the owner's and stays). The bar is the same orange on
+// every skin.
 export const workspaceIcon: FileIcon = {
   body:
-    '<path fill="#211B13" d="M0 768a109.714286 109.714286 0 0 0 109.714286 109.714286h209.188571l-18.285714 73.142857H182.857143a36.571429 36.571429 0 0 0 0 73.142857h658.285714a36.571429 36.571429 0 0 0 0-73.142857h-136.045714l-18.285714-73.142857H914.285714a109.714286 109.714286 0 0 0 109.714286-109.714286V402.285714a36.571429 36.571429 0 0 0-73.142857 0v365.714286a36.571429 36.571429 0 0 1-36.571429 36.571429H109.714286a36.571429 36.571429 0 0 1-36.571429-36.571429V109.714286a36.571429 36.571429 0 0 1 36.571429-36.571429h804.571428a36.571429 36.571429 0 0 1 36.571429 36.571429v73.142857a36.571429 36.571429 0 0 0 73.142857 0V109.714286a109.714286 109.714286 0 0 0-109.714286-109.714286H109.714286a109.714286 109.714286 0 0 0-109.714286 109.714286z m611.474286 109.714286l18.285714 73.142857H375.954286l18.285714-73.142857z"/>' +
+    '<path fill="var(--el-text-color-primary, #211B13)" d="M0 768a109.714286 109.714286 0 0 0 109.714286 109.714286h209.188571l-18.285714 73.142857H182.857143a36.571429 36.571429 0 0 0 0 73.142857h658.285714a36.571429 36.571429 0 0 0 0-73.142857h-136.045714l-18.285714-73.142857H914.285714a109.714286 109.714286 0 0 0 109.714286-109.714286V402.285714a36.571429 36.571429 0 0 0-73.142857 0v365.714286a36.571429 36.571429 0 0 1-36.571429 36.571429H109.714286a36.571429 36.571429 0 0 1-36.571429-36.571429V109.714286a36.571429 36.571429 0 0 1 36.571429-36.571429h804.571428a36.571429 36.571429 0 0 1 36.571429 36.571429v73.142857a36.571429 36.571429 0 0 0 73.142857 0V109.714286a109.714286 109.714286 0 0 0-109.714286-109.714286H109.714286a109.714286 109.714286 0 0 0-109.714286 109.714286z m611.474286 109.714286l18.285714 73.142857H375.954286l18.285714-73.142857z"/>' +
     '<path fill="#FFB243" d="M182.857143 585.142857a36.571429 36.571429 0 0 0 0 73.142857h658.285714a36.571429 36.571429 0 0 0 0-73.142857z"/>',
   width: 1024,
   height: 1024,
@@ -108,155 +105,6 @@ export const sessionIcon: FileIcon = {
   height: 1024,
 };
 
-// Exact lowercase filenames that the extension alone can't identify.
-const SPECIAL_NAMES: Record<string, string> = {
-  dockerfile: "docker",
-  containerfile: "docker",
-  ".dockerignore": "docker",
-  "docker-compose.yml": "docker",
-  "docker-compose.yaml": "docker",
-  "compose.yml": "docker",
-  "compose.yaml": "docker",
-  "go.mod": "go-package",
-  "go.sum": "go-package",
-  "go.work": "go-work",
-  "go.work.sum": "go-work",
-  "package.json": "npm",
-  "package-lock.json": "npm",
-  "npm-shrinkwrap.json": "npm",
-  "yarn.lock": "yarn",
-  ".yarnrc": "yarn",
-  ".yarnrc.yml": "yarn",
-  "pnpm-lock.yaml": "pnpm",
-  "pnpm-workspace.yaml": "pnpm",
-  "bun.lock": "bun",
-  "bun.lockb": "bun",
-  "deno.json": "deno",
-  "deno.jsonc": "deno",
-  "deno.lock": "deno",
-  "cmakelists.txt": "cmake",
-  ".gitignore": "git",
-  ".gitattributes": "git",
-  ".gitmodules": "git",
-  ".gitkeep": "git",
-  ".mailmap": "git",
-  license: "license",
-  "license.md": "license",
-  "license.txt": "license",
-  licence: "license",
-  "licence.md": "license",
-  copying: "license",
-  notice: "license",
-  "claude.md": "claude",
-  ".editorconfig": "editorconfig",
-  ".browserslistrc": "browserslist",
-  browserslist: "browserslist",
-  "schema.prisma": "prisma",
-};
-
-// Substring rules for config files with many spelling variants.
-const NAME_CONTAINS: Array<[string, string]> = [
-  ["prettier", "prettier"],
-  ["eslint", "eslint"],
-  ["babel", "babel"],
-  ["tailwind", "tailwind"],
-  ["postcss", "postcss"],
-  ["jest.config", "jest"],
-  ["vitest.config", "vitest"],
-  ["vitest.workspace", "vitest"],
-  ["vite.config", "vite"],
-  ["rollup.config", "rollup"],
-  ["webpack.config", "webpack"],
-];
-
-// Extensions whose icon name differs from the extension itself.
-const EXT_ALIAS: Record<string, string> = {
-  ts: "typescript",
-  mts: "typescript",
-  cts: "typescript",
-  tsx: "reactts",
-  mjs: "js",
-  cjs: "js",
-  jsx: "reactjs",
-  py: "python",
-  pyi: "python",
-  pyw: "python",
-  md: "markdown",
-  markdown: "markdown",
-  yml: "yaml",
-  sh: "shell",
-  bash: "shell",
-  zsh: "shell",
-  fish: "shell",
-  ksh: "shell",
-  ps1: "powershell",
-  psm1: "powershell",
-  pdf: "pdf2",
-  dart: "dartlang",
-  // Office documents take the modern flat ("*2") marks — same design language
-  // as pdf2 — so every spreadsheet (csv included) shares one Excel icon.
-  csv: "excel2",
-  tsv: "excel2",
-  xls: "excel2",
-  xlsx: "excel2",
-  xlsm: "excel2",
-  xlsb: "excel2",
-  doc: "word2",
-  docx: "word2",
-  rtf: "word2",
-  ppt: "powerpoint2",
-  pptx: "powerpoint2",
-  ipynb: "jupyter",
-  cs: "csharp",
-  csx: "csharp",
-  fs: "fsharp",
-  fsx: "fsharp",
-  kt: "kotlin",
-  kts: "kotlin",
-  rb: "ruby",
-  rs: "rust",
-  ex: "elixir",
-  exs: "elixir",
-  erl: "erlang",
-  hrl: "erlang",
-  hs: "haskell",
-  lhs: "haskell",
-  clj: "clojure",
-  cljs: "clojure",
-  cljc: "clojure",
-  pl: "perl",
-  pm: "perl",
-  r: "r",
-  jl: "julia",
-  cc: "cpp",
-  cxx: "cpp",
-  hpp: "cpp",
-  hh: "cpp",
-  hxx: "cpp",
-  h: "c",
-  gql: "graphql",
-  proto: "protobuf",
-  tf: "terraform",
-  tfvars: "terraform",
-  mmd: "mermaid",
-  txt: "text",
-  log: "text",
-  pem: "cert",
-  crt: "cert",
-  cer: "cert",
-  der: "cert",
-};
-
-// Category fallbacks: one icon covers a whole family of extensions.
-const EXT_GROUPS: Array<[string, string[]]> = [
-  ["image", ["png", "jpg", "jpeg", "gif", "webp", "ico", "icns", "bmp", "avif", "tif", "tiff", "heic", "heif"]],
-  ["audio", ["mp3", "wav", "ogg", "flac", "m4a", "aac", "opus", "mid", "midi"]],
-  ["video", ["mp4", "mov", "mkv", "avi", "webm", "flv", "wmv", "m4v"]],
-  ["zip", ["zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar", "zst", "lz4", "jar", "war"]],
-  ["font", ["ttf", "otf", "woff", "woff2", "eot"]],
-  ["binary", ["exe", "dll", "so", "dylib", "bin", "o", "a", "lib", "class", "apk", "dmg", "iso", "img", "msi", "com"]],
-];
-
 /** Resolve a workspace file name (base name, not a path) to its type icon. */
 export function fileIcon(name: string): FileIcon {
   const lower = name.toLowerCase();
@@ -265,16 +113,16 @@ export function fileIcon(name: string): FileIcon {
   if (special) return icon(`file-type-${special}`) ?? DEFAULT_FILE;
 
   if (lower === ".env" || lower.startsWith(".env.") || lower.endsWith(".env")) {
-    return icon("file-type-dotenv") ?? DEFAULT_FILE;
+    return icon(`file-type-${DOTENV_ICON}`) ?? DEFAULT_FILE;
   }
   for (const [sub, iconName] of NAME_CONTAINS) {
     if (lower.includes(sub)) return icon(`file-type-${iconName}`) ?? DEFAULT_FILE;
   }
   if (lower.startsWith("tsconfig") && lower.endsWith(".json")) {
-    return icon("file-type-tsconfig") ?? DEFAULT_FILE;
+    return icon(`file-type-${TSCONFIG_ICON}`) ?? DEFAULT_FILE;
   }
   if (lower.endsWith(".d.ts")) {
-    return icon("file-type-typescript") ?? DEFAULT_FILE;
+    return icon(`file-type-${DECLARATION_ICON}`) ?? DEFAULT_FILE;
   }
 
   const dot = lower.lastIndexOf(".");
@@ -282,6 +130,8 @@ export function fileIcon(name: string): FileIcon {
     const ext = lower.slice(dot + 1);
     const alias = EXT_ALIAS[ext];
     if (alias) return icon(`file-type-${alias}`) ?? DEFAULT_FILE;
+    // An extension named like its icon. Only the bundled ones are found:
+    // DIRECT_EXTENSIONS, and whatever a rule above already brought in.
     const direct = icon(`file-type-${ext}`);
     if (direct) return direct;
     for (const [group, exts] of EXT_GROUPS) {

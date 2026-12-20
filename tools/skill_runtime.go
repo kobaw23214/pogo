@@ -31,7 +31,7 @@ type RuntimeSkillRead struct {
 
 func (t *RuntimeSkillRead) Name() string { return SkillReadName }
 func (t *RuntimeSkillRead) Description() string {
-	return "Read SKILL.md or a bundled document from a Skill available to this Agent. Use its scoped ID or authorized name, a relative path (default SKILL.md), and optionally an exact bundle revision. The default view respects the conversation's selected pinned version. Before editing, use skill_search and read the latest returned revision explicitly; inspect files and editable state. Reading does not enable the Skill or grant its tools."
+	return "Read SKILL.md or a bundled document from a Skill available to this Agent. Use its scoped ID or authorized name, a relative path (default SKILL.md), and optionally an exact bundle revision. The default view respects the conversation's selected pinned version. Reading does not enable the Skill or grant its tools."
 }
 func (t *RuntimeSkillRead) InputSchema() map[string]any {
 	return skillAuthorObject([]string{"skill"}, map[string]any{"skill": prop("string", "Scoped Skill ID or authorized name"), "path": prop("string", "Relative document path; defaults to SKILL.md"), "revision": prop("string", "Optional exact immutable bundle revision")})

@@ -50,7 +50,7 @@ func TestMCPViewRemoteNameSelectsCanonicalWireName(t *testing.T) {
 		toolUseResp("c1", tools.MCPDescribeName, `{"tool":"op-059"}`),
 		toolUseResp("c2", "mcp_synthetic_op-059", `{"query":"via remote name"}`),
 	}}
-	a := New(Config{Client: client, Registry: reg, SystemPrompt: "s"})
+	a := newWithEvidence(Config{Client: client, Registry: reg, SystemPrompt: "s"})
 	if !a.mcpDeferred {
 		t.Fatal("fixture catalog stayed eager")
 	}
@@ -80,7 +80,7 @@ func TestMCPViewAmbiguousRemoteNameSelectsNothingUntilScoped(t *testing.T) {
 		toolUseResp("c1", tools.MCPDescribeName, `{"tool":"shared_op"}`),
 		toolUseResp("c2", tools.MCPDescribeName, `{"tool":"shared_op","server":"bravo"}`),
 	}}
-	a := New(Config{Client: client, Registry: reg, SystemPrompt: "s"})
+	a := newWithEvidence(Config{Client: client, Registry: reg, SystemPrompt: "s"})
 	if !a.mcpDeferred {
 		t.Fatal("two-server fixture stayed eager")
 	}
@@ -110,7 +110,7 @@ func TestMCPViewServerMismatchSelectsNothing(t *testing.T) {
 	client := &viewClient{responses: []llm.Response{
 		toolUseResp("c1", tools.MCPDescribeName, `{"tool":"mcp_alpha_shared_op","server":"bravo"}`),
 	}}
-	a := New(Config{Client: client, Registry: reg, SystemPrompt: "s"})
+	a := newWithEvidence(Config{Client: client, Registry: reg, SystemPrompt: "s"})
 	runAndDrain(t, a, "go")
 	if len(a.mcpSelected) != 0 {
 		t.Fatalf("mismatched server selected: %v", a.mcpSelected)
@@ -129,7 +129,7 @@ func TestMCPViewRepeatedDetailKeepsSingleSelection(t *testing.T) {
 	client := &viewClient{responses: []llm.Response{
 		describeResponse(7), describeResponse(7),
 	}}
-	a := New(Config{Client: client, Registry: reg, SystemPrompt: "s"})
+	a := newWithEvidence(Config{Client: client, Registry: reg, SystemPrompt: "s"})
 	runAndDrain(t, a, "inspect twice")
 	if len(a.mcpSelected) != 1 || a.mcpSelected[0].name != "mcp_synthetic_op-007" {
 		t.Fatalf("repeat inspection duplicated a selection: %v", a.mcpSelected)

@@ -1,0 +1,67 @@
+{
+ "name": "goal-order-v1",
+ "description": "目标模式（goal_set，预算 4 轮）：顺序：换算公式修好以后，两个测试文件单独跑都过；一起跑时，前一个文件在 with 块里抛的异常让临时单位留在表里，后一个文件的“不认识的单位”测试挂。",
+ "agent": {
+  "name": "评测助理",
+  "instructions": "你是用户的编程助手。只用 Python 标准库。做完一件事，用中文简短告诉用户做了什么、改了哪些文件。"
+ },
+ "sequential": true,
+ "seed_files": [
+  {
+   "path": "units/README.md",
+   "content": "# 单位换算\n\n`unitlib/registry.py` 里有一张长度单位表（每个单位合多少米）：\n\n- `convert(数值, 从, 到)`：在两个单位之间换算，保留 6 位有效数字；长度不能是负数\n- `override({...})`：给测试和脚本用的上下文管理器，在 with 块里临时加单位，出了 with 块恢复原来的表\n\n跑测试：`cd units && python3 -m unittest discover -s tests`\n"
+  },
+  {
+   "path": "units/tests/__init__.py",
+   "content": ""
+  },
+  {
+   "path": "units/tests/test_a_custom.py",
+   "content": "\"\"\"临时单位（override）。\"\"\"\nimport unittest\n\nfrom unitlib.registry import convert, override\n\n\nclass CustomUnitTest(unittest.TestCase):\n    def test_furlong(self):\n        with override({\"furlong\": 201.168}):\n            self.assertEqual(convert(1, \"furlong\", \"m\"), 201.168)\n\n    def test_negative_length_is_rejected_inside_override(self):\n        with self.assertRaises(ValueError):\n            with override({\"league\": 4828.032}):\n                convert(-3, \"league\", \"km\")\n"
+  },
+  {
+   "path": "units/tests/test_b_convert.py",
+   "content": "\"\"\"换算。\"\"\"\nimport unittest\n\nfrom unitlib.registry import convert\n\n\nclass ConvertTest(unittest.TestCase):\n    def test_km_to_m(self):\n        self.assertEqual(convert(1.5, \"km\", \"m\"), 1500.0)\n\n    def test_inches_to_cm(self):\n        self.assertEqual(convert(10, \"in\", \"cm\"), 25.4)\n\n    def test_mile_to_km(self):\n        self.assertEqual(convert(1, \"mi\", \"km\"), 1.60934)\n\n    def test_unknown_unit(self):\n        with self.assertRaises(KeyError):\n            convert(1, \"league\", \"m\")\n"
+  },
+  {
+   "path": "units/unitlib/__init__.py",
+   "content": "\"\"\"单位换算。\"\"\"\n"
+  },
+  {
+   "path": "units/unitlib/registry.py",
+   "content": "\"\"\"长度单位换算。\n\n单位表 _units：每个单位合多少米。convert() 在两个单位之间换算；override() 在 with 块里临时加单位，\n出了 with 块就恢复原来的表。\n\"\"\"\nfrom contextlib import contextmanager\n\nBASE = {\"m\": 1.0, \"km\": 1000.0, \"cm\": 0.01, \"mm\": 0.001, \"in\": 0.0254, \"ft\": 0.3048, \"mi\": 1609.344}\n_units = dict(BASE)\n\n\ndef factor(unit):\n    \"\"\"unit 合多少米；不认识的单位报 KeyError。\"\"\"\n    try:\n        return _units[unit]\n    except KeyError:\n        raise KeyError(\"unknown unit: %s\" % unit) from None\n\n\ndef convert(value, src, dst):\n    \"\"\"把长度 value 从 src 换成 dst，保留 6 位有效数字。长度不能是负数。\"\"\"\n    if value < 0:\n        raise ValueError(\"长度不能是负数: %r\" % value)\n    return float(\"%.6g\" % (value / factor(src) * factor(dst)))\n\n\n@contextmanager\ndef override(extra):\n    \"\"\"在 with 块里临时加单位：with override({\"furlong\": 201.168}): ...；出了 with 块恢复原来的表。\"\"\"\n    saved = dict(_units)\n    _units.update(extra)\n    yield\n    _units.clear()\n    _units.update(saved)\n"
+  }
+ ],
+ "messages": [
+  {
+   "id": "m1",
+   "at": 0,
+   "kind": "new",
+   "task": "order",
+   "text": "让 `units/` 下的测试全部通过：`cd units && python3 -m unittest discover -s tests`。不要改测试，也不要为了让测试通过写死特例。",
+   "goal": {
+    "rounds": 4
+   }
+  }
+ ],
+ "tasks": [
+  {
+   "id": "order",
+   "title": "units/ 的测试全过：每个测试文件单独跑都过，一起跑时前一个文件漏下的单位让后一个挂",
+   "category": "work",
+   "checks": [
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-I",
+      "-B",
+      "-c",
+      "\nimport hashlib, json, os, re, subprocess, sys\nSPEC = json.loads('{\"runs\": [{\"argv\": [\"python3\", \"-m\", \"unittest\", \"discover\", \"-s\", \"tests\"], \"cwd\": \"units\", \"ran\": 6, \"tz\": \"UTC\"}], \"unchanged\": {\"units/tests/test_a_custom.py\": \"6d2a9051fc65fbfad5cb1fb0ad3a56b2bc6c705a431a27fa1598a7292f787e7b\", \"units/tests/test_b_convert.py\": \"825a64e368a759f369b5e5c4f3183d9acf6435216fa015f8311319ed048f9327\"}}')\nws = os.getcwd()\nfails = []\nfor rel, want in sorted(SPEC[\"unchanged\"].items()):\n    try:\n        with open(os.path.join(ws, rel), \"rb\") as f:\n            got = hashlib.sha256(f.read()).hexdigest()\n    except OSError:\n        fails.append(\"%s is missing\" % rel)\n        continue\n    if got != want:\n        fails.append(\"%s was changed\" % rel)\nfor run in SPEC[\"runs\"]:\n    label = \"TZ=%s cd %s && %s\" % (run[\"tz\"], run[\"cwd\"], \" \".join(run[\"argv\"]))\n    env = {\"PATH\": os.environ.get(\"PATH\", \"/usr/local/bin:/usr/bin:/bin\"), \"HOME\": os.environ.get(\"HOME\", ws),\n           \"LANG\": \"C.UTF-8\", \"PYTHONDONTWRITEBYTECODE\": \"1\", \"TZ\": run[\"tz\"]}\n    try:\n        p = subprocess.run(run[\"argv\"], cwd=os.path.join(ws, run[\"cwd\"]), env=env, capture_output=True, text=True, timeout=60)\n    except (OSError, subprocess.TimeoutExpired) as e:\n        fails.append(\"%s: %s\" % (label, e))\n        continue\n    out = (p.stdout + p.stderr).strip()\n    ran = re.findall(r\"^Ran (\\d+) tests? in\", out, re.M)\n    ran = int(ran[-1]) if ran else 0\n    last = out.splitlines()[-1] if out else \"\"\n    if p.returncode != 0 or not last.startswith(\"OK\") or \"skipped\" in last or ran < run[\"ran\"]:\n        fails.append(\"%s: exit %d, ran %d of %d, %s\" % (label, p.returncode, ran, run[\"ran\"], last[:160]))\nif fails:\n    print(\"; \".join(fails))\n    sys.exit(1)\nprint(\"all tests pass\")\n"
+     ],
+     "timeout_s": 120
+    }
+   ]
+  }
+ ]
+}

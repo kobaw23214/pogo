@@ -14,6 +14,21 @@ const run = (calls: TimelineCall[]): ActivityRun => {
 };
 
 describe("activity summaries report facts rather than inferred success", () => {
+  it("counts memory search as one search, including a successful empty result", () => {
+    const lookup = call("memory", "memory_search", { query: "部署", limit: 5 });
+    const facts = summarizeActivityCalls([{ ...lookup, result: { call_id: "memory", text: "没有匹配的记忆" } }]);
+    expect(facts.clauses).toEqual([{ kind: "search", count: 1 }]);
+  });
+
+  it("counts workspace and shell lookups as references and actual shell jobs as commands", () => {
+    const facts = summarizeActivityCalls([
+      call("workspace", "workspace_info", {}),
+      call("lookup", "shell_describe", { name: "python3" }),
+      call("job", "shell_task", { action: "stop", task_id: "job-1" }),
+    ]);
+    expect(facts.clauses).toEqual([{ kind: "source", count: 2 }, { kind: "command", count: 1 }]);
+  });
+
   it("counts successful categories in first-appearance order and distinct known file paths", () => {
     const a = call("a"), edit = call("edit", "edit", { path: "src/a.ts" });
     const result = summarizeActivityCalls([a, call("b", "grep"), call("a2", "read", { path: "a.txt" }), edit, call("edit2", "edit", { path: "src/a.ts" }), a]);
@@ -39,12 +54,27 @@ describe("activity summaries report facts rather than inferred success", () => {
     const cancelled = { ...failure("cancelled"), result: { call_id: "cancelled", text: "Run was cancelled", is_error: true } };
     const gate = { ...call("gate"), gate: { gate_id: "g", call_id: "gate", tool: "read", deadline: 1000 } };
     expect(summarizeActivityCalls([unknown, invalid, controlled, denied, timeout, cancelled, gate])).toMatchObject({ total: 7, unknown: 1, notExecuted: 1, controlled: 1, denied: 1, timedOut: 1, cancelled: 1, gated: 1, failuresObserved: 0, successful: 0 });
+    // Nobody there to answer, and a card the server stopped under: neither ran, neither failed.
+    const nobody = { ...failure("nobody"), result: { call_id: "nobody", text: "Nobody was there to confirm this call within 5m0s (this run has no one to answer it), so it was not run", is_error: true } };
+    const restarted = { ...failure("restarted"), result: { call_id: "restarted", text: "[pogo] This step was waiting for the user's confirmation when the conversation stopped (the server restarted), so it was not run. If it is still needed, ask for it again: the user will be asked to confirm it.", is_error: true } };
+    expect(summarizeActivityCalls([nobody, restarted])).toMatchObject({ total: 2, timedOut: 1, notExecuted: 1, failuresObserved: 0, successful: 0 });
   });
 
   it("does not reinterpret arbitrary execution permission errors as human denial", () => {
     const failed = call("a", "bash", { command: "cat protected" }, { command: "cat protected", exit_code: 1 });
     failed.result!.text = "permission denied";
     expect(summarizeActivityCalls([failed])).toMatchObject({ denied: 0, failuresObserved: 1 });
+    // Plan mode turned a write away: not run, so not a failure.
+    const refused = call("b", "write", { path: "notes.md" });
+    refused.result = { call_id: "b", is_error: true, text: "Plan mode is on: nothing may be changed yet, so this call was not run." };
+    expect(summarizeActivityCalls([refused])).toMatchObject({ planRefused: 1, failuresObserved: 0 });
+    // A plan the person put aside ("先不决定") and a question they did not answer ("先不回答"): their choice, not a step that failed.
+    const aside = "The user chose not to answer these questions. Do not infer a preference or treat this as approval for another tool.";
+    const plan = call("c", "submit_plan", { plan: "# plan" });
+    plan.result = { call_id: "c", is_error: true, text: `The plan was not decided: ${aside}. Do not treat it as approved.` };
+    const question = call("d", "request_user_input", { questions: [] });
+    question.result = { call_id: "d", is_error: true, text: aside };
+    expect(summarizeActivityCalls([plan, question])).toMatchObject({ setAside: 2, failuresObserved: 0, successful: 0 });
   });
 
   it("recognizes exact host control receipts without suppressing execution failures", () => {
@@ -52,6 +82,9 @@ describe("activity summaries report facts rather than inferred success", () => {
     const takeover = failure("control"); takeover.result!.text = "browser tab failed: TAB_HUMAN_CONTROL: user owns tab";
     const wrapped = failure("wrapped"); wrapped.result!.text = "browser navigate failed: BROWSER_RESOURCE_CAPACITY: no capacity";
     expect(summarizeActivityCalls([rejected, takeover, wrapped])).toMatchObject({ denied: 1, controlled: 1, failuresObserved: 1, environmentErrors: ["BROWSER_RESOURCE_CAPACITY"] });
+    // Refused by a rule the user saved ("总是拒绝"): declined, not failed.
+    const ruled = failure("ruled"); ruled.result!.text = 'Not run: the user has a saved rule to always refuse "git push". Do not try to get the same done another way; if it is needed, say so and leave the decision to the user.';
+    expect(summarizeActivityCalls([rejected, ruled])).toMatchObject({ denied: 2, failuresObserved: 0 });
   });
 
   it("does not count requested multi-read paths as confirmed files", () => {

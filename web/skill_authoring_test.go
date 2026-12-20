@@ -328,6 +328,57 @@ func TestAuthoredSkillAgentLoopReceiptAndSubsequentInvocation(t *testing.T) {
 	}
 }
 
+// A saved update can reach the private store while the finishing run still
+// has the old grant. Resolve slash commands against the effective idle policy
+// even when its best-effort refresh has not yet visited this session.
+func TestAuthoredSkillSlashResolvesPendingIdleChange(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+	}{{"updated", true}, {"disabled", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, capture := newStudioHarness(t, []llm.Response{textTurn("done")})
+			a := postStudioAgent(t, h, authoredCreatorAgentBody(t, h, "Slash policy test"), 201)
+			sid := createStudioConversationBody(t, h, a.ID, "{}").ID
+			s := h.session(sid)
+			old, err := h.mgr.skillAuthorBackend(s).Save(t.Context(), authoredRequest("old", "live-report", "Previous instructions"))
+			if err != nil || old.Pending {
+				t.Fatalf("initial selection: %+v %v", old, err)
+			}
+			store, err := h.mgr.authoredSkillStore(nil, a.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			change := authoredRequest("next", "live-report", "Revised instructions")
+			change.SkillID, change.ExpectedRevision, change.Activate = old.Skill.ID, old.Skill.Revision, &tc.enabled
+			if _, err = store.Save(t.Context(), change); err != nil {
+				t.Fatal(err)
+			}
+			prompt := "/skill:live-report inspect the report"
+			if !tc.enabled {
+				data := authoredHTTP(t, h, "POST", "/api/sessions/"+sid+"/messages", map[string]string{"prompt": prompt}, 400)
+				if !strings.Contains(string(data), "no skill named") {
+					t.Fatalf("unexpected reason: %s", data)
+				}
+				_, _, histories, _ := capture.snapshot()
+				if len(histories) > 0 {
+					t.Fatal("revoked skill reached the model")
+				}
+				return
+			}
+			studioAsk(t, h, sid, prompt)
+			_, _, histories, _ := capture.snapshot()
+			if len(histories) != 1 {
+				t.Fatalf("unexpected model call count: %d", len(histories))
+			}
+			last := studioMessageText(histories[0][len(histories[0])-1])
+			if !strings.Contains(last, "Revised instructions") || strings.Contains(last, "Previous instructions") || !strings.Contains(last, "inspect the report") {
+				t.Fatalf("slash expansion: %s", last)
+			}
+		})
+	}
+}
+
 func TestAuthoredSkillPreservesLegacyNoManifestAndSurvivesRecreation(t *testing.T) {
 	sk := writeManifestSkill(t, t.TempDir(), "existing-package", "Existing package", "existing.echo")
 	h := newHarness(t, func(int) (llm.Response, error) { return textTurn("done"), nil }, func(c *Config) { c.Skills = []skills.Skill{sk} })
@@ -348,7 +399,7 @@ func TestAuthoredSkillPreservesLegacyNoManifestAndSurvivesRecreation(t *testing.
 	// depending on the original in-memory session's closures.
 	store := s.store
 	binding, _ := h.mgr.studio.binding(sid)
-	fresh := h.mgr.newSession(store, s.cfg, nil, s.cwd, llm.Usage{}, llm.Usage{}, nil)
+	fresh := h.mgr.newSession(store, s.cfg, nil, s.cwd, llm.Usage{}, llm.Usage{}, nil, s.followupsOn)
 	t.Cleanup(func() { fresh.bgCancel() })
 	fresh.mu.Lock()
 	names := []string{}

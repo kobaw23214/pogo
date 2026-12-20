@@ -126,6 +126,17 @@ func installSkillFixture(t *testing.T, s *Service) (Installed, map[string]core.C
 
 func installSkillFixtureForPlatform(t *testing.T, s *Service, arch string) (Installed, map[string]core.ContractRef) {
 	t.Helper()
+	installed, err := s.Import(bytes.NewReader(skillFixtureArchive(t, arch)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := fixtureContractJSON("test.file.inspect", true, false)
+	ref := core.ContractRef{ID: "test.file.inspect", Version: "1.0.0", Digest: bytesDigest(c)}
+	return installed, map[string]core.ContractRef{"inspect": ref}
+}
+
+func skillFixtureArchive(t *testing.T, arch string) []byte {
+	t.Helper()
 	rt := testZip(t, []testZipEnt{{name: "bin/tool", data: []byte("#!/bin/true\n"), mode: 0755}})
 	c := fixtureContractJSON("test.file.inspect", true, false)
 	ref := core.ContractRef{ID: "test.file.inspect", Version: "1.0.0", Digest: bytesDigest(c)}
@@ -148,10 +159,5 @@ func installSkillFixtureForPlatform(t *testing.T, s *Service, arch string) (Inst
 	if err != nil {
 		t.Fatal(err)
 	}
-	archive := testZip(t, []testZipEnt{{name: core.ManifestFileName, data: raw, mode: 0644}, {name: "SKILL.md", data: []byte("---\nname: file-analysis\ndescription: Inspect files.\n---\nUse the bound inspection tool.\n"), mode: 0644}, {name: "contracts/inspect.json", data: c, mode: 0644}, {name: "payload/rt.zip", data: rt, mode: 0644}})
-	installed, err := s.Import(bytes.NewReader(archive))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return installed, map[string]core.ContractRef{"inspect": ref}
+	return testZip(t, []testZipEnt{{name: core.ManifestFileName, data: raw, mode: 0644}, {name: "SKILL.md", data: []byte("---\nname: file-analysis\ndescription: Inspect files.\n---\nUse the bound inspection tool.\n"), mode: 0644}, {name: "contracts/inspect.json", data: c, mode: 0644}, {name: "payload/rt.zip", data: rt, mode: 0644}})
 }

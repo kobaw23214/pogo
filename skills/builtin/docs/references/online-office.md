@@ -68,7 +68,7 @@ Python 处理。脚本是正常的执行方式，但已有文件须经 Pogo 文�
 以下示例的准确表名、目标格与原值必须来自本次读取，不得猜测：
 
 ```json
-{"action":"transform","path":"uploads/结果.xlsx","operation_id":"format_result_001","script":"import sys\nfrom openpyxl import load_workbook\nfrom openpyxl.styles import Font\npath = sys.argv[1]\nwb = load_workbook(path)\nws = wb['高危IP列表-结果']\nassert ws['A1'].value == 'IP地址', '目标表头已变化'\nws['A1'].font = Font(bold=True)\nwb.save(path)"}
+{"action":"transform","path":".pogo/uploads/结果.xlsx","operation_id":"format_result_001","script":"import sys\nfrom openpyxl import load_workbook\nfrom openpyxl.styles import Font\npath = sys.argv[1]\nwb = load_workbook(path)\nws = wb['高危IP列表-结果']\nassert ws['A1'].value == 'IP地址', '目标表头已变化'\nws['A1'].font = Font(bold=True)\nwb.save(path)"}
 ```
 
 Pogo 会先冻结并保存已有画布中的人工输入，再在隔离副本执行；脚本正常结束
@@ -152,7 +152,7 @@ Office 接口失败不能证明没有画布或没有人工输入，不能据此�
 Excel 需要准确的工作表名，不能猜 `Sheet1`。先对正确的 Excel session 执行
 `sheet.list`，`args:{}`，读取当前编辑器中的 `sheets`；它包含未保存的重命名，
 不改变当前选中单元格或撤销历史。如果能力未提供，不冒充实时发现：磁盘
-`docs.xlsx-info` 只能作导航，无法确认未保存表名时向用户核对。
+`docs_read` 的 `xlsx-info` 只能作导航，无法确认未保存表名时向用户核对。
 `READ_TIMEOUT` / `READ_CANCELLED` / `READ_FAILED` 是只读调用失败，不表示文档
 已经修改或整个工具失效；检查当前连接后使用新的读取 ID 再读，不复用失败快照。
 写入回执不确定时，宿主自动核对原执行，不重发写入。`recovery.state:checking`

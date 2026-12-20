@@ -204,6 +204,22 @@ func percentile(sorted []int, p int) int {
 // measurement of task difficulty. This mirrors session.summarise, which walks
 // back from the tip for the same reason.
 func Runs(path string) ([]Run, error) {
+	chain, err := liveChain(path)
+	if err != nil {
+		return nil, err
+	}
+	return runsFrom(filepath.Base(path), chain), nil
+}
+
+// liveChain reads a session file and returns the records on its live branch,
+// oldest first: the tip's ancestry, which is what a rewind leaves reachable.
+func liveChain(path string) ([]record, error) {
+	return liveChainOf(path, func(r record) (string, string) { return r.ID, r.ParentID })
+}
+
+// liveChainOf is liveChain for any shape of record: each report decodes only
+// the fields it reads, and link says where a record's id and parent are.
+func liveChainOf[T any](path string, link func(T) (id, parent string)) ([]T, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -212,7 +228,7 @@ func Runs(path string) ([]Run, error) {
 
 	type node struct {
 		parent string
-		rec    record
+		rec    T
 	}
 	nodes := make(map[string]node)
 	last := ""
@@ -223,12 +239,16 @@ func Runs(path string) ([]Run, error) {
 		if line == "" {
 			continue
 		}
-		var r record
-		if json.Unmarshal([]byte(line), &r) != nil || r.ID == "" {
+		var r T
+		if json.Unmarshal([]byte(line), &r) != nil {
 			continue
 		}
-		nodes[r.ID] = node{parent: r.ParentID, rec: r}
-		last = r.ID
+		id, parent := link(r)
+		if id == "" {
+			continue
+		}
+		nodes[id] = node{parent: parent, rec: r}
+		last = id
 	}
 	if err := sc.Err(); err != nil {
 		return nil, err
@@ -236,7 +256,7 @@ func Runs(path string) ([]Run, error) {
 
 	// Collected tip-first then reversed, because segmentation needs to read the
 	// history forwards while only the parent links can be followed.
-	var chain []record
+	var chain []T
 	for id := last; id != ""; {
 		n, ok := nodes[id]
 		if !ok {
@@ -248,7 +268,7 @@ func Runs(path string) ([]Run, error) {
 	for i, j := 0, len(chain)-1; i < j; i, j = i+1, j-1 {
 		chain[i], chain[j] = chain[j], chain[i]
 	}
-	return runsFrom(filepath.Base(path), chain), nil
+	return chain, nil
 }
 
 // runsFrom segments a forward-ordered chain into runs.

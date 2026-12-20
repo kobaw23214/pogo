@@ -97,16 +97,16 @@ func TestAttachmentLandsInSessionWorkspace(t *testing.T) {
 	cwd := h.session(sid).cwd
 
 	meta := upload2(t, h, sid, pngBytes2(t, 8, 6), "shot.png")
-	if meta.Kind != "image" || meta.Path != "uploads/shot.png" {
+	if meta.Kind != "image" || meta.Path != ".pogo/uploads/shot.png" {
 		t.Fatalf("meta = %+v", meta)
 	}
-	if _, err := os.Stat(filepath.Join(cwd, "uploads", "shot.png")); err != nil {
+	if _, err := os.Stat(filepath.Join(cwd, UploadsDir, "shot.png")); err != nil {
 		t.Fatalf("file not in the session workspace: %v", err)
 	}
 	// Same name twice: two files, not an overwrite.
 	upload2(t, h, sid, []byte("just some csv\na,b\n"), "shot.png-2.csv")
 	upload2(t, h, sid, pngBytes2(t, 8, 6), "shot.png")
-	if _, err := os.Stat(filepath.Join(cwd, "uploads", "shot-2.png")); err != nil {
+	if _, err := os.Stat(filepath.Join(cwd, UploadsDir, "shot-2.png")); err != nil {
 		t.Errorf("collision not suffixed: %v", err)
 	}
 
@@ -165,7 +165,7 @@ func TestDocumentAttachmentBecomesFileBlock(t *testing.T) {
 	sid := h.createSession()
 
 	meta := upload2(t, h, sid, []byte("hello word"), "报告.docx")
-	if meta.Kind != "word" || meta.Path != "uploads/报告.docx" {
+	if meta.Kind != "word" || meta.Path != ".pogo/uploads/报告.docx" {
 		t.Fatalf("meta = %+v", meta)
 	}
 	h.post("/api/sessions/"+sid+"/messages",
@@ -173,7 +173,7 @@ func TestDocumentAttachmentBecomesFileBlock(t *testing.T) {
 
 	waitFor(t, 5*time.Second, func() bool {
 		raw, err := os.ReadFile(filepath.Join(h.mgr.cfg.SessionDir, sid+".jsonl"))
-		return err == nil && strings.Contains(string(raw), `"file_path":"uploads/报告.docx"`) &&
+		return err == nil && strings.Contains(string(raw), `"file_path":".pogo/uploads/报告.docx"`) &&
 			!strings.Contains(string(raw), "hello word")
 	})
 }
@@ -198,7 +198,7 @@ func TestImageAttachmentDescribedAndCached(t *testing.T) {
 		t.Errorf("helper ran %d times, want 1", *seams)
 	}
 	// The cache exists under .cache/, keyed by content hash.
-	matches, _ := filepath.Glob(filepath.Join(cwd, "uploads", ".cache", "*.txt"))
+	matches, _ := filepath.Glob(filepath.Join(cwd, UploadsDir, ".cache", "*.txt"))
 	if len(matches) == 0 {
 		t.Error("no description cache under uploads/.cache/")
 	}
@@ -213,7 +213,7 @@ func TestVisionAskMemoisesPerWorkspace(t *testing.T) {
 	upload2(t, h, sid, pngBytes2(t, 4, 4), "a.png")
 
 	for i := 0; i < 2; i++ {
-		if _, err := h.mgr.visionAsk(context.Background(), cwd, "uploads/a.png", "图里有什么"); err != nil {
+		if _, err := h.mgr.visionAsk(context.Background(), cwd, ".pogo/uploads/a.png", "图里有什么"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -356,6 +356,61 @@ func TestAttachmentListedAndAnnounced(t *testing.T) {
 	}
 }
 
+// A pre-upgrade ledger and a current one can name different bytes with the
+// same basename. Links in existing conversations must continue to open those
+// exact bytes, including after another upload in the same session.
+func TestLegacyAndNewSessionAttachmentsKeepTheirOwnPaths(t *testing.T) {
+	h := newHarness(t, func(int) (llm.Response, error) { return plainTurn() })
+	sid := h.createSession()
+	cwd := h.session(sid).cwd
+	legacy := "uploads/report.csv"
+	ledger := filepath.Join(cwd, legacyUploadLedgerName(sid))
+	if err := os.MkdirAll(filepath.Dir(ledger), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cwd, legacy), []byte("old bytes"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ledger, []byte(`["uploads/report.csv"]`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	meta := upload2(t, h, sid, []byte("new bytes"), "report.csv")
+	if meta.Path != ".pogo/uploads/report.csv" {
+		t.Fatalf("new session attachment = %q", meta.Path)
+	}
+	resp := h.do(http.MethodGet, "/api/sessions/"+sid+"/attachments", "")
+	defer resp.Body.Close()
+	var list struct{ Attachments []AttachmentMeta }
+	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil || len(list.Attachments) != 2 {
+		t.Fatalf("combined listing: %+v, %v", list, err)
+	}
+	want := map[string]string{legacy: "old bytes", meta.Path: "new bytes"}
+	for _, item := range list.Attachments {
+		res := h.do(http.MethodGet, "/api/files/content?path="+item.Path+"&raw=1&download=1", "")
+		bytes, err := io.ReadAll(res.Body)
+		res.Body.Close()
+		if res.StatusCode != http.StatusOK || err != nil || string(bytes) != want[item.Path] {
+			t.Fatalf("open %s: status %d, %q, %v", item.Path, res.StatusCode, bytes, err)
+		}
+		delete(want, item.Path)
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing attachments: %v", want)
+	}
+}
+
+func TestLongChineseUploadPathCanBeListed(t *testing.T) {
+	h := newHarness(t, func(int) (llm.Response, error) { return plainTurn() })
+	sid := h.createSession()
+	meta := upload2(t, h, sid, []byte("a,b"), strings.Repeat("表", 30)+".csv")
+	if !isUploadRef(meta.Path) {
+		t.Fatalf("invalid upload path %q", meta.Path)
+	}
+	if _, ok := h.session(sid).attachmentMeta(meta.Path); !ok {
+		t.Fatalf("could not open upload returned by server: %q", meta.Path)
+	}
+}
+
 // A folder upload carries its tree in the "dir" form field. The endpoint is
 // where the traversal boundary actually stands, so the attack shapes are
 // tested over HTTP, not just against sanitizeRelDir in isolation: a dir that
@@ -387,10 +442,10 @@ func TestFolderUploadDirField(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&meta); err != nil {
 		t.Fatal(err)
 	}
-	if meta.Path != "uploads/samples/2026/data.csv" {
+	if meta.Path != ".pogo/uploads/samples/2026/data.csv" {
 		t.Errorf("path = %q, want uploads/samples/2026/data.csv", meta.Path)
 	}
-	if _, err := os.Stat(filepath.Join(h.session(sid).cwd, "uploads", "samples", "2026", "data.csv")); err != nil {
+	if _, err := os.Stat(filepath.Join(h.session(sid).cwd, UploadsDir, "samples", "2026", "data.csv")); err != nil {
 		t.Errorf("tree missing on disk: %v", err)
 	}
 

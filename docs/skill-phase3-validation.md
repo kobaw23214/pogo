@@ -64,7 +64,7 @@ go build -o <temporary-output> .
 Linux 使用已有 `pogo:yw-multitenant-builder-20260911` 镜像、Go 1.26.5，网络关闭，源码快照独立挂载；没有修改真实运行目录。完整测试输出、独立退出码、工作树起始哈希、浏览器测试夹具和 Worker 结果保存在：
 
 ```text
-C:/Users/14777/AppData/Local/Temp/pogo-skill-phase3-20260921-035656/
+%USERPROFILE%/AppData/Local/Temp/pogo-skill-phase3-20260921-035656/
 ```
 
 最终 Linux 证据使用 `final-linux-*`，第一轮失败证据使用 `linux-*`。实现由独立 Kimi K3 Workers 和主 Agent 完成；接入点 Worker 达到执行时限后，由主 Agent 完成修正和集成复核。Linux 清单验证由独立 GLM-5.3 Worker 执行，并检查实际测试结果而非仅看 Worker 包装器退出。

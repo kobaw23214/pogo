@@ -23,10 +23,11 @@ func TestEnabledNilKeepsEveryBuiltin(t *testing.T) {
 	backend := serviceBackendFunc(func(context.Context, webservice.Request) (json.RawMessage, error) {
 		return json.RawMessage(`{}`), nil
 	})
-	r := New(Options{Cwd: t.TempDir(), Todo: true, Subagent: &Subagent{}, Images: &ImageAnalyze{Ask: fixedAsk("x")}, Browser: &stubLink{}, Shortcuts: &shortcutRegistryBackend{}, ShortcutManagement: &shortcutManagementFixture{}, SkillAuthor: &skillAuthorFixture{}, Watches: &fakeWatchBackend{}, BackgroundTasks: &fakeBackgroundTaskBackend{}, AgentWorkflows: &agentWorkflowFixture{}, WebServices: backend})
+	r := New(Options{Cwd: t.TempDir(), Todo: true, Subagent: &Subagent{}, Images: &ImageAnalyze{Ask: fixedAsk("x")}, Browser: &stubLink{}, Shortcuts: &shortcutRegistryBackend{}, ShortcutManagement: &shortcutManagementFixture{}, SkillAuthor: &skillAuthorFixture{}, Watches: &fakeWatchBackend{}, AgentWorkflows: &agentWorkflowFixture{}, WebServices: backend})
 	for _, info := range BuiltinCatalog() {
-		if _, ok := r.Get(info.Name); !ok {
-			t.Fatalf("nil Enabled lost %s: %v", info.Name, enabledNames(r))
+		// An opt-in tool is the one kind a nil selection does not carry.
+		if _, ok := r.Get(info.Name); ok == info.OptIn {
+			t.Fatalf("nil Enabled: %s present=%v, opt-in=%v: %v", info.Name, ok, info.OptIn, enabledNames(r))
 		}
 	}
 }

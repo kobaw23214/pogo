@@ -67,6 +67,11 @@ func (s *ShellScheduler) acquire(ctx context.Context, user, session string) (fun
 		return nil, ErrShellQueueFull
 	}
 	s.queue = append(s.queue, req)
+	// The queue was not empty, so the fast path above did not look at this
+	// request. It may still be runnable — the ones ahead of it can be held
+	// by a different user's or session's limit — and nothing else would
+	// notice until the next release.
+	s.scheduleLocked()
 	s.mu.Unlock()
 	select {
 	case <-req.ready:
@@ -89,6 +94,37 @@ func (s *ShellScheduler) acquire(ctx context.Context, user, session string) (fun
 		}
 		return nil, ctx.Err()
 	}
+}
+
+// tryAcquire is acquire that does not wait: a slot now, or false. It never
+// jumps the queue: with requests waiting, the answer is false.
+func (s *ShellScheduler) tryAcquire(user, session string) (func(), bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.scheduleLocked()
+	req := &shellScheduleRequest{user: user, session: user + "\x00" + session, ready: make(chan struct{})}
+	if len(s.queue) != 0 || !s.availableLocked(req) {
+		return nil, false
+	}
+	s.grantLocked(req)
+	return s.releaseFunc(req), true
+}
+
+// full names the first limit that has no room for user's session now —
+// "session", "user" or "global" — or "" when there is room and what stands
+// in the way is only the queue.
+func (s *ShellScheduler) full(user, session string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch key := user + "\x00" + session; {
+	case s.sessions[key] >= s.cfg.Session:
+		return "session"
+	case s.users[user] >= s.cfg.User:
+		return "user"
+	case s.running >= s.cfg.Global:
+		return "global"
+	}
+	return ""
 }
 
 func (s *ShellScheduler) availableLocked(req *shellScheduleRequest) bool {

@@ -21,7 +21,7 @@ interface SessionLedger {
   endReasons: Map<string, string>;
   order: number;
 }
-const TERMINAL_REASONS = new Set(["completed", "waiting_human", "aborted", "max_tokens", "turn_limit", "time_budget", "token_budget", "cost_budget", "context_overflow", "transport_error", "tool_protocol", "stagnation", "not_started"]);
+const TERMINAL_REASONS = new Set(["completed", "waiting_human", "aborted", "max_tokens", "turn_limit", "time_budget", "token_budget", "cost_budget", "context_overflow", "transport_error", "computer_decision", "computer_control", "tool_protocol", "stagnation", "not_started"]);
 export function isRecordedActivityEndReason(value: unknown): value is string {
   return typeof value === "string" && TERMINAL_REASONS.has(value);
 }

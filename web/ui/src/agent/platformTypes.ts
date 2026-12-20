@@ -10,6 +10,10 @@ export interface PlatformAgent {
   model: string;
   /** Selected models (default first when the server sends an order). */
   models?: string[];
+  /** The backup model (one of `models`, not the default): a run stopped at a
+   *  provider's usage limit switches to it and goes on at once. Empty or
+   *  absent: none. */
+  fallback_model?: string;
   /** Explicit Skill IDs; omitted means a legacy Agent inherits all. */
   skills?: string[];
   /** Explicit MCP server IDs (config keys); omitted means inherit all. */
@@ -27,10 +31,65 @@ export interface PlatformAgent {
   revision: number;
   created_at: string;
   updated_at: string;
+  /** Only from GET /api/apps/{id}: the viewer owns this Agent and may edit it
+   *  (its starter cards in the chat page). Others reach a published Agent
+   *  through its link or a room, without its instructions. */
+  can_edit?: boolean;
+  /** Only from GET /api/apps/{id}: this is an account's own assistant ("我的助理",
+   *  docs/super-agent-design.md), whose page is its one conversation; in a
+   *  room it is a member's own Agent. super_mine: the viewer's own. */
+  super?: boolean;
+  super_mine?: boolean;
   /** Bound Session count; the field name is retained for wire compatibility. */
   conversation_count: number;
   /** User-role messages across those Sessions. */
   user_message_count?: number;
+  /** Latest activity among Sessions that contain a user message. */
+  last_conversation_at?: string;
+  /** The Session that activity was in: what the card's "last used" opens. */
+  last_conversation_id?: string;
+}
+
+/** An Agent of the viewer's that is being deleted (GET /api/manage/agents →
+ *  deleting). running: the server is at it now; otherwise it stopped, and
+ *  error says where and why — asking again goes on with it. */
+export interface DeletingAgent {
+  id: string;
+  name: string;
+  color?: string;
+  icon?: string;
+  started_at: string;
+  updated_at: string;
+  running: boolean;
+  step?: string;
+  done: number;
+  steps: number;
+  error?: string;
+}
+
+/** What deleting an Agent deletes, every account's, for the delete dialog
+ *  (GET /api/manage/agents/{id}/delete-preview). Other accounts' things are
+ *  counted, not named. */
+export interface AgentDeletePreview {
+  sessions_mine: number;
+  sessions_others: number;
+  accounts_others: number;
+  workflows: number;
+  schedules: number;
+  sentinels: number;
+  web_services: { id: string; name: string; busy?: boolean }[];
+  web_services_others: number;
+  rooms_dissolved: number;
+  rooms_left: number;
+  rooms: { title: string; dissolve: boolean }[];
+  folder_bytes: number;
+  folder_files: number;
+  folder_partial?: boolean;
+  /** Why it cannot be deleted right now: a Web service in the middle of
+   *  something (web_service_busy), or the Web services' records cannot be
+   *  read, which an administrator has to mend (web_service_unreachable). */
+  blocked?: "web_service_busy" | "web_service_unreachable" | string;
+  deleting?: DeletingAgent;
 }
 
 export interface PlatformAgentInput {
@@ -39,6 +98,8 @@ export interface PlatformAgentInput {
   instructions: string;
   model: string;
   models?: string[];
+  /** Left out, the saved one stays (while it is still one of the models); "" removes it. */
+  fallback_model?: string;
   skills?: string[];
   mcp_servers?: string[];
   tools?: string[];
@@ -54,6 +115,10 @@ export interface PlatformModel {
   id: string;
   provider: string;
   available: boolean;
+  /** The installation's stand-in: listed, not connected to anything. */
+  placeholder?: boolean;
+  /** The workspace's default model. */
+  isDefault?: boolean;
 }
 
 /** Generate opening cards from an unsaved editor draft. This never saves an Agent. */
@@ -153,6 +218,9 @@ export interface BuiltinToolInfo {
   protected?: boolean;
   /** Canonical trusted embedded Skill name controlling this native tool. */
   skill_binding?: string;
+  /** Off unless chosen: a new Agent leaves it unchecked, and an Agent that
+   *  inherits every tool does not have it. */
+  opt_in?: boolean;
 }
 
 export interface PackageRef { id: string; version: string; manifestDigest: string; packageDigest: string }

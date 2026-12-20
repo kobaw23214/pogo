@@ -268,7 +268,7 @@ func TestSentinelSessionOrdinaryListsSearchAndRemovedHistory(t *testing.T) {
 	if err := db.Remove(w.Spec.ID); err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{"/api/sessions", "/api/sessions/search?q=matchingneedle&limit=1", "/api/apps/" + parent.studioID + "/sessions"} {
+	for _, path := range []string{"/api/sessions", "/api/sessions/search?q=matchingneedle&limit=1", "/api/apps/" + parent.studioID + "/sessions", "/api/apps/" + parent.studioID + "/sessions/search?q=matchingneedle&limit=1"} {
 		out := sentinelSessionResponse(t, h, path)
 		raw, _ := json.Marshal(out)
 		if bytes.Contains(raw, []byte(worker.ID)) || !bytes.Contains(raw, []byte(parent.ID)) {

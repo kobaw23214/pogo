@@ -59,6 +59,18 @@ func TestAppendLiveFrameCoalescesTailKinds(t *testing.T) {
 	}
 }
 
+func TestAppendLiveFrameKeepsSessionBinding(t *testing.T) {
+	header := json.RawMessage(`{"type":"session","session":"child","agent_id":"retained"}`)
+	f := []json.RawMessage{header}
+	for i := 0; i < maxPendingFrames+10; i++ {
+		f = appendLiveFrame(f, json.RawMessage(`{"type":"turn_start"}`))
+	}
+	f = appendLiveFrame(f, json.RawMessage(`{"type":"tool_start"}`))
+	if len(f) != maxPendingFrames || string(f[0]) != string(header) || liveFrameKind(f[len(f)-1]) != "tool_start" {
+		t.Fatal("the bounded reconnect window must keep the child's header and newest activity")
+	}
+}
+
 // The cap still applies once the stream is long enough to reach it, and a
 // malformed frame degrades to an ordinary append rather than an error.
 func TestAppendLiveFrameStillCapsWholeEvents(t *testing.T) {

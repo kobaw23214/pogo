@@ -7,6 +7,7 @@ import (
 	"strconv"
 
 	"github.com/yosukeno/pogo/llm"
+	"github.com/yosukeno/pogo/tools"
 )
 
 // Context editing: dropping the payload of old tool results from the prompt while
@@ -38,10 +39,9 @@ import (
 // There is deliberately no DefaultContextEditTrigger constant. Anthropic's default
 // is a fixed 100,000, and one used to sit here justified as "half of the default
 // model's 200K window" — a derivation that stopped being true when glm-5.2's
-// catalogue entry was corrected to 1M, at which point the constant named a tenth of
-// the window instead of a half. It never had a caller either: ParseContextEdit
-// resolves "auto" from the live window precisely because copying the absolute number
-// is a different policy on a catalogue spanning 262K to 1M.
+// catalogue entry was corrected to 1M. It never had a caller either:
+// ParseContextEdit resolves "auto" from the working window, which is where the
+// number now comes from (a 200K window still clears at 100K).
 //
 // Stated rather than silently absent, because the obvious repair to a missing
 // default is to add one back, and a hard-coded trigger is the thing to avoid here.
@@ -64,80 +64,74 @@ const (
 	DefaultContextEditClearAtLeast = 8_000
 )
 
-// AutoTriggerNumerator and AutoTriggerDenominator are the fraction of the model's
-// window "auto" clears at: four fifths.
-//
-// Exported because the browser's context gauge has to colour its bands against this
-// same number — with clearing on, occupancy settles just below the trigger, so a
-// gauge using fixed percentages would sit permanently in its warning colour and stop
-// meaning anything.
+// AutoTriggerNumerator and AutoTriggerDenominator define the minimum clearing
+// point, W/2. Large windows move it later, to within ClearBandCap of compaction.
 const (
-	AutoTriggerNumerator   = 4
-	AutoTriggerDenominator = 5
+	AutoTriggerNumerator   = 1
+	AutoTriggerDenominator = 2
 )
 
-// ParseContextEdit resolves the -context-edit flag against the model's window.
+// ClearBandCap bounds the gap from reversible clearing to auto compaction.
+const ClearBandCap = 131_072
+
+// ParseContextEdit resolves the -context-edit flag against the working window:
+// modelWindow is what the catalogue declares for the model (zero when it declares
+// nothing) and workingWindow what the model's entry configures (zero for the
+// default). See WorkingWindow for how the two combine.
 //
-// "auto" scales with the window rather than taking Anthropic's literal 100,000:
-// their default is fixed at a number that happens to be half of the 200K window
-// their models have, and pogo's catalogue spans 262K to 1M, where a fixed 100,000
-// would start clearing at a tenth of the window.
+// "auto" uses max(W/2, C_auto-ClearBandCap), where C_auto is the automatic
+// compaction point for the same windows, regardless of the actual -compact flag.
+// If auto compaction is disabled by a tiny window, clearing stays at W/2.
+// Explicit token counts, "off" and "0" do not depend on either window.
 //
-// # Why four fifths and not their half
+// # Why a first stage at all, and why not at half on a large window
 //
-// Half was theirs, and it is too early here for two measured reasons and one
-// structural one.
+// Clearing is the reversible reduction and compaction the lossy one: a cleared
+// result's placeholder names the result_id it can be read back from, and the one
+// controlled comparison there is (see the note at the top of this file) found
+// that omitting old observations halves cost at an unchanged solve rate. So the
+// cheap stage keeps running before the expensive one. It used to start at half
+// of a window capped at 200,000; on a 1M window half would hold every tool-heavy
+// session near the middle of a window the person asked to have the use of. The
+// band to compaction is capped instead: 128K is a thousand calls at the ~123
+// tokens a call leaves behind once cleared (agent/inrun_replay_test.go), and the
+// band only has to absorb what clearing cannot remove. Windows up to 327,680
+// still clear at half, so a 200,000 window keeps its 100,000 and 180,000.
 //
-// The estimate this is compared against errs *high*: measured against the
-// providers' own counts across 25 real sessions, the ratio runs 0.98 for ASCII and
-// 0.83 for Chinese-heavy text (see session.Composition.Calibration). So a trigger at
-// half the window in estimated tokens fires at roughly 42%–49% of it measured —
-// clearing would begin while more than half the window is genuinely free.
+// # What keeps it from being too eager
 //
-// And clearing is not free. It rewrites part of the prompt, so the cached prefix is
-// invalidated: on Kimi a cache miss is billed at roughly ten times the hit rate, on
-// Zhipu about twice. Paying that to reclaim room nobody needed yet is pure loss, and
-// the model may re-read files it could still see.
+// The estimate compared against the trigger errs high: against the providers'
+// own counts across 25 real sessions the ratio runs 0.98 for ASCII and 0.83 for
+// Chinese-heavy text (see session.Composition.Calibration). Clearing invalidates
+// the cached prefix — on Kimi a miss is billed at roughly ten times the hit
+// rate, on Zhipu about twice — so a pass that would free less than ClearAtLeast
+// is not applied at all. And what has been cleared stays cleared (see
+// editContext), so only the first pass rewrites the whole prompt; later ones
+// change its tail.
 //
-// The structural reason is the one that changed. When half was chosen, running out
-// of context was fatal and permanent: the provider answered 400, retry.go did not
-// retry 4xx, and the history did not shrink — so the same session failed on its next
-// message forever. Being early was cheap insurance against a cliff. That cliff is
-// gone; a rejection now forces a clearing pass and retries once (see forceClear), so
-// a late trigger costs one wasted call instead of a session.
+// # Room for the reply
 //
-// # What the remaining fifth is for
-//
-// Three things, and they are why this is not nine tenths. The provider's own output
-// counts against the same limit on Kimi ("prompt tokens + max_tokens exceeds the
-// model specification"), so MaxTokens has to fit in the margin. The number compared
-// against the trigger is part measured and part estimated (see Agent.promptTokens),
-// so it is not to be trusted within a few percent. And clearing happens *before* a
-// call, while the turn it starts can still add tool output to the history.
-//
-// On every catalogue entry today the margin is 3× to 12× MaxTokens; a test in the
-// root package asserts that, because the margin is the assumption a new model with a
-// large output cap and a small window would break.
-//
-// A model that is not in the catalogue has no window to take a fraction of, so auto
-// disables rather than guessing: the run still finishes either way, and silence beats
-// a made-up threshold.
-func ParseContextEdit(spec string, window int) (ContextEditConfig, error) {
+// The provider's own output counts against the same limit on Kimi ("prompt
+// tokens + max_tokens exceeds the model specification"), so the distance from
+// the trigger to the model's window has to exceed MaxTokens. The trigger is
+// never above the compaction point, which keeps a reserve below the limit, and a
+// test in the root package asserts the margin against every catalogue entry.
+func ParseContextEdit(spec string, modelWindow, workingWindow int) (ContextEditConfig, error) {
 	switch spec {
 	case "off", "0":
 		return ContextEditConfig{}, nil
 	case "", "auto":
-		if window <= 0 {
-			return ContextEditConfig{}, nil
+		w := int64(WorkingWindow(modelWindow, workingWindow))
+		trigger := w * AutoTriggerNumerator / AutoTriggerDenominator
+		if compact := autoCompactThreshold(modelWindow, workingWindow); compact > 0 {
+			trigger = max(trigger, compact-ClearBandCap)
 		}
-		return ContextEditConfig{
-			Trigger: int64(window) * AutoTriggerNumerator / AutoTriggerDenominator,
-		}, nil
+		return ContextEditConfig{Trigger: trigger}, nil
 	}
 	n, err := strconv.ParseInt(spec, 10, 64)
 	if err != nil || n < 0 {
 		return ContextEditConfig{}, fmt.Errorf(
-			"-context-edit %q: want a token count, \"auto\" (four fifths of the model's window) or \"off\"", spec)
+			"-context-edit %q: want a token count, \"auto\" (the working-window clearing threshold) or \"off\"", spec)
 	}
 	if n == 0 {
 		return ContextEditConfig{}, nil
@@ -154,11 +148,26 @@ type ContextEditConfig struct {
 	// means DefaultContextEditKeep — never "keep none", because a working set of
 	// zero would clear the result the model is about to reason about.
 	Keep int
+	// KeepTokens, when positive, sizes the working set by weight instead of by
+	// count: the most recent results that together fit in this many tokens
+	// survive, and always at least one. Keep is then not consulted. A trial
+	// (Experiments.ClearKeepTokens): three results is the right number when
+	// they are a screenful each and the wrong one when they are a line each.
+	KeepTokens int64
 	// ClearAtLeast is the minimum tokens a pass must free before it is applied at
 	// all. Zero means DefaultContextEditClearAtLeast.
 	ClearAtLeast int64
 	// ExcludeTools names tools whose results are never cleared.
 	ExcludeTools []string
+
+	// images says what the images of a tool result cost in the request beyond
+	// the text that would stand in for them: how many of them travel as pixels
+	// and the tokens those pixels take. Clearing a result drops its images too,
+	// and a screenshot is some 1,400 tokens riding on a result whose text reads
+	// "screenshot taken"; without this a pass that would free twenty of them
+	// looks like a hundred tokens and is refused as not worth a cache miss.
+	// Nil counts no images, which is every caller but the loop (image_budget.go).
+	images func(msg int, result llm.Block) (count int, tokens int64)
 }
 
 // ContextEdit reports what one pass did, for the interfaces and for the log. It
@@ -181,6 +190,13 @@ type ContextEdit struct {
 	// those is right to check before adding anything here.
 	ClearedArgs      int   `json:"cleared_args,omitempty"`
 	ClearedArgTokens int64 `json:"cleared_arg_tokens,omitempty"`
+	// ClearedImages is how many images that were being sent as pixels left the
+	// prompt with their results, and ClearedImageTokens what they cost. A third
+	// disjoint pair, beside the two above: ClearedTokens counts a result's text
+	// and nothing else, as it always has, which is what keeps it comparable with
+	// a composition snapshot that does not measure pixels either.
+	ClearedImages      int   `json:"cleared_images,omitempty"`
+	ClearedImageTokens int64 `json:"cleared_image_tokens,omitempty"`
 	// PromptTokens is the size that triggered it, before clearing.
 	PromptTokens int64 `json:"prompt_tokens"`
 	// cleared is the set of call ids now blanked. Carried so the next turn can
@@ -214,6 +230,11 @@ type candidate struct {
 	newInput  json.RawMessage
 	argTokens int64
 	argBytes  int
+	// images and imageTokens are the result's images that travel as pixels and
+	// what they cost. Kept beside tokens rather than folded into it: they weigh
+	// in the decision to clear and are reported apart.
+	images      int
+	imageTokens int64
 }
 
 // editContext returns the history to send and what was cleared, leaving the input
@@ -250,6 +271,13 @@ func editContext(msgs []llm.Message, cfg ContextEditConfig, frozen map[string]bo
 	}
 
 	cands, newestTodo := clearable(msgs, excluded)
+	if cfg.images != nil {
+		for i := range cands {
+			if result := msgs[cands[i].msg].Content[cands[i].blk]; len(result.Images) > 0 {
+				cands[i].images, cands[i].imageTokens = cfg.images(cands[i].msg, result)
+			}
+		}
+	}
 
 	// Everything already cleared stays cleared, in place, whatever the size is now.
 	chosen := make(map[string]bool)
@@ -285,13 +313,18 @@ func editContext(msgs []llm.Message, cfg ContextEditConfig, frozen map[string]bo
 			}
 		}
 		limit := len(evictable) - keep
+		if cfg.KeepTokens > 0 {
+			limit = len(evictable) - keptByWeight(evictable, cfg.KeepTokens)
+		}
 		for i := 0; i < limit; i++ {
 			c := evictable[i]
 			if chosen[c.callID] {
 				continue
 			}
 			chosen[c.callID] = true
-			added += c.tokens
+			// What the pass frees is the result's text and the pixels that go
+			// with it; the floor below weighs both.
+			added += c.tokens + c.imageTokens
 		}
 	}
 
@@ -316,9 +349,32 @@ func editContext(msgs []llm.Message, cfg ContextEditConfig, frozen map[string]bo
 	return edited, stat
 }
 
+// keptByWeight is how many of the newest results fit in budget tokens, each
+// weighed as clearing would weigh it (its text, its payload arguments, its
+// pictures). Never fewer than one: the result the model is about to reason
+// about is not cleared for being large.
+func keptByWeight(evictable []candidate, budget int64) int {
+	kept, weight := 0, int64(0)
+	for i := len(evictable) - 1; i >= 0; i-- {
+		weight += evictable[i].tokens + evictable[i].imageTokens
+		if weight > budget && kept > 0 {
+			break
+		}
+		kept++
+		if weight > budget {
+			break
+		}
+	}
+	return kept
+}
+
 // todoToolName is the task list, which this file has to know about by name because
 // its results are state rather than events. See the superseded rule in editContext.
 const todoToolName = "todo"
+
+// planToolName is submit_plan, known by name for the opposite reason: its result
+// is not the tool's output at all but a person's answer. See clearable.
+const planToolName = tools.SubmitPlanName
 
 // payloadArgs names the argument fields that carry a payload rather than a
 // description of the call, per tool.
@@ -502,15 +558,17 @@ const (
 // registered tool to be listed, so adding one forces the decision rather than
 // silently inheriting "call it again".
 var reRun = map[string]reRunCost{
-	"read":        reRunFree,
-	"ls":          reRunFree,
-	"find":        reRunFree,
-	"grep":        reRunFree,
-	"tool_result": reRunFree,
-	"write":       reRunOnDisk,
-	"edit":        reRunOnDisk,
-	"bash":        reRunRepeatsEffect,
-	"subagent":    reRunPaysAgain,
+	"read":                  reRunFree,
+	"ls":                    reRunFree,
+	"find":                  reRunFree,
+	"grep":                  reRunFree,
+	"tool_result":           reRunFree,
+	"write":                 reRunOnDisk,
+	"edit":                  reRunOnDisk,
+	"bash":                  reRunRepeatsEffect,
+	tools.ShellDescribeName: reRunFree,
+	tools.ComputerName:      reRunRepeatsEffect,
+	"subagent":              reRunPaysAgain,
 }
 
 // advice is the closing sentence of a placeholder: what this particular tool's
@@ -521,6 +579,9 @@ var reRun = map[string]reRunCost{
 // being zero would otherwise make "not in the table" silently mean "free to
 // repeat", which is the one default that can turn an eviction into an action.
 func advice(tool string) string {
+	if tool == tools.ComputerName {
+		return "Do not repeat previous actions. Observe the approved window again to verify its current state."
+	}
 	cost, known := reRun[tool]
 	if !known {
 		return "Only call it again if repeating the call is safe."
@@ -542,9 +603,17 @@ func advice(tool string) string {
 // clearable lists the tool results eligible for clearing, oldest first, and names
 // the newest task list.
 //
-// Two kinds are skipped, and only one of them is Anthropic's:
+// Three kinds are skipped, and only one of them is Anthropic's:
 //
 //   - Tools in ExcludeTools, which is their own escape hatch.
+//   - A plan's decision (submit_plan). The result is what the person answered:
+//     that they approved the plan, or that they did not and what they want
+//     changed. It is a sentence or two, so clearing it frees nothing, and what
+//     it would leave is the plan in the call with nothing to say whether it may
+//     be carried out, under a placeholder that suggests asking again. Compaction
+//     relies on this too: it does not repeat an approved plan that the kept tail
+//     still shows (collectRehydration), which is only right while the tail shows
+//     the approval as well.
 //   - Failed results. Theirs does not spare these; pogo does, because
 //     self-correction from an error string is this project's signature behaviour —
 //     the whole timeline UI is built around linking a repair to the failure it
@@ -568,7 +637,7 @@ func clearable(msgs []llm.Message, excluded map[string]bool) (out []candidate, n
 				continue
 			}
 			call, paired := calls[b.ToolUseID]
-			if excluded[call.name] {
+			if excluded[call.name] || call.name == planToolName {
 				continue
 			}
 			if call.name == todoToolName {
@@ -644,6 +713,8 @@ func apply(msgs []llm.Message, cands []candidate, chosen map[string]bool) ([]llm
 		// wrote went" are different things for a reader to act on.
 		stat.ClearedResults++
 		stat.ClearedTokens += c.tokens - c.argTokens
+		stat.ClearedImages += c.images
+		stat.ClearedImageTokens += c.imageTokens
 		blocksOf(c.msg)[c.blk].Text = placeholder(c)
 		blocksOf(c.msg)[c.blk].Images = nil
 

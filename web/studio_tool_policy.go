@@ -93,9 +93,6 @@ func (s *Session) syncStudioToolPolicy(startingInput string) (studioToolSync, er
 	if sealed, err := s.sealedAgentWorkflow(); sealed {
 		return studioToolSync{}, err
 	}
-	// Device ownership is a manager fact; read it before Session.mu to retain
-	// the common Manager -> Session -> Studio lock order.
-	browserAllowed := s.mgr.browserAllowed(s.owner)
 	nativeSkills := s.mgr.skillCatalogIDs()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -108,6 +105,16 @@ func (s *Session) syncStudioToolPolicy(startingInput string) (studioToolSync, er
 	}
 	desired.Tools = studioBoundNativeSelection(desired, nativeSkills)
 	result := studioToolSync{Revision: b.toolsRevision(), DesiredRevision: desired.Revision, Tools: s.agent.NativeToolNames()}
+	// A conversation with a role keeps the tools of its role (keepsRoleTools):
+	// nothing is wanted for it beyond what it has. Saving the Agent and
+	// opening the conversation's page both come here, and applied the Agent's
+	// selection to it: a Router was given bash, write and edit once its Agent
+	// had been edited, and a member's own Agent in a room a shell once its
+	// definition had been.
+	if s.isAssistantRouter() {
+		result.DesiredRevision = result.Revision
+		return result, nil
+	}
 	// Historical discussion-only conversations keep their explicit no-tools runtime.
 	if !s.studioWeb || !toolPolicyDiffers(b, desired) {
 		return result, nil
@@ -117,11 +124,23 @@ func (s *Session) syncStudioToolPolicy(startingInput string) (studioToolSync, er
 		return result, nil
 	}
 	p := &studioToolPolicy{Tools: cloneToolSelection(desired.Tools), SkillToolBindings: slices.Clone(desired.SkillToolBindings), Revision: desired.Revision}
-	if err := s.agent.ReplaceNativeSelection(p.Tools, subPaneIf(browserAllowed, s.browser), func() error { return s.mgr.studio.commitToolPolicy(s.ID, desired.Revision, p) }); err != nil {
+	// The Agent's new selection is committed as given; a group conversation
+	// applies it under its own rule for commands (room_shell.go): no shell
+	// where the strict boundary is missing, and none in its subagents.
+	registryTools, childTools := p.Tools, p.Tools
+	if s.roomNoShell {
+		// No shell on this host for this conversation (room_shell.go).
+		registryTools = withoutShell(p.Tools)
+		childTools = withoutShell(p.Tools)
+	}
+	if s.owner != nil && s.owner.IsRoom() {
+		childTools = withoutShell(p.Tools)
+	}
+	if err := s.agent.ReplaceNativeSelections(registryTools, childTools, subPane{s.browser}, func() error { return s.mgr.studio.commitToolPolicy(s.ID, desired.Revision, p) }); err != nil {
 		return result, err
 	}
 	s.policy.replaceNativeGrants(b.effectiveTools(), p.Tools)
-	s.browserTool = browserAllowed && toolSelected(p.Tools, "browser")
+	s.browserTool = toolSelected(p.Tools, "browser")
 	if !s.browserTool {
 		s.browser.Disarm()
 	}
@@ -153,7 +172,9 @@ func (p *Policy) replaceNativeGrants(previous, current *[]string) {
 		p.allowCmd = map[string]bool{}
 		// Shell helpers inherit Bash rather than appearing as selectable tools.
 		// Revoking and restoring Bash must not restore an old cancellation grant.
+		delete(p.allowTool, tools.ProjectGitName)
 		delete(p.allowTool, tools.ShellStopName)
+		delete(p.allowTool, tools.ShellTaskName)
 	}
 }
 func (m *Manager) syncStudioTools(agentID string) {
@@ -203,7 +224,9 @@ func (m *Manager) effectiveStudioTools(sid string, binding studioBinding) (studi
 	if b, desired, err := m.studio.modelPolicyState(sid); err == nil {
 		result.DesiredRevision = desired.Revision
 		desired.Tools = studioBoundNativeSelection(desired, nativeSkills)
-		result.Deferred = web && toolPolicyDiffers(b, desired)
+		// Nothing waits to be applied to a conversation with a role: its
+		// tools are its role's (keepsRoleTools).
+		result.Deferred = web && !b.keepsRoleTools() && toolPolicyDiffers(b, desired)
 	}
 	return result, web
 }
@@ -241,8 +264,5 @@ func studioNativePolicyNames() []string {
 	for _, info := range tools.BuiltinCatalog() {
 		names = append(names, info.Name)
 	}
-	for _, group := range tools.SkillBindingNames() {
-		names = append(names, tools.SkillBindingLegacyTools(group)...)
-	}
-	return names
+	return append(names, tools.LegacyBackgroundPermissions()...)
 }

@@ -1,3 +1,4 @@
+import { writeChangedFile } from "./turnResults";
 import type { CompactionView } from "@/api/types";
 import type { NoticeItem, TimelineItem, TurnItem, UserItem } from "./timeline";
 
@@ -103,7 +104,11 @@ export function buildExchanges(items: TimelineItem[], runActive: boolean): Excha
         ex.stats.calls++;
         ex.stats.tools[call.name] = (ex.stats.tools[call.name] ?? 0) + 1;
         if (call.result?.is_error) ex.stats.failed++;
-        if (call.name === "edit" || call.name === "write") {
+        // "改动 N 个文件" counts the files that are different now: not a write
+        // that failed or that plan mode turned away, and not one that wrote
+        // back what the file already said — the same count the card under
+        // the answer gives (agent/turnResults.ts).
+        if (writeChangedFile(call)) {
           const p = pathOf(call.args);
           if (p) files.add(p);
         }
@@ -111,7 +116,7 @@ export function buildExchanges(items: TimelineItem[], runActive: boolean): Excha
       if (turn.text.trim() !== "") ex.answer = turn;
       if (turn.ts !== undefined) ex.endedAt = turn.ts;
     }
-    ex.stats.files = files.size;
+    ex.stats.files = ex.user?.turnChangeCount ?? files.size;
     ex.startedAt = ex.user?.ts ?? ex.turns.find((t) => t.ts !== undefined)?.ts;
   }
 
@@ -121,6 +126,17 @@ export function buildExchanges(items: TimelineItem[], runActive: boolean): Excha
     out[i].finished = i < out.length - 1 || !runActive;
   }
   return out;
+}
+
+/**
+ * Where the newest turn is in the list, or -1. A marker left where the
+ * conversation was tidied is an entry of the list but not a turn: the answer
+ * above it is still the newest, and keeps what the newest has — its row of
+ * actions, the line about how its run ended.
+ */
+export function latestTurnIndex(exchanges: readonly Pick<Exchange, "compaction">[]): number {
+  for (let i = exchanges.length - 1; i >= 0; i -= 1) if (!exchanges[i].compaction) return i;
+  return -1;
 }
 
 export function buildConversationExchanges(items: TimelineItem[], compactions: CompactionView[], runActive: boolean): Exchange[] {
@@ -150,6 +166,41 @@ export function buildConversationExchanges(items: TimelineItem[], compactions: C
   }
   appendThrough(Number.POSITIVE_INFINITY);
   return out;
+}
+
+/**
+ * The exchange that begins after `count` visible messages, counted the way
+ * the markers above are placed. It is where the part an aimed compaction
+ * summarised begins (CompactionView.from), so its line can say from which
+ * message; undefined when no exchange starts exactly there.
+ */
+export function exchangeAfter(exchanges: readonly Exchange[], count: number): Exchange | undefined {
+  let cursor = 0;
+  for (const exchange of exchanges) {
+    if (exchange.compaction) continue;
+    if (cursor === count) return exchange;
+    cursor += (exchange.user ? 1 : 0) + exchange.turns.length + exchange.notices.length + (exchange.steering?.length ?? 0);
+  }
+  return undefined;
+}
+
+/**
+ * The first words of a message, for a line that names it ("从“…”到这里的内容
+ * 已整理成摘要"): white space folded, cut to `max` characters by code point.
+ */
+export function firstWords(text: string | undefined, max = 16): string {
+  const chars = Array.from((text ?? "").replace(/\s+/g, " ").trim());
+  return chars.length > max ? `${chars.slice(0, max).join("")}…` : chars.join("");
+}
+
+/**
+ * The first words of the message a "from here" compaction began at, for the
+ * line it leaves. Empty when the message cannot be found or said nothing in
+ * words (a picture alone), and the line then does without.
+ */
+export function spanStartLabel(exchanges: readonly Exchange[], from: number | undefined, max = 16): string {
+  if (!from || from < 0) return "";
+  return firstWords(exchangeAfter(exchanges, from)?.user?.text, max);
 }
 
 /** foldable is the one rule the view needs: finished, and with a conclusion

@@ -25,12 +25,19 @@ e9893029 <- c45d1bf3  user
 
 ### 会话索引：列表与搜索的缓存
 
-JSONL 文件是唯一事实来源；会话目录下还有一个派生索引 `index.db`（SQLite，FTS5 trigram 分词），让侧边栏列表不必解析全部会话文件，并支撑 `GET /api/sessions/search?q=...` 的跨会话全文检索——中文按子串命中。索引是纯缓存：
+JSONL 文件是唯一事实来源；会话目录下还有一个派生索引 `index.db`（SQLite，FTS5 trigram 分词），让侧边栏列表不必解析全部会话文件，并支撑 `GET /api/sessions/search?q=...` 的跨会话全文检索——中文按子串命中。查询按空格分词，每个词都要出现：满 3 个字的词走 trigram 索引，不满 3 个字的（“第 1 节”“部署 失败”里的词）用 `LIKE` 找；有短词时，整句原样出现的会话排在前面。关掉索引时的全量扫描用同一条规则。索引是纯缓存：
 
 - **自愈**。每次列表把目录和索引逐文件比对（mtime + size），不一致的重新摘要，文件已删的行自动清掉。进程被杀留下的过期索引在下一次读取时收敛。
 - **可丢弃**。`pogo -index-rebuild` 丢弃重建；直接删掉 `index.db` 也安全，下次列表自动重建。
 - **可关闭**。`POGO_SESSION_INDEX=off` 完全禁用（列表退回全量扫描）；设为路径则改变索引位置。
 - **不挡写入**。索引更新在会话记录安全落盘之后、尽力而为；索引失败绝不影响会话写入。
+
+**两份列表。** 页面上的侧栏是某个 Agent 自己的列表：`GET /api/apps/{aid}/sessions` 一次给出调用者和这个 Agent 的全部会话，不分页，也不封顶。账号下不分 Agent 的列表是 `GET /api/sessions`，给脚本和别的程序用，现在没有页面调用它。它有两种问法：
+
+- 不带参数：和以前一样。开了账号时只给目录库里最新的 200 场。
+- 带 `limit`（1 到 1000）或 `cursor`：按最近活动时间从新到旧分页，一直到最早那场。第一页带上全部置顶的会话（无论多旧）、最近活动的 `limit` 场、以及调用者所在群聊的会话；还有更早的，回答里就有 `next`，把它原样放进下一次请求的 `cursor`。之后的每一页只有接下来的 `limit` 场。只给 `cursor` 时每页 200 场。
+- 每一页都只在调用者自己的会话里排序和截断：先问清哪些是他的，再排序，再截断。
+- `cursor` 是带签名的位置（最后一场的最近活动时间和 id），只对拿到它的账号有效。改过任何一位、换一个账号来用、或者服务重启之后再用，都回 400；这时从第一页重新开始。翻页途中新建的会话比游标的位置新，下一页不会重复也不会漏；游标指的那一场被删掉了也不影响下一页。
 
 ### 上下文构成：占用条回答不了的那半
 
@@ -131,7 +138,7 @@ Turns per run (n=88):
 
 ## 上下文清理（context editing）
 
-**默认开着。** prompt 超过模型窗口的**五分之四**时，最旧的工具输出会从**发给模型的那份**里被换成一行占位符：
+**默认开着。** prompt 超过模型**工作窗口的一半**时（工作窗口默认 20 万 token，不超过模型自己的窗口，可在 providers.json 里按模型用 `working_window` 设置），最旧的工具输出会从**发给模型的那份**里被换成一行占位符：
 
 ```
 · read {"path":"internal/store/store.go"}
@@ -225,6 +232,8 @@ Anthropic 那个 `clear_tool_inputs: false` 的理由是对的——「调用发
 
 ### 三处原本就按 pogo 的情况改了
 
+> **2026-11-13 更新：** `auto` 现在是**工作窗口的一半**。原因是下面这条规则在窗口一百万的模型上把触发线放在约 84 万 token，而真实会话的 90 分位只有 7.4 万，清理从未触发过。现在两级缩减都按工作窗口 W = min(模型窗口, `working_window`) 算，默认 20 万：清理在 W 的一半，压缩在 W 的九成（见 `agent/working_window.go`、`ParseContextEdit`）。下面这一段是改之前的理由，留作记录。
+
 **`auto` 是窗口的五分之四，不是写死的 100,000，也不是他们的一半。** Anthropic 的默认值固定在 100,000，因为他们的模型窗口都在 200K 附近——那个数恰好是一半。pogo 的目录来自你的文件，窗口可以差出好几倍，照抄绝对值会让 1M 的模型在窗口的十分之一处就开始清，那不是同一个策略。窗口值取决于你文件里每个模型的 `context_window`；目录里没有的模型（window 为 0）`auto` 直接关闭而不是猜一个阈值（`agent/contextedit.go`）。切模型时阈值跟着走（`/model` 和浏览器的切换器都会重算）。
 
 比例也不是他们的一半，**而这一改有三条理由，前两条是量出来的**：
@@ -314,6 +323,8 @@ the full conversation is still in ~/.pogo/sessions/20260810T072148Z-f5e350b2.jso
 
 两个入口：composer 里敲 `/compact`，或者**点开上下文占用条**——按钮在构成面板的底部。
 
+只想整理一段时，在自己发过的一条消息上点“回到这里”，框的下面有“从这里往后整理”和“整理到这里为止”：前者把这条消息和它之后的整理成摘要、之前的原样，后者反过来。页面上的对话一条不少。见 [compact-at.md](compact-at.md)。
+
 放在那里是因为那块面板已经算出了答案。**同一份数据，两种相反的建议：**
 
 - 主要是**工具输出**时（实测里的常见情况：大会话 88%–99% 都是），面板会说清理已经在处理这部分、压缩帮不上多少，按钮保持普通样式
@@ -359,12 +370,19 @@ A linear conversation is just a tree with no branches. The point of keeping the 
 
 ### The session index: a cache for listing and search
 
-The JSONL files are the single source of truth; beside them the session directory holds a derived index, `index.db` (SQLite, FTS5 with the trigram tokenizer), so the sidebar listing does not parse every transcript and `GET /api/sessions/search?q=...` can do full-text search across sessions — Chinese matches by substring. The index is a cache in the strict sense:
+The JSONL files are the single source of truth; beside them the session directory holds a derived index, `index.db` (SQLite, FTS5 with the trigram tokenizer), so the sidebar listing does not parse every transcript and `GET /api/sessions/search?q=...` can do full-text search across sessions — Chinese matches by substring. The query is split on spaces and every word must appear: words of three characters or more go through the trigram index, shorter ones (the words of “第 1 节” or “部署 失败”) through `LIKE`, and where short words are in play the conversations holding the query as typed come first. The full scan without an index applies the same rule. The index is a cache in the strict sense:
 
 - **Self-healing.** Every listing compares the directory against the index file by file (mtime + size), re-summarises whatever differs, and drops rows whose files are gone. An index left stale by a crash converges on the next read.
 - **Disposable.** `pogo -index-rebuild` discards and rebuilds it; deleting `index.db` outright is equally safe — the next listing rebuilds it.
 - **Switchable.** `POGO_SESSION_INDEX=off` disables it entirely (listings fall back to a full scan); any other value is a path for the index file.
 - **Never in the write path's way.** Index updates run best-effort after the session record is safely on disk; an index failure never fails a transcript write.
+
+**Two lists.** The sidebar on a page is an Agent's own list: `GET /api/apps/{aid}/sessions` gives every conversation the caller has had with that Agent in one answer, with no pages and no cap. The account-wide list, across Agents, is `GET /api/sessions`; scripts and other programs use it, and no page calls it today. It can be asked two ways:
+
+- With no parameters: as before. With accounts on, it stops at the 200 conversations whose catalog rows are the newest.
+- With `limit` (1 to 1000) or `cursor`: in pages, most recently active first, down to the oldest conversation. The first page carries every pinned conversation however old, the `limit` most recently active of the rest, and the group conversations of the caller's rooms; when older ones remain the answer has a `next`, to be passed back unchanged as the next request's `cursor`. Every later page carries the next `limit` and nothing else. A `cursor` alone gets pages of 200.
+- Every page is ordered and cut among the caller's own conversations alone: whose they are is asked first, then the order, then the cut.
+- A `cursor` is a signed place (the last row's time of last activity and its id), good only for the account it was given to. Changed anywhere, used by another account, or used after the server restarted, it is answered with 400; start again from the first page. A conversation started while paging is newer than the place a cursor names, so the next page neither repeats a row nor skips one; deleting the conversation a cursor names does not break the next page either.
 
 ### Context composition: the half the usage bar can't answer
 
@@ -463,7 +481,7 @@ Measured shape (`-max-turns 4 -max-runs 3`, a file-writing task needing 6+ turns
 
 ## Context Cleaning (context editing)
 
-**On by default.** When the prompt exceeds **four-fifths** of the model window, the oldest tool results are replaced in **the copy sent to the model** with a placeholder line:
+**On by default.** When the prompt exceeds **half of the model's working window** (200,000 tokens by default, never more than the model's own window, and configurable per model as `working_window` in providers.json), the oldest tool results are replaced in **the copy sent to the model** with a placeholder line:
 
 ```
 · read {"path":"internal/store/store.go"}
@@ -557,6 +575,8 @@ Measured on real transcripts: of 13 sessions ≥20K, 12 cleared **not a single e
 
 ### Three spots that were already pogo-shaped
 
+> **Update, 2026-11-13:** `auto` is now **half of the working window**. The rule below put the trigger at about 840,000 tokens on a 1M model, while the 90th percentile of real sessions is 74,000, so clearing never ran. Both reductions are now measured against a working window W = min(model window, `working_window`), 200,000 by default: clearing at half of W, compaction at nine tenths (see `agent/working_window.go` and `ParseContextEdit`). The paragraph below is the reasoning from before the change, kept for the record.
+
 **`auto` is four-fifths of the window, not a hardcoded 100,000, and not their half.** Anthropic's default is fixed at 100,000 because their model windows cluster around 200K — that number happens to be half. pogo's catalog comes from your file and its windows can differ by several times; copying an absolute value would make a 1M model start cleaning at a tenth of its window, which is not the same policy. The window comes from each model's `context_window` in your file; a model absent from the catalog (window 0) gets `auto` disabled outright rather than a guessed threshold (`agent/contextedit.go`). The threshold follows the model on switch (`/model` and the browser's switcher both recompute).
 
 The ratio is also not their half, **and this change has three reasons, the first two measured**:
@@ -645,6 +665,8 @@ The token cost of the summarization call itself is counted in the totals (`-toke
 ### Browser
 
 Two entry points: type `/compact` in the composer, or **click the context usage bar** — the button is at the bottom of the composition panel.
+
+To summarise only part of the conversation, press "回到这里" (go back here) on one of your messages: below its box are "从这里往后整理" (summarise from here) and "整理到这里为止" (summarise up to here). The first summarises that message and what follows and leaves what came before as it was; the second does the opposite. Nothing disappears from the page. See [compact-at.md](compact-at.md) (in Chinese).
 
 It sits there because that panel has already computed the answer. **The same data, two opposite recommendations:**
 

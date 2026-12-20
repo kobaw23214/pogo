@@ -1,6 +1,6 @@
 import type { InjectionKey } from "vue";
 
-export interface AgentWorkflowLocation { workflowId: string; runId?: string; revision?: number }
+export interface AgentWorkflowLocation { workflowId: string; runId?: string; revision?: number; reviewTrial?: boolean; stepId?: string }
 export interface AgentWorkflowNavigation {
   agentId(): string | undefined;
   open(location: AgentWorkflowLocation): void;

@@ -46,7 +46,7 @@ pogo -model glm -p "..."       # 别名
 
 规则：**文件即全部**。内置目录是空的，所以不存在「与内置合并」——加载出来的目录恰好等于文件声明的内容。`default` 可选，不写就是目录第一条。同一个 provider 名或模型 id 在文件里声明两次时，**后一条整条替换前一条**（不是按字段合并，见下）。`POGO_CONFIG` 可以改文件位置。
 
-上面示例没列全。provider 一级还有四个各有真实出处的字段：`headers`（随每个请求附带的额外 header，DashScope 的 `X-DashScope-SSE` 是造出它的那个场景——名字和值都过校验，是配置不是凭据，可以写字面值）、`extra_body`（浅合并进每个请求体的顶层，网关要求的非标参数用）、`allow_insecure_http: true`（对**既非 loopback 也非私网**的远端放行明文 http，见下面的校验清单）、`timeout_seconds`（单次模型请求超时，缺省或 0 都使用 1800 秒即 30 分钟的默认值，负数拒绝）。model 一级还有两个标记：`subagent: true` 把模型列入 explore 子代理的轮换池（`config.SubagentPool`，文件书写顺序即偏好顺序）；`vision: true/false` 显式声明模型是否原生收图，不写则按 id 猜——glm-4v、gemma4 这类名字自带答案，为说谎的 id 才需要写。文件一级的 `vision_model` 指定 web 会话读图用的视觉模型，配置后 web 会话多注册 `analyze_image` 工具（见[「工具」](tools.md)）。
+上面示例没列全。provider 一级还有四个各有真实出处的字段：`headers`（随每个请求附带的额外 header，DashScope 的 `X-DashScope-SSE` 是造出它的那个场景——名字和值都过校验，是配置不是凭据，可以写字面值）、`extra_body`（浅合并进每个请求体的顶层，网关要求的非标参数用）、`allow_insecure_http: true`（对**既非 loopback 也非私网**的远端放行明文 http，见下面的校验清单）、`timeout_seconds`（单次模型请求超时，缺省或 0 都使用 1800 秒即 30 分钟的默认值，负数拒绝）。另有 `stream_idle_timeout_seconds`：响应头到达之后，连续这么久没有收到任何字节就放弃这次尝试（服务商的保活行也算字节，所以在保活行后面长时间思考的模型不会被误杀）；缺省或 0 使用 300 秒的默认值，负数拒绝。还没出字的会按重试预算重发，已经出字的由 Agent 循环丢弃半截回复后重问。再往前一段是 `response_header_timeout_seconds`：请求发出之后，这么久还没等到响应头就放弃这次尝试并重试；缺省或 0 使用 120 秒，负数拒绝。要等到想完才开始应答的端点，把它调大。model 一级还有两个标记：`subagent: true` 把模型列入 explore 子代理的轮换池（`config.SubagentPool`，文件书写顺序即偏好顺序）；`vision: true/false` 显式声明模型是否原生收图，不写则按 id 猜——glm-4v、gemma4 这类名字自带答案，为说谎的 id 才需要写。文件一级的 `vision_model` 指定 web 会话读图用的视觉模型，配置后 web 会话多注册 `analyze_image` 工具（见[「工具」](tools.md)）。
 
 #### 保存后同步已有会话
 
@@ -109,7 +109,9 @@ config: model "glm-5.2" from the config file replaces the built-in one, dropping
 
 model 那一半原来是**静默的**，而那个静默有过实际代价（内置目录时期的事）：glm-5.2 的窗口在目录里从 200,000 更正成 1,048,576 之后,一份重新声明了这个 id 的配置文件把旧值留住了、什么都没说——于是 `-context-edit auto` 一直在真实窗口的十分之一处开始清理,浏览器占用条在六分之一处就变红,而修复看起来是生效的。**provider 会警告、model 不会**这个不对称,正是它没被发现的原因。
 
-只有「行为会因此改变」的字段会被点名（`context_window`、`max_tokens`、`aliases`、`subagent_model`、`followup_model`、`subagent`、`vision`、`price`）。**`provider` 变了不算丢**——把一个 id 指到别的 provider 上是改写声明的正常操作，不是事故。
+只有「行为会因此改变」的字段会被点名（`context_window`、`working_window`、`max_tokens`、`aliases`、`subagent_model`、`followup_model`、`subagent`、`vision`、`price`）。**`provider` 变了不算丢**——把一个 id 指到别的 provider 上是改写声明的正常操作，不是事故。
+
+**`working_window`：这个模型的会话保持在多大以内。** 上下文的两级缩减都按它算：旧的工具输出在它的一半处从发给模型的那份里清掉，自动压缩在它的九成处触发。它和 `context_window` 回答的是两个问题：`context_window` 是端点会拒绝请求的大小，`working_window` 是再多带历史就不划算的大小——每个 token 每次请求都要再计一次费，而且输入越长回答越慢、越差。不写就是 200,000；它不会被当成比 `context_window` 大，所以窗口更小的模型什么都不用写。要写就得大于 16,384（留给模型回答的余量）：小于等于这个数时已经没有可以触发压缩的位置，以前会不声不响地变成不压缩，现在加载时直接报错。
 
 **`subagent_model`:只读 subagent 跑的模型。** 查一件东西在哪实现,比实现它轻;而且这是延迟最显眼的场景——父的一轮被阻塞着等答案。不写就继承父的模型,也就是现在的行为。**只有 explore 模式吃这个字段**:edit 子做的是父本来要做的活,偷偷降级会改变任务结果,而不是省一次查询的钱。
 
@@ -134,6 +136,25 @@ pogo **不内置任何 `subagent_model` / `followup_model` 映射**。哪个模�
 `subagent_model`、`followup_model` 和 `vision_model` 是仅有的例外:指向一个不存在的模型时只降级（继承/会话模型生成/不注册读图工具）并警告一句,不阻断——它们是可选字段,为它搭掉整个会话是错的取舍。
 
 
+
+### 网页搜索的来源：`~/.pogo/search.json`
+
+`web_search` 工具（见 [安全](security.md) 的“网页搜索”一节）用哪个搜索服务，写在这个文件里；`POGO_SEARCH_CONFIG` 可以指向别处。没有这个文件就没有这个工具。服务器启动时读一次，改了要重启。
+
+```json
+{ "backend": "brave", "key_env": "BRAVE_SEARCH_API_KEY" }
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `backend` | `brave`（Brave Search API）、`tavily`（Tavily）或 `searxng`（自己部署的 SearXNG，要在它的设置里允许 `format=json`） |
+| `base_url` | 搜索接口的完整地址。`brave`、`tavily` 有默认值；`searxng` 必填，例如 `http://searxng:8080/search` |
+| `key_env` | 存密钥的**环境变量名**，和 `providers.json` 一样不能写密钥本身。`brave`、`tavily` 必填；`searxng` 可选，填了就作为 `Authorization: Bearer` 发 |
+| `count` | 模型没说要几条时返回几条，1 到 10，默认 5 |
+
+校验和 `providers.json` 一致：不认识的字段报错；`key_env` 只能是环境变量名；带密钥时远端必须 https（本机地址除外）；`base_url` 不能带用户名密码，也不能带查询串（`?…`）或 `#…`：搜索自己的参数由工具加，密钥只能放在 `key_env` 里（写进地址的话，启动日志和出错信息会把它带出来）。这些错误都会拒绝启动。密钥的环境变量没设时只警告一行，工具不提供。
+
+配好之后，Agent 还要在编辑器里勾选 `web_search`（默认不开）。
 ---
 
 <a id="english"></a>
@@ -186,7 +207,7 @@ Endpoints live in your file: one `base_url` per provider (OpenAI-compatible prot
 
 The rule: **the file is everything**. The built-in catalog is empty, so there is no "merging with built-ins" — the loaded catalog equals exactly what the file declares. `default` is optional; without it, the first catalog entry is used. When the same provider name or model id is declared twice in the file, **the later entry replaces the earlier one wholesale** (not field by field — see below). `POGO_CONFIG` can change the file location.
 
-The sample above does not list every field. Providers take four more, each with a real origin: `headers` (extra headers on every request — DashScope's `X-DashScope-SSE` is the case that created it; names and values are validated, they are configuration rather than credentials and may hold literal values), `extra_body` (shallow-merged over every request body's top level, for gateways demanding non-standard parameters), `allow_insecure_http: true` (permits plain http to a remote that is **neither loopback nor private-network** — see the validation list below), and `timeout_seconds` (per-request timeout; omitted or zero uses the 1800-second/30-minute default, while negative values are rejected). Models take two more flags: `subagent: true` lists the model in the explore-subagent rotation pool (`config.SubagentPool`; the file's writing order is the preference order); `vision: true/false` states explicitly whether the model takes images natively — unset means judge by the id, since glm-4v or gemma4 say so in the name, and the explicit form is for ids that lie. At file level, `vision_model` names the vision model a web session reads images with; configuring it registers the extra `analyze_image` tool (see [Tools](tools.md)).
+The sample above does not list every field. Providers take four more, each with a real origin: `headers` (extra headers on every request — DashScope's `X-DashScope-SSE` is the case that created it; names and values are validated, they are configuration rather than credentials and may hold literal values), `extra_body` (shallow-merged over every request body's top level, for gateways demanding non-standard parameters), `allow_insecure_http: true` (permits plain http to a remote that is **neither loopback nor private-network** — see the validation list below), and `timeout_seconds` (per-request timeout; omitted or zero uses the 1800-second/30-minute default, while negative values are rejected). There is also `stream_idle_timeout_seconds`: once the response headers have arrived, an attempt that then receives no byte at all for this long is abandoned (a provider's keep-alive lines count as bytes, so a model thinking behind them is left alone); omitted or zero uses the 300-second default, and negative values are rejected. An attempt that had shown nothing is replayed under the retry budget; one that had already shown output is discarded by the agent loop, which asks again. One stage earlier is `response_header_timeout_seconds`: once the request has been sent, an attempt whose response headers have not arrived this long after is abandoned and retried; omitted or zero uses 120 seconds, and negative values are rejected. Raise it for an endpoint that answers nothing until it has finished thinking. Models take two more flags: `subagent: true` lists the model in the explore-subagent rotation pool (`config.SubagentPool`; the file's writing order is the preference order); `vision: true/false` states explicitly whether the model takes images natively — unset means judge by the id, since glm-4v or gemma4 say so in the name, and the explicit form is for ids that lie. At file level, `vision_model` names the vision model a web session reads images with; configuring it registers the extra `analyze_image` tool (see [Tools](tools.md)).
 
 #### Synchronize existing conversations after saving
 
@@ -249,7 +270,9 @@ config: model "glm-5.2" from the config file replaces the built-in one, dropping
 
 The model half used to be **silent**, and that silence had a real cost (a story from the built-in-catalog era): after glm-5.2's window was corrected in the catalog from 200,000 to 1,048,576, a config file that redeclared this id kept the old value and said nothing — so `-context-edit auto` kept cleaning at one-tenth of the real window, the browser usage bar went red at one-sixth, and the fix looked as if it had taken effect. **Provider warns, model does not** — that asymmetry is exactly why it went undetected.
 
-Only fields whose behavior would change are named (`context_window`, `max_tokens`, `aliases`, `subagent_model`, `followup_model`, `subagent`, `vision`, `price`). **`provider` changing does not count as a loss** — pointing an id at a different provider is a normal edit of a declaration, not an accident.
+Only fields whose behavior would change are named (`context_window`, `working_window`, `max_tokens`, `aliases`, `subagent_model`, `followup_model`, `subagent`, `vision`, `price`). **`provider` changing does not count as a loss** — pointing an id at a different provider is a normal edit of a declaration, not an accident.
+
+**`working_window`: how large this model's sessions are kept.** Both context reductions are measured against it: old tool output is cleared from the copy sent to the model at half of it, and automatic compaction arms at nine tenths. It answers a different question from `context_window`: `context_window` is the size past which the endpoint refuses a request, `working_window` is the size past which carrying more history costs more than it is worth — every token is billed again on each request, and answers get slower and worse as the prompt grows. Left out, it is 200,000; it is never taken to be larger than `context_window`, so a model with a smaller window needs nothing here. When given it has to be above 16,384, the room kept free for the model's reply: at or below that there is no size left to arm compaction at, which used to turn it off without a word and is now an error when the file is loaded.
 
 **`subagent_model`: the model read-only subagents run.** Looking up where something is implemented is lighter than implementing it; and this is the scenario where latency is most visible — a parent turn is blocked waiting for the answer. Without it, the parent's model is inherited, which is the current behavior. **Only `explore` mode consumes this field**: an `edit` sub does the work the parent would have done, so silently downgrading it changes the task result rather than saving the cost of one lookup.
 
@@ -273,3 +296,21 @@ Three more validations, all of which refuse to start:
 
 `subagent_model`, `followup_model`, and `vision_model` are the only exceptions: pointing at a nonexistent model only degrades (inherit / the session's own model / no image tool registered) with a warning, it does not block — they are optional fields, and tanking an entire session over one would be the wrong trade.
 
+### The web search source: `~/.pogo/search.json`
+
+Which search service the `web_search` tool asks (see "Web search" in [security](security.md), Chinese part) is set in this file; `POGO_SEARCH_CONFIG` can point elsewhere. Without the file there is no such tool. The server reads it once at start-up; restart after changing it.
+
+```json
+{ "backend": "brave", "key_env": "BRAVE_SEARCH_API_KEY" }
+```
+
+| Field | Meaning |
+| --- | --- |
+| `backend` | `brave` (Brave Search API), `tavily` (Tavily) or `searxng` (a SearXNG instance you run; allow `format=json` in its settings) |
+| `base_url` | The search endpoint, path included. `brave` and `tavily` have defaults; required for `searxng`, e.g. `http://searxng:8080/search` |
+| `key_env` | The **name of the environment variable** holding the key, never the key, as in `providers.json`. Required for `brave` and `tavily`; optional for `searxng`, sent as `Authorization: Bearer` when given |
+| `count` | Results per search when the model asks for no number: 1 to 10, default 5 |
+
+Validation matches `providers.json`: unknown fields are errors; `key_env` must be a variable name; a keyed remote endpoint must be https (loopback excepted); `base_url` must not carry credentials, nor a query string (`?…`) or fragment: the tool adds the search's own parameters, and a key belongs in `key_env` (written into the address, it would show in the start-up log and in error messages). Each of these stops the start. A key variable that is not set is one warning, and the tool is not offered.
+
+Agents must still select `web_search` in the editor: it is off by default.

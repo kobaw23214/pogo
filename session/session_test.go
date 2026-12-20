@@ -897,9 +897,14 @@ func TestCleanEmpty(t *testing.T) {
 
 	fresh := mk() // younger than the grace window: its first message may be coming
 
+	room := mk() // a group conversation whose members have only chatted so far
+	if err := room.AppendMeta(&Meta{Room: "0123456789abcdef"}); err != nil {
+		t.Fatal(err)
+	}
+
 	// Age everything but fresh past the grace window.
 	past := time.Now().Add(-2 * time.Hour)
-	for _, s := range []*Store{empty, full, pinned, damaged} {
+	for _, s := range []*Store{empty, full, pinned, damaged, room} {
 		if err := os.Chtimes(s.Path(), past, past); err != nil {
 			t.Fatal(err)
 		}
@@ -915,7 +920,7 @@ func TestCleanEmpty(t *testing.T) {
 	if _, err := os.Stat(empty.Path()); !os.IsNotExist(err) {
 		t.Errorf("empty session survived: %v", err)
 	}
-	for _, s := range []*Store{full, pinned, damaged, fresh} {
+	for _, s := range []*Store{full, pinned, damaged, fresh, room} {
 		if _, err := os.Stat(s.Path()); err != nil {
 			t.Errorf("%s should have been kept: %v", filepath.Base(s.Path()), err)
 		}

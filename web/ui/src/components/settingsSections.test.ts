@@ -25,6 +25,8 @@ describe("sectionOfSheet", () => {
       storage: "general",
       sandbox: "general",
       attach: "general",
+      assistant: "general",
+      workflows: "general",
       icons: "general",
       websites: "general",
       memory: "memory",
@@ -65,7 +67,7 @@ describe("navShowsSheet", () => {
       ["models", ["service"]],
       ["mcp", ["mcp", "mcpServe", "mcpMonitor"]],
       ["account", ["account"]],
-      ["general", ["storage", "sandbox", "attach", "icons", "websites"]],
+      ["general", ["storage", "sandbox", "attach", "assistant", "workflows", "icons", "websites"]],
       ["memory", ["memory"]],
     ];
     for (const [section, own] of cases) {

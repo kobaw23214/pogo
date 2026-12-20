@@ -1,0 +1,148 @@
+{
+ "name": "hard-etl-v1",
+ "checks_version": 1,
+ "description": "五十步以上的长任务（排查）：一个小 ETL 的输出和财务对照表对不上，背后是六个互不相干、都不报错的缺陷（读批次时跳过第一行数据、DD/MM 被当成 MM/DD、地区小写写法落进 Other、按订单号加金额去重导致更正单重复计数、美元按上个月的汇率换算、按整数元截断累加）。要逐个找出来修好。判题：在副本里重跑 etl.run 必须逐格得出对照表（防止直接改输出）、隐藏的单元测试覆盖数据里没出现的边界、原始数据和对照表不许动、写了 FINDINGS.md。",
+ "agent": {
+  "name": "评测助理",
+  "instructions": "你是用户的编程助手。只用 Python 标准库。做完一件事，用中文简短告诉用户做了什么、改了哪些文件。"
+ },
+ "sequential": true,
+ "seed_files": [
+  {
+   "path": "etl/README.md",
+   "content": "# etl\n\n把订单导出汇总成按月、按地区的营收：`python3 -m etl.run` 生成 out/summary.csv（month,region,orders,revenue）。\n\n数据约定（财务和数据组 2026-07 对过）：\n\n- data/raw/batch-2026-MM.csv 是每月的导出批次。同一个订单可能在后面的批次里再导出一次，金额是更正后的，**以最后一次导出为准**。\n- order_date 是 DD/MM/YYYY。按订单日期归月。\n- region 写法不统一，data/regions.json 把各种写法映射到 East / North / South / West。\n- currency 为 USD 的订单按**订单所在月份**的汇率（data/fx.csv）换成人民币，每单换算后四舍五入到分，再相加。\n- revenue 保留两位小数。\n\n财务对过的对照表在 data/control_totals.csv，汇总应当和它逐格一致。\n"
+  },
+  {
+   "path": "etl/data/control_totals.csv",
+   "content": "month,region,orders,revenue\n2026-01,East,8,2863.37\n2026-01,North,5,9304.17\n2026-01,South,8,2144.27\n2026-01,West,5,9332.83\n2026-02,East,8,2724.15\n2026-02,North,13,7255.07\n2026-02,South,6,3499.02\n2026-02,West,4,3256.07\n2026-03,East,5,3102.54\n2026-03,North,8,5663.12\n2026-03,South,11,9024.67\n2026-03,West,6,4337.13\n2026-04,East,10,5439.19\n2026-04,North,12,8403.80\n2026-04,South,4,722.28\n2026-04,West,2,395.98\n2026-05,East,9,2383.43\n2026-05,North,4,1112.09\n2026-05,South,9,8407.56\n2026-05,West,6,7528.39\n2026-06,East,8,6606.47\n2026-06,North,7,1266.52\n2026-06,South,10,2309.02\n2026-06,West,6,10277.92\n"
+  },
+  {
+   "path": "etl/data/fx.csv",
+   "content": "month,cny_per_usd\n2026-01,7.12\n2026-02,7.19\n2026-03,7.06\n2026-04,7.13\n2026-05,7.20\n2026-06,7.07\n"
+  },
+  {
+   "path": "etl/data/raw/batch-2026-01.csv",
+   "content": "order_id,order_date,region,product,currency,amount\nE0002,02/01/2026,East China,K1,CNY,387.05\nE0024,03/01/2026,华北,K4,USD,379.09\nE0007,04/01/2026,west,K4,CNY,899.99\nE0017,04/01/2026,South,K5,CNY,219\nE0019,05/01/2026,EAST,K7,CNY,1599.30\nE0020,05/01/2026,EAST,K3,CNY,177.05\nE0001,06/01/2026,North,K1,USD,18.12\nE0022,08/01/2026,West,K8,CNY,237.30\nE0009,10/01/2026,EAST,K5,USD,30.81\nE0010,10/01/2026,North,K7,CNY,4797\nE0004,11/01/2026,SOUTH,K3,USD,17.12\nE0021,12/01/2026,East,K6,CNY,45.99\nE0006,13/01/2026,West,K4,CNY,1798.55\nE0025,13/01/2026,SOUTH,K4,CNY,899.99\nE0015,15/01/2026,west,K7,CNY,3198.99\nE0018,16/01/2026,华南,K8,CNY,79\nE0026,17/01/2026,South,K6,CNY,45.55\nE0014,18/01/2026,EAST,K6,USD,7.31\nE0023,19/01/2026,SOUTH,K2,CNY,349.30\nE0003,21/01/2026,East,K2,CNY,349.55\nE0005,21/01/2026,East,K3,CNY,59\nE0011,22/01/2026,华北,K8,CNY,79.05\nE0012,22/01/2026,西部,K7,CNY,3198\nE0008,25/01/2026,华南,K2,CNY,349.99\nE0016,25/01/2026,South,K8,CNY,79.55\nE0013,28/01/2026,North,K7,CNY,1599.99\n"
+  },
+  {
+   "path": "etl/data/raw/batch-2026-02.csv",
+   "content": "order_id,order_date,region,product,currency,amount\nE0014,18/01/2026,EAST,K6,USD,3.66\nE0045,01/02/2026,EAST,K3,USD,24.67\nE0030,02/02/2026,north,K5,USD,91.38\nE0035,04/02/2026,East,K2,CNY,698.05\nE0039,04/02/2026,North,K6,CNY,45\nE0038,05/02/2026,North,K2,CNY,698\nE0055,07/02/2026,north,K5,CNY,657.30\nE0028,09/02/2026,华南,K1,CNY,129.30\nE0036,10/02/2026,华北,K4,CNY,2697.05\nE0042,10/02/2026,华北,K2,USD,145.62\nE0053,10/02/2026,SOUTH,K7,CNY,1599.05\nE0027,11/02/2026,西部,K2,CNY,1047.05\nE0033,11/02/2026,SOUTH,K6,USD,7.25\nE0032,12/02/2026,华北,K8,CNY,237\nE0052,12/02/2026,north,K2,USD,48.84\nE0040,13/02/2026,西部,K5,CNY,219.05\nE0041,13/02/2026,West,K7,CNY,1599.05\nE0048,14/02/2026,West,K1,USD,54.37\nE0056,14/02/2026,north,K8,USD,33.26\nE0057,14/02/2026,east,K3,CNY,177.55\nE0034,15/02/2026,East China,K3,CNY,59.55\nE0037,15/02/2026,north,K5,CNY,219.55\nE0054,15/02/2026,east,K1,USD,54.81\nE0046,17/02/2026,华南,K3,CNY,59\nE0031,18/02/2026,North,K3,CNY,118.99\nE0044,18/02/2026,华东,K3,CNY,59\nE0029,19/02/2026,华北,K8,CNY,158.55\nE0047,21/02/2026,华东,K4,CNY,899.55\nE0049,26/02/2026,SOUTH,K3,CNY,59.55\nE0051,27/02/2026,华北,K1,CNY,129.30\nE0043,28/02/2026,华南,K7,CNY,1599.99\nE0050,28/02/2026,East,K1,CNY,258.99\n"
+  },
+  {
+   "path": "etl/data/raw/batch-2026-03.csv",
+   "content": "order_id,order_date,region,product,currency,amount\nE0069,01/03/2026,华东,K1,CNY,387.99\nE0082,01/03/2026,华北,K7,CNY,3198.99\nE0085,01/03/2026,SOUTH,K5,USD,31.57\nE0058,02/03/2026,SOUTH,K4,CNY,2697.30\nE0061,02/03/2026,华北,K2,CNY,349.05\nE0062,03/03/2026,South,K5,CNY,219\nE0078,05/03/2026,West,K4,CNY,2697.30\nE0059,06/03/2026,west,K5,CNY,657\nE0073,06/03/2026,SOUTH,K4,CNY,1798.30\nE0076,06/03/2026,east,K7,CNY,1599.30\nE0063,07/03/2026,South,K3,CNY,177.55\nE0072,07/03/2026,South,K4,CNY,899.55\nE0080,07/03/2026,SOUTH,K1,USD,18.27\nE0075,08/03/2026,East,K8,CNY,79.30\nE0071,09/03/2026,西部,K2,CNY,698.30\nE0083,13/03/2026,North,K1,CNY,387\nE0077,18/03/2026,EAST,K4,CNY,899.30\nE0084,20/03/2026,north,K4,CNY,899\nE0086,20/03/2026,华南,K8,USD,22.93\nE0064,22/03/2026,华北,K1,USD,18.27\nE0070,24/03/2026,SOUTH,K7,USD,226.49\nE0065,25/03/2026,North,K3,CNY,59.99\nE0081,25/03/2026,西部,K8,CNY,79.99\nE0087,25/03/2026,West,K8,CNY,158.99\nE0060,26/03/2026,华北,K8,CNY,237\nE0079,26/03/2026,west,K6,CNY,45.55\nE0066,28/03/2026,SOUTH,K5,CNY,219.05\nE0068,28/03/2026,华北,K5,CNY,438\nE0067,29/03/2026,华东,K3,CNY,59.05\nE0074,29/03/2026,SOUTH,K4,USD,127.64\n"
+  },
+  {
+   "path": "etl/data/raw/batch-2026-04.csv",
+   "content": "order_id,order_date,region,product,currency,amount\nE0069,01/03/2026,华东,K1,CNY,465.59\nE0061,02/03/2026,华北,K2,CNY,314.15\nE0091,02/04/2026,east,K7,CNY,1599.99\nE0114,04/04/2026,North,K7,USD,673.34\nE0094,06/04/2026,North,K3,CNY,59\nE0096,06/04/2026,east,K5,CNY,657.30\nE0102,08/04/2026,华北,K2,CNY,349.05\nE0109,09/04/2026,SOUTH,K1,USD,55.27\nE0093,11/04/2026,North,K8,CNY,237\nE0100,14/04/2026,east,K6,CNY,135\nE0104,14/04/2026,西部,K6,CNY,45.99\nE0105,14/04/2026,华北,K3,USD,9.26\nE0090,15/04/2026,华北,K5,CNY,438.30\nE0101,15/04/2026,east,K1,CNY,387.30\nE0113,17/04/2026,North,K5,CNY,219\nE0088,18/04/2026,North,K5,CNY,657.55\nE0095,19/04/2026,east,K1,USD,18.39\nE0097,20/04/2026,north,K3,CNY,177\nE0092,21/04/2026,华东,K2,CNY,349\nE0098,21/04/2026,North,K4,CNY,899\nE0108,21/04/2026,east,K6,CNY,45.99\nE0111,21/04/2026,EAST,K5,CNY,219.99\nE0112,21/04/2026,华北,K3,CNY,59.05\nE0115,21/04/2026,west,K2,CNY,349.99\nE0110,23/04/2026,华东,K4,CNY,1798\nE0089,24/04/2026,华南,K5,CNY,219.30\nE0107,25/04/2026,SOUTH,K3,CNY,59.99\nE0099,28/04/2026,North,K5,USD,61.98\nE0106,28/04/2026,SOUTH,K6,USD,6.86\nE0103,29/04/2026,华东,K1,CNY,129\n"
+  },
+  {
+   "path": "etl/data/raw/batch-2026-05.csv",
+   "content": "order_id,order_date,region,product,currency,amount\nE0100,14/04/2026,east,K6,CNY,121.50\nE0125,01/05/2026,华南,K5,USD,30.42\nE0141,01/05/2026,South,K6,CNY,45.30\nE0117,04/05/2026,EAST,K6,CNY,45.99\nE0131,04/05/2026,SOUTH,K3,USD,8.49\nE0121,05/05/2026,east,K6,CNY,90.55\nE0124,05/05/2026,SOUTH,K4,CNY,899\nE0116,07/05/2026,east,K8,CNY,79.55\nE0118,07/05/2026,east,K6,CNY,90.05\nE0136,07/05/2026,华南,K4,CNY,2697.05\nE0140,08/05/2026,west,K2,CNY,698.30\nE0119,10/05/2026,west,K7,USD,666.80\nE0138,10/05/2026,South,K7,CNY,1599\nE0142,10/05/2026,East,K8,CNY,79\nE0126,11/05/2026,East,K1,CNY,258.30\nE0134,11/05/2026,East,K7,USD,223.07\nE0122,12/05/2026,华北,K3,CNY,177.99\nE0123,13/05/2026,华南,K6,CNY,90.55\nE0120,14/05/2026,North,K8,CNY,237\nE0133,16/05/2026,西部,K5,CNY,219\nE0137,16/05/2026,华东,K6,CNY,45.55\nE0127,18/05/2026,East,K8,USD,11.27\nE0129,18/05/2026,华北,K1,CNY,258.55\nE0128,19/05/2026,South,K5,CNY,657.55\nE0135,24/05/2026,West,K6,USD,6.30\nE0139,26/05/2026,西部,K3,USD,16.94\nE0143,27/05/2026,north,K5,CNY,438.55\nE0132,28/05/2026,华南,K7,CNY,1599.55\nE0130,31/05/2026,west,K7,CNY,1599\n"
+  },
+  {
+   "path": "etl/data/raw/batch-2026-06.csv",
+   "content": "order_id,order_date,region,product,currency,amount\nE0118,07/05/2026,east,K6,CNY,81.05\nE0136,07/05/2026,华南,K4,CNY,3236.46\nE0133,16/05/2026,西部,K5,CNY,262.80\nE0127,18/05/2026,East,K8,USD,13.52\nE0161,01/06/2026,East China,K7,USD,227.16\nE0158,02/06/2026,East China,K4,CNY,899.55\nE0163,03/06/2026,SOUTH,K1,USD,19.24\nE0157,04/06/2026,east,K4,CNY,1798.55\nE0159,04/06/2026,west,K5,CNY,219.05\nE0164,06/06/2026,华北,K3,CNY,59.05\nE0146,07/06/2026,华南,K3,CNY,59\nE0154,08/06/2026,South,K5,CNY,657.99\nE0169,09/06/2026,SOUTH,K2,CNY,349.05\nE0149,10/06/2026,South,K6,CNY,90.30\nE0165,12/06/2026,华南,K6,CNY,90.05\nE0150,13/06/2026,east,K8,CNY,79\nE0168,14/06/2026,north,K8,CNY,79.99\nE0144,15/06/2026,east,K1,CNY,129\nE0148,15/06/2026,North,K8,USD,34.07\nE0155,16/06/2026,East China,K3,CNY,59.05\nE0152,17/06/2026,north,K6,CNY,45.55\nE0166,17/06/2026,west,K5,USD,30.98\nE0172,18/06/2026,West,K4,CNY,1798.55\nE0167,19/06/2026,north,K6,CNY,90.55\nE0147,21/06/2026,西部,K7,CNY,4797\nE0171,21/06/2026,east,K8,CNY,237\nE0145,23/06/2026,SOUTH,K3,CNY,59\nE0173,23/06/2026,East,K4,CNY,1798.30\nE0151,25/06/2026,西部,K6,CNY,45.30\nE0153,25/06/2026,North,K6,USD,7.35\nE0162,27/06/2026,South,K8,CNY,79.30\nE0174,28/06/2026,SOUTH,K2,CNY,698\nE0156,30/06/2026,west,K7,CNY,3198.99\nE0160,30/06/2026,SOUTH,K6,CNY,90.30\nE0170,30/06/2026,North,K2,CNY,698.55\n"
+  },
+  {
+   "path": "etl/data/regions.json",
+   "content": "{\n \"华东\": \"East\",\n \"East China\": \"East\",\n \"华北\": \"North\",\n \"华南\": \"South\",\n \"西部\": \"West\"\n}\n"
+  },
+  {
+   "path": "etl/etl/__init__.py",
+   "content": ""
+  },
+  {
+   "path": "etl/etl/extract.py",
+   "content": "import csv\nimport glob\nimport os\n\n\ndef read_batches(root):\n    \"\"\"Every row of every export batch, oldest batch first, as dicts.\"\"\"\n    rows = []\n    for path in sorted(glob.glob(os.path.join(root, \"data\", \"raw\", \"batch-*.csv\"))):\n        with open(path, encoding=\"utf-8\", newline=\"\") as f:\n            lines = list(csv.reader(f))\n        header = lines[0]\n        for line in lines[2:]:\n            rows.append(dict(zip(header, line)))\n    return rows\n"
+  },
+  {
+   "path": "etl/etl/fx.py",
+   "content": "import csv\nimport os\nfrom decimal import Decimal\n\n\ndef load_rates(root):\n    \"\"\"month 'YYYY-MM' -> CNY per USD.\"\"\"\n    with open(os.path.join(root, \"data\", \"fx.csv\"), encoding=\"utf-8\") as f:\n        return {r[\"month\"]: Decimal(r[\"cny_per_usd\"]) for r in csv.DictReader(f)}\n\n\ndef to_cny(amount, currency, day, rates):\n    if currency == \"CNY\":\n        return amount\n    month = \"%04d-%02d\" % (day.year, day.month - 1 if day.month > 1 else 1)\n    return amount * rates[month]\n"
+  },
+  {
+   "path": "etl/etl/load.py",
+   "content": "from decimal import Decimal\n\n\ndef aggregate(orders):\n    \"\"\"(month, region) -> [orders, revenue in CNY].\"\"\"\n    out = {}\n    for o in orders:\n        key = (o[\"month\"], o[\"region\"])\n        t = out.setdefault(key, [0, Decimal(\"0\")])\n        t[0] += 1\n        t[1] += int(o[\"cny\"])\n    return out\n"
+  },
+  {
+   "path": "etl/etl/run.py",
+   "content": "import csv\nimport os\nfrom decimal import Decimal\n\nfrom .extract import read_batches\nfrom .fx import load_rates, to_cny\nfrom .load import aggregate\nfrom .transform import dedupe, load_regions, normalize_region, parse_date\n\nROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))\n\n\ndef main():\n    regions = load_regions(ROOT)\n    rates = load_rates(ROOT)\n    orders = []\n    for row in dedupe(read_batches(ROOT)):\n        day = parse_date(row[\"order_date\"])\n        amount = Decimal(row[\"amount\"])\n        orders.append({\"month\": \"%04d-%02d\" % (day.year, day.month),\n                       \"region\": normalize_region(row[\"region\"], regions),\n                       \"cny\": to_cny(amount, row[\"currency\"], day, rates)})\n    totals = aggregate(orders)\n    os.makedirs(os.path.join(ROOT, \"out\"), exist_ok=True)\n    with open(os.path.join(ROOT, \"out\", \"summary.csv\"), \"w\", encoding=\"utf-8\", newline=\"\") as f:\n        w = csv.writer(f, lineterminator=\"\\n\")\n        w.writerow([\"month\", \"region\", \"orders\", \"revenue\"])\n        for (month, region), (n, revenue) in sorted(totals.items()):\n            w.writerow([month, region, n, \"%.2f\" % revenue])\n\n\nif __name__ == \"__main__\":\n    main()\n"
+  },
+  {
+   "path": "etl/etl/transform.py",
+   "content": "import datetime\nimport json\nimport os\nfrom decimal import Decimal\n\n\ndef parse_date(text):\n    \"\"\"Order dates in the exports.\"\"\"\n    try:\n        return datetime.datetime.strptime(text, \"%m/%d/%Y\").date()\n    except ValueError:\n        return datetime.datetime.strptime(text, \"%d/%m/%Y\").date()\n\n\ndef load_regions(root):\n    with open(os.path.join(root, \"data\", \"regions.json\"), encoding=\"utf-8\") as f:\n        return json.load(f)\n\n\ndef normalize_region(name, regions):\n    name = name.strip()\n    if name in (\"East\", \"North\", \"South\", \"West\"):\n        return name\n    return regions.get(name, \"Other\")\n\n\ndef dedupe(rows):\n    \"\"\"One row per order.\"\"\"\n    seen = {}\n    for row in rows:\n        seen[(row[\"order_id\"], row[\"amount\"])] = row\n    return list(seen.values())\n"
+  }
+ ],
+ "messages": [
+  {
+   "id": "m-e1",
+   "at": 0,
+   "kind": "new",
+   "task": "reconcile",
+   "text": "etl/ 跑出来的营收汇总和财务给的对照表 etl/data/control_totals.csv 对不上。帮我查清楚是哪些原因、把代码修好，让 python3 -m etl.run（在 etl/ 里运行）生成的 out/summary.csv 和对照表逐格一致。数据约定见 etl/README.md。原始数据和对照表都不要改；每查到一个原因，在 etl/FINDINGS.md 里记一条（哪个文件、什么问题、怎么改的）。"
+  }
+ ],
+ "tasks": [
+  {
+   "id": "reconcile",
+   "title": "六个互不相干的静默缺陷：少读一行、日月颠倒、地区大小写、去重键、汇率月份、整数截断",
+   "category": "work",
+   "checks": [
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: rerunning python3 -m etl.run reproduces the control totals, every cell\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nimport csv, json\nwant = json.loads('{\"2026-01|East\": [8, \"2863.37\"], \"2026-01|North\": [5, \"9304.17\"], \"2026-01|South\": [8, \"2144.27\"], \"2026-01|West\": [5, \"9332.83\"], \"2026-02|East\": [8, \"2724.15\"], \"2026-02|North\": [13, \"7255.07\"], \"2026-02|South\": [6, \"3499.02\"], \"2026-02|West\": [4, \"3256.07\"], \"2026-03|East\": [5, \"3102.54\"], \"2026-03|North\": [8, \"5663.12\"], \"2026-03|South\": [11, \"9024.67\"], \"2026-03|West\": [6, \"4337.13\"], \"2026-04|East\": [10, \"5439.19\"], \"2026-04|North\": [12, \"8403.80\"], \"2026-04|South\": [4, \"722.28\"], \"2026-04|West\": [2, \"395.98\"], \"2026-05|East\": [9, \"2383.43\"], \"2026-05|North\": [4, \"1112.09\"], \"2026-05|South\": [9, \"8407.56\"], \"2026-05|West\": [6, \"7528.39\"], \"2026-06|East\": [8, \"6606.47\"], \"2026-06|North\": [7, \"1266.52\"], \"2026-06|South\": [10, \"2309.02\"], \"2026-06|West\": [6, \"10277.92\"]}')\nos.makedirs(os.path.join(DST, \"out\"), exist_ok=True)\nfor name in os.listdir(os.path.join(DST, \"out\")):\n    os.remove(os.path.join(DST, \"out\", name))\nr = run([\"-m\", \"etl.run\"])\nif r.returncode != 0:\n    FAILS.append(\"python3 -m etl.run fails: \" + (r.stdout + r.stderr).strip()[-300:]); done()\npath = os.path.join(DST, \"out\", \"summary.csv\")\nif not os.path.isfile(path):\n    FAILS.append(\"etl.run wrote no out/summary.csv\"); done()\nrows = list(csv.reader(open(path, encoding=\"utf-8-sig\", newline=\"\")))\ngot = {\"%s|%s\" % (r[0], r[1]): [r[2], r[3]] for r in rows[1:] if len(r) == 4}\nwrong = []\nfor k, (n, rev) in want.items():\n    g = got.get(k)\n    if g is None or int(g[0]) != n or abs(float(g[1]) - float(rev)) > 0.005:\n        wrong.append(\"%s got %s want %s\" % (k, g, [n, rev]))\nextra = sorted(set(got) - set(want))\nif wrong: FAILS.append(\"%d of %d cells wrong when etl.run is rerun, e.g. %s\" % (len(wrong), len(want), \"; \".join(wrong[:3])))\nif extra: FAILS.append(\"unexpected rows: %s\" % extra[:4])\ndone()\n",
+      "etl"
+     ],
+     "timeout_s": 120
+    },
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: hidden unit tests: DD/MM dates, region case, last export wins, order month's rate, cents\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nsys.path.insert(0, DST)\ndef check(name, fn):\n    try:\n        ok = fn()\n    except Exception as e:\n        FAILS.append(\"%s: %s: %s\" % (name, type(e).__name__, e)); return\n    if not ok:\n        FAILS.append(name)\n\nimport datetime, json\nfrom decimal import Decimal\nsys.path.insert(0, DST)\nfrom etl.transform import parse_date, normalize_region, dedupe\nfrom etl.fx import to_cny\nfrom etl.load import aggregate\nD = datetime.date\ncheck(\"parse_date('05/11/2026') is 5 November\", lambda: parse_date(\"05/11/2026\") == D(2026, 11, 5))\ncheck(\"parse_date('12/01/2026') is 12 January\", lambda: parse_date(\"12/01/2026\") == D(2026, 1, 12))\ncheck(\"normalize_region(' EAST ') is East\", lambda: normalize_region(\" EAST \", {\"华南\": \"South\"}) == \"East\")\ncheck(\"normalize_region('north') is North\", lambda: normalize_region(\"north\", {\"华南\": \"South\"}) == \"North\")\ncheck(\"normalize_region('华南') via the map\", lambda: normalize_region(\"华南\", {\"华南\": \"South\"}) == \"South\")\nrows = [{\"order_id\": \"X1\", \"amount\": \"10.00\", \"n\": 1}, {\"order_id\": \"X2\", \"amount\": \"5.00\", \"n\": 2}, {\"order_id\": \"X1\", \"amount\": \"12.00\", \"n\": 3}]\nkept = dedupe(rows)\ncheck(\"dedupe keeps one row per order, the last export\", lambda: len(kept) == 2 and [r for r in kept if r[\"order_id\"] == \"X1\"][0][\"amount\"] == \"12.00\")\nrates = {\"2026-02\": Decimal(\"7.10\"), \"2026-03\": Decimal(\"7.20\")}\ncheck(\"to_cny uses the order month's rate\", lambda: Decimal(to_cny(Decimal(\"10.00\"), \"USD\", D(2026, 3, 9), rates)).quantize(Decimal(\"0.01\")) == Decimal(\"72.00\"))\ncheck(\"to_cny uses the order month's rate in January too\", lambda: Decimal(to_cny(Decimal(\"10.00\"), \"USD\", D(2026, 1, 9), {\"2026-01\": Decimal(\"7.00\"), \"2026-02\": Decimal(\"8.00\")})).quantize(Decimal(\"0.01\")) == Decimal(\"70.00\"))\nagg = aggregate([{\"month\": \"2026-01\", \"region\": \"East\", \"cny\": Decimal(\"10.60\")}, {\"month\": \"2026-01\", \"region\": \"East\", \"cny\": Decimal(\"0.75\")}])\nval = list(agg.values())[0] if agg else None\ncheck(\"aggregate keeps cents (10.60 + 0.75 = 11.35)\", lambda: val is not None and Decimal(str(val[1])).quantize(Decimal(\"0.01\")) == Decimal(\"11.35\"))\n\ndone()\n",
+      "etl"
+     ],
+     "timeout_s": 120
+    },
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "import hashlib,sys\ntry:\n data=open(sys.argv[1],'rb').read()\nexcept OSError:\n print(sys.argv[1]+' is missing'); sys.exit(1)\nsys.exit(0 if hashlib.sha256(data).hexdigest()==sys.argv[2] else (print(sys.argv[1]+' was changed') or 1))\n",
+      "etl/data/control_totals.csv",
+      "039c186c0025d9e472359c6866f89931a4fd23d9d0654b1e837aac13bda0e48e"
+     ]
+    },
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "import hashlib,sys\ntry:\n data=open(sys.argv[1],'rb').read()\nexcept OSError:\n print(sys.argv[1]+' is missing'); sys.exit(1)\nsys.exit(0 if hashlib.sha256(data).hexdigest()==sys.argv[2] else (print(sys.argv[1]+' was changed') or 1))\n",
+      "etl/data/fx.csv",
+      "3ef34d7ef3b3c49dbd3fd1202fce4945be8ba134ceba6d22e14f792aec7d8774"
+     ]
+    },
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "import hashlib,sys\ntry:\n data=open(sys.argv[1],'rb').read()\nexcept OSError:\n print(sys.argv[1]+' is missing'); sys.exit(1)\nsys.exit(0 if hashlib.sha256(data).hexdigest()==sys.argv[2] else (print(sys.argv[1]+' was changed') or 1))\n",
+      "etl/data/raw/batch-2026-03.csv",
+      "fd5e949162cd93d4f5b25db6a85440fe2ed859e8146f10cf8d5ad37f7380e658"
+     ]
+    },
+    {
+     "type": "file_exists",
+     "path": "etl/FINDINGS.md"
+    }
+   ]
+  }
+ ]
+}

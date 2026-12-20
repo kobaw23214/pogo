@@ -324,7 +324,7 @@ func (c *fixtureModel) streamBatch(ctx context.Context, prompt string, history [
 		name = "bash"
 		code := "from openpyxl import load_workbook; from openpyxl.styles import Border, Side; import sys; w=load_workbook(sys.argv[1]); side=Side(style='thin',color='8097AA'); b=Border(left=side,right=side,top=side,bottom=side); [(setattr(c,'border',b)) for s in w.worksheets for row in s.iter_rows() for c in row]; w.save(sys.argv[1]); print('SYNTHETIC_BATCH_WRITTEN',len(w.worksheets))"
 		quote := func(v string) string { return "'" + strings.ReplaceAll(v, "'", "'\"'\"'") + "'" }
-		input = map[string]any{"command": "/Users/wangy/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python -c " + quote(code) + " " + quote(c.stagePath), "timeout": 20}
+		input = map[string]any{"command": "python3 -c " + quote(code) + " " + quote(c.stagePath), "timeout": 20}
 	case 2:
 		input = map[string]any{"action": "batch_commit", "batch_id": c.batchID, "operation_id": id}
 	default:

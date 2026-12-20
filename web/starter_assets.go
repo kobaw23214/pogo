@@ -95,6 +95,28 @@ func copyStarterFile(dst io.Writer, src io.Reader, limit int64) (int64, string, 
 }
 
 func (s *Server) handleStarterAssetsSave(w http.ResponseWriter, r *http.Request) {
+	// Whose conversation it is comes first: one that is not the caller's is
+	// answered as a missing one. Asked after who may change the cards, the
+	// answers differed: 404 for someone else's conversation with an Agent
+	// (guardStudioSessions), 403 for their plain one and for an id that is
+	// no conversation. That told which ids were other people's
+	// conversations with an Agent.
+	if !s.ownsSession(r, r.PathValue("sid")) {
+		writeErr(w, http.StatusNotFound, ErrNotFound)
+		return
+	}
+	// The assets belong to the starter cards being edited: an Agent
+	// conversation's cards are its Agent's, which only the owner may change;
+	// a plain conversation's are the workspace-wide set, the operator's.
+	if b, ok := s.mgr.studio.binding(r.PathValue("sid")); ok {
+		if !s.ownsStudioAgent(r, b.Agent.ID) {
+			http.Error(w, "only the Agent's owner can change its starter cards", http.StatusForbidden)
+			return
+		}
+	} else if !s.adminRequest(r) {
+		http.Error(w, "operator endpoints require the admin grant", http.StatusForbidden)
+		return
+	}
 	s.starterAssets(w, r, false)
 }
 
@@ -325,7 +347,7 @@ func (s *Server) savedInputAssets(w http.ResponseWriter, r *http.Request, resolv
 			}
 			destination = path.Join(prefix, id, record.Name)
 		} else {
-			meta, exists := attachmentMetaFor(sess.cwd, destination)
+			meta, exists := sess.attachmentMeta(destination)
 			if !exists {
 				writeErr(w, 500, errors.New("无法登记会话附件"))
 				return

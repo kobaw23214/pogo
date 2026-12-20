@@ -33,7 +33,7 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', outside));
 
 <style scoped>
 .field-help-wrap { display: inline-flex; vertical-align: middle; flex: none; }
-.field-help { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; padding: 0; border: 1px solid var(--el-border-color); border-radius: 50%; background: transparent; color: var(--el-text-color-secondary); font-family: inherit; font-size: 12px; font-weight: 600; line-height: 1; cursor: help; }
-.field-help:hover, .field-help:focus-visible { color: var(--el-color-primary); border-color: var(--el-color-primary); outline-offset: 3px; }
-.field-help-content { color: var(--el-text-color-regular); font-size: 12px; line-height: 1.65; overflow-wrap: anywhere; }
+.field-help { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; padding: 0; border: 1px solid var(--el-border-color); border-radius: 50%; background: transparent; color: var(--el-text-color-secondary); font-family: inherit; font-size: 0.75rem; font-weight: 600; line-height: 1; cursor: help; }
+.field-help:hover, .field-help:focus-visible { color: var(--pg-accent-text); border-color: var(--el-color-primary); outline-offset: 3px; }
+.field-help-content { color: var(--el-text-color-regular); font-size: 0.75rem; line-height: 1.65; overflow-wrap: anywhere; }
 </style>

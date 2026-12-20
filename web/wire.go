@@ -11,6 +11,7 @@ package web
 
 import (
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/yosukeno/pogo/agent"
@@ -54,10 +55,48 @@ const (
 	// resume from a sequence number.
 	EvSnapshot EventType = "snapshot"
 
-	EvRunStart     EventType = "run_start"
-	EvRetry        EventType = "retry"
-	EvError        EventType = "error"
-	EvInboxUpdated EventType = "inbox_updated"
+	EvRunStart EventType = "run_start"
+	EvRetry    EventType = "retry"
+	// EvResumeChanged says the conversation's "到点继续" changed
+	// (resume_later.go): Event.Resume is the plan now, absent when there is
+	// none, and Event.ResumeReason why it changed: "scheduled", "cancelled"
+	// (a person cancelled it), "started" (it went on at its time),
+	// "superseded" (a run started before then) or "failed" (it could not
+	// start, Event.Error says why).
+	EvResumeChanged EventType = "resume_changed"
+	// EvGoalChanged carries the conversation's goal whole (goal.go):
+	// Event.Goal, absent once it is removed, and Event.GoalReason why it
+	// changed: "set", "round", "round_ended", "judged", "paused", "resumed",
+	// "edited", "cleared" or "failed".
+	EvGoalChanged EventType = "goal_changed"
+	// EvReview is the progress of one round of the optional review at the end
+	// of a run: Event.Review says which round, that it started, and how it
+	// ended. A round can take a minute, and nothing else is published while it
+	// runs.
+	EvReview EventType = "review"
+	// EvCodeReview is a review of the conversation's changes the person asked
+	// for (code_review.go): Event.CodeReview is the review as it stands, sent
+	// whenever it changes — queued, running, its findings, a finding dismissed
+	// or sent back. Not the review at a run's finish, which is EvReview.
+	EvCodeReview EventType = "code_review"
+	// EvImagesRetired says the request about to be sent stopped carrying a
+	// batch of older images as pixels: Event.ImagesRetired names them and says
+	// why. It arrives after the turn_start of the turn it belongs to and before
+	// that turn's first token. The images are still in the transcript and still
+	// on disk; only what the model is sent changed.
+	EvImagesRetired EventType = "images_retired"
+	EvError         EventType = "error"
+	EvInboxUpdated  EventType = "inbox_updated"
+
+	// Group conversations (web/rooms.go). EvRoomChanged says membership, name
+	// or a member-taken action changed, carrying who did what; EvPresence
+	// carries the accounts currently watching the conversation.
+	EvRoomChanged EventType = "room_changed"
+	EvPresence    EventType = "presence"
+	// EvRoomMessage carries one room-log line (room_log.go): a member's chat
+	// message, a system line, an Agent answer marker, or a recall replacing
+	// an earlier line with the same id.
+	EvRoomMessage EventType = "room_message"
 
 	// The gate publishes these itself rather than through the loop's event
 	// channel, because the loop only consumes a verdict and knows nothing about
@@ -68,10 +107,19 @@ const (
 	// then enters the gate from its own goroutine, so the two publishes race over
 	// the Hub lock. A snapshot is always self-consistent; a live stream is not
 	// ordered across those two paths.
+	// EvAssistantWork tells viewers of the Router and its worker sessions to
+	// refresh the Agent's work, including pending questions and workflow actions.
+	// This invalidation carries no work data and is not replayed.
+	EvAssistantWork EventType = "assistant_work"
+
 	EvGateRequest  EventType = "gate_request"
 	EvGateDeadline EventType = "gate_deadline"
 	EvGateResolved EventType = "gate_resolved"
 	EvGateAuto     EventType = "gate_auto"
+	// EvGateRefused: the policy refused a call without asking anyone (plan
+	// mode, rule "plan"; a saved deny rule, rule "rule:deny"). Carries
+	// call_id, name, rule and reason.
+	EvGateRefused EventType = "gate_refused"
 
 	EvUserInputRequest  EventType = "user_input_request"
 	EvUserInputResolved EventType = "user_input_resolved"
@@ -88,6 +136,11 @@ const (
 	// message: everything they hold past that point describes a branch that
 	// no longer exists, and only a fresh snapshot rebuilds the truth.
 	EvRewound EventType = "rewound"
+	// EvTurnFiles: a turn's file changes were taken back (undone) or put back
+	// (turn_undo.go). Carries message_id, the user message that opened the
+	// turn, undone, and restorable when they can still be put back.
+	EvTurnFiles   EventType = "turn_files"
+	EvTurnChanges EventType = "turn_changes"
 
 	// EvSubagentStart, EvSubagentFrame and EvSubagentEnd track one backgrounded
 	// delegation. They are web's own rather than the loop's because a background
@@ -106,6 +159,22 @@ const (
 	// checkpoint; the visible transcript remains intact, so this is not a rewind.
 	EvCompacted EventType = "compacted"
 
+	// EvCompactStart and EvCompactEnd bracket one compaction, whether the
+	// threshold started it or a person did; Event.Compact describes it. They
+	// exist because a compaction holds a model call that can take a minute, and
+	// with automatic compaction on by default it happens to a message somebody
+	// has just sent: between the two events the session is neither idle nor
+	// running, and a page that shows nothing looks hung.
+	//
+	// Every start is followed by exactly one end, on success, on failure and on
+	// cancellation alike. A successful compaction publishes compacted between
+	// the two. Both are logged, like the start and end of a background task: a
+	// reconnecting page must not be left holding a start whose end it missed.
+	// A page that connects in between finds the same description in the
+	// snapshot (Snapshot.Compacting).
+	EvCompactStart EventType = "compact_start"
+	EvCompactEnd   EventType = "compact_end"
+
 	// EvFollowups carries the generated follow-up suggestion chips for the run
 	// that just ended. It is web's own for the same reason the subagent_* events
 	// are: the generation happens off the run's event channel, after the run is
@@ -114,6 +183,15 @@ const (
 	// the answer is complete, which is the whole point: suggesting a next step
 	// must never delay the answer it builds on.
 	EvFollowups EventType = "followups"
+
+	// EvRecap carries the one line about what happened while nobody was
+	// watching (recap.go), written by a model call of its own after the run
+	// it describes — like followups, off the run's event channel and possibly
+	// well after run_end. With Recap set it is the line; without, the line is
+	// gone: someone has read it (the recap_seen control action). The next
+	// run's start takes it away too, without an event of its own — run_start
+	// is the event, and every reader drops the line on it.
+	EvRecap EventType = "recap"
 
 	// EvAttachmentUploaded announces a file landing in the session's uploads/
 	// through the upload endpoint — before and regardless of any message ever
@@ -146,7 +224,9 @@ const (
 // transcript rather than to how much a model streamed or a command printed.
 func logged(t EventType) bool {
 	switch t {
-	case EvToken, EvThinking, EvToolArgs, EvToolPartial, EvSnapshot, EvRewound, EvCompacted, EvSubagentFrame, EvShellTaskOutput:
+	case EvToken, EvThinking, EvToolArgs, EvToolPartial, EvSnapshot, EvRewound, EvCompacted, EvSubagentFrame, EvShellTaskOutput, EvPresence, EvAssistantWork:
+		// EvPresence is current state, which the snapshot carries; replaying
+		// who was watching an hour ago would only mislead.
 		// EvRewound joins the unlogged kinds: it is a control signal, not
 		// history, and a reconnecting client already gets the post-rewind
 		// truth from the snapshot the cleared log forces it to take.
@@ -160,6 +240,92 @@ func logged(t EventType) bool {
 	return true
 }
 
+// CompactRun is one compaction as an interface sees it: in flight on
+// compact_start and in the snapshot, finished on compact_end.
+//
+// It says nothing about the checkpoint a successful compaction leaves in the
+// transcript — that is session.CompactionView, on the compacted event. This is
+// the activity, so that it can be shown while it happens and explained when it
+// fails; a failed compaction leaves no checkpoint to hang an explanation on.
+type CompactRun struct {
+	// Auto is true when the threshold started it and false when a person asked
+	// for it.
+	Auto bool `json:"auto"`
+	// Idle is true when the threshold started it in the gap after a run, with
+	// nobody waiting, rather than at the top of the run a message started. An
+	// interface shows the two the same way; the difference is that a message
+	// sent during this one is not lost or refused, it starts when this ends.
+	Idle bool `json:"idle,omitempty"`
+	// StartedAt is Unix milliseconds. FinishedAt is set on compact_end only.
+	StartedAt  int64 `json:"started_at"`
+	FinishedAt int64 `json:"finished_at,omitempty"`
+	// BeforeTokens is the estimated size of the conversation going in, the same
+	// estimate a checkpoint records: messages only.
+	BeforeTokens int64 `json:"before_tokens,omitempty"`
+	// PromptTokens is the estimated size of the whole prompt going in — the
+	// conversation plus the system prompt and the tool declarations — and
+	// Threshold is the size that armed an automatic compaction. These two are
+	// the pair to show together: BeforeTokens leaves out the fixed part of
+	// every request, so it can be a third of a threshold that was crossed.
+	// Threshold is absent on a compaction a person asked for.
+	PromptTokens int64 `json:"prompt_tokens,omitempty"`
+	Threshold    int64 `json:"threshold,omitempty"`
+
+	// The rest is compact_end's.
+	//
+	// OK reports that the context was replaced. AfterTokens is its estimated
+	// size afterwards.
+	OK          bool  `json:"ok,omitempty"`
+	AfterTokens int64 `json:"after_tokens,omitempty"`
+	// OmittedTurns is how many of the oldest turns the summary was written
+	// without, because the whole transcript was too large to summarise at once.
+	// It can be set on a failure too: that is how far the retries got.
+	OmittedTurns int `json:"omitted_turns,omitempty"`
+	// SummaryForm and DiscardedReplies are set on compact_end only while the
+	// trial form of the summarising call is switched on (-experiment
+	// summary-prefix): which form produced the summary ("prefix", or
+	// "transcript" when the trial form was given up), and how many replies were
+	// thrown away for not being one. Absent otherwise.
+	SummaryForm      string `json:"summary_form,omitempty"`
+	DiscardedReplies int    `json:"discarded_replies,omitempty"`
+	// Reason says why nothing was replaced, as one of the CompactFailed*
+	// identifiers, for an interface to put into words. Error is the underlying
+	// message, for the cases an identifier is too coarse for.
+	Reason string `json:"reason,omitempty"`
+	Error  string `json:"error,omitempty"`
+}
+
+// The reasons a compaction ends without replacing the context
+// (CompactRun.Reason). Identifiers rather than sentences because an interface
+// localises them, and because most of them are not failures a person has to
+// act on: "nothing to compact" and "would not be smaller" mean the conversation
+// was left alone on purpose.
+const (
+	// CompactFailedNothing: the conversation is one message or less.
+	CompactFailedNothing = "nothing_to_compact"
+	// CompactFailedNotSmaller: the summary would not have been smaller than
+	// what it replaced — usually a long pasted opening message, which is kept
+	// verbatim on purpose.
+	CompactFailedNotSmaller = "not_smaller"
+	// CompactFailedTooLarge: the provider refused the summarising call as too
+	// large, and leaving out the oldest turns did not make it fit.
+	CompactFailedTooLarge = "too_large"
+	// CompactFailedEmpty and CompactFailedIncomplete: the model answered with
+	// nothing, or its answer was cut off.
+	CompactFailedEmpty      = "empty_summary"
+	CompactFailedIncomplete = "incomplete_summary"
+	// CompactFailedCancelled: stopped by a person or by the session closing.
+	// CompactFailedTimeout: the summarising call ran out of time.
+	CompactFailedCancelled = "cancelled"
+	CompactFailedTimeout   = "timeout"
+	// CompactFailedChanged: the conversation changed while it was being
+	// summarised, so the summary was not applied.
+	CompactFailedChanged = "conversation_changed"
+	// CompactFailedOther: anything else — the provider, the network, the disk.
+	// Error has the detail.
+	CompactFailedOther = "failed"
+)
+
 // Event is one SSE frame. It is a flat union rather than a nested `data` object
 // so that each field has a name and a type in exactly one place; the cost is a
 // wide struct, the benefit is that no consumer has to guess a payload shape.
@@ -170,6 +336,11 @@ type Event struct {
 	ShortcutAgentID  string `json:"shortcut_agent_id,omitempty"`
 	ShortcutRevision int64  `json:"shortcut_revision,omitempty"`
 	ShortcutID       string `json:"shortcut_id,omitempty"`
+
+	// AssistantAgentID names the Agent whose assistant work changed
+	// (assistant_work, assistant_push.go): clients reread its status.
+	AssistantAgentID string `json:"assistant_agent_id,omitempty"`
+
 	// Office reveal events contain public document identity only. Editor
 	// capabilities and configuration are fetched by the authenticated UI.
 	OfficeDocumentSessionID string                  `json:"document_session_id,omitempty"`
@@ -180,16 +351,21 @@ type Event struct {
 	Type                    EventType               `json:"type"`
 	TS                      int64                   `json:"ts"`
 	Compaction              *session.CompactionView `json:"compaction,omitempty"`
+	// Compact rides on compact_start and compact_end: the compaction that just
+	// began, or how the one that began ended.
+	Compact *CompactRun `json:"compact,omitempty"`
 	// ContextPrompt is the model-facing transcript used for context accounting,
 	// not the complete user-visible history. Present after a compaction.
 	ContextPrompt *ContextPrompt `json:"context_prompt,omitempty"`
 
 	// Run lifecycle.
-	RunID              string `json:"run_id,omitempty"`
-	Model              string `json:"model,omitempty"`
-	Provider           string `json:"provider,omitempty"`
-	ContextWindow      int    `json:"context_window,omitempty"`
-	ModelConfigPending bool   `json:"model_config_pending,omitempty"`
+	DiveTiming         *session.DiveTiming `json:"dive_timing,omitempty"` // run_end, also on the initiating user message
+	RunID              string              `json:"run_id,omitempty"`
+	Model              string              `json:"model,omitempty"`
+	Provider           string              `json:"provider,omitempty"`
+	ContextWindow      int                 `json:"context_window,omitempty"`
+	WorkingWindow      int                 `json:"working_window,omitempty"`
+	ModelConfigPending bool                `json:"model_config_pending,omitempty"`
 	// Model commits carry explicit zero values to clear disabled thresholds.
 	ClearTrigger   *int64 `json:"clear_trigger,omitempty"`
 	OverheadTokens *int64 `json:"overhead_tokens,omitempty"`
@@ -205,25 +381,52 @@ type Event struct {
 
 	// Messages and streaming. MessageID is filled in by the Hub, which owns the
 	// numbering, so publishers never have to track it.
-	MessageID string      `json:"message_id,omitempty"`
-	Role      string      `json:"role,omitempty"`
-	Text      string      `json:"text,omitempty"`
-	Content   []llm.Block `json:"content,omitempty"`
+	TurnChangePartial bool        `json:"turn_change_partial,omitempty"`
+	TurnChangeCount   *int        `json:"turn_change_count,omitempty"`
+	MessageID         string      `json:"message_id,omitempty"`
+	Role              string      `json:"role,omitempty"`
+	Text              string      `json:"text,omitempty"`
+	Content           []llm.Block `json:"content,omitempty"`
 	// ClientID echoes the client-generated id a POST /messages body may carry,
 	// on EvUserMessage only: an optimistic client matches its placeholder
 	// bubble to the settled event by it, instead of waiting out a reload.
 	// Deliberately absent from the transcript — it reconciles a live fold,
 	// nothing more.
-	ClientID    string     `json:"client_id,omitempty"`
-	InboxID     string     `json:"inbox_id,omitempty"`
-	InputLayout string     `json:"input_layout,omitempty"`
-	Steering    bool       `json:"steering,omitempty"`
-	Item        *InboxItem `json:"item,omitempty"`
+	ClientID string `json:"client_id,omitempty"`
+	// Author is who wrote a user message in a group conversation; on
+	// run_start it names the run's driver.
+	Author *llm.Author `json:"author,omitempty"`
+	// RoomEvent rides on room_changed; Present on presence.
+	RoomEvent   *RoomEvent    `json:"room_event,omitempty"`
+	Present     []string      `json:"present,omitempty"`
+	RoomEntry   *RoomLogEntry `json:"room_entry,omitempty"`
+	InboxID     string        `json:"inbox_id,omitempty"`
+	InputLayout string        `json:"input_layout,omitempty"`
+	Steering    bool          `json:"steering,omitempty"`
+	Retry       bool          `json:"retry,omitempty"`
+	// MessageOrigin rides on user_message: whose the message is, where the
+	// host has said (llm.Message.Origin, wire.Event.MessageOrigin). The fold
+	// keeps it as the message's Origin; the name differs here because Origin
+	// on an event is already the subagent a gated call came from.
+	MessageOrigin llm.Origin `json:"message_origin,omitempty"`
+	// Undone and Restorable ride on turn_files, where MessageID is set by the
+	// publisher: the user message whose turn it was.
+	Undone     bool       `json:"undone,omitempty"`
+	Restorable bool       `json:"restorable,omitempty"`
+	Item       *InboxItem `json:"item,omitempty"`
 	// Chips ride on EvFollowups, where MessageID names the assistant message the
 	// suggestions build on. Only Title and Prompt are ever set — a chip's one
 	// action is putting its prompt in the composer. The cards share
 	// skills.StarterCard's wire shape so client and server speak of one type.
 	Chips []skills.StarterCard `json:"chips,omitempty"`
+	// NextStep rides on EvFollowups with Chips: the index of the one chip the
+	// composer may offer as the person's next message, to be filled in with a
+	// key. Absent, the composer offers none of them — the row of chips is
+	// still shown, where a chip is read before it is clicked. The server
+	// decides because it has the whole record: see followups_next.go.
+	NextStep *int `json:"next_step,omitempty"`
+	// Recap rides on EvRecap: the line, or absent when it has been read.
+	Recap *Recap `json:"recap,omitempty"`
 
 	// Tool calls. CallID is the identity that ties tool_start, tool_end and any
 	// gate traffic together; the browser files everything by it, which is why
@@ -233,7 +436,10 @@ type Event struct {
 	Args           json.RawMessage `json:"args,omitempty"`
 	PreviewAdded   *int            `json:"preview_added,omitempty"`
 	PreviewRemoved *int            `json:"preview_removed,omitempty"`
-	IsError        bool            `json:"is_error,omitempty"`
+	// WritePreview rides on a tool_args of a write replacing a file, when the
+	// comparison with that file was made again (incoming_stats.go).
+	WritePreview *WritePreview `json:"write_preview,omitempty"`
+	IsError      bool          `json:"is_error,omitempty"`
 	// Details is a tool's structured payload (tools.EditDetails and friends). It
 	// never enters the conversation, which is why the diff can be full length
 	// here while the model only ever sees the truncated text.
@@ -282,6 +488,28 @@ type Event struct {
 	// By records who decided: user, timeout, cancel, or rule:<name>.
 	By   string `json:"by,omitempty"`
 	Rule string `json:"rule,omitempty"`
+	// RuleOptions are the allow rules a gate_request's card may offer to
+	// save (policy_rules.go); absent when none may be saved.
+	RuleOptions []RuleOption `json:"rule_options,omitempty"`
+	// DenyOptions are the "always deny" rules a gate_request's card may
+	// offer to save with a refusal (denyOptions); absent when none may be.
+	DenyOptions []RuleOption `json:"deny_options,omitempty"`
+	// AskRule is the saved "always ask" rule, as its label, that brought a
+	// gate_request's card up; such a card offers no rule to save. AskGroup
+	// is the rule group it is in, and AskGroupName that group's name when a
+	// person gave it one (rule_groups.go).
+	AskRule      string `json:"ask_rule,omitempty"`
+	AskGroup     string `json:"ask_group,omitempty"`
+	AskGroupName string `json:"ask_group_name,omitempty"`
+	// Outbound are the parts of a gate_request's command that send something
+	// out of the machine (git push, an upload), as written.
+	Outbound []string `json:"outbound,omitempty"`
+	// External is on a gate_request raised because the conversation has read
+	// content from outside it (external_input.go): which kind of step it is,
+	// and for an address nobody gave, its host.
+	External *ExternalAsk `json:"external,omitempty"`
+	// SavedRule is the rule a policy_changed event saved.
+	SavedRule *SavedRule `json:"saved_rule,omitempty"`
 
 	UserInput  *PendingUserInput    `json:"user_input,omitempty"`
 	Resolution *UserInputResolution `json:"user_input_resolution,omitempty"`
@@ -291,10 +519,57 @@ type Event struct {
 	From   string       `json:"from,omitempty"`
 	To     string       `json:"to,omitempty"`
 
-	// Retry, from the llm.OnRetry hook.
+	// Retry: a model request is being made again. Two sources share the frame:
+	// the model client's OnRetry hook, for a request that had shown nothing yet,
+	// and the loop, for a reply it discarded after a cut-off (agent.EventRetry).
+	// Attempt is the 1-based number of the try that just failed, Max how many
+	// retries are allowed in all, DelayMS the wait before the next one, and
+	// Reason (above) the failure in the provider's or the transport's words.
 	Attempt int   `json:"attempt,omitempty"`
 	Max     int   `json:"max,omitempty"`
 	DelayMS int64 `json:"delay_ms,omitempty"`
+	// ImagesRetired is the payload of an images_retired event: the images (by
+	// workspace path, with the tool call each came from), the bound that was
+	// crossed ("count" or "bytes"), how many images and bytes the request still
+	// carries as pixels, how many are retired in all, and the bounds in force.
+	ImagesRetired *agent.ImageRetirement `json:"images_retired,omitempty"`
+	// Review is the payload of a review event (agent.FinishReview).
+	Review *agent.FinishReview `json:"review,omitempty"`
+	// CodeReview is the payload of a code_review event.
+	CodeReview *CodeReview `json:"code_review,omitempty"`
+
+	// RetryKind is what is being recovered from (llm.RetryKind), so a page can
+	// choose its sentence without parsing Reason. "connect", "status", "stream"
+	// and "stalled" are a request that failed before any output: "retrying,
+	// attempt N, in D". "interrupted", "provider_error" and "repetition" are a
+	// reply that was cut off after output had been shown and has been
+	// discarded: "the reply was interrupted, asking again".
+	RetryKind string `json:"retry_kind,omitempty"`
+	// HTTPStatus is the provider's status when RetryKind is "status" (429, 503,
+	// 529 and so on), absent otherwise.
+	HTTPStatus int `json:"http_status,omitempty"`
+	// ServerDelay marks a wait the provider asked for with Retry-After, as
+	// opposed to this side's own backoff.
+	ServerDelay bool `json:"server_delay,omitempty"`
+	// Unconfirmed is set on run_end: how many calls this run had refused
+	// because nobody was there to confirm them (a run nobody is in, where
+	// cards expire; WebGate.Attend). Such a run's result is not "done".
+	Unconfirmed int `json:"unconfirmed,omitempty"`
+	// Limit is set on run_end when the run stopped at a provider's limit:
+	// which one, and when the provider said it resets (llm.LimitOf).
+	Limit *RunLimit `json:"limit,omitempty"`
+	// Resume and ResumeReason are a resume_changed event's (EvResumeChanged).
+	Resume       *ResumePlan `json:"resume,omitempty"`
+	ResumeReason string      `json:"resume_reason,omitempty"`
+	// Goal and GoalReason are a goal_changed event's (EvGoalChanged).
+	Goal       *Goal  `json:"goal,omitempty"`
+	GoalReason string `json:"goal_reason,omitempty"`
+	// SkippedBy is set on the retry frame that follows a wait cut short with
+	// the retry_now control action: who asked, "user". DelayMS is then 0 and
+	// the rest is the wait's own, server_delay included, so a page can say
+	// that the provider's wait was not kept at the person's request. No retry
+	// is spent on it: the next attempt is the one the wait was for.
+	SkippedBy string `json:"skipped_by,omitempty"`
 
 	// Run end.
 	StopReason string `json:"stop_reason,omitempty"`
@@ -302,9 +577,19 @@ type Event struct {
 	// the provider's — the only field that can say "turn_limit" or "stagnation".
 	// Defined in agent/endreason.go and carried here unchanged, so the browser and a
 	// script reading the JSONL stream cannot disagree about what ended a run.
-	EndReason string     `json:"end_reason,omitempty"`
-	Usage     *llm.Usage `json:"usage,omitempty"`
-	Error     string     `json:"error,omitempty"`
+	EndReason string `json:"end_reason,omitempty"`
+	// AbortReason is set on a run_end whose end_reason is "aborted" because this
+	// server stopped the run itself, and says which of its limits did: "idle"
+	// (nothing happened for the run idle timeout while nobody was being waited
+	// on) or "time_limit" (the run reached its ceiling). Absent when a person
+	// stopped it. Error carries the same thing as a sentence; this is the form a
+	// page can word in its own language. See run_watch.go.
+	AbortReason string     `json:"abort_reason,omitempty"`
+	Usage       *llm.Usage `json:"usage,omitempty"`
+	// Call is set on a settled assistant message: the model call that produced
+	// it — time to first token, total time and that call's own usage.
+	Call  *llm.CallStats `json:"call,omitempty"`
+	Error string         `json:"error,omitempty"`
 	// Undelivered lists steering messages the run accepted but never passed to the
 	// model. A client should offer the text back rather than let it disappear.
 	Undelivered []string `json:"undelivered,omitempty"`
@@ -324,6 +609,9 @@ type Event struct {
 	// in by the publisher (the Hub only computes durations for tool calls).
 	ImageRef  string `json:"image_ref,omitempty"`
 	ImageName string `json:"image_name,omitempty"`
+
+	// Lent rides on lent_waiting and lent_settled (room_lend.go).
+	Lent *LentWait `json:"lent,omitempty"`
 }
 
 // Message is a settled conversation entry as the browser sees it.
@@ -333,17 +621,36 @@ type Event struct {
 // shape. Without that split, a session loaded from JSONL would arrive with
 // results inline while a live one gets them as events.
 type Message struct {
-	AnswerReview *llm.AnswerReviewStatus `json:"answer_review,omitempty"`
-	ID           string                  `json:"id"`
-	Role         string                  `json:"role"`
-	Content      []llm.Block             `json:"content"`
-	InboxID      string                  `json:"inbox_id,omitempty"`
-	RunID        string                  `json:"run_id,omitempty"`
-	InputLayout  string                  `json:"input_layout,omitempty"`
-	Steering     bool                    `json:"steering,omitempty"`
+	DiveTiming        *session.DiveTiming     `json:"dive_timing,omitempty"`
+	TurnChangePartial bool                    `json:"turn_change_partial,omitempty"`
+	TurnChangeCount   *int                    `json:"turn_change_count,omitempty"`
+	AnswerReview      *llm.AnswerReviewStatus `json:"answer_review,omitempty"`
+	ID                string                  `json:"id"`
+	Role              string                  `json:"role"`
+	Content           []llm.Block             `json:"content"`
+	InboxID           string                  `json:"inbox_id,omitempty"`
+	RunID             string                  `json:"run_id,omitempty"`
+	InputLayout       string                  `json:"input_layout,omitempty"`
+	Steering          bool                    `json:"steering,omitempty"`
+	Retry             bool                    `json:"retry,omitempty"`
+	// Origin is whose a user message is, where the host has said
+	// (llm.Message.Origin): "loop" for one of the loop's notices, "person" for
+	// what a person sent, absent on a message from before the mark and on
+	// what the host delivered without classifying. Everything here that asks
+	// "is this a notice" asks the message first (wireNotice).
+	Origin llm.Origin `json:"origin,omitempty"`
+	// Undone marks a user message whose turn's file changes were taken back
+	// (turn_undo.go); Restorable, the one whose changes can still be put back.
+	Undone     bool        `json:"undone,omitempty"`
+	Restorable bool        `json:"restorable,omitempty"`
+	Author     *llm.Author `json:"author,omitempty"`
 	// TS is when the message was recorded, epoch ms. Zero for a message from a
 	// session file old enough to predate it being threaded through.
 	TS int64 `json:"ts,omitempty"`
+	// Call is the model call that produced an assistant message (time to first
+	// token, total time, that call's usage); absent on transcripts written
+	// before it was recorded.
+	Call *llm.CallStats `json:"call,omitempty"`
 }
 
 // ToolResult is one finished call, filed by call id.
@@ -404,13 +711,38 @@ type IncomingCall struct {
 	Lines          int `json:"lines"`
 	PreviewAdded   int `json:"preview_added"`
 	PreviewRemoved int `json:"preview_removed"`
+	// WritePreview is a write replacing a file, compared with that file so far;
+	// absent for a new file, an edit, or before the file was read.
+	WritePreview *WritePreview `json:"write_preview,omitempty"`
 	// escPending is the cross-fragment carry: a fragment may end with the lone
 	// backslash of an escape whose second char arrives in the next one. It is
 	// process-local state, never serialized.
 	escPending bool
 	raw        string
 	statAt     int64
-	TS         int64 `json:"ts,omitempty"`
+	// base is the text the write replaces, once read (Hub.SetPreimage);
+	// baseAsked says it was asked for. previewChanged says WritePreview
+	// changed since the last event carried it.
+	base           *string
+	baseAsked      bool
+	previewChanged bool
+	TS             int64 `json:"ts,omitempty"`
+}
+
+// WritePreview is a write that replaces a file, compared with that file while
+// its arguments are still arriving (diff.Streaming): the page draws the change
+// being made instead of the whole file typed out from its first line.
+type WritePreview struct {
+	// Base is how many lines the file being replaced has.
+	Base int `json:"base"`
+	// Reached is how many lines of the new text are complete.
+	Reached int `json:"reached"`
+	// Diff is the changes so far in the finished diff's format (diff.Display);
+	// Earlier rows of it were let go above. Empty while nothing has changed.
+	Diff    string `json:"diff,omitempty"`
+	Earlier int    `json:"earlier,omitempty"`
+	// Over: the new text is too far from the file to compare as it arrives.
+	Over bool `json:"over,omitempty"`
 }
 
 // PendingGate is an approval still waiting on a human.
@@ -427,6 +759,20 @@ type PendingGate struct {
 	// a background task asks whenever it asks — so EvRunEnd keeps these while
 	// clearing the session's own.
 	Origin string `json:"origin,omitempty"`
+	// RuleOptions are the allow rules the card may offer to save.
+	RuleOptions []RuleOption `json:"rule_options,omitempty"`
+	// DenyOptions are the "always deny" rules it may offer with a refusal.
+	DenyOptions []RuleOption `json:"deny_options,omitempty"`
+	// AskRule is the saved "always ask" rule that brought the card up, and
+	// AskGroup, AskGroupName the rule group it is in.
+	AskRule      string `json:"ask_rule,omitempty"`
+	AskGroup     string `json:"ask_group,omitempty"`
+	AskGroupName string `json:"ask_group_name,omitempty"`
+	// Outbound are the parts of the command that send something out.
+	Outbound []string `json:"outbound,omitempty"`
+	// External says the card was raised because the conversation has read
+	// outside content, and for which kind of step.
+	External *ExternalAsk `json:"external,omitempty"`
 }
 
 // BgTaskLive is one backgrounded delegation as the hub knows it: what it is,
@@ -504,11 +850,74 @@ type RunInfo struct {
 	// unfinished-run notice when the client reconnects after run_end.
 	EndReason string `json:"end_reason,omitempty"`
 	Error     string `json:"error,omitempty"`
+	// AbortReason is Event.AbortReason of that run_end, kept for the same reason.
+	AbortReason string `json:"abort_reason,omitempty"`
+	// Unconfirmed is Event.Unconfirmed of that run_end.
+	Unconfirmed int `json:"unconfirmed,omitempty"`
+	// Limit is Event.Limit of that run_end: the provider's limit the run
+	// stopped at.
+	Limit *RunLimit `json:"limit,omitempty"`
+	// Resume is the conversation's "到点继续", while one is set: at that
+	// time the server sends "继续" in it (resume_later.go).
+	Resume *ResumePlan `json:"resume,omitempty"`
+	// HTTPStatus is Event.HTTPStatus of that run_end: the provider's status
+	// when it refused the request, so a page does not call a refusal a
+	// connection problem.
+	HTTPStatus int `json:"http_status,omitempty"`
 	// ContextWindow comes from the model catalog. It travels with the session so
 	// the client does not have to join a model id against /api/models, and so an
 	// unknown model degrades to "no meter" rather than to a wrong one.
 	ContextWindow      int  `json:"context_window,omitempty"`
+	WorkingWindow      int  `json:"working_window,omitempty"`
 	ModelConfigPending bool `json:"model_config_pending,omitempty"`
+	// Driver is the member a group conversation's current run answers to: who
+	// started it, or whoever steered it last. Only they and the room's owner
+	// decide its approvals.
+	Driver *llm.Author `json:"driver,omitempty"`
+}
+
+// meterWorkingWindow keeps unknown models without a meter, even though their
+// reductions can use a configured or fallback working window.
+func meterWorkingWindow(modelWindow, configured int) int {
+	if modelWindow <= 0 {
+		return 0
+	}
+	return agent.WorkingWindow(modelWindow, configured)
+}
+
+// RunLimit is a provider's limit a run stopped at.
+type RunLimit struct {
+	// Kind is llm.LimitKind: "usage" (a plan's 5-hour, weekly or monthly
+	// allowance is used up; it comes back by itself), "balance" (the account
+	// must pay first), "wait" (the provider asked to wait longer than a call
+	// waits, without saying why).
+	Kind string `json:"kind"`
+	// ResumeAt is when the provider said the limit resets, Unix
+	// milliseconds; absent when it did not say.
+	ResumeAt int64 `json:"resume_at,omitempty"`
+	// Fallback is the backup model the Agent's owner chose, when the
+	// conversation switches to it and goes on at once (resume_later.go): a
+	// model_changed and the run that goes on follow.
+	Fallback string `json:"fallback,omitempty"`
+}
+
+// ResumePlan is a conversation's "到点继续": at At (Unix milliseconds) the
+// server sends "继续" in it, as the person's retry, unless a person cancels
+// it or a run starts first.
+type ResumePlan struct {
+	At int64 `json:"at"`
+	// Kind is the limit it waits on (RunLimit.Kind).
+	Kind string `json:"kind"`
+}
+
+// RoomEvent says what happened to a group conversation and who did it:
+// member_added, member_removed, member_left, renamed, or stopped (a member
+// stopped the run). Subject is the account acted on, when there is one.
+type RoomEvent struct {
+	Kind    string `json:"kind"`
+	Actor   string `json:"actor"`
+	Subject string `json:"subject,omitempty"`
+	RoomID  string `json:"room_id,omitempty"`
 }
 
 // PolicyState is the gate configuration. It has to travel in the snapshot:
@@ -519,6 +928,15 @@ type PolicyState struct {
 	// RemainingTurns is only set for a turn-limited auto mode; zero means "no
 	// limit applies".
 	RemainingTurns int `json:"remaining_turns,omitempty"`
+	// PlanReturn, in plan mode, is the mode leaving it goes back to unless
+	// another is chosen.
+	PlanReturn string `json:"plan_return,omitempty"`
+	// External reports that the conversation has read content from outside
+	// it: a web page, a search result, a page in the browser, an MCP
+	// server's answer, what a command fetched (external_input.go). From then
+	// on fetching an address nobody gave asks first, and so do commands in
+	// auto mode.
+	External bool `json:"external,omitempty"`
 }
 
 // Followups are the generated suggestion chips for the most recent assistant
@@ -527,6 +945,20 @@ type PolicyState struct {
 type Followups struct {
 	MessageID string               `json:"message_id"`
 	Chips     []skills.StarterCard `json:"chips"`
+	// NextStep is Event.NextStep, kept so a reload offers the same chip.
+	NextStep *int `json:"next_step,omitempty"`
+}
+
+// Recap is the one line about what a conversation did while nobody was
+// watching it, and where it stopped. It is carried in the snapshot — which is
+// where someone coming back finds it — and on EvRecap for a page that connected
+// while it was being written.
+type Recap struct {
+	Text string `json:"text"`
+	// MessageID names the assistant message the described stretch ends on.
+	MessageID string `json:"message_id,omitempty"`
+	// EndedAt is when the run it describes ended, unix ms.
+	EndedAt int64 `json:"ended_at,omitempty"`
 }
 
 // ContextMessage contains only provider-conversation fields, not host-side
@@ -575,13 +1007,33 @@ type Snapshot struct {
 	// reconstructions. It is a replay cursor hint, never an access credential.
 	StreamInstance string `json:"stream_instance"`
 
-	AnswerReview  *llm.AnswerReviewStatus  `json:"answer_review,omitempty"`
-	Inbox         []InboxItem              `json:"inbox"`
-	Seq           int64                    `json:"seq"`
-	Messages      []Message                `json:"messages"`
-	Compactions   []session.CompactionView `json:"compactions,omitempty"`
-	ContextPrompt *ContextPrompt           `json:"context_prompt,omitempty"`
-	Results       map[string]ToolResult    `json:"results"`
+	// Present lists the accounts watching a group conversation right now.
+	Present []string `json:"present,omitempty"`
+	// RoomLog is the tail of a group conversation's room log; RoomSeq its
+	// newest line, which a client sends back as its read position.
+	RoomLog []RoomLogEntry `json:"room_log,omitempty"`
+	RoomSeq int64          `json:"room_seq,omitempty"`
+	// LentWaits are results of calls made with a member's own credentials,
+	// held until that member shares them (room_lend.go): what and whose,
+	// never the content.
+	LentWaits []LentWait `json:"lent_waits,omitempty"`
+
+	AnswerReview *llm.AnswerReviewStatus `json:"answer_review,omitempty"`
+	Inbox        []InboxItem             `json:"inbox"`
+	// Goal is the conversation's goal, when it has one (goal.go).
+	Goal        *Goal                    `json:"goal,omitempty"`
+	Seq         int64                    `json:"seq"`
+	Messages    []Message                `json:"messages"`
+	Compactions []session.CompactionView `json:"compactions,omitempty"`
+	// Compacting describes the compaction in flight, and is absent when there
+	// is none: what a page that connects between compact_start and compact_end
+	// needs in order to show the same state as one that saw the start.
+	Compacting    *CompactRun           `json:"compacting,omitempty"`
+	ContextPrompt *ContextPrompt        `json:"context_prompt,omitempty"`
+	Results       map[string]ToolResult `json:"results"`
+	// Clipped lists what a lite snapshot shortened (snapshot_lite.go); absent
+	// from a full snapshot.
+	Clipped *Clipped `json:"clipped,omitempty"`
 	// Async question answers are session history, not a live run's pending call.
 	UserInputAnswers map[string]tools.UserInputDetails `json:"user_input_answers,omitempty"`
 	Live             Live                              `json:"live"`
@@ -625,6 +1077,16 @@ type Snapshot struct {
 	// message they build on. Absent until a run produces any; the client's
 	// rule-based matching is the fallback for every message without them.
 	Followups *Followups `json:"followups,omitempty"`
+	// Recap is the line about what happened while nobody was watching, until
+	// someone has read it or another run starts. Absent otherwise.
+	Recap *Recap `json:"recap,omitempty"`
+	// CodeReview is the latest review of the conversation's changes someone
+	// asked for (code_review.go), whatever its state. Absent when there was none.
+	CodeReview *CodeReview `json:"code_review,omitempty"`
+	// RetiredImages are the workspace paths of the images this conversation no
+	// longer sends as pixels, oldest first: every images_retired event so far,
+	// folded, so a page that loads later can mark the same images.
+	RetiredImages []string `json:"retired_images,omitempty"`
 }
 
 func nowMS() int64 { return time.Now().UnixMilli() }
@@ -649,7 +1111,7 @@ func fromAgentEvent(e agent.Event) (Event, bool) {
 	}
 	// TS and Seq stay the Hub's job: it owns the numbering, so a publisher never
 	// has to track it. wire's timestamp is discarded for the same reason.
-	return Event{
+	ev := Event{
 		Type:         w.Type,
 		Turn:         w.Turn,
 		ContextEdit:  w.ContextEdit,
@@ -673,5 +1135,24 @@ func fromAgentEvent(e agent.Event) (Event, bool) {
 		Steering:     w.Steering,
 		InputLayout:  w.InputLayout,
 		AnswerReview: w.AnswerReview.Clone(),
-	}, true
+		Author:       w.Author.Clone(),
+		Call:         w.Call,
+	}
+	ev.MessageOrigin = w.MessageOrigin
+	// A run the provider refused ends with the provider's status: a 400 is
+	// not a connection problem, and the page words it by the status.
+	var apiErr *llm.APIError
+	if e.Kind == agent.EventAgentEnd && errors.As(e.Err, &apiErr) {
+		ev.HTTPStatus = apiErr.Status
+	}
+	// A run that stopped at a provider's limit says which, and when it lifts.
+	if e.Kind == agent.EventAgentEnd {
+		if kind, at, ok := llm.LimitOf(e.Err); ok {
+			ev.Limit = &RunLimit{Kind: string(kind)}
+			if !at.IsZero() {
+				ev.Limit.ResumeAt = at.UnixMilli()
+			}
+		}
+	}
+	return ev, true
 }

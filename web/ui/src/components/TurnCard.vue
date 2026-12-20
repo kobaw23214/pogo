@@ -10,7 +10,6 @@ const props = defineProps<{
   runActive: boolean;
   skills?: { name: string; path: string }[];
   cwd?: string;
-  todoPinned?: boolean;
   workFolded?: boolean;
   serverOffset?: number | null;
 }>();
@@ -38,7 +37,6 @@ const exchange = computed<Exchange>(() => ({
     :work-folded="workFolded"
     :skills="skills"
     :cwd="cwd"
-    :todo-pinned="todoPinned"
     :server-offset="serverOffset"
     @suggest="emit('suggest', $event)"
     @decide="emit('decide', $event)"

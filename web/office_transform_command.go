@@ -92,7 +92,7 @@ func (l *officeLink) runOfficeTransformCommand(ctx context.Context, script, stag
 		decoder := json.NewDecoder(bytes.NewReader(decision.Args))
 		decoder.DisallowUnknownFields()
 		if decoder.Decode(&edited) != nil || edited.Command != args.Command || edited.Timeout != args.Timeout {
-			return tools.Result{}, officeFail(409, "SCRIPT_REVIEW_CHANGED", "审批后的脚本或命令发生变化，请创建新的文档操作；本次未执行。")
+			return tools.Result{}, officeFail(409, "SCRIPT_REVIEW_CHANGED", "确认后的脚本或命令发生变化，请创建新的文档操作；本次未执行。")
 		}
 	}
 	if l.role == nil || l.role.revoked.Load() {

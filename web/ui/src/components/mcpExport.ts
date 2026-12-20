@@ -10,9 +10,16 @@
 // an explicit warning, when the target cannot express that safely. What the
 // export keeps verbatim is the routing: endpoint, transport, filters,
 // timeouts and flags the target understands.
+//
+// The saved configuration reaches the page with its secrets already replaced
+// by a stand-in (settings/savedSecret.ts), and the server's idea of what is a
+// secret is a little wider than the rules below. So wherever a stand-in sits,
+// that place is a credential whatever it is called: it becomes a variable
+// like any other, never the eight asterisks written out as a value.
 
 import type { MCPServerConfig } from "@/api/types";
 import { MCP_ENV_NAME_RE } from "./mcpImport";
+import { SAVED_SECRET, holdsSavedSecret } from "./settings/savedSecret";
 
 export type MCPExportTarget = "pogo" | "claude" | "cursor" | "vscode";
 
@@ -353,7 +360,7 @@ function convertServer(ctx: Ctx, name: string, sc: MCPServerConfig): { entry: Re
       ctx.warnings.push({ code: "urlUserinfo", params: { name }, blocked: true });
       return null;
     }
-    const secretKeys = [...u.searchParams.keys()].filter((k) => SENSITIVE_QUERY_RE.test(k));
+    const secretKeys = [...u.searchParams.entries()].filter(([k, v]) => SENSITIVE_QUERY_RE.test(k) || v === SAVED_SECRET).map(([k]) => k);
     if (secretKeys.length) {
       if (t === "pogo") {
         // pogo expands env/header values only; a variable in the URL would
@@ -379,7 +386,7 @@ function convertServer(ctx: Ctx, name: string, sc: MCPServerConfig): { entry: Re
         } catch {
           /* keep the raw key */
         }
-        if (!SENSITIVE_QUERY_RE.test(decoded)) return p;
+        if (!SENSITIVE_QUERY_RE.test(decoded) && (eq < 0 || p.slice(eq + 1) !== SAVED_SECRET)) return p;
         const varName = deriveVarName(`MCP_${name}_${decoded}`, ctx.usedVars);
         addVar(ctx, local, varName, name, "urlQuery", decoded);
         return `${k}=${varRef(t, varName)}`;
@@ -403,7 +410,8 @@ function convertServer(ctx: Ctx, name: string, sc: MCPServerConfig): { entry: Re
     if (bearer === null) return null;
   }
   for (const [hk, hv] of headerEntries) {
-    const mapped = mapValue(ctx, local, name, hv, "header", isSensitiveHeader(hk) ? () => deriveVarName(`MCP_${name}_${hk}`, ctx.usedVars) : null, hk);
+    const secret = isSensitiveHeader(hk) || holdsSavedSecret(hv);
+    const mapped = mapValue(ctx, local, name, hv, "header", secret ? () => deriveVarName(`MCP_${name}_${hk}`, ctx.usedVars) : null, hk);
     if (mapped === null) {
       ctx.warnings.push({ code: "varSyntax", params: { name, field: `headers.${hk}` }, blocked: true });
       return null;
@@ -438,6 +446,23 @@ function convertServer(ctx: Ctx, name: string, sc: MCPServerConfig): { entry: Re
       const cred = argCredFlag(a);
       const embedded = cred ? null : embeddedArgCredential(a);
       if (!cred && !embedded) {
+        // Not a shape the rules above know, but the server hid something in
+        // it: each stand-in becomes a variable where args expand them.
+        if (holdsSavedSecret(a)) {
+          if (t === "pogo") {
+            ctx.warnings.push({ code: "argCredsPogo", params: { name, flags: `#${i + 1}` }, blocked: true });
+            return null;
+          }
+          out.push(
+            a.split(SAVED_SECRET).reduce((text, part, at) => {
+              if (at === 0) return part;
+              const varName = deriveVarName(`MCP_${name}_ARG_${i + 1}`, ctx.usedVars);
+              addVar(ctx, local, varName, name, "arg", `#${i + 1}`);
+              return text + varRef(t, varName) + part;
+            }, ""),
+          );
+          continue;
+        }
         out.push(a);
         continue;
       }

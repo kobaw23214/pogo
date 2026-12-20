@@ -4,7 +4,9 @@ import { validAgentWorkflowId } from './agentWorkflowNavigation';
 import { workflowActivitySnapshot, type AgentWorkflowActivitySnapshot } from './agentWorkflowActivity';
 
 type ActivityConnection = 'idle' | 'connecting' | 'live' | 'reconnecting' | 'ended' | 'denied';
-export function useAgentWorkflowActivity(context: () => { agentId?: string; workflowId: string; runId: string; visible: boolean; authEpoch?: number }) {
+// Any change of the context opens the stream again; revival is the caller's
+// count of the same run coming back to life after it had ended.
+export function useAgentWorkflowActivity(context: () => { agentId?: string; workflowId: string; runId: string; visible: boolean; authEpoch?: number; revival?: number }) {
   const snapshot = ref<AgentWorkflowActivitySnapshot | null>(null);
   const connection = ref<ActivityConnection>('idle');
   const error = ref('');

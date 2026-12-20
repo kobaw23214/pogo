@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -46,6 +47,13 @@ type studioInput struct {
 	// explicit list, and an explicit list round-trips losslessly — never
 	// omitempty on the slice itself.
 	Models *[]string `json:"models,omitempty"`
+	// FallbackModel is the backup model the Agent's owner chose: when a run
+	// stops at a provider's limit (a plan's usage limit is used up, the
+	// balance has run out), the conversation switches to it and goes on at
+	// once, and says so (resume_later.go). One of Models, not Model. A
+	// pointer: an update that leaves it out keeps the one saved (the page's
+	// editor does not send it), "" removes it.
+	FallbackModel *string `json:"fallback_model,omitempty"`
 	// Skills selects Skill catalog IDs (see GET /api/manage/capabilities).
 	// New definitions normalize omitted selections to an explicit empty array.
 	Skills *[]string `json:"skills,omitempty"`
@@ -69,6 +77,16 @@ type studioInput struct {
 	Category     string         `json:"category"`
 	Starters     []starterEntry `json:"starters"`
 	Status       string         `json:"status"`
+
+	// Review turns on the optional reviewer for the Agent's conversations: a
+	// read-only second look at a run's changes before the run ends
+	// (review.go). Off unless set.
+	Review bool `json:"review,omitempty"`
+	// VerifyFinish turns on the completion audit for the Agent's
+	// conversations: one reminder when a run is about to end with a change
+	// nothing was run against (agent/verifyfinish.go). Off unless set, or the
+	// server turns it on for everyone (Config.VerifyFinish).
+	VerifyFinish bool `json:"verify_finish,omitempty"`
 }
 
 // starterEntry is one opening question, in either of two wire shapes: a plain
@@ -120,9 +138,14 @@ type studioAgent struct {
 	CreatedAt    string          `json:"created_at"`
 	UpdatedAt    string          `json:"updated_at"`
 	// ConversationCount is the legacy wire name for the number of bound Sessions.
-	ConversationCount int  `json:"conversation_count"`
-	UserMessageCount  int  `json:"user_message_count"`
-	Deleted           bool `json:"deleted,omitempty"`
+	ConversationCount  int    `json:"conversation_count"`
+	UserMessageCount   int    `json:"user_message_count"`
+	LastConversationAt string `json:"last_conversation_at,omitempty"`
+	// LastConversationID is the conversation LastConversationAt is the time
+	// of: the Agents page opens it from the card's "last used" line. Worked
+	// out for each list, like the counts; never saved.
+	LastConversationID string `json:"last_conversation_id,omitempty"`
+	Deleted            bool   `json:"deleted,omitempty"`
 }
 
 type studioBinding struct {
@@ -145,6 +168,38 @@ type studioBinding struct {
 	// Host-generated alongside the conversation binding, never client supplied.
 	SkillLock json.RawMessage `json:"skill_lock,omitempty"`
 	MCPExport bool            `json:"mcp_export,omitempty"`
+	// Assistant marks a conversation that assistant mode created: the Router
+	// the user talks to, or a Worker behind one work item. Absent on every
+	// other conversation, whose tool set therefore stays exactly as before.
+	// Persisted with the binding so a restart rebuilds the same tool set.
+	Assistant *studioAssistantRole `json:"assistant,omitempty"`
+	// DelegatedBy says who opened the conversation to hand it work:
+	// delegatedByAssistant (this Agent's assistant mode) or delegatedByAccount
+	// (the account's assistant). Absent on every conversation the user opened,
+	// an earlier one given new work included. It is no role: the
+	// conversation's tools and prompt are any other's. The session list shows
+	// it (walkthrough of 2026-11-15, row 32).
+	DelegatedBy string `json:"delegated_by,omitempty"`
+	// Host provenance: retained schedule links do not make a conversation
+	// resumed by a task into a legacy background execution transcript.
+	ScheduleContinuation bool `json:"schedule_continuation,omitempty"`
+}
+
+// Who opened a conversation to hand it work (studioBinding.DelegatedBy).
+const (
+	delegatedByAssistant = "assistant"
+	delegatedByAccount   = "account"
+)
+
+// Assistant roles. See docs/assistant-mode-p0.md.
+const (
+	assistantRoleRouter = "router"
+	assistantRoleWorker = "worker" // legacy bindings only; built and listed as ordinary conversations
+)
+
+type studioAssistantRole struct {
+	Role   string `json:"role"`
+	WorkID string `json:"work_id,omitempty"`
 }
 
 // studioTemplateInput is the creation-dialog starting point an admin can save
@@ -176,6 +231,20 @@ type studioTemplates struct {
 
 // allowedModels resolves the definition's allowlist: an omitted models field
 // is the legacy single pin of exactly the default model.
+// fallbackFits reports whether model can be the definition's backup model:
+// one of the models its conversations may switch to, other than the default.
+func (in studioInput) fallbackFits(model string) bool {
+	return model != "" && model != in.Model && in.Models != nil && slices.Contains(*in.Models, model)
+}
+
+// fallbackModel is the backup model the owner chose, "" for none.
+func (in studioInput) fallbackModel() string {
+	if in.FallbackModel == nil {
+		return ""
+	}
+	return *in.FallbackModel
+}
+
 func (a studioAgent) allowedModels() []string {
 	if a.Models == nil {
 		return []string{a.Model}
@@ -229,6 +298,13 @@ type studioStore struct {
 	// (see studioTemplates); guarded by the same mu as the registry.
 	tplPath   string
 	templates studioTemplates
+	// ownersPath/owners: which account owns each Agent, in its own file (see
+	// studio_owners.go); guarded by mu like the registry.
+	ownersPath string
+	owners     map[string]identity.Scope
+	// supers: the account assistants' hidden definitions, id -> account, in
+	// agent-super.json beside it (super_assistant.go); guarded by mu.
+	supers map[string]string
 	// refs validates Skill/MCP server references against the manager's live
 	// catalogs. NewManager installs it; a store built bare in a test leaves it
 	// nil and accepts the shape-only validation.
@@ -238,7 +314,7 @@ type studioStore struct {
 
 func openStudioStore(dir string) (*studioStore, error) {
 	path := filepath.Join(dir, "agent-studio.json")
-	s := &studioStore{path: path, tplPath: filepath.Join(dir, "agent-templates.json"),
+	s := &studioStore{path: path, tplPath: filepath.Join(dir, "agent-templates.json"), ownersPath: filepath.Join(dir, "agent-owners.json"),
 		data:      studioData{Version: studioFormatVersion, Agents: map[string]studioAgent{}, Bindings: map[string]studioBinding{}},
 		templates: studioTemplates{Version: 1, Templates: map[string]studioTemplate{}}}
 	f, err := os.Open(path)
@@ -310,6 +386,9 @@ func openStudioStore(dir string) (*studioStore, error) {
 		return nil, err
 	}
 	if err := s.loadTemplates(); err != nil {
+		return nil, err
+	}
+	if err := s.loadOwners(); err != nil {
 		return nil, err
 	}
 	return s, nil
@@ -425,6 +504,29 @@ func (s *studioStore) binding(id string) (studioBinding, bool) {
 	return b, ok
 }
 
+// conversationsOf is the conversations bound to agentID among within; a nil
+// within is every one of them. It walks the smaller side: one account's
+// conversations are usually far fewer than every account's bindings.
+func (s *studioStore) conversationsOf(agentID string, within map[string]bool) map[string]bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := map[string]bool{}
+	if within != nil && len(within) < len(s.data.Bindings) {
+		for id, in := range within {
+			if b, bound := s.data.Bindings[id]; in && bound && b.Agent.ID == agentID {
+				out[id] = true
+			}
+		}
+		return out
+	}
+	for id, b := range s.data.Bindings {
+		if b.Agent.ID == agentID && (within == nil || within[id]) {
+			out[id] = true
+		}
+	}
+	return out
+}
+
 func (s *studioStore) get(id string) (studioAgent, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -441,7 +543,7 @@ func (s *studioStore) list(admin bool) []studioAgent {
 	}
 	out := []studioAgent{}
 	for _, a := range s.data.Agents {
-		if a.Deleted || (!admin && a.Status != "ready") {
+		if _, super := s.supers[a.ID]; super || a.Deleted || (!admin && a.Status != "ready") {
 			continue
 		}
 		a.ConversationCount = counts[a.ID]
@@ -492,6 +594,20 @@ func validateStudioInput(in *studioInput) error {
 		}
 		in.Models = &models
 	}
+	if in.FallbackModel != nil {
+		fallback := strings.TrimSpace(*in.FallbackModel)
+		if fallback != "" {
+			cfg, err := config.Resolve(fallback)
+			if err != nil {
+				return err
+			}
+			fallback = cfg.Model
+			if !in.fallbackFits(fallback) {
+				return errors.New("备用模型要从允许的模型里选，而且不能是默认模型")
+			}
+		}
+		in.FallbackModel = &fallback
+	}
 	if in.Skills != nil {
 		ids, err := normalizeIDList(*in.Skills, "Skill")
 		if err != nil {
@@ -513,15 +629,7 @@ func validateStudioInput(in *studioInput) error {
 		}
 		in.Tools = &ids
 	}
-	colors := map[string]bool{"#5965e8": true, "#e8734a": true, "#2fa37c": true, "#d9a036": true, "#c65d8f": true, "#4a90c2": true}
-	in.Color = strings.ToLower(in.Color)
-	if !colors[in.Color] {
-		in.Color = "#5965e8"
-	}
-	icons := map[string]bool{"spark": true, "search": true, "pen": true, "code": true, "compass": true, "chart": true}
-	if !icons[in.Icon] && !skills.CustomIconIDOK(in.Icon) {
-		in.Icon = "spark"
-	}
+	normalizeStudioLook(&in.Icon, &in.Color)
 	if in.Category == "" {
 		in.Category = "general"
 	}
@@ -603,6 +711,14 @@ func normalizeIDList(list []string, what string) ([]string, error) {
 }
 
 func (s *studioStore) put(id string, input studioInput, expected int) (studioAgent, error) {
+	return s.putOwned(id, input, expected, nil)
+}
+
+// putOwned is put that records owner for a new Agent (id == ""): the owner
+// entry is written before the registry, so a crash between the two leaves an
+// entry for an Agent that never existed (ignored), not an Agent that lost
+// its owner to the default admin.
+func (s *studioStore) putOwned(id string, input studioInput, expected int, owner *identity.Scope) (studioAgent, error) {
 	s.runtimeSkillEdits.RLock()
 	defer s.runtimeSkillEdits.RUnlock()
 	if err := validateStudioInput(&input); err != nil {
@@ -642,6 +758,11 @@ func (s *studioStore) put(id string, input studioInput, expected int) (studioAge
 			return a, errors.New("Agent 已被更新，请刷新后重试")
 		}
 		a.ID, a.CreatedAt, a.Revision = id, old.CreatedAt, old.Revision+1
+		// A save that does not mention the backup model keeps it, while it is
+		// still one of the models the Agent may switch to.
+		if input.FallbackModel == nil && old.FallbackModel != nil && input.fallbackFits(*old.FallbackModel) {
+			a.FallbackModel = old.FallbackModel
+		}
 
 	} else {
 		if len(s.data.Agents) >= 500 {
@@ -660,6 +781,19 @@ func (s *studioStore) put(id string, input studioInput, expected int) (studioAge
 			return a, err
 		}
 	}
+	var owners map[string]identity.Scope
+	if id == "" && owner != nil {
+		owners = maps.Clone(s.owners)
+		if owners == nil {
+			owners = map[string]identity.Scope{}
+		}
+		owners[a.ID] = *owner
+		if s.ownersPath != "" {
+			if err := s.saveOwnersLocked(owners); err != nil {
+				return a, err
+			}
+		}
+	}
 	next := s.data
 	next.Agents = maps.Clone(s.data.Agents)
 	next.Agents[a.ID] = a
@@ -667,6 +801,9 @@ func (s *studioStore) put(id string, input studioInput, expected int) (studioAge
 		return a, err
 	}
 	s.data = next
+	if owners != nil {
+		s.owners = owners
+	}
 	return a, nil
 }
 
@@ -765,15 +902,7 @@ func validateTemplateInput(in *studioTemplateInput) error {
 	if utf8.RuneCountInString(in.Description) > 240 || utf8.RuneCountInString(in.Instructions) > 12000 {
 		return errors.New("模板简介或指令超过长度限制")
 	}
-	colors := map[string]bool{"#5965e8": true, "#e8734a": true, "#2fa37c": true, "#d9a036": true, "#c65d8f": true, "#4a90c2": true}
-	in.Color = strings.ToLower(in.Color)
-	if !colors[in.Color] {
-		in.Color = "#5965e8"
-	}
-	icons := map[string]bool{"spark": true, "search": true, "pen": true, "code": true, "compass": true, "chart": true}
-	if !icons[in.Icon] && !skills.CustomIconIDOK(in.Icon) {
-		in.Icon = "spark"
-	}
+	normalizeStudioLook(&in.Icon, &in.Color)
 	if in.Category == "" {
 		in.Category = "general"
 	}
@@ -872,6 +1001,27 @@ func (s *studioStore) removeTemplate(id string) error {
 func (s *studioStore) setCurrentModel(id, model string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.setCurrentModelLocked(id, model)
+}
+
+// Check the owner's current choice under the same lock that records the
+// switch. A workflow snapshot cannot revive a removed fallback.
+func (s *studioStore) setWorkflowFallback(id, model string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.data.Bindings[id]
+	if !ok {
+		return false, ErrNotFound
+	}
+	a, ok := s.data.Agents[b.Agent.ID]
+	if !ok || a.Deleted || a.Status != "ready" || a.fallbackModel() != model || !a.fallbackFits(model) {
+		return false, nil
+	}
+	err := s.setCurrentModelLocked(id, model)
+	return err == nil, err
+}
+
+func (s *studioStore) setCurrentModelLocked(id, model string) error {
 	b, ok := s.data.Bindings[id]
 	if !ok {
 		return ErrNotFound
@@ -932,6 +1082,53 @@ func (s *studioStore) bindLocked(id string, a studioAgent, owner *identity.Scope
 	return nil
 }
 
+// setAssistantRole records an assistant role on a binding bindLocked just
+// wrote, before the Session is built from it.
+func (s *studioStore) setAssistantRole(id string, role studioAssistantRole) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.data.Bindings[id]
+	if !ok {
+		return ErrNotFound
+	}
+	if b.Assistant != nil {
+		return errors.New("conversation already has an assistant role")
+	}
+	next := s.data
+	next.Bindings = maps.Clone(s.data.Bindings)
+	copied := role
+	b.Assistant = &copied
+	next.Bindings[id] = b
+	if err := s.save(next); err != nil {
+		return err
+	}
+	s.data = next
+	return nil
+}
+
+// setDelegatedBy records who opened a conversation to hand it work, once:
+// it is where the conversation came from, and that does not change.
+func (s *studioStore) setDelegatedBy(id, by string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.data.Bindings[id]
+	if !ok {
+		return ErrNotFound
+	}
+	if b.DelegatedBy != "" {
+		return nil
+	}
+	b.DelegatedBy = by
+	next := s.data
+	next.Bindings = maps.Clone(s.data.Bindings)
+	next.Bindings[id] = b
+	if err := s.save(next); err != nil {
+		return err
+	}
+	s.data = next
+	return nil
+}
+
 // permit serializes activation with a disable/delete. A disabling writer cannot
 // miss a newly-started run when it subsequently cancels this Agent's sessions.
 func (s *studioStore) permit(id string) (func(), error) {
@@ -946,31 +1143,57 @@ func (s *studioStore) permit(id string) (func(), error) {
 
 func (s *Server) studioRoutes() {
 	s.runtimeSkillRoutes()
+	// Every account writes its own Agents (studio_owners.go): authoring is
+	// open to accounts, and edit/delete check that the Agent is the caller's.
+	// Templates stay workspace furniture the operator curates.
 	s.mux.HandleFunc("GET /api/manage/agents", s.handleStudioList)
-	s.mux.HandleFunc("POST /api/manage/agents", s.admin(s.handleStudioCreate))
-	s.mux.HandleFunc("POST /api/manage/agents/generate-starters", s.admin(s.handleStudioGenerateStarters))
-	s.mux.HandleFunc("PATCH /api/manage/agents/{aid}", s.admin(s.handleStudioUpdate))
-	s.mux.HandleFunc("DELETE /api/manage/agents/{aid}", s.admin(s.handleStudioDelete))
-	s.mux.HandleFunc("GET /api/manage/capabilities", s.admin(s.handleCapabilities))
-	s.mux.HandleFunc("GET /api/manage/templates", s.admin(s.handleTemplatesList))
+	s.mux.HandleFunc("POST /api/manage/agents", s.agentAuthor(s.handleStudioCreate))
+	s.mux.HandleFunc("POST /api/manage/agents/generate-starters", s.agentAuthor(s.handleStudioGenerateStarters))
+	s.mux.HandleFunc("PATCH /api/manage/agents/{aid}", s.agentAuthor(s.handleStudioUpdate))
+	s.mux.HandleFunc("DELETE /api/manage/agents/{aid}", s.agentAuthor(s.handleStudioDelete))
+	s.mux.HandleFunc("GET /api/manage/agents/{aid}/delete-preview", s.agentAuthor(s.handleStudioDeletePreview))
+	s.mux.HandleFunc("GET /api/manage/capabilities", s.agentAuthor(s.handleCapabilities))
+	s.mux.HandleFunc("GET /api/manage/templates", s.agentAuthor(s.handleTemplatesList))
 	s.mux.HandleFunc("POST /api/manage/templates", s.admin(s.handleTemplatesCreate))
 	s.mux.HandleFunc("DELETE /api/manage/templates/{tid}", s.admin(s.handleTemplatesDelete))
 	s.mux.HandleFunc("GET /api/apps/{aid}", s.handleStudioApp)
 	s.mux.HandleFunc("GET /api/apps/{aid}/sessions", s.handleStudioSessions)
 	s.mux.HandleFunc("POST /api/apps/{aid}/sessions", s.handleStudioConversation)
+	s.mux.HandleFunc("GET /api/apps/{aid}/sessions/search", s.handleStudioSessionSearch)
 	s.mux.HandleFunc("GET /api/apps/{aid}/sessions/{sid}/capabilities", s.handleStudioSessionCapabilities)
 	s.mux.HandleFunc("POST /api/apps/{aid}/sessions/{sid}/model-config/sync", s.handleStudioModelSync)
 	s.mux.HandleFunc("POST /api/apps/{aid}/sessions/{sid}/skill-config/sync", s.handleStudioSkillSync)
 	s.mux.HandleFunc("POST /api/apps/{aid}/sessions/{sid}/tools-config/sync", s.handleStudioToolSync)
 	s.mux.HandleFunc("POST /api/apps/{aid}/sessions/{sid}/mcp-config/sync", s.handleStudioMCPSync)
 	s.mux.HandleFunc("POST /api/apps/{aid}/sessions/{sid}/cancel", s.handleStudioCancel)
+	s.mux.HandleFunc("GET /api/apps/{aid}/assistant", s.handleAssistantStatus)
+	s.mux.HandleFunc("POST /api/apps/{aid}/assistant", s.handleAssistantEnsure)
+	s.mux.HandleFunc("PUT /api/apps/{aid}/assistant/approval-mode", s.handleApprovalDefault)
+	s.mux.HandleFunc("PUT /api/apps/{aid}/assistant/view", s.handleAssistantView)
+	s.mux.HandleFunc("GET /api/apps/{aid}/assistant/approval-rules", s.handleApprovalRules)
+	s.mux.HandleFunc("POST /api/apps/{aid}/assistant/approval-rules", s.handleApprovalRules)
+	s.mux.HandleFunc("PUT /api/apps/{aid}/assistant/approval-rules/auto/{checkID}", s.handleAutoApprovalCheck)
+	s.mux.HandleFunc("PUT /api/apps/{aid}/assistant/approval-rules/allow-all-commands", s.handleAutoApprovalCheck)
+	s.mux.HandleFunc("DELETE /api/apps/{aid}/assistant/approval-rules/{rid}", s.handleApprovalRuleDelete)
+	s.mux.HandleFunc("POST /api/apps/{aid}/assistant/approval-rules/groups", s.handleRuleGroups)
+	s.mux.HandleFunc("PATCH /api/apps/{aid}/assistant/approval-rules/groups/{gid}", s.handleRuleGroup)
+	s.mux.HandleFunc("DELETE /api/apps/{aid}/assistant/approval-rules/groups/{gid}", s.handleRuleGroup)
+	s.mux.HandleFunc("POST /api/apps/{aid}/assistant/approval-rules/groups/{gid}/rules", s.handleGroupRules)
+	s.mux.HandleFunc("POST /api/apps/{aid}/assistant/approval-rules/test", s.handleRulesTest)
+	s.mux.HandleFunc("POST /api/apps/{aid}/assistant/work/{wid}", s.handleAssistantWork)
 }
 
 func (s *Server) handleStudioList(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	admin := s.adminRequest(r)
-	agents := s.mgr.studio.list(admin)
-	infos, err := s.mgr.List()
+	agents := s.studioAgentsFor(r, admin)
+	// Whose conversations these are is one catalog query for the whole page
+	// (nil without accounts: every conversation is the caller's). Asked of
+	// one conversation at a time, it was a query for each conversation any
+	// account has had with an Agent. The list is read among the caller's
+	// alone, too: telling background runs apart reads a record of each.
+	owned := s.everyOwnedSet(r)
+	infos, err := s.mgr.ListWithin(owned)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -979,20 +1202,32 @@ func (s *Server) handleStudioList(w http.ResponseWriter, r *http.Request) {
 	for i := range agents {
 		agents[i].ConversationCount = 0
 		agents[i].UserMessageCount = 0
+		agents[i].LastConversationAt = ""
+		agents[i].LastConversationID = ""
 		agentIndex[agents[i].ID] = i
 	}
+	lastConversation := map[string]int64{}
 	for _, info := range infos {
 		binding, ok := s.mgr.studio.binding(info.ID)
 		if !ok {
 			continue
 		}
 		// Match the visible Session list, not background or foreign bindings.
-		if i, ok := agentIndex[binding.Agent.ID]; ok && s.ownsSession(r, info.ID) {
+		agentID := binding.Agent.ID
+		if i, ok := agentIndex[agentID]; ok && reaches(owned, info.ID) {
 			agents[i].ConversationCount++
 			agents[i].UserMessageCount += info.Messages
+			if info.Messages > 0 && info.Updated > lastConversation[agentID] {
+				lastConversation[agentID] = info.Updated
+				agents[i].LastConversationAt = time.UnixMilli(info.Updated).UTC().Format(time.RFC3339Nano)
+				agents[i].LastConversationID = info.ID
+			}
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"agents": agents, "can_manage": admin})
+	// can_manage: may create Agents and manage its own (every account);
+	// admin: the operator grant, for the workspace-wide surfaces.
+	// deleting: the caller's Agents still being deleted (agent_purge.go).
+	writeJSON(w, http.StatusOK, map[string]any{"agents": agents, "can_manage": s.canAuthorAgents(r), "admin": admin, "deleting": s.deletingAgentsFor(r)})
 }
 
 func (s *Server) handleStudioCreate(w http.ResponseWriter, r *http.Request) {
@@ -1001,7 +1236,7 @@ func (s *Server) handleStudioCreate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err)
 		return
 	}
-	a, err := s.mgr.studio.put("", input, 0)
+	a, err := s.mgr.studio.putOwned("", input, 0, s.agentAuthorScope(r))
 	if err != nil {
 		writeErr(w, 400, err)
 		return
@@ -1010,6 +1245,11 @@ func (s *Server) handleStudioCreate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleStudioUpdate(w http.ResponseWriter, r *http.Request) {
+	// Someone else's Agent answers as missing, as it is in the caller's list.
+	if !s.authorsStudioAgent(r, r.PathValue("aid")) {
+		writeErr(w, http.StatusNotFound, ErrNotFound)
+		return
+	}
 	var input struct {
 		studioInput
 		Revision int `json:"revision"`
@@ -1037,20 +1277,6 @@ func (s *Server) handleStudioUpdate(w http.ResponseWriter, r *http.Request) {
 	s.mgr.syncStudioTools(a.ID)
 	s.mgr.syncStudioMCPs(a.ID)
 	writeJSON(w, 200, a)
-}
-
-func (s *Server) handleStudioDelete(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("aid")
-	if err := s.mgr.studio.remove(id); err != nil {
-		status := 500
-		if errors.Is(err, ErrNotFound) {
-			status = 404
-		}
-		writeErr(w, status, err)
-		return
-	}
-	s.mgr.cancelStudioRuns(id)
-	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleTemplatesList(w http.ResponseWriter, r *http.Request) {
@@ -1098,10 +1324,70 @@ func (m *Manager) cancelStudioRuns(id string) {
 	}
 }
 
-func (s *Server) studioApp(w http.ResponseWriter, r *http.Request) (studioAgent, bool) {
-	a, ok := s.mgr.studio.get(r.PathValue("aid"))
+// reachableAgent is Agent id as the caller reaches it, studioApp's answer
+// without the response: a published Agent, by its link, except an account's
+// own assistant, which only its account reaches and someone in a room with it
+// (its public face there, and only the room's conversations). A draft, a
+// deleted Agent and another account's assistant are as good as missing.
+func (s *Server) reachableAgent(r *http.Request, id string) (studioAgent, bool) {
+	a, ok := s.mgr.studio.get(id)
 	if !ok || a.Status != "ready" {
-		writeErr(w, 404, errors.New("Agent 不存在或尚未就绪"))
+		return a, false
+	}
+	if key, super := s.mgr.studio.superOwnerKey(a.ID); super &&
+		key != sessionResultOwnerKey(s.assistantOwner(r)) && !s.sharesRoomWithAgent(callerName(r), a.ID) {
+		return a, false
+	}
+	return a, true
+}
+
+// errAgentUnreached is what a route under /api/apps/{aid} says of an Agent the
+// caller does not reach, an id that is no Agent included: one answer, so that
+// no id is told apart from another by it.
+var errAgentUnreached = errors.New("Agent 不存在或尚未就绪")
+
+// reachableOrOwnAgent is Agent id for what an account keeps beside an Agent —
+// its shortcuts, the skills it wrote with it, its bookmarks: an Agent the
+// caller reaches (reachableAgent), or one that is the caller's to change, a
+// draft included, as the Agents page lists it (ownsStudioAgent).
+//
+// These asked "published, or the caller is an operator", from before Agents
+// had owners. An operator was then given another account's draft by its id,
+// starter cards and all, though it is in no list of the operator's and not
+// theirs to change; anyone was given another account's assistant, published
+// as it is; and an ordinary account was refused its own draft.
+func (s *Server) reachableOrOwnAgent(r *http.Request, id string) (studioAgent, bool) {
+	if a, ok := s.reachableAgent(r, id); ok {
+		return a, true
+	}
+	// Asked of an Agent that is there: with no owner on record
+	// ownsStudioAgent answers for the operators, of any id.
+	a, ok := s.mgr.studio.get(id)
+	return a, ok && s.ownsStudioAgent(r, id)
+}
+
+// runnableAgent is Agent id for work the caller starts with it on their own
+// (a scheduled task): an Agent they reach, except another account's
+// assistant. A room gives its members that one to look at there
+// (reachableAgent), never to run for themselves.
+func (s *Server) runnableAgent(r *http.Request, id string) (studioAgent, bool) {
+	a, ok := s.reachableAgent(r, id)
+	if !ok {
+		return a, false
+	}
+	if key, super := s.mgr.studio.superOwnerKey(a.ID); super && key != sessionResultOwnerKey(s.assistantOwner(r)) {
+		return a, false
+	}
+	return a, true
+}
+
+func (s *Server) studioApp(w http.ResponseWriter, r *http.Request) (studioAgent, bool) {
+	a, ok := s.reachableAgent(r, r.PathValue("aid"))
+	if !ok {
+		writeErr(w, 404, errAgentUnreached)
+		return a, false
+	}
+	if !s.superAppGuard(w, r, a) {
 		return a, false
 	}
 	return a, true
@@ -1112,11 +1398,23 @@ func (s *Server) handleStudioApp(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !s.adminRequest(r) {
+	// The owner reads the full definition and may edit it (the chat page's
+	// starter cards); anyone else reaching a published Agent — its link, a
+	// room — gets the public face only.
+	owner := s.ownsStudioAgent(r, a.ID)
+	if !owner {
 		a.Instructions = ""
 	}
+	// An account assistant's definition is the host's: its page is the
+	// assistant's conversation, never an editor.
+	super := s.mgr.studio.isSuper(a.ID)
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, 200, a)
+	writeJSON(w, 200, struct {
+		studioAgent
+		CanEdit   bool `json:"can_edit"`
+		Super     bool `json:"super,omitempty"`
+		SuperMine bool `json:"super_mine,omitempty"`
+	}{a, owner && !super, super, super && owner})
 }
 
 func (s *Server) handleStudioSessions(w http.ResponseWriter, r *http.Request) {
@@ -1124,22 +1422,35 @@ func (s *Server) handleStudioSessions(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	list, err := s.mgr.List()
+	// Every one of the caller's conversations with this Agent, however many:
+	// this list has no pages. Whose they are is one catalog query, not one
+	// per conversation anyone has had with the Agent, and the list is read
+	// among the caller's alone.
+	owned := s.everyOwnedSet(r)
+	list, err := s.mgr.ListWithin(owned)
 	if err != nil {
 		writeErr(w, 500, err)
 		return
 	}
 	busy, titles := s.mgr.BusyIDs(), s.mgr.LiveTitles()
-	out := []sessionSummary{}
+	out := []studioSessionSummary{}
 	for _, info := range list {
 		b, bound := s.mgr.studio.binding(info.ID)
-		if !bound || b.Agent.ID != a.ID || !s.ownsSession(r, info.ID) {
+		if !bound || b.Agent.ID != a.ID || !reaches(owned, info.ID) {
 			continue
 		}
 		if info.Title == "" {
 			info.Title = titles[info.ID]
 		}
-		out = append(out, sessionSummary{Info: info, Busy: busy[info.ID]})
+		row := studioSessionSummary{sessionSummary: s.mgr.resumeRow(info)}
+		s.withRunState(&row.sessionSummary, busy)
+		row.Room = s.roomRow(r, &row.Info)
+		if b.Assistant != nil && b.Assistant.Role == assistantRoleRouter {
+			row.Assistant = b.Assistant // the assistant window; every other conversation is just a conversation
+		}
+		row.DelegatedBy = b.DelegatedBy
+		withoutServerPath(&row.Info)
+		out = append(out, row)
 	}
 	// cwd is the base the client resolves workspace-relative paths against —
 	// and the conversation endpoint resolves them against the owner's root, so
@@ -1154,6 +1465,64 @@ func (s *Server) handleStudioSessions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"sessions": out, "cwd": root})
 }
 
+// handleStudioSessionSearch is the Studio sidebar's search over what was said:
+// the same conversations its list shows — bound to this Agent and the
+// caller's, their own or a room's they are in — and nothing else. The scope
+// is applied before ranking and the limit (Manager.SearchWithin, which also
+// leaves background runs out, as the list does), so another account's or
+// another Agent's conversations can neither show up nor crowd the caller's
+// own out of the top results. Titles still empty on disk take the live ones,
+// as in the list.
+func (s *Server) handleStudioSessionSearch(w http.ResponseWriter, r *http.Request) {
+	a, ok := s.studioApp(w, r)
+	if !ok {
+		return
+	}
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	if q == "" {
+		writeErr(w, http.StatusBadRequest, errors.New("missing q"))
+		return
+	}
+	// Too long is the caller's mistake, answered before any work is done.
+	if err := session.CheckSearchQuery(q); err != nil {
+		writeSearchQueryTooLong(w, err)
+		return
+	}
+	limit := 20
+	if v, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && v > 0 && v <= 100 {
+		limit = v
+	}
+	// Whose conversations is one catalog query for the whole search (nil
+	// without accounts: every conversation is the caller's), not one per
+	// conversation: the box searches as the person types, and an account may
+	// have thousands. All of them, not the newest the sidebar lists: the
+	// list's cap would leave the older ones unfindable.
+	scope := s.mgr.studio.conversationsOf(a.ID, s.everyOwnedSet(r))
+	hits, err := s.mgr.SearchWithin(q, scope, limit)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	type result struct {
+		session.Hit
+		Busy bool `json:"busy,omitempty"`
+	}
+	busy, titles := s.mgr.BusyIDs(), s.mgr.LiveTitles()
+	out := make([]result, 0, len(hits))
+	for _, h := range hits {
+		if !scope[h.ID] {
+			continue // said again after the query, as the global search does
+		}
+		if h.Title == "" {
+			h.Title = titles[h.ID]
+		}
+		withoutServerPath(&h.Info)
+		out = append(out, result{Hit: h, Busy: busy[h.ID]})
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{"hits": out, "q": q})
+}
+
 func (s *Server) handleStudioConversation(w http.ResponseWriter, r *http.Request) {
 	a, ok := s.studioApp(w, r)
 	if !ok {
@@ -1162,6 +1531,10 @@ func (s *Server) handleStudioConversation(w http.ResponseWriter, r *http.Request
 	var input struct {
 		Workspace    string `json:"workspace"`
 		ApprovalMode string `json:"approval_mode"`
+		// Model is the one the conversation starts on, chosen on the empty
+		// draft (walkthrough 8): one of the Agent's allowed models, as a
+		// switch right after creation would be. Empty is the Agent's default.
+		Model string `json:"model"`
 	}
 	if err := decodeBody(r, &input); err != nil && !errors.Is(err, io.EOF) {
 		writeErr(w, http.StatusBadRequest, err)
@@ -1171,6 +1544,14 @@ func (s *Server) handleStudioConversation(w http.ResponseWriter, r *http.Request
 	if input.ApprovalMode != "" && !validMode {
 		writeErr(w, http.StatusBadRequest, errors.New(`approval_mode must be "strict", "standard" or "auto"`))
 		return
+	}
+	// Refused before anything is made: a conversation is never left behind
+	// for a model the Agent does not allow.
+	if input.Model != "" {
+		if cfg, err := config.Resolve(input.Model); err != nil || !a.allowsModel(cfg.Model) {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("模型 %s 不在此 Agent 允许的模型列表中", input.Model))
+			return
+		}
 	}
 	var owner *identity.Scope
 	if scope, ok := s.ownerScope(r); ok {
@@ -1184,7 +1565,17 @@ func (s *Server) handleStudioConversation(w http.ResponseWriter, r *http.Request
 	if input.ApprovalMode != "" {
 		sess.SetPolicy(mode, 0)
 	}
-	writeJSON(w, 201, map[string]any{"id": sess.ID, "agent_id": a.ID, "revision": a.Revision, "model": a.Model})
+	model := a.Model
+	if input.Model != "" {
+		cfg, err := sess.SetModel(input.Model)
+		if err != nil {
+			_ = s.mgr.Delete(sess.ID)
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		model = cfg.Model
+	}
+	writeJSON(w, 201, map[string]any{"id": sess.ID, "agent_id": a.ID, "revision": a.Revision, "model": model})
 }
 
 func (s *Server) handleStudioCancel(w http.ResponseWriter, r *http.Request) {
@@ -1224,6 +1615,17 @@ func (m *Manager) createStudioExecutionConversation(a studioAgent, owner *identi
 	return m.createStudioExecutionConversationWithWorkflow(a, owner, mcpExport, sentinelIdentity, backgroundIdentity, nil, workspaces...)
 }
 func (m *Manager) createStudioExecutionConversationWithWorkflow(a studioAgent, owner *identity.Scope, mcpExport bool, sentinelIdentity *session.SentinelIdentity, backgroundIdentity *session.BackgroundTaskIdentity, workflowIdentity *session.AgentWorkflowIdentity, workspaces ...string) (*Session, error) {
+	return m.createStudioConversationCore(a, owner, mcpExport, sentinelIdentity, backgroundIdentity, workflowIdentity, nil, workspaces...)
+}
+
+// createAssistantConversation creates a Router or Worker conversation: an
+// ordinary Studio web conversation whose binding carries the role, so the
+// tool set built from it is the role's (see assistantToolPlan).
+func (m *Manager) createAssistantConversation(a studioAgent, owner *identity.Scope, role studioAssistantRole) (*Session, error) {
+	return m.createStudioConversationCore(a, owner, false, nil, nil, nil, &role)
+}
+
+func (m *Manager) createStudioConversationCore(a studioAgent, owner *identity.Scope, mcpExport bool, sentinelIdentity *session.SentinelIdentity, backgroundIdentity *session.BackgroundTaskIdentity, workflowIdentity *session.AgentWorkflowIdentity, assistantRole *studioAssistantRole, workspaces ...string) (*Session, error) {
 	if owner != nil && !owner.Valid() {
 		return nil, errors.New("invalid conversation owner")
 	}
@@ -1244,18 +1646,28 @@ func (m *Manager) createStudioExecutionConversationWithWorkflow(a studioAgent, o
 	}
 	// No explicit workspace means the Agent's own slice of the owner's root:
 	// agents/<id>, created on first use. Two Agents of one user therefore keep
-	// separate default trees (uploads and scratch included), while memory,
-	// journal and the checkpoint repo stay scoped to the user root — shared
-	// across that user's Agents. A hand-edited agent-studio.json could carry a
+	// separate default trees (including uploads, scratch and Agent memory).
+	// The journal and checkpoint repo stay scoped to the user root. A hand-edited agent-studio.json could carry a
 	// path-shaped id, so the derivation only runs on the generated shape;
 	// anything else falls back to the owner's root as before.
 	if workspace == "" && validAgentDirName(a.ID) {
 		workspace = "agents/" + a.ID
+		// Not created through a link: with "agents" swapped for one, the
+		// directory would be made wherever it leads (file_access.go).
+		if owner != nil && !tools.Confined(base, filepath.Join(base, workspace)) {
+			return nil, fmt.Errorf("workspace %q is, or lies under, a symbolic link that leads outside the workspace root", workspace)
+		}
+		// An MCP-exported Agent's conversation is held to this directory
+		// itself, so it has to be a real one at its own path: a link to
+		// anywhere, inside the root too, would hold it to somewhere else.
+		if owner == nil && mcpExport && !tools.RealAt(base, filepath.Join(base, workspace)) {
+			return nil, fmt.Errorf("the Agent's directory %q is, or lies under, a symbolic link", workspace)
+		}
 		if err := os.MkdirAll(filepath.Join(base, workspace), 0o755); err != nil {
 			return nil, err
 		}
 	}
-	cwd, err := m.resolveWorkspaceUnder(base, workspace)
+	cwd, err := m.resolveWorkspaceFor(owner, base, workspace)
 	if err != nil {
 		return nil, err
 	}
@@ -1279,7 +1691,7 @@ func (m *Manager) createStudioExecutionConversationWithWorkflow(a studioAgent, o
 		// land in the conversation's own tree before the lock pins versions:
 		// the files and the tool contracts a session sees come from the same
 		// binding resolution. Cheap when the marker is current.
-		if err := m.cfg.SkillRuntime.MaterializeWorkspaceData(a.SkillBinding, cwd); err != nil {
+		if err := m.cfg.SkillRuntime.MaterializeWorkspaceData(a.SkillBinding, base, cwd); err != nil {
 			_ = os.Remove(store.Path())
 			return nil, fmt.Errorf("materialize skill workspace data: %w", err)
 		}
@@ -1293,6 +1705,12 @@ func (m *Manager) createStudioExecutionConversationWithWorkflow(a studioAgent, o
 		_ = os.Remove(store.Path())
 		return nil, err
 	}
+	if assistantRole != nil {
+		if err := m.studio.setAssistantRole(id, *assistantRole); err != nil {
+			_ = os.Remove(store.Path())
+			return nil, err
+		}
+	}
 	if m.cfg.Catalog != nil && owner != nil {
 		if err := m.cfg.Catalog.Create(context.Background(), catalog.Session{ID: id, Scope: *owner, State: "creating"}); err != nil {
 			return nil, err
@@ -1301,7 +1719,8 @@ func (m *Manager) createStudioExecutionConversationWithWorkflow(a studioAgent, o
 			return nil, err
 		}
 	}
-	sess := m.newSession(store, cfg, nil, cwd, llm.Usage{}, llm.Usage{}, owner)
+	followups := m.cfg.Followups && workflowIdentity == nil && backgroundIdentity == nil && sentinelIdentity == nil
+	sess := m.newSession(store, cfg, nil, cwd, llm.Usage{}, llm.Usage{}, owner, followups)
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -1333,9 +1752,15 @@ func validAgentDirName(id string) bool {
 
 // applyStudioEffort clones provider settings: this Agent's default must not
 // modify a process-wide provider map or silently disable these models' thinking.
+// studioEffortModel reports whether Studio pins this model's reasoning
+// options (they accept reasoning_effort and a thinking switch).
+func studioEffortModel(model string) bool {
+	id := strings.ToLower(model)
+	return id == "k3" || id == "kimi-k3" || strings.HasPrefix(id, "k3-") || id == "glm-5.3"
+}
+
 func applyStudioEffort(cfg config.Resolved) config.Resolved {
-	id := strings.ToLower(cfg.Model)
-	if id == "k3" || id == "kimi-k3" || strings.HasPrefix(id, "k3-") || id == "glm-5.3" {
+	if studioEffortModel(cfg.Model) {
 		cfg.ExtraBody = maps.Clone(cfg.ExtraBody)
 		if cfg.ExtraBody == nil {
 			cfg.ExtraBody = map[string]any{}
@@ -1350,14 +1775,34 @@ func (m *Manager) newStudioSession(store *session.Store, cfg config.Resolved, hi
 	cfg = applyStudioEffort(cfg)
 	hub := NewHub()
 	hub.Seed(history)
+	m.restoreDiveHistory(hub, strings.TrimSuffix(filepath.Base(store.Path()), ".jsonl"))
 	hub.SetCompactions(store.Compactions(""))
+	seedTurnFiles(hub, store)
 	modelHistory := store.PromptTimedMessages("")
-	hub.SetRunInfo(cfg.Model, cfg.Provider, cfg.ContextWindow)
+	hub.SetRunInfo(cfg.Model, cfg.Provider, cfg.ContextWindow, cfg.WorkingWindow)
 	hub.SetUsage(usage)
+	if owner != nil && owner.IsRoom() {
+		// A group conversation shows who is watching it.
+		hub.EnablePresence()
+	}
 	policy := NewPolicy()
+	if owner != nil && owner.IsRoom() {
+		// A room reviews every mutation from the moment it loads, including
+		// after a restart or an idle eviction: approval mode is memory only,
+		// and the ordinary default (bash-only review) is not a room's rule.
+		state := policy.Set(ModeStrict, 0)
+		hub.Publish(Event{Type: EvPolicyChanged, Policy: &state, By: "room"})
+	}
 	gate := NewWebGate(hub, policy, m.cfg.GateTimeout)
+	// A group's members are its people: its cards wait for the one who decides.
+	gate.Attend(!m.cfg.Unattended)
+	keepRunState(gate, hub, store)
+	m.restoreResume(store, hub)
+	goal := loadGoal(store.Path())
+	hub.restoreGoal(goal)
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &Session{ID: strings.TrimSuffix(filepath.Base(store.Path()), ".jsonl"), mgr: m, hub: hub, policy: policy, gate: gate, store: store, cfg: cfg, cwd: m.cfg.Cwd, root: m.cfg.Cwd, owner: owner, studioID: a.ID, persisted: len(modelHistory), recorded: session.Recorded{Usage: usage, Delegated: delegated}, lastUsed: time.Now(), sessCtx: ctx, bgCancel: cancel, browserTool: m.browserAllowed(owner)}
+	s := &Session{ID: strings.TrimSuffix(filepath.Base(store.Path()), ".jsonl"), goal: goal, mgr: m, hub: hub, policy: policy, gate: gate, store: store, cfg: cfg, cwd: m.cfg.Cwd, root: m.cfg.Cwd, owner: owner, studioID: a.ID, persisted: len(modelHistory), recorded: session.Recorded{Usage: usage, Delegated: delegated}, sessCtx: ctx, bgCancel: cancel, browserTool: true}
+	s.touch()
 	if binding, ok := m.studio.binding(s.ID); ok {
 		s.studioModels = binding.allowedModels()
 	}
@@ -1366,10 +1811,10 @@ func (m *Manager) newStudioSession(store *session.Store, cfg config.Resolved, hi
 	s.invocationSkills = m.Skills()
 	s.browser = NewBrowserGate(gate)
 	s.bg = tools.NewBgRunner(ctx, tools.BgHooks{})
-	editCfg, _ := agent.ParseContextEdit(m.cfg.ContextEdit, cfg.ContextWindow)
-	compactCfg, _ := agent.ParseCompactSpec(m.cfg.Compact, cfg.ContextWindow)
+	editCfg, _ := agent.ParseContextEdit(m.cfg.ContextEdit, cfg.ContextWindow, cfg.WorkingWindow)
+	compactCfg, _ := agent.ParseCompactSpec(m.cfg.Compact, cfg.ContextWindow, cfg.WorkingWindow)
 	instructions := "You are " + a.Name + ". Respond helpfully in the user's language. This conversation has no external tools, filesystem, or browsing access. Do not claim to have performed actions outside this conversation.\n\n" + a.Instructions
-	s.agent = agent.New(agent.Config{Client: s.client(cfg), Registry: tools.NewRegistry(), SystemPrompt: instructions, MaxTurns: m.effectiveMaxTurns(), ContextEdit: editCfg, Compact: compactCfg, Gate: gate,
+	s.agent = agent.New(agent.Config{Client: s.client(cfg), Registry: tools.NewRegistry(), SystemPrompt: instructions, MaxTurns: m.effectiveMaxTurns(), ContextEdit: editCfg, Compact: compactCfg, Experiments: m.cfg.Experiments, Gate: gate,
 		ToolOutputBudget: agent.ToolOutputBudgetConfig{ContextWindow: cfg.ContextWindow, MaxOutputTokens: cfg.MaxTokens}})
 	m.applyMaxTurns(s.agent)
 	msgs := make([]llm.Message, 0, len(modelHistory))
@@ -1400,6 +1845,12 @@ func (s *Server) guardStudioSessions(next http.Handler) http.Handler {
 				}
 				allowed := r.Method == "GET" && (len(parts) == 3 || (len(parts) == 4 && parts[3] == "stream"))
 				allowed = allowed || (r.Method == "POST" && len(parts) == 4 && parts[3] == "messages")
+				// The page draws such a conversation's answers as it draws any
+				// other's, and asks about a block that does not draw the same
+				// way: a call of the host's with no tools and nothing of the
+				// conversation in it but the block (diagram_repair.go), which
+				// leaves the conversation's boundary as it was.
+				allowed = allowed || (r.Method == "POST" && len(parts) == 4 && parts[3] == "diagram-repair")
 				if !allowed {
 					writeErr(w, http.StatusForbidden, errors.New("此 Agent 使用独立对话入口"))
 					return

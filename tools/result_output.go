@@ -32,7 +32,7 @@ func (r *Registry) PrepareResult(ctx context.Context, tool string, res Result, c
 			return res
 		}
 	}
-	if tool == ToolResultReadName || tool == "read" || tool == "ls" || tool == "find" || tool == "grep" || tool == "todo" {
+	if tool == ToolResultReadName || resultBudgetIsReturnedPage(tool) {
 		// Re-readable sources and the result reader must not create chains of
 		// results about results. Their own pagination remains authoritative.
 		// Do not cut an already bounded host page a second time: its offsets,
@@ -114,7 +114,7 @@ func (r *Registry) PrepareResult(ctx context.Context, tool string, res Result, c
 	if ref != nil {
 		ref.Kind = kind
 		res.ResultID = ref.ID
-			note := fmt.Sprintf("\n\n[Stored result: %s; kind=%s; original_status=%s; text_complete=%t. Use tool_result with result_id to search text, inspect fields or read byte ranges without repeating the action.]",
+		note := fmt.Sprintf("\n\n[Stored result: %s; kind=%s; original_status=%s; text_complete=%t. Use tool_result with result_id to search text, inspect fields or read byte ranges without repeating the action.]",
 			ref.ID, kind, resultOutcome(record.IsError), record.TextComplete) + storageFallback
 		res.Text = boundResultText(view, MaxBytes-len(note), MaxLines-countResultLines(note)-1) + note
 		res.Payload = nil

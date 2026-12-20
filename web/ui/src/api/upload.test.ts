@@ -64,6 +64,27 @@ describe("shared streamed upload", () => {
     await expect(promise).rejects.toMatchObject({ status: 409, message: "version conflict" });
   });
 
+  it("preserves rejection codes and all original issues", async () => {
+    const payload = { error: "服务器未配置浏览器，无法使用需要浏览器的技能", code: "skill_unusable", issues: [
+      { code: "BROWSER_UNAVAILABLE", message: "服务器未配置浏览器，无法使用需要浏览器的技能" },
+      { code: "SKILLS_DISABLED", message: "服务器已通过 -no-skills 关闭技能，无法添加技能" },
+    ] };
+    const promise = uploadFile("/upload", new File(["x"], "x.zip"));
+    FakeXHR.latest.status = 400;
+    FakeXHR.latest.responseText = JSON.stringify(payload);
+    FakeXHR.latest.onload?.();
+    await expect(promise).rejects.toMatchObject({ status: 400, code: "skill_unusable", originalMessage: payload.error, details: payload });
+  });
+
+  it("also preserves nested error metadata like the normal API client", async () => {
+    const payload = { error: { message: "upload rejected", code: "UPLOAD_REJECTED" }, request_id: "a" };
+    const promise = uploadFile("/upload", new File(["x"], "x.zip"));
+    FakeXHR.latest.status = 400;
+    FakeXHR.latest.responseText = JSON.stringify(payload);
+    FakeXHR.latest.onload?.();
+    await expect(promise).rejects.toMatchObject({ status: 400, code: "UPLOAD_REJECTED", message: "upload rejected", details: payload });
+  });
+
   it("aborts transfer and removes its signal listener", async () => {
     const control = new AbortController();
     const remove = vi.spyOn(control.signal, "removeEventListener");

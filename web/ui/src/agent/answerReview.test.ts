@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { emptyLive, type AnswerReview, type AgentEvent } from "@/api/types";
 import { useAgentStream } from "./useAgentStream";
 import { buildTimeline } from "./timeline";
-import { answerReviewNoticeText, showAnswerReviewNotice } from "./answerReview";
+import { answerReviewNoticeText, showAnswerReviewNotice, validAnswerReview } from "./answerReview";
 import { setLocale } from "@/i18n";
 
 const running: AnswerReview = { kind: "citation", state: "running", turn: 2, message_id: "m2", started_at: 1000 };
@@ -69,5 +69,28 @@ describe("visible answer review lifecycle", () => {
     expect(showAnswerReviewNotice(text, [{ answerReview: settled }])).toBe(false);
     expect(showAnswerReviewNotice(text, [])).toBe(true);
     expect(answerReviewNoticeText("[pogo] verbatim quotation check: missing quote")).toBe("系统曾请求核对引文。");
+  });
+
+  it("carries the note that an answer cites nothing with its message, live and from a snapshot", () => {
+    const note: AnswerReview = { kind: "citation", state: "missing", turn: 2, message_id: "m2", started_at: 1000, finished_at: 1000 };
+    expect(validAnswerReview(note)).toBe(true);
+    // A quotation check either ran or did not; there is no such note for it.
+    expect(validAnswerReview({ ...note, kind: "quote" })).toBe(false);
+    expect(validAnswerReview({ ...note, state: "pending" })).toBe(false);
+    // How many places restate what was read: a whole number above zero, or absent on older notes.
+    expect(validAnswerReview({ ...note, places: 3 })).toBe(true);
+    for (const places of [0, -1, 1.5, "3"]) expect(validAnswerReview({ ...note, places } as unknown)).toBe(false);
+    const stream = create();
+    stream.apply({ type: "run_start", seq: 1, ts: 1000, run_id: "run" });
+    stream.apply({ type: "turn_start", seq: 2, ts: 1001, turn: 2, message_id: "m2" });
+    stream.apply({ type: "message", seq: 3, ts: 1002, role: "assistant", message_id: "m2", content: [{ type: "text", text: "项目有 10 个提交。" }], answer_review: note });
+    stream.apply({ type: "run_end", seq: 4, ts: 1003 });
+    // Ending the run settles a review that was running; a note is left alone.
+    const turns = buildTimeline(stream.messages.value, stream.results.value, stream.live.value, {}, stream.answerReview.value).filter(item => item.kind === "turn");
+    expect(turns).toHaveLength(1); expect(turns[0]!.answerReview).toMatchObject({ state: "missing", kind: "citation" }); expect(turns[0]!.text).toBe("项目有 10 个提交。");
+    const reloaded = buildTimeline([{ id: "m2", role: "assistant", content: [{ type: "text", text: "项目有 10 个提交。" }], answer_review: note }], {}, emptyLive());
+    expect(reloaded[0]).toMatchObject({ kind: "turn", answerReview: { state: "missing" }, streaming: false });
+    const counted = buildTimeline([{ id: "m3", role: "assistant", content: [{ type: "text", text: "项目有 1,024 个提交。" }], answer_review: { ...note, message_id: "m3", places: 2 } }], {}, emptyLive());
+    expect(counted[0]).toMatchObject({ kind: "turn", answerReview: { state: "missing", places: 2 } });
   });
 });

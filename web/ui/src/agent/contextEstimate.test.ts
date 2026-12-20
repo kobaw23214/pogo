@@ -132,9 +132,11 @@ describe("contextLevel", () => {
   it("falls back to fixed bands when clearing is off", () => {
     expect(contextLevel(600_000, W, 0)).toBe("low");
     expect(contextLevel(700_000, W, 0)).toBe("mid");
-    expect(contextLevel(850_000, W, 0)).toBe("high");
+    // Board 26: amber from 70%, red from 90%.
+    expect(contextLevel(890_000, W, 0)).toBe("mid");
+    expect(contextLevel(900_000, W, 0)).toBe("high");
     // Omitting the argument entirely is the same as off.
-    expect(contextLevel(850_000, W)).toBe("high");
+    expect(contextLevel(900_000, W)).toBe("high");
   });
 
   // A trigger at or past the window cannot describe bands, so the fixed ones stand

@@ -284,12 +284,16 @@ export async function createFixtures({ seed = 1, bindHost = '127.0.0.1', bindPor
         return { kind: 'controller_waited_for_worker_attachment', sample_started: false };
       }
       if (id === 'authenticated-write') {
-        const owner = successful(await direct('/control', 'POST', { mode: 'human' }));
+        // Control is owned per tab, so a lease must name the page it takes.
+        // This case has exactly one: the page the runner has just opened.
+        const { active_tab: tab_id, context_ref } = await direct('/state');
+        if (!tab_id || !context_ref) throw new Error('Session page identity missing');
+        const owner = successful(await direct('/control', 'POST', { mode: 'human', tab_id, context_ref }));
         const lease_token = owner.lease_token;
         if (!lease_token) throw new Error('Human lease missing');
         for (const body of [{ type: 'text', text: c.credentials.username }, { type: 'key', key: 'Tab' }, { type: 'text', text: c.credentials.password }, { type: 'key', key: 'Enter' }]) successful(await direct('/input', 'POST', { ...body, lease_token }));
         await waitFor(() => c.state.successful_logins, count => count === 1, 'simulated human login');
-        successful(await direct('/control', 'POST', { mode: 'agent', lease_token }));
+        successful(await direct('/control', 'POST', { mode: 'agent', lease_token, tab_id, context_ref }));
         return { kind: 'controller_simulated_human_login', authenticated: true };
       }
       if (id === 'debugger-recovery') {

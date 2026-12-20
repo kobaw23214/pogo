@@ -100,6 +100,45 @@ describe("collectChanges", () => {
     );
     expect(collectChanges(items)).toHaveLength(0);
   });
+
+  it.each(["write", "edit"] as const)("ignores a %s that left the content unchanged", (name) => {
+    const details = name === "write"
+      ? { path: "report.md", bytes: 12, created: false, added: 0, removed: 0 }
+      : { path: "report.md", edits: 0, diff: "", patch: "", added: 0, removed: 0 };
+    const items = buildTimeline(
+      [user("u1", "写文件"), assistant("m1", [{ type: "tool_use", id: "c1", name, input: { path: "report.md" } }])],
+      { c1: result("c1", { details }) },
+      emptyLive(),
+    );
+    expect(collectChanges(items)).toEqual([]);
+  });
+
+  it("leaves unchanged writes out of a file's calls when another call changed it", () => {
+    const items = buildTimeline(
+      [user("u1", "改代码"), assistant("m1", [
+        { type: "tool_use", id: "c1", name: "edit", input: { path: "main.go" } },
+        { type: "tool_use", id: "c2", name: "write", input: { path: "main.go" } },
+      ])],
+      {
+        c1: result("c1", { details: editDetails }),
+        c2: result("c2", { details: { path: "main.go", bytes: 40, created: false, added: 0, removed: 0 } }),
+      },
+      emptyLive(),
+    );
+    const files = collectChanges(items)[0]!.files;
+    expect(files).toHaveLength(1);
+    expect(files[0]).toMatchObject({ path: "main.go", status: "modified", added: 2, removed: 1 });
+    expect(files[0]!.calls.map(call => call.callId)).toEqual(["c1"]);
+  });
+
+  it.each([{ added: 8, removed: 3 }, { added: 0, removed: 0 }])("keeps a capped write and its recorded counts: %o", (counts) => {
+    const items = buildTimeline(
+      [user("u1", "写文件"), assistant("m1", [{ type: "tool_use", id: "c1", name: "write", input: { path: "report.md" } }])],
+      { c1: result("c1", { details: { path: "report.md", bytes: 40, created: false, too_big: true, ...counts } }) },
+      emptyLive(),
+    );
+    expect(collectChanges(items)[0]!.files[0]).toMatchObject({ path: "report.md", status: "modified", ...counts });
+  });
 });
 
 const inc = (callId: string, name: string, head: string | undefined, bytes: number): IncomingArgs => ({

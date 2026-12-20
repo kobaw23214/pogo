@@ -2,6 +2,8 @@ package tools
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"reflect"
 	"strings"
@@ -282,5 +284,147 @@ func TestHostPrivateDirectoriesAreMaskedAndInherited(t *testing.T) {
 	release()
 	if reflect.DeepEqual(registeredHostPrivateDirs(), []string{private}) {
 		t.Fatal("host registration survived release")
+	}
+}
+
+type contractServiceBackend struct {
+	serviceBackendFunc
+	view webservice.CapabilityView
+}
+
+func (b contractServiceBackend) Profiles() []string                      { return b.view.Available() }
+func (b contractServiceBackend) Capabilities() webservice.CapabilityView { return b.view }
+
+func contractView() webservice.CapabilityView {
+	return webservice.CapabilityView{Negotiated: true, Profiles: []webservice.ProfileInfo{
+		{Profile: "python-web", Version: "3.11", Run: true}, {Profile: "java-web", Version: "17", Run: true}, {Profile: "java-web", Version: "21", Run: true},
+		{Profile: "go-web", Version: "1.26", Reason: "run image is missing"},
+	}}
+}
+
+func schemaDigest(t *testing.T, tool *WebService) string {
+	t.Helper()
+	raw, err := json.Marshal(tool.InputSchema())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// What the model is shown must not change on a platform without the Web 服务
+// contract: the parameter table and the description are pinned to what they
+// were before the contract's startup fields were added.
+func TestWebServiceSchemaIsUnchangedWithoutTheContract(t *testing.T) {
+	if got := schemaDigest(t, &WebService{}); got != "e641494aa7ce1a0d56cf142d1d80e3d1bfc1c7570fa6be75fb25bcf3e509eaff" {
+		t.Fatalf("the schema of an unconfigured tool changed: %s", got)
+	}
+	legacy := &WebService{Backend: profiledServiceBackend{profiles: []string{"python-web", "node-web"}}}
+	if got := schemaDigest(t, legacy); got != "6c5e1e17bff0a0cc07ef240dd4dcfabf1356b108a69cd359a655b874215aee6e" {
+		t.Fatalf("the schema on a platform without the contract changed: %s", got)
+	}
+	// A backend that reports capabilities but has not negotiated the contract
+	// advertises nothing more either.
+	waiting := &WebService{Backend: contractServiceBackend{view: webservice.CapabilityView{Profiles: []webservice.ProfileInfo{{Profile: "python-web", Run: true}, {Profile: "node-web", Run: true}}}}}
+	if got := schemaDigest(t, waiting); got != "6c5e1e17bff0a0cc07ef240dd4dcfabf1356b108a69cd359a655b874215aee6e" {
+		t.Fatalf("contract fields are advertised before the contract is negotiated: %s", got)
+	}
+	sum := sha256.Sum256([]byte((&WebService{}).Description()))
+	if got := hex.EncodeToString(sum[:]); got != "eaaa149fc31fc1d8fd565760ad3b8b200228112beacfb3a539d0fe329c7b5152" {
+		t.Fatalf("the tool description changed: %s", got)
+	}
+}
+
+func TestWebServiceAdvertisesContractStartupFieldsOnceNegotiated(t *testing.T) {
+	tool := &WebService{Backend: contractServiceBackend{view: contractView()}}
+	schema := tool.InputSchema()
+	properties := schema["properties"].(map[string]any)
+	replacement := properties["replacement_spec"].(map[string]any)["properties"].(map[string]any)
+	for _, name := range []string{"version", "env", "start_timeout_seconds"} {
+		if properties[name] == nil || replacement[name] == nil {
+			t.Errorf("%s is not advertised at the top level and inside replacement_spec", name)
+		}
+	}
+	if !reflect.DeepEqual(properties["profile"].(map[string]any)["enum"], []string{"python-web", "java-web"}) {
+		t.Fatalf("profiles: %#v", properties["profile"])
+	}
+	if version := properties["version"].(map[string]any)["description"].(string); !strings.Contains(version, "java-web: 17, 21") || strings.Contains(version, "go-web") {
+		t.Fatalf("usable versions are not listed: %s", version)
+	}
+	raw, _ := json.Marshal(schema)
+	for _, unsupported := range []string{`"oneOf"`, `"anyOf"`, `"$ref"`} {
+		if strings.Contains(string(raw), unsupported) {
+			t.Fatalf("contract fields introduced unsupported schema %s", unsupported)
+		}
+	}
+	for _, absent := range []string{`"secrets"`, `"build"`, `"test"`, `"artifact"`} {
+		if strings.Contains(string(raw), absent) {
+			t.Fatalf("the tool advertises %s", absent)
+		}
+	}
+}
+
+func TestWebServiceContractStartupFieldsReachTheBackend(t *testing.T) {
+	var received []webservice.Request
+	tool := &WebService{Backend: contractServiceBackend{view: contractView(), serviceBackendFunc: func(_ context.Context, req webservice.Request) (json.RawMessage, error) {
+		received = append(received, req)
+		return json.RawMessage(`{"accepted":true}`), nil
+	}}}
+	for _, raw := range []string{
+		`{"action":"start","operation_id":"java","name":"svc","project_root":"svc","profile":"java-web","version":"17","start_argv":["java","-jar","app.jar"],"env":[{"name":"APP_MODE","value":"demo"}],"start_timeout_seconds":120}`,
+		`{"action":"restart","service_id":"ws_one","operation_id":"swap","replacement_spec":{"project_root":"svc","profile":"java-web","version":"21","start_argv":["java","-jar","app.jar"],"env":[{"name":"APP_MODE","value":"live"}],"start_timeout_seconds":90}}`,
+	} {
+		if err := tool.ValidateArgs(json.RawMessage(raw)); err != nil {
+			t.Fatalf("%s: %v", raw, err)
+		}
+		if _, err := tool.Execute(context.Background(), json.RawMessage(raw)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(received) != 2 || received[0].Version != "17" || received[0].StartTimeoutSeconds != 120 || !reflect.DeepEqual(received[0].Env, []webservice.EnvVar{{Name: "APP_MODE", Value: "demo"}}) {
+		t.Fatalf("start lost a field: %#v", received)
+	}
+	if r := received[1].Replacement; r == nil || r.Version != "21" || r.StartTimeoutSeconds != 90 || len(r.Env) != 1 || r.Env[0].Value != "live" {
+		t.Fatalf("replacement lost a field: %#v", received[1].Replacement)
+	}
+	for _, tc := range []struct{ raw, hint string }{
+		{`{"action":"start","operation_id":"s","name":"svc","project_root":"svc","profile":"java-web","start_argv":["java"],"secrets":["API_TOKEN"]}`, "owner"},
+		{`{"action":"restart","service_id":"ws_one","operation_id":"s","replacement_spec":{"project_root":"svc","profile":"java-web","start_argv":["java"],"secrets":["API_TOKEN"]}}`, "owner"},
+		{`{"action":"start","operation_id":"b","name":"svc","project_root":"svc","profile":"java-web","start_argv":["java"],"build":[{"toolchain":"java","argv":["mvn","package"]}]}`, "not available yet"},
+		{`{"action":"start","operation_id":"t","name":"svc","project_root":"svc","profile":"java-web","start_argv":["java"],"test":[{"toolchain":"java","argv":["mvn","test"]}]}`, "not available yet"},
+		{`{"action":"restart","service_id":"ws_one","operation_id":"a","replacement_spec":{"project_root":"svc","profile":"java-web","start_argv":["java"],"artifact":{"include":["target/*.jar"]}}}`, "not available yet"},
+		{`{"action":"start","operation_id":"v","name":"svc","project_root":"svc","profile":"java-web","version":"1 7","start_argv":["java"]}`, "version"},
+		{`{"action":"start","operation_id":"w","name":"svc","project_root":"svc","profile":"java-web","start_argv":["java"],"start_timeout_seconds":-5}`, "start_timeout_seconds"},
+		{`{"action":"start","operation_id":"e","name":"svc","project_root":"svc","profile":"java-web","start_argv":["java"],"env":[{"name":"","value":"x"}]}`, "env"},
+		{`{"action":"start","operation_id":"e2","name":"svc","project_root":"svc","profile":"java-web","start_argv":["java"],"env":[{"name":"A","value":"x","secret":true}]}`, "secret"},
+		{`{"action":"start","operation_id":"p","name":"svc","project_root":"svc","profile":"Java Web","start_argv":["java"]}`, "profile"},
+		{`{"action":"status","service_id":"ws_one","env":[{"name":"A","value":"b"}]}`, "status does not accept env"},
+		{`{"action":"renew","service_id":"ws_one","operation_id":"r","lease_seconds":60,"version":"17"}`, "renew does not accept version"},
+	} {
+		_, err := tool.Execute(context.Background(), json.RawMessage(tc.raw))
+		if err == nil || !strings.Contains(err.Error(), tc.hint) {
+			t.Errorf("%s: missing correctable feedback %q: %v", tc.raw, tc.hint, err)
+		}
+	}
+	if len(received) != 2 {
+		t.Fatal("an invalid request reached the backend")
+	}
+	// A profile this platform does not offer is turned away before anything is
+	// asked of the user, with the ones that are.
+	err := tool.ValidateArgs(json.RawMessage(`{"action":"start","operation_id":"go","name":"svc","project_root":"svc","profile":"go-web","start_argv":["./server"]}`))
+	if err == nil || !strings.Contains(err.Error(), "python-web, java-web") {
+		t.Fatalf("unavailable profile: %v", err)
+	}
+	err = tool.ValidateArgs(json.RawMessage(`{"action":"restart","service_id":"ws_one","operation_id":"go","replacement_spec":{"project_root":"svc","profile":"go-web","start_argv":["./server"]}}`))
+	if err == nil || !strings.Contains(err.Error(), "python-web, java-web") {
+		t.Fatalf("unavailable replacement profile: %v", err)
+	}
+	// A backend that cannot say what it offers decides when the call is executed.
+	unknown := &WebService{Backend: serviceBackendFunc(func(context.Context, webservice.Request) (json.RawMessage, error) { return json.RawMessage(`{}`), nil })}
+	if err = unknown.ValidateArgs(json.RawMessage(`{"action":"start","operation_id":"go","name":"svc","project_root":"svc","profile":"go-web","start_argv":["./server"]}`)); err != nil {
+		t.Fatalf("a profile was refused without knowing the platform: %v", err)
+	}
+	if err = (&WebService{}).ValidateArgs(json.RawMessage(`{"action":"start","operation_id":"go","name":"svc","project_root":"svc","profile":"go-web","start_argv":["./server"]}`)); err != nil {
+		t.Fatalf("the shape check refused a well-formed profile: %v", err)
 	}
 }

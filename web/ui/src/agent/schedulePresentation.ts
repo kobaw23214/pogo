@@ -1,8 +1,7 @@
 import { getLocale, gt } from "@/i18n";
-import type { InputLayout, MessageInputPart, ScheduleJob, ScheduleJobCreate, ScheduleRunRecord } from "@/api/types";
+import type { ScheduleJob, ScheduleJobCreate, ScheduleRunRecord } from "@/api/types";
 import { browserTimeZone, dateTimeInputToISO, localDateTimeInput } from "./scheduleDateTime";
 
-export interface ScheduleDraft { key: string; title?: string; prompt: string; parts: MessageInputPart[]; input_layout: InputLayout; source_session_id?: string; agent_id?: string; model?: string }
 export type ScheduleFrequency = "once" | "hourly" | "daily" | "weekdays" | "weekly" | "monthly" | "interval" | "custom";
 export interface ScheduleTiming { frequency: ScheduleFrequency; time: string; minute: number; weekdays: number[]; monthDay: number; every: number; unit: "minutes" | "hours" | "days"; at: string; cron: string; timezone: string }
 type Translate = (key: string, values?: Record<string, string | number>) => string;

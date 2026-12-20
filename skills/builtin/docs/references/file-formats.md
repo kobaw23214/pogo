@@ -43,19 +43,19 @@ Python；缺少命令工具时，已有文档读取工具仍可调用，确需�
 | `S/scripts/xlsx-info <xlsx>` | JSON：sheet 清单/行列规模/每表表头预览 |
 | `S/scripts/xlsx-sheet --file <xlsx> --sheet <准确表名> [--first-row N --last-row N --first-column N --last-column N]` | 按行列范围输出 Markdown 表；默认100行、30列，保留 Excel 定位 |
 
-上表 7 个命令同时以规范工具注册（tools.json：`docs.pdf-info`、
-`docs.pdf-text`、`docs.pdf-links`、`docs.docx-info`、`docs.docx-text`、
-`docs.xlsx-info`、`docs.xlsx-sheet`）。勾选了本 skill 的会话里，优先直接
-调用同名工具（参数同上表，schema 化）；bash + `S` 变量的写法是等价后备，
-组合管道或包 `timeout` 时用它。
+上表 7 个命令合成一个规范工具 `docs.read`（会话里叫 `docs_read`），`action`
+取命令名（`pdf-info`、`pdf-text`、`pdf-links`、`docx-info`、`docx-text`、
+`xlsx-info`、`xlsx-sheet`），其余参数同上表，schema 化。勾选了本 skill 的会话里，
+优先直接调用它；bash + `S` 变量的写法是等价后备，组合管道或包 `timeout` 时用它。
+原来的七个工具名（`docs_pdf-info` 等）在旧对话里仍可执行，只是不再声明。
 
 ### Excel 取段示例
 
-先调用 `docs.xlsx-info`，再把返回的准确表名作为 `sheet`，不要猜英文默认名。
+先调用 `docs_read`（`action: xlsx-info`），再把返回的准确表名作为 `sheet`，不要猜英文默认名。
 命名参数的顺序不影响结果，中文、空格及短横线表名都按原文传递：
 
 ```json
-{"file":"uploads/结果.xlsx","sheet":"高危IP列表-结果","first_row":2,"last_row":50}
+{"action":"xlsx-sheet","file":".pogo/uploads/结果.xlsx","sheet":"高危IP列表-结果","first_row":2,"last_row":50}
 ```
 
 需要更靠后的列时可加 `first_column`、`last_column`（1起，A=1，AA=27）。
@@ -97,8 +97,8 @@ CLI 后备仍兼容 `S/scripts/xlsx-sheet <xlsx> <sheet名或序号> [起行 止
 
 ## 附件从哪来
 
-- 用户在对话框上传的文件落在**本会话工作区** `uploads/`（消息里的
-  `[附件已上传至工作区 …]` 注记会给出确切路径）。
+- 新附件保存在**本会话工作区**的 `.pogo/uploads/`。读取时沿用消息里
+  `[附件已上传至工作区 …]` 给出的路径，旧会话可能仍引用 `uploads/`。
 - 本地任意路径的文档同样可解析（包括 /atkweb 挂载的 APT 报告库
   `/atkweb/raw/aptnotes-pdfs/<年>/<文件>.pdf`；HTTP 备选
   `http://host.docker.internal:18091/pdfs/<年>/<文件>.pdf`）。

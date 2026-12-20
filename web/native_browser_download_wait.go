@@ -84,13 +84,10 @@ func (b *nativeBrowser) waitDownload(ctx context.Context, query tools.BrowserDow
 		return snapshot, nil
 	}
 	b.mu.Lock()
-	created, closed, profileErr, store := b.created, b.closed, b.profileError, b.downloads
+	created, closed, store := b.created, b.closed, b.downloads
 	b.mu.Unlock()
 	if store == nil {
 		return finish(nativeBrowserDownloadList{Downloads: []nativeBrowserDownload{}, Supported: false}, "unsupported")
-	}
-	if profileErr != nil {
-		return nativeBrowserDownloadList{}, profileErr
 	}
 	snapshot, _, stopped := store.downloadWaitSnapshot(query.DownloadID)
 	if closed || stopped {

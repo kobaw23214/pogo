@@ -41,7 +41,7 @@ func TestOverheadBreakdownItemizesPromptSectionsToolsAndGroups(t *testing.T) {
 	parts := SystemPromptParts(cwd,
 		PromptPart{Key: PromptPartSkills, Text: strings.Repeat("skills catalog ", 100)},
 		PromptPart{Key: PromptPartCitations, Text: strings.Repeat("cite ", 40)})
-	a := New(Config{Client: &viewClient{}, Registry: reg, SystemPrompt: JoinPromptParts(parts), SystemPromptParts: parts})
+	a := newWithEvidence(Config{Client: &viewClient{}, Registry: reg, SystemPrompt: JoinPromptParts(parts), SystemPromptParts: parts})
 	a.SetMessages(append([]llm.Message{llm.UserText("go")}, readSkillTurn("r1", sk.Path, "body")...))
 
 	total, got := a.OverheadBreakdown()
@@ -79,7 +79,7 @@ func TestOverheadBreakdownItemizesPromptSectionsToolsAndGroups(t *testing.T) {
 func TestOverheadBreakdownKeepsOnlyLabelsThatDescribeThePrompt(t *testing.T) {
 	parts := SystemPromptParts(t.TempDir(), PromptPart{Key: PromptPartSkills, Text: "catalog"})
 	for _, prompt := range []string{JoinPromptParts(parts) + "x", strings.Repeat("p", 400)} {
-		a := New(Config{Client: &viewClient{}, Registry: tools.NewRegistry(), SystemPrompt: prompt, SystemPromptParts: parts})
+		a := newWithEvidence(Config{Client: &viewClient{}, Registry: tools.NewRegistry(), SystemPrompt: prompt, SystemPromptParts: parts})
 		_, got := a.OverheadBreakdown()
 		if len(got) != 1 || got[0].Kind != OverheadPrompt || got[0].Name != PromptPartBase || got[0].Tokens != int64(len(prompt)/llm.BytesPerToken) {
 			t.Fatalf("stale labels itemized %q: %+v", fmt.Sprintf("%.20s", prompt), got)

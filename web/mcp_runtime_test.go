@@ -11,6 +11,7 @@ package web
 // wire_protocol_test.go recordingExecutor).
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -374,8 +375,14 @@ func TestMCPRuntimeHookResync(t *testing.T) {
 // registers no contract tool but still lists the package in serve_catalog —
 // the picker can plan, the endpoint just cannot run.
 func TestMCPRuntimeExecutorMissing(t *testing.T) {
-	a, _, _ := runtimeServeFixture(t, false)
-	installRuntimeZip(t, a, webRuntimePackageZip(t, "org.test.mcp", "1.0.0"))
+	a, service, _ := runtimeServeFixture(t, false)
+	// The upload endpoint now refuses a package this host cannot run, so the
+	// fixture is installed straight into the store: an install that predates a
+	// broken executor is the case this test covers.
+	if _, err := service.Import(bytes.NewReader(webRuntimePackageZip(t, "org.test.mcp", "1.0.0"))); err != nil {
+		t.Fatal(err)
+	}
+	a.h.mgr.fireRuntimeSkillChange()
 	a.putMCP(t, `{"servers":{},"server":{"enabled":true,"policy":"auto","include_tools":["skill_*"]}}`)
 	cs := connectStreamable(t, a.srv.URL, "")
 

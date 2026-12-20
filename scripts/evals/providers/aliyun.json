@@ -1,0 +1,18 @@
+{
+ "default": "glm-5.3",
+ "providers": {
+  "aliyun": {
+   "base_url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+   "key_env": "ALIYUN_API_KEY"
+  }
+ },
+ "models": [
+  {
+   "id": "glm-5.3",
+   "provider": "aliyun",
+   "context_window": 1048576,
+   "max_tokens": 65536,
+   "vision": false
+  }
+ ]
+}

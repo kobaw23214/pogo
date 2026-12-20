@@ -1,0 +1,51 @@
+# Optional overlay for the application. Only the runtime can access the
+# installed packages. The control socket is never published as a TCP port.
+services:
+  pogo:
+    environment:
+      POGO_PLUGIN_SOCKET: /run/pogo-plugins/runtime.sock
+    volumes:
+      - type: volume
+        source: plugin-control
+        target: /run/pogo-plugins
+        read_only: true
+        volume:
+          nocopy: true
+    depends_on:
+      plugin-runtime:
+        condition: service_started
+  plugin-runtime:
+    image: ${POGO_PLUGIN_IMAGE:-pogo-plugin-runtime:0.2.1}
+    build:
+      context: ./plugin-runtime
+    platform: ${POGO_PLATFORM:-linux/amd64}
+    container_name: ${POGO_PLUGIN_CONTAINER:-pogo-plugin-runtime}
+    user: "1000:1000"
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=./seccomp-bwrap.json
+      - systempaths=unconfined
+    mem_limit: ${POGO_PLUGIN_MEMORY_LIMIT:-2g}
+    cpus: ${POGO_PLUGIN_CPUS:-2}
+    pids_limit: 256
+    tmpfs:
+      - /tmp:size=512m,noexec,nosuid,nodev
+    volumes:
+      - plugin-control:/run/pogo-plugins
+      - plugin-store:/var/lib/pogo-plugins
+    networks: [plugin-out]
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get({socketPath:'/run/pogo-plugins/runtime.sock',path:'/health'}, r => process.exit(r.statusCode === 200 ? 0 : 1)).on('error',()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+networks:
+  plugin-out: {}
+volumes:
+  plugin-control: {}
+  plugin-store: {}

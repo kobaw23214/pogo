@@ -156,7 +156,7 @@ func TestBatchProducesOneOrderedResultPerCall(t *testing.T) {
 	}}
 	fast := &fakeTool{name: "fast"}
 	c := &fakeClient{responses: []llm.Response{toolCalls("slow", "fast", "slow")}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(slow, fast)})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(slow, fast)})
 
 	drain(a.Run(context.Background(), "go"))
 
@@ -194,7 +194,7 @@ func TestFailingCallDoesNotCancelSiblings(t *testing.T) {
 		}
 	}}
 	c := &fakeClient{responses: []llm.Response{toolCalls("boom", "slow", "slow")}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(boom, slow)})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(boom, slow)})
 
 	drain(a.Run(context.Background(), "go"))
 
@@ -268,7 +268,7 @@ func TestSequentialCallRunsAloneAndParallelSiblingsStillOverlap(t *testing.T) {
 	par := &fakeTool{name: "par", mode: tools.Parallel, run: track("par")}
 	seq := &fakeTool{name: "seq", mode: tools.Sequential, run: track("seq")}
 	c := &fakeClient{responses: []llm.Response{toolCalls("par", "par", "seq", "par")}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(par, seq)})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(par, seq)})
 
 	drain(a.Run(context.Background(), "go"))
 
@@ -294,7 +294,7 @@ func TestParallelBatchActuallyOverlaps(t *testing.T) {
 			return tools.Result{Text: "ok"}, nil
 		}}
 	c := &fakeClient{responses: []llm.Response{toolCalls("par", "par", "par")}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(par)})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(par)})
 
 	drain(a.Run(context.Background(), "go"))
 
@@ -316,7 +316,7 @@ func TestToolConcurrencyIsBounded(t *testing.T) {
 		names[i] = "par"
 	}
 	c := &fakeClient{responses: []llm.Response{toolCalls(names...)}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(par), ToolConcurrency: limit})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(par), ToolConcurrency: limit})
 
 	drain(a.Run(context.Background(), "go"))
 
@@ -336,7 +336,7 @@ func TestSessionWideSequentialOverride(t *testing.T) {
 		return tools.Result{Text: "ok"}, nil
 	}}
 	c := &fakeClient{responses: []llm.Response{toolCalls("par", "par", "par")}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(par), ToolExecution: tools.Sequential})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(par), ToolExecution: tools.Sequential})
 
 	drain(a.Run(context.Background(), "go"))
 
@@ -353,7 +353,7 @@ func TestCancellationStillPairsEveryToolUse(t *testing.T) {
 		return tools.Result{}, ctx.Err()
 	}}
 	c := &fakeClient{responses: []llm.Response{toolCalls("block", "block", "block")}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(block)})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(block)})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() { time.Sleep(30 * time.Millisecond); cancel() }()
@@ -415,7 +415,7 @@ func TestGateDenialBecomesToolResultAndLoopContinues(t *testing.T) {
 		return Deny("user said no")
 	}}
 	c := &fakeClient{responses: []llm.Response{toolCalls("danger")}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(tool), Gate: gate})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool), Gate: gate})
 
 	events := drain(a.Run(context.Background(), "go"))
 
@@ -457,7 +457,7 @@ func TestGateCanRewriteArguments(t *testing.T) {
 		return GateDecision{Allow: true, Args: json.RawMessage(`{"i":"rewritten"}`)}
 	}}
 	c := &fakeClient{responses: []llm.Response{toolCalls("t")}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(tool), Gate: gate})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool), Gate: gate})
 
 	events := drain(a.Run(context.Background(), "go"))
 
@@ -476,7 +476,7 @@ func TestGateSeesEveryCallWithTurnAndCallID(t *testing.T) {
 	tool := &fakeTool{name: "t"}
 	gate := &fakeGate{}
 	c := &fakeClient{responses: []llm.Response{toolCalls("t", "t"), toolCalls("t")}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(tool), Gate: gate})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool), Gate: gate})
 
 	drain(a.Run(context.Background(), "go"))
 
@@ -498,7 +498,7 @@ func TestGateSeesEveryCallWithTurnAndCallID(t *testing.T) {
 func TestNilGateRunsEverything(t *testing.T) {
 	tool := &fakeTool{name: "t"}
 	c := &fakeClient{responses: []llm.Response{toolCalls("t", "t")}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(tool)})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool)})
 
 	drain(a.Run(context.Background(), "go"))
 
@@ -516,7 +516,7 @@ func TestGateRespectsCancellation(t *testing.T) {
 		return Deny("timed out")
 	}}
 	c := &fakeClient{responses: []llm.Response{toolCalls("t", "t", "t")}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(tool), Gate: gate})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool), Gate: gate})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
@@ -537,7 +537,7 @@ func TestGateRespectsCancellation(t *testing.T) {
 
 func TestUnknownToolIsReportedNotFatal(t *testing.T) {
 	c := &fakeClient{responses: []llm.Response{toolCalls("ghost")}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry()})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry()})
 
 	events := drain(a.Run(context.Background(), "go"))
 
@@ -549,7 +549,7 @@ func TestUnknownToolIsReportedNotFatal(t *testing.T) {
 	var found bool
 	for _, m := range a.Messages() {
 		for _, b := range m.Content {
-			if b.Type == llm.BlockToolResult && b.IsError && strings.Contains(b.Text, "not found") {
+			if b.Type == llm.BlockToolResult && b.IsError && strings.Contains(b.Text, `There is no tool named "ghost"`) {
 				found = true
 			}
 		}
@@ -567,7 +567,7 @@ func TestMaxTurnsStopsTheLoop(t *testing.T) {
 		responses[i] = toolCalls("t")
 	}
 	c := &fakeClient{responses: responses}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(tool), MaxTurns: 3})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool), MaxTurns: 3})
 
 	events := drain(a.Run(context.Background(), "go"))
 
@@ -606,7 +606,7 @@ func TestParallelBatchReviewsSeriallyAndStillRunsConcurrently(t *testing.T) {
 		return Allow
 	}}
 	c := &fakeClient{responses: []llm.Response{toolCalls("t", "t", "t")}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(tool), Gate: gate})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool), Gate: gate})
 
 	drain(a.Run(context.Background(), "go"))
 
@@ -642,7 +642,7 @@ func TestCancelDuringBatchReviewSkipsExecution(t *testing.T) {
 		return Allow
 	}}
 	c := &fakeClient{responses: []llm.Response{toolCalls("t", "t", "t")}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(tool), Gate: gate})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool), Gate: gate})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
@@ -681,7 +681,7 @@ func TestToolResultBlockCarriesDetailsForThePersistedTranscript(t *testing.T) {
 		}, nil
 	}}
 	c := &fakeClient{responses: []llm.Response{toolCalls("t")}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(tool)})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool)})
 
 	events := drain(a.Run(context.Background(), "go"))
 
@@ -729,7 +729,7 @@ func TestToolResultBlockCarriesDetailsForThePersistedTranscript(t *testing.T) {
 func TestToolResultWithoutDetailsStaysClean(t *testing.T) {
 	tool := &fakeTool{name: "t"} // default run returns no Details
 	c := &fakeClient{responses: []llm.Response{toolCalls("t")}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(tool)})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool)})
 
 	drain(a.Run(context.Background(), "go"))
 
@@ -760,7 +760,7 @@ func TestSteeringLandsBetweenToolResultsAndTheNextCall(t *testing.T) {
 		return tools.Result{Text: "ok"}, nil
 	}}
 	c := &fakeClient{responses: []llm.Response{toolCalls("t")}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(tool)})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool)})
 
 	go func() {
 		defer close(queued)
@@ -821,7 +821,7 @@ func TestSteeringAfterTheModelWouldStopContinuesTheRun(t *testing.T) {
 			t.Error("steering was refused mid-run")
 		}
 	}}
-	a = New(Config{Client: c, Registry: tools.NewRegistry()})
+	a = newWithEvidence(Config{Client: c, Registry: tools.NewRegistry()})
 
 	drain(a.Run(context.Background(), "go"))
 
@@ -844,7 +844,7 @@ func TestSteeringAfterTheModelWouldStopContinuesTheRun(t *testing.T) {
 // would accept it — checking "is it active" first would be a race.
 func TestSteerIsRefusedWithNoRunInFlight(t *testing.T) {
 	c := &fakeClient{}
-	a := New(Config{Client: c, Registry: tools.NewRegistry()})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry()})
 
 	if a.Steer("too early") {
 		t.Error("steering was accepted before the run started")
@@ -871,7 +871,7 @@ func TestUndeliveredSteeringIsReportedNotDropped(t *testing.T) {
 	// Two tool-calling turns with a limit of two, so the run ends on the turn
 	// boundary right after the message is queued.
 	c := &fakeClient{responses: []llm.Response{toolCalls("t"), toolCalls("t")}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(tool), MaxTurns: 2})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool), MaxTurns: 2})
 
 	var runs atomic.Int32
 	tool.run = func(context.Context, json.RawMessage) (tools.Result, error) {
@@ -917,7 +917,7 @@ func TestReviewBudgetRefusesTheRestAndKeepsTheRunAlive(t *testing.T) {
 		return Allow
 	}}
 	c := &fakeClient{responses: []llm.Response{toolCalls("t", "t", "t", "t")}}
-	a := New(Config{
+	a := newWithEvidence(Config{
 		Client:       c,
 		Registry:     tools.NewRegistry(tool),
 		Gate:         gate,
@@ -983,7 +983,7 @@ func TestNoReviewBudgetReviewsEveryCall(t *testing.T) {
 		return Allow
 	}}
 	c := &fakeClient{responses: []llm.Response{toolCalls("t", "t", "t")}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(tool), Gate: gate})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool), Gate: gate})
 
 	drain(a.Run(context.Background(), "go"))
 
@@ -1025,7 +1025,7 @@ func TestInvalidArgumentsAreRefusedBeforeExecutionAndBeforeTheGate(t *testing.T)
 		}}},
 		StopReason: llm.StopToolUse,
 	}}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(tool), Gate: gate})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool), Gate: gate})
 
 	events := drain(a.Run(context.Background(), "go"))
 
@@ -1086,7 +1086,7 @@ func TestValidArgumentsStillReachTheTool(t *testing.T) {
 		}}},
 		StopReason: llm.StopToolUse,
 	}}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(tool)})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool)})
 
 	drain(a.Run(context.Background(), "go"))
 
@@ -1124,7 +1124,7 @@ func (s *streamingTool) Execute(ctx context.Context, args json.RawMessage) (tool
 func TestStreamingToolOutputReachesTheEventStream(t *testing.T) {
 	tool := &streamingTool{fakeTool{name: "runner"}, []string{"step 1\n", "step 2\n"}}
 	c := &fakeClient{responses: []llm.Response{toolCalls("runner")}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(tool)})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool)})
 
 	events := drain(a.Run(context.Background(), "go"))
 
@@ -1182,7 +1182,7 @@ func TestToolArgFragmentsStreamAheadOfToolStart(t *testing.T) {
 			emit(llm.Delta{Kind: llm.DeltaToolCallArgs, ToolID: "call0", Text: `"content":"hi"}`})
 		},
 	}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(tool)})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool)})
 
 	events := drain(a.Run(context.Background(), "go"))
 
@@ -1223,7 +1223,7 @@ func TestToolArgFragmentsStreamAheadOfToolStart(t *testing.T) {
 func TestNonStreamingToolProducesNoFragments(t *testing.T) {
 	tool := &fakeTool{name: "plain"}
 	c := &fakeClient{responses: []llm.Response{toolCalls("plain")}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(tool)})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool)})
 
 	for _, e := range drain(a.Run(context.Background(), "go")) {
 		if e.Kind == EventToolPartial {
@@ -1240,7 +1240,7 @@ func TestNonStreamingToolProducesNoFragments(t *testing.T) {
 func TestFragmentsFromAParallelBatchStayAttributed(t *testing.T) {
 	tool := &streamingTool{fakeTool{name: "runner"}, []string{"a", "b"}}
 	c := &fakeClient{responses: []llm.Response{toolCalls("runner", "runner", "runner")}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(tool)})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool)})
 
 	perCall := map[string]string{}
 	for _, e := range drain(a.Run(context.Background(), "go")) {

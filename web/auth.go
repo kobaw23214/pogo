@@ -31,7 +31,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -41,6 +41,8 @@ import (
 	"time"
 
 	"github.com/yosukeno/pogo/identity"
+	"github.com/yosukeno/pogo/internal/buildinfo"
+	"github.com/yosukeno/pogo/webunit"
 )
 
 const (
@@ -62,8 +64,10 @@ const (
 // userRecord 是 users.json 里的一行。Hash 自描述（算法$迭代$盐$哈希），
 // 手工编辑时往数组里加一行即可——账号管理就是编辑这个文件。
 type userRecord struct {
-	Username string `json:"username"`
-	Hash     string `json:"hash"`
+	// EventAccountID distinguishes independently created accounts with the same name.
+	EventAccountID string `json:"event_account_id,omitempty"`
+	Username       string `json:"username"`
+	Hash           string `json:"hash"`
 	// Token 是该账号的固定访问令牌：没有过期时间，轮换就是改这个字段
 	// 然后重启。给脚本和外部系统用 —— ?token= 或 Bearer 头携带，直接
 	// 进入这个账号的会话空间，与登录后的 cookie 等价。空 = 无令牌。
@@ -78,6 +82,11 @@ type userRecord struct {
 	// 空 = 该账号照常使用 mcp.json 的原始凭据（共享池）。
 	MCPTokens map[string]string `json:"mcp_tokens,omitempty"`
 	Created   string            `json:"created,omitempty"`
+	// SessionsFrom 是这个账号的会话 cookie 的起点（Unix 毫秒）：签发得
+	// 更早的一律作废。改密码时设成当下，于是别处已登录的地方全部失效，
+	// 改密的人自己拿一张新 cookie 留在原处。固定 Token 不受影响——那是给
+	// 脚本的，轮换照旧是改 Token 字段。0 = 不限制。
+	SessionsFrom int64 `json:"sessions_from,omitempty"`
 }
 
 type usersFile struct {
@@ -132,9 +141,10 @@ func newAuthStore(path string) (*authStore, error) {
 			return nil, err
 		}
 		rec := userRecord{
-			Username: bootstrapUser,
-			Hash:     hash,
-			Created:  time.Now().UTC().Format(time.RFC3339),
+			EventAccountID: rand.Text(),
+			Username:       bootstrapUser,
+			Hash:           hash,
+			Created:        time.Now().UTC().Format(time.RFC3339),
 		}
 		a.users[rec.Username] = rec
 		if err := a.save(); err != nil {
@@ -180,6 +190,16 @@ func loadOrCreateSecret(path string) ([]byte, error) {
 
 // Enabled 报告密码登录是否启用（users.json 在位）。
 func (a *authStore) Enabled() bool { return a != nil && a.path != "" }
+
+// accountCount reads the current table, since accounts can be added at runtime.
+func (a *authStore) accountCount() int {
+	if !a.Enabled() {
+		return 0
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return len(a.users)
+}
 
 // isAdmin 报告账号是否持有运维权限：默认 admin 账号天然持有，其余看
 // 账号行的 "admin" 标记。users.json 不在位时只有环境 token 绑定的
@@ -369,11 +389,12 @@ func GenToken() (string, error) {
 
 // ── 会话 cookie ────────────────────────────────────────────────────────────
 
-// signSession 产出 "base64(user|exp).base64(hmac)"。无状态：验证只靠密钥
-// 与过期时间，没有服务端会话表，重启不失效。
+// signSession 产出 "base64(user|exp|iat).base64(hmac)"：exp 是过期的 Unix
+// 秒，iat 是签发的 Unix 毫秒。无状态：验证只靠密钥、过期时间和账号的
+// SessionsFrom，没有服务端会话表，重启不失效。
 func (a *authStore) signSession(user string, now time.Time) (string, error) {
 	payload := base64.RawURLEncoding.EncodeToString(
-		[]byte(fmt.Sprintf("%s|%d", user, now.Add(sessionTTL).Unix())))
+		[]byte(fmt.Sprintf("%s|%d|%d", user, now.Add(sessionTTL).Unix(), now.UnixMilli())))
 	mac := hmac.New(sha256.New, a.key)
 	mac.Write([]byte(payload))
 	return payload + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), nil
@@ -403,18 +424,29 @@ func (a *authStore) sessionUser(r *http.Request, now time.Time) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	user, exp, ok := strings.Cut(string(decoded), "|")
-	if !ok || user == "" {
+	fields := strings.Split(string(decoded), "|")
+	if len(fields) < 2 || len(fields) > 3 || fields[0] == "" {
 		return "", false
 	}
+	user := fields[0]
 	var expUnix int64
-	if _, err := fmt.Sscanf(exp, "%d", &expUnix); err != nil || now.Unix() > expUnix {
+	if _, err := fmt.Sscanf(fields[1], "%d", &expUnix); err != nil || now.Unix() > expUnix {
 		return "", false
+	}
+	// 签发时刻：新 cookie 带毫秒；改版前签的只有过期时间，按过期减有效期推回去。
+	issued := (expUnix - int64(sessionTTL/time.Second)) * 1000
+	if len(fields) == 3 {
+		if _, err := fmt.Sscanf(fields[2], "%d", &issued); err != nil {
+			return "", false
+		}
 	}
 	a.mu.RLock()
-	_, known := a.users[user]
+	rec, known := a.users[user]
 	a.mu.RUnlock()
-	return user, known
+	if !known || issued < rec.SessionsFrom {
+		return "", false
+	}
+	return user, true
 }
 
 // ── 登录限流 ───────────────────────────────────────────────────────────────
@@ -429,6 +461,9 @@ func (a *authStore) loginAllowed(ip string, now time.Time) bool {
 func (a *authStore) loginFailed(ip string, now time.Time) {
 	a.failsMu.Lock()
 	defer a.failsMu.Unlock()
+	if a.fails == nil { // Token-only servers also rate-limit deletion confirmations.
+		a.fails = make(map[string]loginFails)
+	}
 	f := a.fails[ip]
 	f.count++
 	if f.count >= maxLoginFails {
@@ -447,7 +482,8 @@ func (a *authStore) loginSucceeded(ip string) {
 // ── HTTP 处理 ──────────────────────────────────────────────────────────────
 
 // handleLoginStatus 是门面信息：SPA 据此决定拦截页摆哪些登录方式。公开
-// 无害——它只回答"这个部署接受哪种登录"，不泄露任何账号信息。
+// 响应说明"这个部署接受哪种登录"；构建信息只给已识别身份的请求，
+// 或者无认证门槛的服务器上的操作者。
 // （mode 的取值不写成常量赋值：wire 的重名扫描会把对 token 一词的赋值
 // 形式当成事件名定义抓走，map 字面量不在其列。键是"未启用密码登录"。）
 var authModes = map[bool]string{true: "token", false: "password"}
@@ -456,18 +492,39 @@ func (s *Server) handleLoginStatus(w http.ResponseWriter, r *http.Request) {
 	// 身份字段是尽力解析（不带凭证则为空）：持有者自己的名字与权限位，
 	// 不是任何人的清单。UI 据此决定设置按钮等运维面的可见性。
 	user, admin := "", false
+	includeBuildInfo := false
 	if id, ok := s.authenticate(r); ok {
+		includeBuildInfo = true
 		admin = id.Admin || !s.multiuser() // 单用户模式：持 token 者即操作者
 		if id.Local {
 			user = id.Username
 		}
+	} else if s.opts.Token == "" && !s.auth.Enabled() {
+		// A server built without a token and without accounts gates nothing
+		// (withToken lets every request through): whoever reaches it is the
+		// operator. The page asks here before it asks for anything else, and
+		// stops at its sign-in when the answer names nobody — which on such a
+		// server nobody could get past.
+		admin = true
+		includeBuildInfo = true
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	status := map[string]any{
 		"mode":     authModes[!s.auth.Enabled()],
 		"password": s.auth.Enabled(), // 拦截页是否提供账号密码表单
 		"user":     user,
 		"admin":    admin,
-	})
+	}
+	if includeBuildInfo {
+		if s.computersEnabled(r) {
+			status["computer_use"] = true
+		}
+		info := buildinfo.Current()
+		status["version"] = info.Version
+		status["commit"] = info.Commit
+		status["built_at"] = info.BuiltAt
+		status["components"] = info.Components(os.Getenv("POGO_COMPONENT_VERSIONS"))
+	}
+	writeJSON(w, http.StatusOK, status)
 }
 
 // handleListAccounts 是"账户与安全"面板的账号清单：名字、创建时间、角
@@ -491,12 +548,174 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"accounts": list})
 }
 
+// handleCreateAccount 是"账户与安全"面板的建号端点（路由挂了 admin 门）：
+// 加一行普通账号，带它自己的访问密钥（users.json 的 token 字段）。对方在
+// 登录页选"访问密钥"、输入它，进的就是这个账号自己的空间；它同样是
+// Bearer / ?token= 的脚本凭据，与手写进文件的 token 完全同义。密码可选：
+// 不给就存一个谁也不知道的随机密码——账号先只靠访问密钥进门，管理员之后
+// 可在同一面板替它设密码。写盘即生效，不用重启。
+//
+// 访问密钥是不过期、能放进链接的钥匙，而这条通道没有登录限流，所以要
+// 16–128 个 URL 安全字符；也不得与任何账号的密钥或部署 token 相同——
+// 相同时 authenticate 只认先匹配上的那个身份，另一个就被顶掉了。错误带
+// code，面板据此说人话；响应里从不回显密钥或密码。
+func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
+	if !s.auth.Enabled() {
+		http.Error(w, "password login not enabled (set POGO_USERS_FILE and restart)", http.StatusNotFound)
+		return
+	}
+	var body struct {
+		Username  string `json:"username"`
+		AccessKey string `json:"access_key"`
+		Password  string `json:"password"`
+	}
+	if err := decodeBody(r, &body); err != nil {
+		accountError(w, http.StatusBadRequest, "invalid_body", err.Error())
+		return
+	}
+	username := strings.TrimSpace(body.Username)
+	if username == "" || len(username) > 64 || !validLoginName(username) {
+		accountError(w, http.StatusBadRequest, "invalid_username", "username must be 1-64 bytes, without control characters or * ? / \\")
+		return
+	}
+	// admin 这个名字按名字规则就是管理员（isAdmin），文件里即便没有这一行
+	// 也不能借建号拿到它：这里建的永远是普通用户。
+	if username == bootstrapUser {
+		accountError(w, http.StatusConflict, "username_taken", "this name is reserved")
+		return
+	}
+	if !validAccessKey(body.AccessKey) {
+		accountError(w, http.StatusBadRequest, "invalid_access_key", "access key must be 16-128 letters, digits or - _ . ~")
+		return
+	}
+	if s.opts.Token != "" && subtle.ConstantTimeCompare([]byte(body.AccessKey), []byte(s.opts.Token)) == 1 {
+		accountError(w, http.StatusConflict, "access_key_taken", "access key is already in use")
+		return
+	}
+	password := body.Password
+	if password == "" {
+		generated, err := genPassword()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		password = generated
+	} else if n := len([]rune(password)); n < 8 || n > 128 {
+		accountError(w, http.StatusBadRequest, "invalid_password", "password must be 8-128 characters")
+		return
+	}
+	// 60 万轮 PBKDF2 放在锁外：它不读共享状态，别让并发的登录排队等它。
+	hash, err := hashPassword(password)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	s.auth.mu.Lock()
+	if _, exists := s.auth.users[username]; exists {
+		s.auth.mu.Unlock()
+		accountError(w, http.StatusConflict, "username_taken", "an account with this name already exists")
+		return
+	}
+	for _, u := range s.auth.users {
+		if u.Token != "" && subtle.ConstantTimeCompare([]byte(body.AccessKey), []byte(u.Token)) == 1 {
+			s.auth.mu.Unlock()
+			accountError(w, http.StatusConflict, "access_key_taken", "access key is already in use")
+			return
+		}
+	}
+	s.auth.users[username] = userRecord{
+		EventAccountID: rand.Text(),
+		Username:       username,
+		Hash:           hash,
+		Token:          body.AccessKey,
+		Created:        time.Now().UTC().Format(time.RFC3339),
+	}
+	saveErr := s.auth.save()
+	if saveErr != nil {
+		// 落盘失败回滚内存，与 provision 同理：不留只活到下次重启的账号。
+		delete(s.auth.users, username)
+	}
+	s.auth.mu.Unlock()
+	if saveErr != nil {
+		http.Error(w, saveErr.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "username": username})
+}
+
+// validAccessKey 是访问密钥的形状：16–128 个 URL 安全字符（字母、数字、
+// - _ . ~）。下限挡住能被猜中的短串，字符集让它原样放进 ?token= 链接。
+// pogo -gen-token 和面板的"生成"按钮给的 32 位串都在其中。
+func validAccessKey(key string) bool {
+	if len(key) < 16 || len(key) > 128 {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		switch c := key[i]; {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9',
+			c == '-', c == '_', c == '.', c == '~':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// accountError 是建号端点的错误形状：{error, code}，面板按 code 提示。
+func accountError(w http.ResponseWriter, status int, code, message string) {
+	writeJSON(w, status, map[string]string{"error": message, "code": code})
+}
+
+// The normal session and ownership checks still apply. Deletion also needs
+// the separate deployment key, never a login password or a personal token.
+func (s *Server) confirmAgentDeletion(w http.ResponseWriter, r *http.Request) bool {
+	user := bootstrapUser
+	if s.multiuser() {
+		id, ok := identityFrom(r)
+		if !ok || !id.Local || id.Username == "" {
+			accountError(w, http.StatusForbidden, "credential_unavailable", "a signed-in account is required")
+			return false
+		}
+		user = id.Username
+	}
+	if s.opts.AgentDeleteKeySHA256 == ([sha256.Size]byte{}) {
+		accountError(w, http.StatusForbidden, "credential_unavailable", "agent deletion key is not configured")
+		return false
+	}
+
+	var body struct {
+		Credential string `json:"credential"`
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4096))
+	if err != nil || json.Unmarshal(raw, &body) != nil || strings.TrimSpace(body.Credential) == "" {
+		accountError(w, http.StatusBadRequest, "credential_required", "enter the agent deletion key")
+		return false
+	}
+	// Keep this counter separate from sign-in so a confirmation cannot clear
+	// login failures or lock other users behind the same proxy out of Pogo.
+	bucket := "delete-agent\x00" + user + "\x00" + s.clientIP(r)
+	now := time.Now()
+	if !s.auth.loginAllowed(bucket, now) {
+		accountError(w, http.StatusTooManyRequests, "credential_rate_limited", "too many failed confirmations, try again later")
+		return false
+	}
+	given := sha256.Sum256([]byte(strings.TrimSpace(body.Credential)))
+	if subtle.ConstantTimeCompare(given[:], s.opts.AgentDeleteKeySHA256[:]) != 1 {
+		s.auth.loginFailed(bucket, now)
+		accountError(w, http.StatusForbidden, "invalid_credential", "incorrect agent deletion key")
+		return false
+	}
+	s.auth.loginSucceeded(bucket)
+	return true
+}
+
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if !s.auth.Enabled() {
 		http.Error(w, "password login not enabled", http.StatusNotFound)
 		return
 	}
-	ip := clientIP(r)
+	ip := s.clientIP(r)
 	now := time.Now()
 	if !s.auth.loginAllowed(ip, now) {
 		http.Error(w, "too many failed attempts; retry later", http.StatusTooManyRequests)
@@ -568,9 +787,10 @@ func (s *Server) provision(username, password, adminPassword string) error {
 		return errors.New("invalid credentials")
 	}
 	s.auth.users[username] = userRecord{
-		Username: username,
-		Hash:     hash,
-		Created:  time.Now().UTC().Format(time.RFC3339),
+		EventAccountID: rand.Text(),
+		Username:       username,
+		Hash:           hash,
+		Created:        time.Now().UTC().Format(time.RFC3339),
 	}
 	saveErr := s.auth.save()
 	if saveErr != nil {
@@ -603,6 +823,7 @@ func (s *Server) writeSessionCookie(w http.ResponseWriter, username string, now 
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	clearWorkspacePreviewCookie(w)
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookie,
 		Value:    value,
@@ -631,7 +852,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "password login not enabled (set POGO_USERS_FILE and restart)", http.StatusNotFound)
 		return
 	}
-	ip := clientIP(r)
+	ip := s.clientIP(r)
 	now := time.Now()
 	if !s.auth.loginAllowed(ip, now) {
 		http.Error(w, "too many failed attempts; retry later", http.StatusTooManyRequests)
@@ -723,11 +944,19 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	s.auth.mu.Lock()
 	rec.Hash = hash
+	// 换了密码，这个账号别处已登录的地方一起作废（SessionsFrom）。
+	rec.SessionsFrom = now.UnixMilli()
 	s.auth.users[target] = rec
 	saveErr := s.auth.save()
 	s.auth.mu.Unlock()
 	if saveErr != nil {
 		http.Error(w, saveErr.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.closeComputerTasks(rec.EventAccountID, "")
+	// 改的是自己：换一张新 cookie，留在原处。
+	if self != "" && target == self {
+		s.writeSessionCookie(w, target, now)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -763,9 +992,20 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 		// hold the account lock across private runner/gateway I/O: unrelated
 		// users must retain their normal login and session access.
 		s.auth.mu.Unlock()
+		if webunit.Missing(s.mgr.cfg.WebServices) {
+			// The source of its services would be left for whoever gets the name
+			// next. Nothing is touched before they can be reached.
+			http.Error(w, "account deletion is pending managed Web cleanup; credentials retained for retry", http.StatusServiceUnavailable)
+			return
+		}
 		owner := identity.LocalScope(target)
 		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 		err := s.mgr.cfg.WebServices.DeleteOwner(ctx, sessionResultOwnerKey(&owner))
+		if units := webunit.Of(s.mgr.cfg.WebServices); units != nil && err == nil {
+			// The source of its services and their secrets go with it.
+			key := sessionResultOwnerKey(&owner)
+			err = units.DeleteOwner(webunit.WithWorkspaceAccount(ctx, key, rec.EventAccountID), key, callerName(r))
+		}
 		cancel()
 		if err != nil {
 			http.Error(w, "account deletion is pending managed Web cleanup; credentials retained for retry", http.StatusServiceUnavailable)
@@ -778,6 +1018,21 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "account not found", http.StatusNotFound)
 			return
 		}
+	}
+	// Fence background event runs before releasing this account instance.
+	if s.events != nil && rec.EventAccountID != "" {
+		owner := identity.LocalScope(target)
+		db, e := s.mgr.taskRuns.database(false)
+		if e == nil && db != nil {
+			e = db.MCPRevokeEventAccount(sessionResultOwnerKey(&owner), rec.EventAccountID, "account_deleted")
+		}
+		if e != nil {
+			s.auth.mu.Unlock()
+			http.Error(w, "event grants could not be revoked", http.StatusServiceUnavailable)
+			return
+		}
+		s.events.cancelCatalogs("", rec.EventAccountID)
+		s.events.wake()
 	}
 	delete(s.auth.users, target)
 	saveErr := s.auth.save()
@@ -795,11 +1050,46 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, saveErr.Error(), http.StatusInternalServerError)
 		return
 	}
+	if computers := s.mgr.cfg.Computers; computers != nil && rec.EventAccountID != "" {
+		s.closeComputerTasks(rec.EventAccountID, "")
+		devices, _ := computers.Devices(rec.EventAccountID)
+		for _, d := range devices {
+			_ = computers.Revoke(rec.EventAccountID, d.Device)
+		}
+	}
+	// Its notification webhook goes with it (notify_webhook.go).
+	if s.webhooks != nil {
+		owner := identity.LocalScope(target)
+		key := sessionResultOwnerKey(&owner)
+		if err := s.webhooks.store.Delete(key); err != nil {
+			fmt.Fprintf(os.Stderr, "notify webhook: remove deleted account's setting: %v\n", err)
+		}
+		s.webhooks.forget(key)
+	}
+	// The shares it made go with it (share.go), asked before a room it owned
+	// passes on.
+	s.removeAccountShares(target)
+	// A deleted account leaves every group conversation it was in; a room it
+	// owned passes to its longest-standing member.
+	if s.rooms != nil {
+		if err := s.rooms.removeUser(target); err != nil {
+			fmt.Fprintf(os.Stderr, "rooms: remove deleted account %q: %v\n", target, err)
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if s.mgr.cfg.Computers != nil {
+		if id, ok := s.authenticate(r); ok {
+			if owner, err := s.eventOwnerForGrant(id.Username); err == nil {
+				s.closeComputerTasks(owner.AccountID, "")
+			}
+		}
+	}
 	s.revokeOfficeGateway(w, r)
+	clearPanelGrant(w)
+	clearWorkspacePreviewCookie(w)
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookie,
 		Value:    "",
@@ -809,11 +1099,4 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		MaxAge:   -1,
 	})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-}
-
-func clientIP(r *http.Request) string {
-	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-		return host
-	}
-	return r.RemoteAddr
 }

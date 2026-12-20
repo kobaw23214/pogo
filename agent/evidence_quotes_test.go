@@ -21,7 +21,7 @@ type quoteFixture struct {
 func newQuoteFixture(t *testing.T) *quoteFixture {
 	t.Helper()
 	registry, _ := budgetRegistryForTest(t)
-	a := New(Config{Client: &fakeClient{}, Registry: registry, Citations: true})
+	a := newWithEvidence(Config{Client: &fakeClient{}, Registry: registry, Citations: true})
 	return &quoteFixture{a: a, registry: registry, ledger: newEvidenceLedger(a)}
 }
 

@@ -3,7 +3,7 @@ import { createSSRApp, effectScope, h, nextTick, reactive, type Ref } from 'vue'
 import { renderToString } from 'vue/server-renderer';
 import { defaultWorkflowRepeat, workflowNodeCount } from '@/agent/agentWorkflowRepeat';
 import { defaultWorkflowCode } from '@/agent/agentWorkflowCode';
-import type { AgentWorkflowDefinition, AgentWorkflowInputType, AgentWorkflowResourceCatalog, AgentWorkflowRun } from '@/api/agentWorkflows';
+import type { AgentWorkflowDAG, AgentWorkflowDefinition, AgentWorkflowEdgePorts, AgentWorkflowInputType, AgentWorkflowResourceCatalog, AgentWorkflowRun } from '@/api/agentWorkflows';
 import type { AgentWorkflowNodeActivity } from '@/agent/agentWorkflowActivity';
 import { insertWorkflowGraphGroup, upgradeWorkflowGraph } from '@/agent/agentWorkflowDag';
 
@@ -20,6 +20,7 @@ import AgentWorkflowEditor from './AgentWorkflowEditor.vue';
 
 const legacy = (): AgentWorkflowDefinition => ({ id: 'flow-a', agent_id: 'agent-a', name: 'Private research', revision: 1, definition_hash: 'a'.repeat(64), inputs: [{ key: 'amount' }], steps: [{ id: 'collect', kind: 'agent', task: 'Read source material', output_file: 'notes.md' }] });
 interface Controller {
+  openingLayout: Ref<boolean>;
   canAddControlGroup:Ref<boolean>;canDuplicate:Ref<boolean>;duplicate(id:string):void;
   codeFormValid:Ref<boolean>;
   draft: Ref<AgentWorkflowDefinition>; dirty: Ref<boolean>; selectedId: Ref<string>; waiting: Ref<boolean>; issues: Ref<unknown[]>; canEdit: Ref<boolean>; validScope: Ref<boolean>; isHistory: Ref<boolean>;
@@ -31,19 +32,24 @@ interface Controller {
   recentUpdate: Ref<{ revision: number; count: number; targetId: string } | null>; updatedIds: Ref<string[]>;
   detailTab: Ref<'process' | 'io' | 'configuration'>; executionDetails: Ref<boolean>; processVisible: Ref<boolean>;
   selectDetailTab(value: 'process' | 'io' | 'configuration'): void;
+  setStartMode(mode: "manual"|"dataflow"): void;
   setToolApprovalMode(value: 'standard' | 'strict' | 'auto'): void;
   setInput(index: number, field: string, value: string | boolean): void; setInputType(index: number, type: AgentWorkflowInputType): void; setInputOption(index: number, at: number, field: string, value: string): void; addInputOption(index: number): void; removeInputOption(index: number, at: number): void; toggleNodeResource(field: 'skills' | 'shortcuts', id: string, checked: boolean): void; setKind(kind: 'agent' | 'confirm'): void;
   nodeResourceGroups: Ref<{ field: 'skills' | 'shortcuts'; rows: { id: string; title: string; version?: string; selected: boolean; available: boolean }[] }[]>;
-  select(id: string): void; add(kind: 'agent' | 'confirm' | 'iteration' | 'loop'): void; upgradeGraph(): void; addGroup(kind: 'condition' | 'parallel'): void; setCondition(field: string, value: string): void; setStep(field: string, value: string): void; save(): Promise<void>;
+  select(id: string): void; add(kind: 'agent' | 'confirm' | 'iteration' | 'loop'): void; addGroup(kind: 'condition' | 'parallel'): void; setCondition(field: string, value: string): void; setStep(field: string, value: string): void; save(): Promise<void>;
   openCodeTest(): void; submitCodeTest(): void; codeTestValue:Ref<string>; codeTestOpen:Ref<boolean>; codeTestError:Ref<string>; setCode(code: ReturnType<typeof defaultWorkflowCode>):void;
   undo():void; setRepeat(value:import('@/api/agentWorkflows').AgentWorkflowStep):void;
   closeInspector(): void; focusStep(id: string): void; keydown(event: KeyboardEvent): void; state(): { dirty: boolean; saving: boolean; canSave: boolean };
   positionsChanged(value: Record<string, { x: number; y: number }>): void; viewportChanged(value: { x: number; y: number; zoom: number }): void; prepareClose(): Promise<boolean>;
+  edgePorts: Ref<AgentWorkflowEdgePorts>; edgePortsChanged(value: AgentWorkflowEdgePorts): void; graphChanged(graph: AgentWorkflowDAG): void;
 }
 const scopes: ReturnType<typeof effectScope>[] = [];
 const flush = async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); await nextTick(); };
-function mount(run: AgentWorkflowRun | null = null, version: AgentWorkflowDefinition | null = null) {
-  const props = reactive({ definition: run?.definition || legacy(), run, version, capabilities: { read: true, edit: true, confirm: true }, agentId: 'agent-a', sessionId: 'source-a', visible: true, activities: {} as Record<string, AgentWorkflowNodeActivity>, resourceCatalog: undefined as AgentWorkflowResourceCatalog | undefined, resourcesLoading: false, resourcesError: '', conversationOpen: false, processOpen: false, topInset: 88, bottomInset: 60 });
+function historicRun(definition = legacy()): AgentWorkflowRun {
+  return { id: 'recorded-run', workflow_id: 'flow-a', agent_id: 'agent-a', status: 'completed', definition };
+}
+function mount(run: AgentWorkflowRun | null = null) {
+  const props = reactive({ definition: run?.definition || legacy(), run, capabilities: { read: true, edit: true, confirm: true }, agentId: 'agent-a', sessionId: 'source-a', visible: true, activities: {} as Record<string, AgentWorkflowNodeActivity>, resourceCatalog: undefined as AgentWorkflowResourceCatalog | undefined, resourcesLoading: false, resourcesError: '', conversationOpen: false, processOpen: false, topInset: 88, bottomInset: 60 });
   const scope = effectScope(), emit = vi.fn(); scopes.push(scope);
   const c = scope.run(() => (AgentWorkflowEditor as unknown as { setup(props: unknown, context: unknown): Controller }).setup(props, { emit, expose() {} }))!;
   for (const mounted of host.mounted.splice(0)) mounted();
@@ -57,6 +63,98 @@ beforeEach(() => {
 afterEach(() => { for (const cleanup of host.cleanup.splice(0)) cleanup(); for (const scope of scopes.splice(0)) scope.stop(); vi.clearAllTimers(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 describe('graph editor integration', () => {
+  it('opens the draft with its saved positions, ports and viewport together, without blocking later refreshes', async () => {
+    let finish!: (value: unknown) => void;
+    host.getLayout.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    const { c, props } = mount();
+    expect(c.openingLayout.value).toBe(true);
+    const layout = {
+      workflow_id: 'flow-a', layout_revision: 2, definition_revision: 1,
+      positions: { collect: { x: 384, y: 169 } },
+      edge_ports: { '__input::collect': { source: 'right', target: 'left' } },
+      viewport: { x: 42, y: 117, zoom: .85 },
+    };
+    finish({ ok: true, layout }); await flush();
+    expect(c.openingLayout.value).toBe(false);
+    expect(c.positions.value).toEqual(layout.positions);
+    expect(c.edgePorts.value).toEqual(layout.edge_ports);
+    expect(c.viewport.value).toEqual(layout.viewport);
+    props.visible = false; await flush();
+    props.visible = true; await flush();
+    expect(host.getLayout).toHaveBeenCalledTimes(2);
+    expect(c.openingLayout.value).toBe(false);
+  });
+
+  it('opens without a saved layout on error or a stalled read and preserves edits made before the reply', async () => {
+    host.getLayout.mockRejectedValueOnce(new Error('offline'));
+    const failed = mount(); await flush();
+    expect(failed.c.openingLayout.value).toBe(false);
+    let finish!: (value: unknown) => void;
+    host.getLayout.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const { c } = mount();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(c.openingLayout.value).toBe(false);
+    const local = { collect: { x: 100, y: 70 } };
+    c.positionsChanged(local);
+    finish({ layout: { workflow_id: 'flow-a', layout_revision: 3, definition_revision: 1, positions: { collect: { x: 384, y: 169 } } } });
+    await flush();
+    expect(c.positions.value).toEqual(local);
+    expect(host.saveLayout).not.toHaveBeenCalled();
+  });
+
+  it('loads and clears manual edge ports through the layout API without editing the workflow', async () => {
+    const ports = { '__input::collect': { source: 'bottom', target: 'top' } } as const;
+    const layout = { workflow_id: 'flow-a', layout_revision: 1, definition_revision: 1, positions: {}, edge_ports: ports };
+    host.getLayout.mockResolvedValue({ ok: true, layout });
+    host.saveLayout.mockResolvedValue({ ok: true, layout: { ...layout, layout_revision: 2, edge_ports: {} } });
+    const { c } = mount(); await flush();
+    expect(c.edgePorts.value).toEqual(ports);
+    c.edgePortsChanged({});
+    expect(await c.prepareClose()).toBe(true);
+    expect(host.saveLayout.mock.calls[0]?.[2]).toMatchObject({ expected_layout_revision: 1, edge_ports: {} });
+    expect(host.call).not.toHaveBeenCalled();
+    const snapshot = mount(historicRun()); await flush();
+    snapshot.c.edgePortsChanged(ports);
+    expect(snapshot.c.edgePorts.value).toEqual({});
+  });
+
+  it('persists manual ports after creating an edge and removes them after deleting it', async () => {
+    const { c } = mount(); await flush();
+    const graph = upgradeWorkflowGraph(legacy());
+    graph.edges.push({ source: '__input', target: '__output' });
+    const ports = { '__input::__output': { source: 'right', target: 'top' } } as const;
+    c.graphChanged(graph); c.edgePortsChanged(ports);
+    expect(c.edgePorts.value).toEqual(ports);
+    vi.advanceTimersByTime(1000); await flush();
+    expect(host.saveLayout).not.toHaveBeenCalled();
+    host.call.mockResolvedValue({ ok: true, workflow: { ...legacy(), graph, revision: 2, definition_hash: 'b'.repeat(64) } });
+    host.saveLayout.mockResolvedValue({ ok: true, layout: { workflow_id: 'flow-a', layout_revision: 1, definition_revision: 2, positions: {}, edge_ports: ports } });
+    await c.save(); await flush();
+    expect(await c.prepareClose()).toBe(true);
+    expect(host.saveLayout.mock.calls[0]?.[2]).toMatchObject({ expected_definition_revision: 2, edge_ports: ports });
+
+    const original = upgradeWorkflowGraph(legacy());
+    c.graphChanged(original);
+    host.call.mockResolvedValue({ ok: true, workflow: { ...legacy(), graph: original, revision: 3, definition_hash: 'c'.repeat(64) } });
+    host.saveLayout.mockResolvedValue({ ok: true, layout: { workflow_id: 'flow-a', layout_revision: 2, definition_revision: 3, positions: {} } });
+    await c.save(); await flush();
+    expect(await c.prepareClose()).toBe(true);
+    expect(host.saveLayout.mock.calls[1]?.[2]).toMatchObject({ expected_definition_revision: 3, edge_ports: {} });
+  });
+
+  it('lets the start inspector save an explicit mode and keeps frozen snapshots read-only', async () => {
+    const { c } = mount(); await flush();
+    c.select('__input'); c.setStartMode('manual');
+    expect(c.dirty.value).toBe(false);
+    c.setStartMode('dataflow'); expect(c.dirty.value).toBe(true);
+    c.undo(); expect(c.dirty.value).toBe(false);
+    c.setStartMode('dataflow');
+    host.call.mockResolvedValue({ ok:true, workflow:{...legacy(), start_mode:'dataflow', revision:2, definition_hash:'b'.repeat(64)} });
+    await c.save();
+    expect(host.call.mock.calls[0]?.[2]).toMatchObject({action:'patch', operations:[{op:'set_metadata',start_mode:'dataflow'}]});
+    const frozen = mount(historicRun({...legacy(),start_mode:'dataflow'})); await flush();
+    frozen.c.setStartMode('manual'); expect(frozen.c.displayed.value.start_mode).toBe('dataflow');
+  });
   it('saves a workflow approval setting as a new draft patch without enabling or changing a historical run', async () => {
     const { c } = mount(); await flush();
     c.setToolApprovalMode('standard'); expect(c.dirty.value).toBe(false); expect(c.draft.value.tool_approval_mode).toBeUndefined();
@@ -183,14 +281,14 @@ describe('graph editor integration', () => {
     c.closeInspector(); await flush(); expect(c.processVisible.value).toBe(false); expect(c.selectedId.value).toBe('collect');
   });
 
-  it('keeps saved-version previews out of runtime process subscriptions', async () => {
-    const { c, emit } = mount(null, { ...legacy(), revision: 2 }); await flush(); c.select('collect'); await flush();
+  it('keeps workflow configuration out of runtime process subscriptions', async () => {
+    const { c, emit } = mount(); await flush(); c.select('collect'); await flush();
     expect(c.executionDetails.value).toBe(false); expect(c.processVisible.value).toBe(false);
     expect(emit.mock.calls.some(([event, visible]) => event === 'process' && visible === true)).toBe(false);
   });
-  it('previews a saved version as read-only without loading or writing the draft layout', async () => {
+  it('keeps a recorded run read-only without loading or writing the editable layout', async () => {
     const version = { ...legacy(), revision: 3, definition_hash: 'c'.repeat(64), name: 'Frozen version', steps: [{ ...legacy().steps[0]!, title: '历史节点' }] };
-    const { c, props } = mount(null, version); await flush();
+    const { c, props } = mount(historicRun(version)); await flush();
     expect(c.validScope.value).toBe(true); expect(c.isHistory.value).toBe(true); expect(c.canEdit.value).toBe(false);
     c.select('collect'); c.setStep('title', '不应写入'); c.add('agent');
     c.positionsChanged({ collect: { x: 20, y: 40 } }); c.viewportChanged({ x: 5, y: 10, zoom: .8 });
@@ -204,21 +302,25 @@ describe('graph editor integration', () => {
   });
 
   it.each([
-    { id: 'another-flow' }, { agent_id: 'another-agent' }, { agent_id: undefined },
-  ])('rejects a version outside its workflow or Agent scope: %j', async patch => {
-    const { c } = mount(null, { ...legacy(), ...patch }); await flush();
+    { workflow_id: 'another-flow' }, { agent_id: 'another-agent' }, { definition: { ...legacy(), agent_id: 'another-agent' } },
+  ])('rejects a run outside its workflow or Agent scope: %j', async patch => {
+    const { c, props } = mount();
+    props.run = { ...historicRun(), ...patch };
+    host.getLayout.mockClear();
+    await flush();
     expect(c.validScope.value).toBe(false); expect(c.canEdit.value).toBe(false);
     c.add('agent'); await c.save();
     expect(host.getLayout).not.toHaveBeenCalled(); expect(host.call).not.toHaveBeenCalled(); expect(host.saveLayout).not.toHaveBeenCalled();
   });
 
-  it('cancels an old layout read when switching to a preview and ignores its late response', async () => {
+  it('cancels an old layout read when switching to a recorded run and ignores its late response', async () => {
     let resolve!: (value: unknown) => void;
     host.getLayout.mockImplementation(() => new Promise(done => { resolve = done; }));
     const { c, props } = mount(); await flush();
     const signal = host.getLayout.mock.calls[0]![2] as AbortSignal;
-    props.version = { ...legacy(), revision: 2, definition_hash: 'b'.repeat(64) }; await flush();
+    props.run = historicRun({ ...legacy(), revision: 2, definition_hash: 'b'.repeat(64) }); await flush();
     expect(signal.aborted).toBe(true);
+    expect(c.openingLayout.value).toBe(false);
     resolve({ ok: true, layout: { workflow_id: 'flow-a', layout_revision: 5, definition_revision: 1, positions: { collect: { x: 100, y: 200 } }, viewport: { x: 80, y: 20, zoom: .5 } } });
     await flush();
     expect(c.isHistory.value).toBe(true); expect(c.positions.value).toEqual({}); expect(c.viewport.value).toBeUndefined(); expect(host.getLayout).toHaveBeenCalledTimes(1);
@@ -226,14 +328,14 @@ describe('graph editor integration', () => {
     expect(c.validScope.value).toBe(false); await c.save(); expect(host.call).not.toHaveBeenCalled(); expect(host.saveLayout).not.toHaveBeenCalled();
   });
 
-  it('keeps the workflow controls available during version preview while edit tools stay hidden', async () => {
+  it('renders a recorded run without offering editing controls', async () => {
     const version = { ...legacy(), revision: 3, definition_hash: 'c'.repeat(64) };
     const app = createSSRApp({ render: () => h(AgentWorkflowEditor as Parameters<typeof h>[0], {
-      definition: legacy(), version, capabilities: { edit: true }, agentId: 'agent-a', sessionId: 'source-a', visible: true,
-    }, { 'workflow-controls': () => h('button', { 'data-testid': 'version-control-entry' }, '版本控制') }) });
+      definition: legacy(), run: historicRun(version), capabilities: { edit: true }, agentId: 'agent-a', sessionId: 'source-a', visible: true,
+    }) });
     app.component('el-dialog', { render: () => null });
     const html = await renderToString(app);
-    expect(html).toContain('version-control-entry'); expect(html).toContain('workflow-history-readonly'); expect(html).toContain('agentWorkflowCanvas.versionReadOnly');
+    expect(html).toContain('workflow-history-readonly'); expect(html).toContain('agentWorkflowCanvas.runReadOnly');
     expect(html).not.toContain('workflow-add-node'); expect(html).not.toContain('agentWorkflowCanvas.undo'); expect(html).not.toContain('agentWorkflowCanvas.runResult');
     expect(host.getLayout).not.toHaveBeenCalled(); expect(host.call).not.toHaveBeenCalled(); expect(host.saveLayout).not.toHaveBeenCalled();
   });
@@ -341,9 +443,9 @@ describe('graph editor integration', () => {
     await c.save(); expect(host.call).not.toHaveBeenCalled(); expect(host.saveLayout).not.toHaveBeenCalled();
   });
 
-  it('saves an upgraded graph and configured condition in one ordinary patch request', async () => {
+  it('adds a branch directly to a sequential workflow and saves its connections with the step edits', async () => {
     const { c, emit } = mount(); await flush();
-    c.upgradeGraph(); c.addGroup('condition');
+    c.addGroup('condition');
     const control = c.draft.value.steps.find(step => step.kind === 'condition')!;
     c.setCondition('operator', 'gt'); c.setCondition('value', '1000');
     for (const step of c.draft.value.steps.filter(step => step.kind === 'agent' && !step.task)) { c.select(step.id); c.setStep('task', 'Read the selected sources.'); }
@@ -358,7 +460,7 @@ describe('graph editor integration', () => {
   });
 
   it('clears the hidden comparison value when switching to an empty-value rule', async () => {
-    const { c } = mount(); await flush(); c.upgradeGraph(); c.addGroup('condition');
+    const { c } = mount(); await flush(); c.addGroup('condition');
     c.setCondition('value', 'old value'); c.setCondition('operator', 'is_empty');
     expect(c.draft.value.steps.find(step => step.kind === 'condition')?.condition).toEqual({ source: 'inputs.amount', operator: 'is_empty', value: '' });
   });

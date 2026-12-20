@@ -30,7 +30,7 @@ func recoveryFailureForTest(t *testing.T, a *Agent, args, next json.RawMessage, 
 
 func TestToolReadRecoveryGuardNormalizesSemanticRequestsAndAllowsProgress(t *testing.T) {
 	registry, _ := budgetRegistryForTest(t)
-	a := New(Config{Client: &fakeClient{}, Registry: registry, ToolOutputBudget: ToolOutputBudgetConfig{PerResultTokens: 384, BatchTokens: 2048}})
+	a := newWithEvidence(Config{Client: &fakeClient{}, Registry: registry, ToolOutputBudget: ToolOutputBudgetConfig{PerResultTokens: 384, BatchTokens: 2048}})
 	id := savedResultIDForTest("3")
 	base := json.RawMessage(`{"result_id":"` + id + `","view":"query","pointer":"/rows"}`)
 	next := recoveryQueryForTest(id, 20)
@@ -71,7 +71,7 @@ func TestToolReadRecoveryGuardNormalizesSemanticRequestsAndAllowsProgress(t *tes
 
 func TestToolReadRecoveryGuardUsesPostApprovalArgumentsAndNativeTool(t *testing.T) {
 	registry, _ := budgetRegistryForTest(t)
-	a := New(Config{Client: &fakeClient{}, Registry: registry, ToolOutputBudget: ToolOutputBudgetConfig{PerResultTokens: 384, BatchTokens: 2048}})
+	a := newWithEvidence(Config{Client: &fakeClient{}, Registry: registry, ToolOutputBudget: ToolOutputBudgetConfig{PerResultTokens: 384, BatchTokens: 2048}})
 	id := savedResultIDForTest("4")
 	blockedArgs, changedArgs := recoveryQueryForTest(id, 0), recoveryQueryForTest(id, 20)
 	recoveryFailureForTest(t, a, blockedArgs, changedArgs, 384)
@@ -100,7 +100,7 @@ func TestToolReadRecoveryGuardUsesPostApprovalArgumentsAndNativeTool(t *testing.
 
 func TestToolReadRecoveryGuardDoesNotRetainUncertainOrDeliveredFailures(t *testing.T) {
 	registry, _ := budgetRegistryForTest(t)
-	a := New(Config{Client: &fakeClient{}, Registry: registry, ToolOutputBudget: ToolOutputBudgetConfig{PerResultTokens: 384, BatchTokens: 2048}})
+	a := newWithEvidence(Config{Client: &fakeClient{}, Registry: registry, ToolOutputBudget: ToolOutputBudgetConfig{PerResultTokens: 384, BatchTokens: 2048}})
 	args := recoveryQueryForTest(savedResultIDForTest("5"), 0)
 	key, _ := tools.ToolResultRequestKey(args)
 	for _, delivery := range []*tools.ModelResultDelivery{
@@ -150,7 +150,7 @@ func TestToolReadRecoveryGuardIgnoresDiscardedOmissionMetadata(t *testing.T) {
 	source := &Source{Label: "S1", CallID: "scalar-read", Type: SourceTool, Title: "fixture"}
 	prefix := "[cite:S1 | tool_result | " + strings.Repeat("title", 140) + "]\n"
 	result := llm.Block{Type: llm.BlockToolResult, ToolUseID: source.CallID, Text: prefix + body, Source: marshalSource(source)}
-	a := New(Config{Client: &fakeClient{}, Registry: registry, ToolOutputBudget: ToolOutputBudgetConfig{PerResultTokens: 128, BatchTokens: 128}})
+	a := newWithEvidence(Config{Client: &fakeClient{}, Registry: registry, ToolOutputBudget: ToolOutputBudgetConfig{PerResultTokens: 128, BatchTokens: 128}})
 	recoveryFailureForTest(t, a, args, nil, 128)
 	a.rememberToolReadExecution(result.ToolUseID, args)
 	a.cacheToolBatch(ctx, []llm.Block{{Name: tools.ToolResultReadName, Input: args}}, []llm.Block{result}, 0, 0)
@@ -167,7 +167,7 @@ func TestToolReadRecoveryGuardResetsAtLifecycleBoundaries(t *testing.T) {
 	for _, boundary := range []string{"messages", "model", "budget", "run", "compact"} {
 		t.Run(boundary, func(t *testing.T) {
 			registry, _ := budgetRegistryForTest(t)
-			a := New(Config{Client: &fakeClient{}, Registry: registry, ToolOutputBudget: ToolOutputBudgetConfig{PerResultTokens: 384, BatchTokens: 2048}})
+			a := newWithEvidence(Config{Client: &fakeClient{}, Registry: registry, ToolOutputBudget: ToolOutputBudgetConfig{PerResultTokens: 384, BatchTokens: 2048}})
 			args := recoveryQueryForTest(savedResultIDForTest("6"), 0)
 			recoveryFailureForTest(t, a, args, nil, 384)
 			switch boundary {
@@ -198,7 +198,7 @@ func TestToolReadRecoveryGuardResetsAtLifecycleBoundaries(t *testing.T) {
 
 func TestToolReadRecoveryFailedCompactionCommitRetainsGuard(t *testing.T) {
 	registry, _ := budgetRegistryForTest(t)
-	a := New(Config{Client: &summariser{reply: "A short summary."}, Registry: registry, ToolOutputBudget: ToolOutputBudgetConfig{PerResultTokens: 384, BatchTokens: 2048}})
+	a := newWithEvidence(Config{Client: &summariser{reply: "A short summary."}, Registry: registry, ToolOutputBudget: ToolOutputBudgetConfig{PerResultTokens: 384, BatchTokens: 2048}})
 	a.messages = []llm.Message{llm.UserText("Inspect the saved data"), {Role: llm.RoleAssistant, Content: []llm.Block{{Type: llm.BlockText, Text: strings.Repeat("past observations ", 1500)}}}}
 	args := recoveryQueryForTest(savedResultIDForTest("8"), 0)
 	recoveryFailureForTest(t, a, args, nil, 384)
@@ -219,7 +219,7 @@ func TestToolReadRecoveryFailedCompactionCommitRetainsGuard(t *testing.T) {
 
 func TestToolReadRecoveryGuardBoundsStateAndReceipt(t *testing.T) {
 	registry, _ := budgetRegistryForTest(t)
-	a := New(Config{Client: &fakeClient{}, Registry: registry, ToolOutputBudget: ToolOutputBudgetConfig{PerResultTokens: 384, BatchTokens: 2048}})
+	a := newWithEvidence(Config{Client: &fakeClient{}, Registry: registry, ToolOutputBudget: ToolOutputBudgetConfig{PerResultTokens: 384, BatchTokens: 2048}})
 	id := savedResultIDForTest("7")
 	for offset := 0; offset < 150; offset++ {
 		recoveryFailureForTest(t, a, recoveryQueryForTest(id, offset), nil, 384)
@@ -267,7 +267,7 @@ func TestToolReadRecoveryLoopSkipsRepeatedScanAndDoesNotCreateEvidence(t *testin
 			return nil
 		})
 	}
-	a := New(Config{Client: client, Registry: registry, Citations: true, ToolOutputBudget: ToolOutputBudgetConfig{PerResultTokens: 128, BatchTokens: 128}})
+	a := newWithEvidence(Config{Client: client, Registry: registry, Citations: true, ToolOutputBudget: ToolOutputBudgetConfig{PerResultTokens: 128, BatchTokens: 128}})
 	events := drain(a.Run(ctx, "Read the selected page"))
 	if deletionErr != nil || deleted == 0 {
 		t.Fatalf("record deletion probe failed: %v, deleted %d", deletionErr, deleted)

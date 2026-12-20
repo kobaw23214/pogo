@@ -70,7 +70,7 @@ func (s *Server) handleManageSkillContent(w http.ResponseWriter, r *http.Request
 			ReadDocument: func(relative string) ([]byte, bool, error) {
 				return s.mgr.cfg.SkillRuntime.SkillStaticDocument(id, relative)
 			},
-		}, r.URL.Query().Get("path"), skillDocumentEditMetadata{Reason: "运行时 Skill 包由摘要固定，请重新导入新版本，不能直接改写"})
+		}, r.URL.Query().Get("path"), skillDocumentEditMetadata{Reason: "运行时技能包由摘要固定，请重新导入新版本，不能直接改写"})
 		return
 	}
 	skill, ok := s.mgr.skillCatalogIDs()[id]
@@ -89,7 +89,7 @@ func (s *Server) handleManageSkillContent(w http.ResponseWriter, r *http.Request
 func (s *Server) handleManageSkillDisable(w http.ResponseWriter, r *http.Request) {
 	installed, ok := s.packagedSkill(r.PathValue("id"))
 	if !ok {
-		writeErr(w, 400, errors.New("该 Skill 由系统或目录配置管理，无法在此停用"))
+		writeErr(w, 400, errors.New("该技能由系统或目录配置管理，无法在此停用"))
 		return
 	}
 	if err := s.mgr.cfg.SkillRuntime.Revoke(installed.Ref.PackageDigest); err != nil {
@@ -119,7 +119,7 @@ func (s *Server) handleManageSkillDelete(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if !m.removableSkill(skill) {
-		writeErr(w, 409, errors.New("系统内置或目录挂载的 Skill 不能从此处删除"))
+		writeErr(w, 409, errors.New("系统内置或目录挂载的技能不能从此处删除"))
 		return
 	}
 	// force skips the reference check: agents/sessions that pinned this skill
@@ -181,7 +181,7 @@ func (m *Manager) checkOrdinarySkillDelete(id string) error {
 		}
 	}
 	if len(agentNames)+len(sessionIDs)+len(orphanIDs) > 0 {
-		return fmt.Errorf("此 Skill 仍被引用：%s。可强制删除：引用它的 Agent/会话会保留，但不再能使用此 Skill。", strings.Join(referenceSummary(agentNames, sessionIDs, orphanIDs), "；"))
+		return fmt.Errorf("此技能仍被引用：%s。可强制删除：引用它的 Agent/会话会保留，但不再能使用此技能。", strings.Join(referenceSummary(agentNames, sessionIDs, orphanIDs), "；"))
 	}
 	return nil
 }

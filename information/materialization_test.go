@@ -114,7 +114,7 @@ func TestInformationMaterializationLegacyOnlyExplicitTrustedWitness(t *testing.T
 	s := testStore(t)
 	w := t.TempDir()
 	a := reuseAsset(t, s, "legacy.txt", "bytes")
-	legacy := "uploads/information/inf_" + strings.Repeat("a", 32) + "/" + a.Name
+	legacy := ".pogo/uploads/information/inf_" + strings.Repeat("a", 32) + "/" + a.Name
 	if err := os.MkdirAll(filepath.Dir(filepath.Join(w, legacy)), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +137,7 @@ func TestInformationMaterializationLegacyOnlyExplicitTrustedWitness(t *testing.T
 		t.Fatal("trusted witness not registered")
 	}
 	b := reuseAsset(t, s, "unattributed.txt", "other")
-	unknown := "uploads/information/inf_" + strings.Repeat("b", 32) + "/" + b.Name
+	unknown := ".pogo/uploads/information/inf_" + strings.Repeat("b", 32) + "/" + b.Name
 	if err = os.MkdirAll(filepath.Dir(filepath.Join(w, unknown)), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -221,7 +221,7 @@ func TestInformationMaterializationRollbackOnlyUnpublishedStages(t *testing.T) {
 	}
 	batch.Rollback()
 	reuseBytes(t, w, old, "existing")
-	if found, _ := filepath.Glob(filepath.Join(w, "uploads/information/.pending-*")); len(found) != 0 {
+	if found, _ := filepath.Glob(filepath.Join(w, ".pogo/uploads/information/.pending-*")); len(found) != 0 {
 		t.Fatal("pending not cleaned", found)
 	}
 	batch, err = s.BeginMaterialization(w)

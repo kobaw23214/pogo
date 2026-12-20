@@ -60,6 +60,21 @@ func TestValidateMaxTurns(t *testing.T) {
 	}
 }
 
+// The workflow time limit accepts 0 (the built-in default) and 1 minute to a
+// day; there is no "unlimited", since an execution holds a background slot.
+func TestValidateWorkflowTimeLimit(t *testing.T) {
+	for _, good := range []int{0, 1, 120, WorkflowTimeLimitBound} {
+		if err := (Prefs{WorkflowTimeLimitMinutes: good}).Validate(); err != nil {
+			t.Errorf("WorkflowTimeLimitMinutes %d should validate, got %v", good, err)
+		}
+	}
+	for _, bad := range []int{-1, WorkflowTimeLimitBound + 1} {
+		if err := (Prefs{WorkflowTimeLimitMinutes: bad}).Validate(); err == nil {
+			t.Errorf("WorkflowTimeLimitMinutes %d must fail validation", bad)
+		}
+	}
+}
+
 // Unknown fields pass through the decoder untouched: a file written by a
 // newer pogo must still load under this one.
 func TestLoadToleratesUnknownFields(t *testing.T) {

@@ -135,13 +135,17 @@ func resultsSettledBefore(events []Event, idx int, wantID string) bool {
 
 // TestMCPGuideSystemPromptFollowsRealView: only the deferred session's actual
 // wire requests carry the local discovery guidance; eager and no-MCP sessions
-// send the caller's prompt untouched, and the fixed-cost system-token estimate
-// always describes the prompt that was really sent.
+// send the caller's prompt with nothing about MCP added, and the fixed-cost
+// system-token estimate always describes the prompt that was really sent.
+//
+// "Nothing about MCP" is not "untouched": all three registries here can change
+// files and have an unguarded shell, so each carries both file-editing hints.
 func TestMCPGuideSystemPromptFollowsRealView(t *testing.T) {
+	const plain = "base prompt\n\n" + codeFixInstruction + "\n\n" + commitInstruction
 	deferredClient := &promptClient{}
 	reg, _ := guideCatalog(t, &stampingCaller{})
 	deferredClient.responses = []llm.Response{toolUseResp("c1", "mcp_synthetic_readonly", `{"query":"x"}`)}
-	a := New(Config{Client: deferredClient, Registry: reg, SystemPrompt: "base prompt"})
+	a := newWithEvidence(Config{Client: deferredClient, Registry: reg, SystemPrompt: "base prompt"})
 	if !a.mcpDeferred {
 		t.Fatal("fixture catalog stayed eager")
 	}
@@ -167,29 +171,29 @@ func TestMCPGuideSystemPromptFollowsRealView(t *testing.T) {
 
 	eagerClient := &promptClient{}
 	eagerReg := viewRegistry(t, synthCatalog(t, &viewCaller{}, 5))
-	eager := New(Config{Client: eagerClient, Registry: eagerReg, SystemPrompt: "base prompt"})
+	eager := newWithEvidence(Config{Client: eagerClient, Registry: eagerReg, SystemPrompt: "base prompt"})
 	if eager.mcpDeferred {
 		t.Fatal("small catalog deferred")
 	}
 	drainEvents(t, eager, "go")
 	for i, system := range eagerClient.systemPrompts() {
-		if system != "base prompt" {
+		if system != plain {
 			t.Fatalf("eager request %d changed the system prompt: %q", i, system)
 		}
 	}
-	if want := int64(len("base prompt") / llm.BytesPerToken); eager.systemPromptTokens != want {
+	if want := int64(len(plain) / llm.BytesPerToken); eager.systemPromptTokens != want {
 		t.Fatalf("eager systemPromptTokens=%d, want %d", eager.systemPromptTokens, want)
 	}
 
 	noneClient := &promptClient{}
 	noneReg := viewRegistry(t, nil)
-	none := New(Config{Client: noneClient, Registry: noneReg, SystemPrompt: "base prompt"})
+	none := newWithEvidence(Config{Client: noneClient, Registry: noneReg, SystemPrompt: "base prompt"})
 	if none.mcpDeferred {
 		t.Fatal("no-MCP session deferred")
 	}
 	drainEvents(t, none, "go")
 	for i, system := range noneClient.systemPrompts() {
-		if system != "base prompt" {
+		if system != plain {
 			t.Fatalf("no-MCP request %d changed the system prompt: %q", i, system)
 		}
 	}
@@ -209,7 +213,7 @@ func TestMCPRepeatAdvisoryNoticesRepeatedReads(t *testing.T) {
 		toolUseResp("c2", "mcp_synthetic_readonly", `{"query":"same",   "opt":1}`),
 		toolUseResp("c3", "mcp_synthetic_readonly", `{"opt":1,"query":"same"}`),
 	}
-	a := New(Config{Client: client, Registry: reg, SystemPrompt: "s", Gate: gateFunc(func(GateRequest) GateDecision {
+	a := newWithEvidence(Config{Client: client, Registry: reg, SystemPrompt: "s", Gate: gateFunc(func(GateRequest) GateDecision {
 		gateCalls++
 		return Allow
 	})})
@@ -278,7 +282,7 @@ func TestMCPRepeatAdvisoryIgnoresNonRepeats(t *testing.T) {
 		toolUseResp("u1", "mcp_synthetic_missing", `{"query":"x"}`),
 		toolUseResp("u2", "mcp_synthetic_missing", `{"query":"x"}`),
 	}
-	a := New(Config{Client: client, Registry: reg, SystemPrompt: "s"})
+	a := newWithEvidence(Config{Client: client, Registry: reg, SystemPrompt: "s"})
 	events := drainEvents(t, a, "go")
 	if got := guideSteerTexts(events); len(got) != 0 {
 		t.Fatalf("spurious advisory: %q", got)
@@ -291,7 +295,7 @@ func TestMCPRepeatAdvisoryIgnoresNonRepeats(t *testing.T) {
 		toolUseResp("w1", "mcp_synthetic_writer", `{"query":"w"}`),
 		toolUseResp("w2", "mcp_synthetic_writer", `{"query":"w"}`),
 	}
-	denied := New(Config{Client: deniedClient, Registry: reg, SystemPrompt: "s",
+	denied := newWithEvidence(Config{Client: deniedClient, Registry: reg, SystemPrompt: "s",
 		Gate: gateFunc(func(GateRequest) GateDecision { return Deny("no") })})
 	if got := guideSteerTexts(drainEvents(t, denied, "go")); len(got) != 0 {
 		t.Fatalf("denied calls advised: %q", got)
@@ -317,7 +321,7 @@ func TestMCPRepeatAdvisoryOnlyWhenDeferred(t *testing.T) {
 		toolUseResp("c1", "mcp_synthetic_readonly", `{"query":"same"}`),
 		toolUseResp("c2", "mcp_synthetic_readonly", `{"query":"same"}`),
 	}
-	a := New(Config{Client: client, Registry: reg, SystemPrompt: "s"})
+	a := newWithEvidence(Config{Client: client, Registry: reg, SystemPrompt: "s"})
 	if a.mcpDeferred {
 		t.Fatal("small annotated catalog deferred")
 	}

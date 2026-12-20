@@ -26,10 +26,10 @@ func TestAgentWorkflowReadPolicyAndMutationSeparation(t *testing.T) {
 // after restart. A delayed old click must never decide a new tool request.
 func TestAgentWorkflowRestartDoesNotReuseToolApprovalIdentity(t *testing.T) {
 	before := NewWebGate(nil, NewPolicy(), time.Second)
-	old := before.open()
+	old := before.open(agent.GateRequest{})
 	before.close(old.id)
 	after := NewWebGate(nil, NewPolicy(), time.Second)
-	pending := after.open()
+	pending := after.open(agent.GateRequest{})
 	defer after.close(pending.id)
 	if old.id == pending.id {
 		t.Fatal("tool approval identity was reused across reconstructed sessions")

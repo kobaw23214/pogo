@@ -1,182 +1,127 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed } from "vue";
 import { useI18n } from "vue-i18n";
-import { markOf } from "./todoMarks";
-import type { TodoDetails } from "@/api/types";
+import TodoMark from "./TodoMark.vue";
+import { todoChanges } from "@/agent/todoChanges";
+import type { TodoDetails, TodoItem, TodoStatus } from "@/api/types";
 
-const props = defineProps<{
-  details: TodoDetails;
-  /**
-   * superseded means a later write replaced this list. The card stays on the
-   * timeline — how the plan changed is worth seeing — but collapses to one line,
-   * because several open checklists disagreeing with each other is worse than
-   * none.
-   */
-  superseded?: boolean;
-  /**
-   * pinned means the bar above the composer is already showing the current plan.
-   *
-   * The current list then collapses for the same reason a superseded one does —
-   * one plan should be open at a time — but it is not dimmed: it is still the
-   * plan, it is just not the copy you are meant to read. Without this the newest
-   * card and the bar render the same checklist twice, adjacent, whenever the
-   * transcript is scrolled to the bottom.
-   */
-  pinned?: boolean;
-}>();
+/**
+ * A task-list update opened from its row in the work log (board 03): the list
+ * as this write left it, and beside each item the write changed, the change —
+ * "进行中 → 受阻", "新增". Items the write dropped follow, struck through.
+ *
+ * It is the record of one write, not the plan: the plan is the bar above the
+ * composer. So nothing here moves (no breathing dot), and an older update keeps
+ * saying what it said then. What changed is at full strength and the rest
+ * steps back, because "what did this update do" is why the row was opened.
+ * A task's first list has nothing to compare with and is just the list.
+ */
+const props = defineProps<{ details: TodoDetails; previous?: TodoItem[] }>();
 
 const { t } = useI18n();
 
-// Collapsed by default when there is another copy of this list to read, and always
-// openable: the reason to keep an old list on the timeline at all is the occasional
-// "when did that item appear".
-const open = ref(false);
-
 const todos = computed(() => props.details.todos ?? []);
-const done = computed(() => todos.value.filter((t) => t.status === "completed").length);
-const total = computed(() => todos.value.length);
-const current = computed(() => todos.value.find((t) => t.status === "in_progress"));
-const foldable = computed(() => props.superseded === true || props.pinned === true);
-const shown = computed(() => !foldable.value || open.value);
-
-// The symbol table lives in todoMarks so the pinned bar above the composer draws
-// the same list the same way; see there.
+const diff = computed(() => todoChanges(props.previous, todos.value));
+const rows = computed(() => todos.value.map((item, index) => {
+  const change = diff.value?.items[index] ?? null;
+  return { item, added: change?.kind === "added", from: change?.kind === "status" ? change.from : undefined };
+}));
+const word = (status: TodoStatus) => t(`taskTodo.status.${status}`);
 </script>
 
 <template>
-  <div class="todo" :class="{ old: superseded }">
-    <!-- The header is the whole card when collapsed, so it has to carry the two
-         facts worth having: how far along, and what was being worked on. -->
-    <div class="head" :class="{ clickable: foldable }" @click="foldable && (open = !open)">
-      <span v-if="total === 0" class="meta">{{ t("todoResult.cleared") }}</span>
-      <template v-else>
-        <span class="count">{{ done }}/{{ total }}</span>
-        <span v-if="current" class="cur">{{ current.task }}</span>
-        <span v-else class="meta">{{ t("todoResult.noCurrent") }}</span>
-      </template>
-      <span v-if="superseded" class="badge">{{ t("todoResult.superseded") }}</span>
-    </div>
-
-    <ol v-if="shown && total" class="list">
-      <li v-for="(t, i) in todos" :key="i" :class="t.status">
-        <span class="mark">{{ markOf(t.status) }}</span>
-        <span class="task">{{ t.task }}</span>
-      </li>
-    </ol>
-  </div>
+  <ol class="todo-snapshot" :class="{ compared: !!diff }" data-testid="todo-snapshot">
+    <li v-for="(row, i) in rows" :key="i" :class="[row.item.status, { changed: row.added || !!row.from }]">
+      <TodoMark :status="row.item.status" :label="word(row.item.status)" />
+      <span class="task">{{ row.item.task }}</span>
+      <span v-if="row.added" class="change">{{ t("todoResult.added") }}</span>
+      <span v-else-if="row.from" class="change">
+        <span>{{ word(row.from) }}</span><span class="arrow" aria-hidden="true">→</span><span class="to" :class="row.item.status">{{ word(row.item.status) }}</span>
+      </span>
+    </li>
+    <li v-for="(item, i) in diff?.removed ?? []" :key="`removed-${i}`" class="removed changed">
+      <TodoMark status="cancelled" />
+      <span class="task">{{ item.task }}</span>
+      <span class="change">{{ t("todoResult.removed") }}</span>
+    </li>
+  </ol>
 </template>
 
 <style scoped lang="scss">
-.head {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  font-size: 11px;
-  color: var(--el-text-color-secondary);
-  margin-bottom: 4px;
-}
-
-.head.clickable {
-  cursor: pointer;
-}
-
-.count {
-  font-family: var(--pg-mono);
-  font-variant-numeric: tabular-nums;
-}
-
-/* The one line that answers "what now", so it is the only part of the header at
-   full strength. */
-.cur {
-  color: var(--el-text-color-primary);
-  font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.badge {
-  margin-left: auto;
-  flex: 0 0 auto;
-  font-size: 10px;
-  padding: 1px 7px;
-  border-radius: 999px;
-  background: var(--el-fill-color-light);
-}
-
-.list {
+/* Under its row, where every opened step's body starts (ToolCall, 26 in):
+   rows 28 high, the mark in a 16px slot like the row's own icon. */
+.todo-snapshot {
   list-style: none;
   margin: 0;
-  padding: 8px 12px;
-  background: var(--el-fill-color-lighter);
-  border: 1px solid var(--el-border-color-extra-light);
-  border-radius: 10px;
-  font-size: 12px;
-  line-height: 1.75;
+  padding: 0;
+  font-size: var(--pg-font-aux);
+  line-height: var(--pg-line-aux);
 }
 
-.list li {
+li {
   display: flex;
-  gap: 8px;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 4px 0;
   color: var(--el-text-color-regular);
-}
 
-.mark {
-  flex: 0 0 auto;
-  width: 1em;
-  font-family: var(--pg-mono);
-  color: var(--el-text-color-placeholder);
+  > :deep(.todo-mark) {
+    margin-top: 2px;
+  }
 }
 
 .task {
+  flex: 1 1 auto;
+  min-width: 0;
   overflow-wrap: anywhere;
 }
 
-/* Done work recedes; the live item is the only one at full contrast. Blocked is
-   the one state that has to interrupt, because it is the one the completion rule
-   redirects a failure into — an item nobody looks at is how a failed
-   verification becomes a silent success. */
-li.completed {
+/* Compared with the list before it, what this write left alone steps back. */
+.compared li:not(.changed) {
   color: var(--el-text-color-secondary);
-
-  .mark {
-    color: var(--el-color-success);
-  }
-
-  .task {
-    text-decoration: line-through;
-    text-decoration-color: var(--el-border-color);
-  }
 }
 
-li.in_progress {
+.compared li.changed {
   color: var(--el-text-color-primary);
-  font-weight: 600;
+}
 
-  .mark {
-    color: var(--el-color-primary);
+/* "进行中 → 受阻": where it was, quietly, and where it went in its state's ink. */
+.change {
+  flex: none;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  font-size: var(--pg-font-note);
+  line-height: var(--pg-line-aux);
+  font-variant-numeric: tabular-nums;
+  color: var(--el-text-color-secondary);
+  white-space: nowrap;
+}
+
+.to {
+  font-weight: 500;
+  color: var(--el-text-color-regular);
+
+  &.completed {
+    color: var(--pg-success-text);
+  }
+
+  &.in_progress {
+    color: var(--pg-accent-text);
+  }
+
+  &.blocked {
+    color: var(--pg-warning-text);
   }
 }
 
-li.cancelled {
-  color: var(--el-text-color-disabled);
-
-  .task {
-    text-decoration: line-through;
-  }
+li.cancelled .task,
+li.removed .task {
+  text-decoration: line-through;
+  text-decoration-color: var(--el-border-color);
 }
 
-li.blocked {
-  color: var(--el-color-warning);
-
-  .mark {
-    color: var(--el-color-warning);
-  }
-}
-
-/* A replaced list is history: dimmed as a whole so it cannot be mistaken for the
-   current plan even when expanded. */
-.todo.old {
-  opacity: 0.55;
+.compared li.removed {
+  color: var(--el-text-color-secondary);
 }
 </style>

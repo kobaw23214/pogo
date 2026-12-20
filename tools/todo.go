@@ -75,16 +75,25 @@ func (*Todo) Name() string { return "todo" }
 // tool schemas are the larger of the two fixed per-turn costs. So this says when
 // to use it, when not to, and the one rule that is load-bearing — the completion
 // rule — and leaves the rest to the state names.
+//
+// One paragraph and one clause are about what a person asks to have done later
+// ("when the report is finished, also make the comparison tables"). A model
+// answers "noted" and keeps no note: on hard-longfeat-v4 (2026-11-15, rc5,
+// DeepSeek pro) twelve such requests were acknowledged in the reply, one was
+// put on the list, and two were carried out when their moment came — one of
+// them the one on the list. The list is where a request for later has to live,
+// because the list is what the closing reminder reads back (agent:
+// todofinish.go). "Done, not offered" keeps that follow-up actionable.
 func (*Todo) Description() string {
 	return "Record this conversation's task list. Pass the whole list each time; it replaces the previous one. " +
 		"Use it for three or more distinct steps or several requested things; skip trivial work and questions.\n\n" +
+		"When the user asks for a follow-up after another step or at the end of your work, " +
+		"add it at once as pending, saying when. Telling them it is noted records nothing.\n\n" +
 		"Keep one task in_progress and update the list as each step finishes, not all at the end. " +
 		"Complete only verified work; mark failures or stalled work blocked and name the blocker. " +
 		"Verify subagent results yourself: a proposed edit or unapplied commit is not a finished change.\n\n" +
-		"For background setup, track short validation, registration and handoff in the current conversation. " +
-		"Complete verified setup, but do not add foreground waits for future runs or expiry. " +
-		"The task center tracks that progress; setup does not claim future business results are complete.\n\n" +
-		"Settle the whole list before your final answer: nothing remains in_progress. Give the last step its own update."
+		"Settle the whole list before your final answer: nothing remains in_progress, and a pending item whose moment has come is done, not offered. " +
+		"Give the last step its own update."
 }
 
 // ExecutionMode is Parallel, and trivially so: the tool touches nothing. See the

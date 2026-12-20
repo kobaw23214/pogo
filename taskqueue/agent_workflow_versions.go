@@ -44,7 +44,7 @@ func awVersionSummary(v awRetainedVersion, current af.Definition, enabled *af.De
 			sources = append(sources, source)
 		}
 	}
-	return af.VersionSummary{VersionID: d.DefinitionHash, Revision: d.Revision, Name: d.Name, UpdatedAt: d.UpdatedAt,
+	return af.VersionSummary{VersionID: d.DefinitionHash, Revision: d.Revision, Name: d.Name, StartMode: d.EffectiveStartMode(), UpdatedAt: d.UpdatedAt,
 		StepCount: v.stepCount, IsCurrentDraft: d.Revision == current.Revision && d.DefinitionHash == current.DefinitionHash,
 		IsEnabled: enabled != nil && d.Revision == enabled.Revision && d.DefinitionHash == enabled.DefinitionHash, Sources: sources}
 }
@@ -53,7 +53,7 @@ func awEnabledSnapshot(q queryer, current af.Definition) (*af.Definition, error)
 	if current.EnabledVersion == "" {
 		return nil, nil
 	}
-	d, err := awDecodeDefinition(q.QueryRow(`SELECT definition FROM agent_workflow_versions WHERE workflow_id=? AND version_id=?`, current.ID, current.EnabledVersion))
+	d, err := awStoredVersion(q, current.ID, current.EnabledVersion)
 	if err != nil {
 		return nil, err
 	}
@@ -64,8 +64,12 @@ func awEnabledSnapshot(q queryer, current af.Definition) (*af.Definition, error)
 }
 
 func awRetainedVersions(q queryer, current af.Definition, before, exact int) (map[int]awRetainedVersion, error) {
+	through, err := awLegacyThrough(q, current.ID)
+	if err != nil {
+		return nil, err
+	}
 	versions := map[int]awRetainedVersion{}
-	add := func(raw []byte, source string, priority int) error {
+	add := func(raw []byte, source string, priority int, mode, nativeHash string) error {
 		var d af.Definition
 		if json.Unmarshal(raw, &d) != nil || !awSnapshotMatches(d, current) {
 			return fmt.Errorf("%w: invalid retained workflow definition", ErrConflict)
@@ -73,6 +77,10 @@ func awRetainedVersions(q queryer, current af.Definition, before, exact int) (ma
 		if d.Archived || before > 0 && d.Revision >= before || exact > 0 && d.Revision != exact {
 			return nil
 		}
+		if err := awRestoreProjectedVersion(&d, mode, nativeHash); err != nil {
+			return err
+		}
+		d.LegacyDataflow = d.Revision > 0 && d.Revision <= through
 		stepCount := len(d.Steps)
 		if exact == 0 {
 			// A page keeps metadata only, rather than retaining up to 100 large
@@ -98,7 +106,7 @@ func awRetainedVersions(q queryer, current af.Definition, before, exact int) (ma
 		return nil
 	}
 	raw, _ := json.Marshal(current)
-	if err := add(raw, "draft", 0); err != nil {
+	if err := add(raw, "draft", 0, "", ""); err != nil {
 		return nil, err
 	}
 	queries := []struct {
@@ -113,10 +121,12 @@ func awRetainedVersions(q queryer, current af.Definition, before, exact int) (ma
 	}
 	for _, query := range queries {
 		sql := `WITH snapshots(raw) AS (` + query.sql + `)
-SELECT MIN(raw) FROM snapshots WHERE json_extract(raw,'$.id')=? AND json_extract(raw,'$.revision')<=?
+SELECT MIN(raw),COALESCE(p.mode,''),COALESCE(p.native_hash,'') FROM snapshots
+ LEFT JOIN agent_workflow_start_projections p ON p.workflow_id=json_extract(raw,'$.id') AND p.projected_hash=json_extract(raw,'$.definition_hash')
+ WHERE json_extract(raw,'$.id')=? AND json_extract(raw,'$.revision')<=?
 AND COALESCE(json_extract(raw,'$.archived'),0)=0
 AND (?=0 OR json_extract(raw,'$.revision')<?) AND (?=0 OR json_extract(raw,'$.revision')=?)
-GROUP BY json_extract(raw,'$.revision'),json_extract(raw,'$.definition_hash')
+GROUP BY json_extract(raw,'$.revision'),COALESCE(p.native_hash,json_extract(raw,'$.definition_hash'))
 ORDER BY json_extract(raw,'$.revision') DESC LIMIT 101`
 		args := append(query.args, current.ID, current.Revision, before, before, exact, exact)
 		rows, err := q.Query(sql, args...)
@@ -125,8 +135,9 @@ ORDER BY json_extract(raw,'$.revision') DESC LIMIT 101`
 		}
 		for rows.Next() {
 			var value []byte
-			if err = rows.Scan(&value); err == nil {
-				err = add(value, query.source, query.priority)
+			var mode, nativeHash string
+			if err = rows.Scan(&value, &mode, &nativeHash); err == nil {
+				err = add(value, query.source, query.priority, mode, nativeHash)
 			}
 			if err != nil {
 				rows.Close()
@@ -190,8 +201,18 @@ func awExactDefinitionVersion(q queryer, current af.Definition, hash string, rev
 		return af.Definition{}, awRetainedVersion{}, err
 	}
 	v, ok := versions[revision]
-	if !ok || v.definition.DefinitionHash != hash {
+	if !ok {
 		return af.Definition{}, awRetainedVersion{}, ErrNotFound
+	}
+	if v.definition.DefinitionHash != hash {
+		var alias bool
+		err := q.QueryRow(`SELECT EXISTS(SELECT 1 FROM agent_workflow_start_projections WHERE workflow_id=? AND projected_hash=? AND native_hash=?)`, current.ID, hash, v.definition.DefinitionHash).Scan(&alias)
+		if err != nil {
+			return af.Definition{}, awRetainedVersion{}, err
+		}
+		if !alias {
+			return af.Definition{}, awRetainedVersion{}, ErrNotFound
+		}
 	}
 	return v.definition, v, nil
 }

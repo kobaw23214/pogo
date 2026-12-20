@@ -66,8 +66,16 @@ func (r *DockerRunner) initializeVolumes(ctx context.Context, rec Record, work, 
 }
 
 func (r *DockerRunner) cleanupInitializer(ctx context.Context, rec Record) error {
+	if err := r.cleanupHelper(ctx, rec, "-init", "volume-init"); err != nil || rec.Artifact == nil {
+		return err
+	}
+	return r.cleanupHelper(ctx, rec, artifactCopySuffix, roleArtifactCopy)
+}
+
+// cleanupHelper removes a helper of a generation that an interrupted start left.
+func (r *DockerRunner) cleanupHelper(ctx context.Context, rec Record, suffix, role string) error {
 	name, _, _, _, _ := r.names(rec)
-	name += "-init"
+	name += suffix
 	var state dockerContainer
 	err := r.request(ctx, "GET", "/containers/"+name+"/json", nil, &state)
 	if statusIs(err, 404) {
@@ -77,7 +85,7 @@ func (r *DockerRunner) cleanupInitializer(ctx context.Context, rec Record) error
 		return err
 	}
 	labels := r.labels(rec, true)
-	labels["pogo.web.role"] = "volume-init"
+	labels["pogo.web.role"] = role
 	if !matchLabels(state.Config.Labels, labels) {
 		return Fail("PERMISSION_DENIED", "volume initializer identity mismatch")
 	}

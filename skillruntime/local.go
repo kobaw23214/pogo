@@ -55,16 +55,26 @@ func (s *Service) ExecutionStatus() ExecutionStatus {
 	case p.issue != nil:
 		out.Issue, out.IssueCode = p.issue.Message, p.issue.Code
 	default:
-		out.IssueCode, out.Issue = "EXECUTOR_REQUIRED", "Skill 执行环境尚未配置；可先安装 Skill 和保存草稿"
+		out.IssueCode, out.Issue = "EXECUTOR_REQUIRED", "技能执行环境尚未配置，请先配置服务器的执行环境"
 	}
 	return out
 }
 
 func (s *Service) selectionProfile(l core.Limits) (string, error) {
 	if e, ok := s.Executor.(*LocalExecutor); ok && e.memoryBudgetMiB > 0 && l.MemoryMiB > e.memoryBudgetMiB {
-		return "", fmt.Errorf("Skill 声明需要 %d MiB 内存，当前容器为分析预留的预算为 %d MiB；请提高 POGO_MEMORY_LIMIT 后重启", l.MemoryMiB, e.memoryBudgetMiB)
+		return "", &MemoryBudgetError{Required: l.MemoryMiB, Available: e.memoryBudgetMiB}
 	}
 	return LocalProfile, hostCeiling(LocalProfile, l)
+}
+
+// MemoryBudgetError can be fixed by deployment configuration, without changing
+// the Skill. Keep its diagnostic identical to the selection planner's message.
+type MemoryBudgetError struct {
+	Required, Available int
+}
+
+func (e *MemoryBudgetError) Error() string {
+	return fmt.Sprintf("技能声明需要 %d MiB 内存，当前容器为分析预留的预算为 %d MiB；请提高 POGO_MEMORY_LIMIT 后重启", e.Required, e.Available)
 }
 
 func (s *Service) checkExecutionProfile(profile string) error {

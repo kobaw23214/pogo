@@ -28,6 +28,6 @@ const warning = computed(() => messages.value.length > 0 || platforms.value.mism
 </template>
 
 <style scoped>
-.execution-notice{margin:12px 0;padding:12px 14px;border-radius:8px;background:var(--el-fill-color-lighter);color:var(--el-text-color-secondary);font-size:12px;line-height:1.8;overflow-wrap:anywhere}.execution-notice.warning{background:var(--el-color-warning-light-9);color:var(--el-text-color-regular)}.execution-notice p{margin:0}.execution-notice ul{margin:6px 0 0;padding-left:20px}
+.execution-notice{margin:12px 0;padding:12px 14px;border-radius:var(--pg-radius-control);background:var(--el-fill-color-lighter);color:var(--el-text-color-secondary);font-size:0.75rem;line-height:1.8;overflow-wrap:anywhere}.execution-notice.warning{background:var(--el-color-warning-light-9);color:var(--el-text-color-regular)}.execution-notice p{margin:0}.execution-notice ul{margin:6px 0 0;padding-left:20px}
 .execution-notice details{margin-top:6px}.execution-notice summary{cursor:pointer}.execution-notice pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0;font:inherit}
 </style>

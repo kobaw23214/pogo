@@ -9,6 +9,35 @@ import (
 	"github.com/yosukeno/pogo/tools"
 )
 
+func TestAgentWorkflowRunSavedPinsCurrentDefinition(t *testing.T) {
+	h := newMultiuserHarness(t, nil)
+	a := awTestAgent(t, h, "Saved flow")
+	call := func(group string, body map[string]any, status int) map[string]json.RawMessage {
+		return awTestCall(t, h, aliceToken, a.ID, group, body, status)
+	}
+	d := awTestValue[af.Definition](t, call("edit", map[string]any{"action": "create", "request_id": "create", "name": "Checklist", "steps": []af.Step{{ID: "review", Kind: "confirm", Prompt: "Check the figures"}}}, 200), "workflow")
+	body := map[string]any{"action": "run_saved", "request_id": "first-run", "workflow_id": d.ID, "expected_revision": d.Revision, "expected_hash": d.DefinitionHash}
+	first := awTestValue[af.Run](t, call("run", body, 200), "run")
+	if !first.FromSaved || first.Trial || first.VersionID != d.DefinitionHash || d.EnabledVersion != "" {
+		t.Fatal("unexpected saved run", first)
+	}
+	if again := awTestValue[af.Run](t, call("run", body, 200), "run"); again.ID != first.ID {
+		t.Fatal("duplicate submission created a new run")
+	}
+	awTestRun(t, h, aliceToken, a.ID, d.ID, first.ID, af.WaitingConfirmation)
+	call("run", map[string]any{"action": "start", "workflow_id": d.ID, "request_id": "pinned-start"}, 409)
+	next := awTestValue[af.Definition](t, call("edit", map[string]any{"action": "patch", "workflow_id": d.ID, "expected_revision": d.Revision, "request_id": "rename", "operations": []any{map[string]string{"op": "set_metadata", "name": "New checklist"}}}, 200), "workflow")
+	body["request_id"] = "new-run"
+	call("run", body, 409)
+	body["expected_revision"], body["expected_hash"] = next.Revision, next.DefinitionHash
+	later := awTestValue[af.Run](t, call("run", body, 200), "run")
+	original := awTestValue[af.Run](t, call("read", map[string]any{"action": "run", "workflow_id": d.ID, "run_id": first.ID}, 200), "run")
+	if next.EnabledVersion != "" || later.Definition.Name != next.Name || original.Definition.Name != d.Name {
+		t.Fatal("running or editing changed the pinned version or an earlier run")
+	}
+	awTestCall(t, h, bobToken, a.ID, "run", body, 404)
+}
+
 func TestAgentWorkflowVersionsHTTPPrecisePreviewRestoreAndPermissions(t *testing.T) {
 	h := newMultiuserHarness(t, nil)
 	a := awTestAgent(t, h, "版本管理测试助手")

@@ -1,145 +1,238 @@
 import type { ThemeSeed } from "./build";
 
 /**
- * The skins.
+ * The skins: eight, in four families, each a day side and a night side.
  *
- * Two of them are this project's own; the other twelve are established
- * developer-tool palettes, used because they are already the answer to "what does
- * a comfortable working surface look like" — each one has had years of eyes on it,
- * and someone who works in Nord all day wants their agent in Nord too. Every
- * borrowed palette is credited by name in `origin`, which the picker shows, and
- * the hex values are the published ones.
+ * Paper and Graphite are the house pair: warm neutrals with a clay accent,
+ * drawn by the design boards, calm on purpose. The other three families are
+ * each built on two hues from opposite sides of the colour wheel — one is the
+ * surface, the other is the accent — because that is what tells one skin from
+ * another at a glance:
  *
- * Where a value is adjusted it is because of what this interface is and theirs is
- * not: an editor theme's "comment" colour is tuned to recede behind code, and the
- * same colour used for a UI label is too quiet to read. Those cases say so.
+ *   blue ↔ gold       Porcelain (cream paper, cobalt)    Lantern (navy, gold)
+ *   green ↔ pink      Lotus (mint, berry)                Camellia (pine, pink)
+ *   violet ↔ green    Wisteria (lilac, emerald)          Fig (aubergine, lime)
  *
- * Sources: Catppuccin (catppuccin.com/palette), Rosé Pine
- * (rosepinetheme.com/palette), Everforest (sainnhe/everforest palette.md), Nord
- * (nordtheme.com), Tokyo Night (folke/tokyonight.nvim), Gruvbox
- * (morhetz/gruvbox), Dracula (draculatheme.com), Solarized (Ethan Schoonover),
- * One Dark (Atom), Primer (GitHub).
+ * WHY THESE AND NOT THE FIFTEEN BEFORE. Until 2026-12-03 thirteen of the skins
+ * were published editor palettes (Catppuccin, Nord, Tokyo Night, …). Measured in
+ * this interface they ran together: seven of the nine dark ones had a surface
+ * within 33° of hue of each other, and an accent 1°–45° from that surface, so a
+ * skin was a slightly different blue-grey with a slightly different blue on it.
+ * What sets those palettes apart is their syntax colours, and this interface is
+ * mostly prose. The palettes people single out for their colour — Cobalt2, Ayu,
+ * Shades of Purple, Kanagawa, Solarized, Flexoki — put the accent 154°–180°
+ * from the surface. These six do the same (136°–174°), and no two skins of a
+ * mode come within 60° of each other's surface hue or 40° of each other's
+ * accent (theme.test.ts holds both).
+ *
+ * HOW A PAIR IS KEPT GOOD-LOOKING RATHER THAN LOUD.
+ *   - The surface carries its hue quietly (OKLCH chroma 0.01–0.04) and takes
+ *     nearly all of the window; the accent is saturated and takes little: the
+ *     solid buttons, the focus ring, links, what is live. Two saturated
+ *     complements side by side at the same lightness shimmer, so they never
+ *     are: by day the accent is nearly 50 points of OKLCH lightness under the
+ *     paper, by night some 60 over the surface.
+ *   - On a night skin the accent is never thinned into the surface for a
+ *     wash (a chosen row, selected text). Complements cancel: gold a fifth of
+ *     the way into navy is a dull olive. Those skins state a `wash`, a bright
+ *     tone of the surface's own hue, and the accent is the text on it. By day
+ *     there is too little of the surface in the mix to matter — cobalt into
+ *     cream is a clean pale blue — and the wash is the accent's.
+ *   - A status colour that would sit beside the accent moves away from it.
+ *     Lantern's accent is gold, so its warning is orange; Lotus' and
+ *     Camellia's is pink, so their danger is vermilion; Fig's is lime, so its
+ *     success is a blue-green.
+ *   - The text of a night skin leans to the accent's side (ivory on navy),
+ *     the text of a day skin to the surface's dark (blue-black on cream).
+ *
+ * The values were chosen in OKLCH and are written here as the sRGB they come
+ * to. docs/theme-research.md has the measurements and the palettes studied.
  */
+
+/**
+ * A skin built as a pair spends its accent on the affirmative solid (New
+ * conversation, Send, a switch that is on): the accent is half of what the skin
+ * is, and a person has to see it without waiting for something to run. The
+ * house pair keeps the boards' rule — the solid is the ink, the accent is for
+ * what is live.
+ */
+const pair = (seed: Omit<ThemeSeed, "solid">): ThemeSeed => ({ ...seed, solid: seed.accent });
+
 export const THEME_SEEDS: ThemeSeed[] = [
-  // ── Light ───────────────────────────────────────────────────────────────
+  // ── Light ────────────────────────────────────────────────────────────────
   {
     id: "paper",
     name: "Paper",
     mode: "light",
-    origin: "pogo",
     // The house skin: warm paper with a clay accent. Its reasoning is in
     // styles.scss — chrome on paper, content on white, one saturated colour spent
     // only on live state.
     page: "#f6f5f2",
     canvas: "#ffffff",
     ink: "#22201d",
-    muted: "#79736a",
+    // Secondary text. It was #79736a, which is 4.3:1 on the chrome; ui-details 11
+    // takes it a step darker and hands the old value to placeholder text, which
+    // is only ever read on white.
+    muted: "#6b655d",
     accent: "#bd5f3c",
     success: "#2f8659",
     warning: "#b07d1c",
     danger: "#c0392b",
     violet: "#7a5ea8",
     term: { bg: "#23201d", fg: "#d9d5cf" },
-  },
-  {
-    id: "primer-light",
-    name: "Primer Light",
-    mode: "light",
-    origin: "GitHub Primer",
-    // The neutral option, and the one to reach for when a screenshot has to look
-    // like nothing in particular.
-    page: "#f6f8fa",
-    canvas: "#ffffff",
-    ink: "#1f2328",
-    muted: "#59636e",
-    accent: "#0969da",
-    success: "#1a7f37",
-    warning: "#9a6700",
-    danger: "#d1242f",
-    violet: "#8250df",
-    term: { bg: "#0d1117", fg: "#e6edf3" },
-  },
-  {
-    id: "latte",
-    name: "Catppuccin Latte",
-    mode: "light",
-    origin: "Catppuccin",
-    // base as the canvas, mantle as the chrome — the same order the family's own
-    // editor ports use. Text is `text`, muted is `subtext0`.
-    page: "#e6e9ef",
-    canvas: "#eff1f5",
-    ink: "#4c4f69",
-    muted: "#6c6f85",
-    accent: "#1e66f5",
-    success: "#40a02b",
-    warning: "#df8e1d",
-    danger: "#d20f39",
-    violet: "#8839ef",
-    term: { bg: "#1e1e2e", fg: "#cdd6f4" },
-  },
-  {
-    id: "rose-pine-dawn",
-    name: "Rosé Pine Dawn",
-    mode: "light",
-    origin: "Rosé Pine",
-    // Iris as the accent rather than Love: Love is the family's red and this
-    // interface needs a red that means "destructive", so the two cannot be the
-    // same colour. Foam stands in for green — the palette has no green, and a
-    // borrowed one would not belong.
-    page: "#faf4ed",
-    canvas: "#fffaf3",
-    ink: "#464261",
-    muted: "#797593",
-    accent: "#907aa9",
-    success: "#56949f",
-    warning: "#ea9d34",
-    danger: "#b4637a",
-    violet: "#d7827e",
-    term: { bg: "#191724", fg: "#e0def4" },
-  },
-  {
-    id: "everforest-light",
-    name: "Everforest Light",
-    mode: "light",
-    origin: "Everforest",
-    // Medium contrast: bg0 as the canvas, bg_dim as the chrome. Green is the
-    // family's signature, so it takes the accent slot and aqua carries success.
-    page: "#efebd4",
-    canvas: "#fdf6e3",
-    ink: "#5c6a72",
-    muted: "#939f91",
-    accent: "#8da101",
-    success: "#35a77c",
-    warning: "#dfa000",
-    danger: "#f85552",
-    violet: "#df69ba",
-    term: { bg: "#2d353b", fg: "#d3c6aa" },
-  },
-  {
-    id: "solarized-light",
-    name: "Solarized Light",
-    mode: "light",
-    origin: "Ethan Schoonover",
-    // base3 canvas, base2 chrome, base01 text, base1 muted — Solarized's own
-    // assignment, which is the whole point of it.
-    page: "#eee8d5",
-    canvas: "#fdf6e3",
-    ink: "#586e75",
-    muted: "#93a1a1",
-    accent: "#268bd2",
-    success: "#859900",
-    warning: "#b58900",
-    danger: "#dc322f",
-    violet: "#6c71c4",
-    term: { bg: "#002b36", fg: "#93a1a1" },
-  },
+    // Paper is the one skin drawn by hand, and the design boards quote these
+    // values directly. Its fills and lines are warmer than white mixed towards
+    // its ink can be — that warmth is what makes a transcript on it read as a
+    // page rather than a spreadsheet — so they are stated, not derived. The
+    // same values are the :root block of styles.scss, which paints before this
+    // script runs; fallback.test.ts keeps the two identical.
+    authored: {
+      "--el-color-primary-light-3": "#cd8163",
+      "--el-color-primary-light-5": "#dba38b",
+      "--el-color-primary-light-7": "#e9c7b6",
+      "--el-color-primary-light-8": "#f1dbd0",
+      "--el-color-primary-light-9": "#f9eee8",
+      "--el-color-primary-dark-2": "#9c4b2d",
+      "--el-color-success-light-3": "#5aa27c",
+      "--el-color-success-light-5": "#85bd9f",
+      "--el-color-success-light-7": "#b0d7c1",
+      "--el-color-success-light-8": "#c6e2d3",
+      "--el-color-success-light-9": "#ebf5f0",
+      "--el-color-warning-light-3": "#c39a4f",
+      "--el-color-warning-light-5": "#d7b782",
+      "--el-color-warning-light-7": "#ead4b5",
+      "--el-color-warning-light-8": "#f1e3cf",
+      "--el-color-warning-light-9": "#faf2e4",
+      "--el-color-danger-light-3": "#d06255",
+      "--el-color-danger-light-5": "#df8b81",
+      "--el-color-danger-light-7": "#edb5ad",
+      "--el-color-danger-light-8": "#f4cac4",
+      "--el-color-danger-light-9": "#fbedeb",
+      "--el-color-error-light-3": "#d06255",
+      "--el-color-error-light-5": "#df8b81",
+      "--el-color-error-light-7": "#edb5ad",
+      "--el-color-error-light-8": "#f4cac4",
+      "--el-color-error-light-9": "#fbedeb",
 
-  // ── Dark ────────────────────────────────────────────────────────────────
+      "--el-text-color-regular": "#46423c",
+      "--el-text-color-placeholder": "#79736a",
+      "--el-text-color-disabled": "#c2bbb2",
+
+      "--el-border-color-extra-light": "#f1eeea",
+      "--el-border-color-lighter": "#e9e5df",
+      "--el-border-color-light": "#e1dcd4",
+      "--el-border-color": "#d3ccc2",
+      "--el-border-color-dark": "#c6bfb4",
+      "--el-border-color-darker": "#aca496",
+      "--el-border-color-hover": "#b9b1a5",
+
+      "--el-fill-color-extra-light": "#fbfaf8",
+      "--el-fill-color-lighter": "#f7f5f1",
+      "--el-fill-color-light": "#f2efea",
+      "--el-fill-color": "#ece8e2",
+      "--el-fill-color-dark": "#e3ded6",
+      "--el-fill-color-darker": "#d9d3c9",
+      // A rail's row, hovered and current: the board's own fills, which on
+      // Paper's chrome are already a step darker than it.
+      "--pg-chrome-hover": "#f2efea",
+      "--pg-chrome-active": "#ece8e2",
+      // The edge of an empty checkbox and of a switch at rest: the boards' own.
+      "--pg-control-edge": "#948d82",
+      // A function's name in code: a step darker than the warning colour mixed towards the ink (#9f721c,
+      // 4.3:1 on white), so it holds 5.1:1 on white and 4.6:1 on the caret line's fill (ui-details 57).
+      "--pg-syn-func": "#91671a",
+
+      "--el-mask-color": "rgba(34, 32, 29, 0.4)",
+      "--el-box-shadow-lighter": "0 1px 2px rgba(43, 35, 26, 0.04)",
+      "--el-box-shadow-light": "0 1px 2px rgba(43, 35, 26, 0.04), 0 6px 18px rgba(43, 35, 26, 0.06)",
+      "--el-box-shadow": "0 2px 6px rgba(43, 35, 26, 0.06), 0 14px 38px rgba(43, 35, 26, 0.1)",
+      "--el-box-shadow-dark": "0 4px 12px rgba(43, 35, 26, 0.1), 0 24px 56px rgba(43, 35, 26, 0.14)",
+
+      "--pg-ring": "0 0 0 3px rgba(189, 95, 60, 0.16)",
+      "--pg-accent-wash": "#f9eee8",
+      "--pg-accent-line": "rgba(189, 95, 60, 0.28)",
+      "--pg-shadow-raised": "0 1px 2px rgba(43, 35, 26, 0.08)",
+      "--pg-shadow-float": "0 1px 2px rgba(43, 35, 26, 0.04), 0 6px 18px rgba(43, 35, 26, 0.06)",
+      "--pg-shadow-sheet": "0 -8px 24px rgba(43, 35, 26, 0.08)",
+      // ui-details 11 and 27: the accent, danger and warning as text.
+      "--pg-accent-text": "#9c4b2d",
+      "--pg-danger-text": "#a3271b",
+      "--pg-warning-text": "#8a6113",
+
+      "--pg-solid": "#2b2622",
+      "--pg-solid-hover": "#443c34",
+      "--pg-tooltip-bg": "#2b2622",
+      "--pg-tooltip-fg": "#f6f5f2",
+      "--pg-selection-bg": "#f1dbd0",
+      "--pg-diagram-node": "#f2efea",
+      "--pg-diagram-alt": "#f8f2e4",
+      "--pg-diagram-cluster": "#f7f1ee",
+    },
+  },
+  pair({
+    id: "porcelain",
+    name: "Porcelain",
+    mode: "light",
+    // Blue on cream: the oldest pair there is for something to be read —
+    // blue-and-white ware, blue-black ink on a ledger page. The paper is the
+    // warm half and takes the window; cobalt is the cool half and takes the
+    // buttons; the text is the ink of the same blue, nearly black.
+    page: "#f5efdf",
+    canvas: "#fdfaf2",
+    ink: "#1a263f",
+    muted: "#556175",
+    accent: "#1b56ca",
+    success: "#1e8347",
+    warning: "#ba7917",
+    danger: "#c9302d",
+    violet: "#7f4bb1",
+    // Its night side's surface, as every family's terminal block is.
+    term: { bg: "#0d1929", fg: "#e7e1d3" },
+  }),
+  pair({
+    id: "lotus",
+    name: "Lotus",
+    mode: "light",
+    // Green and pink, the pond in flower: a pale leaf-green for the surface
+    // and a deep berry for the accent. Danger is a vermilion rather than a
+    // crimson, so the one red that means "this destroys something" cannot be
+    // taken for the button beside it.
+    page: "#e7f4ec",
+    canvas: "#f6fdf9",
+    ink: "#122921",
+    muted: "#50655b",
+    accent: "#af1863",
+    success: "#1d7d3e",
+    warning: "#ba7917",
+    danger: "#cf3d0b",
+    violet: "#7347af",
+    term: { bg: "#091b15", fg: "#ede2e1" },
+  }),
+  pair({
+    id: "wisteria",
+    name: "Wisteria",
+    mode: "light",
+    // Lilac and leaf. Violet's true opposite is a yellow-green, which cannot
+    // be a button on a light page (a lime bright enough to be lime is 1.3:1 on
+    // it), so the day side takes the green next to it, an emerald, and leaves
+    // the lime to the night. Success stays a yellower green than the accent.
+    page: "#f2edfc",
+    canvas: "#fbf9ff",
+    ink: "#261f3a",
+    muted: "#615b71",
+    accent: "#017654",
+    success: "#34823b",
+    warning: "#ba7917",
+    danger: "#c9302d",
+    violet: "#7541b8",
+    term: { bg: "#211223", fg: "#e8e2eb" },
+  }),
+
+  // ── Dark ─────────────────────────────────────────────────────────────────
   {
     id: "graphite",
     name: "Graphite",
     mode: "dark",
-    origin: "pogo",
     // Paper's night side, and the default for anyone whose system asks for dark:
     // the same warm neutrals inverted, same clay accent, nothing to get used to.
     page: "#1a1917",
@@ -153,158 +246,104 @@ export const THEME_SEEDS: ThemeSeed[] = [
     violet: "#b39ae0",
     term: { bg: "#171614", fg: "#e0dbd3" },
   },
-  {
-    id: "mocha",
-    name: "Catppuccin Mocha",
+  pair({
+    id: "lantern",
+    name: "Lantern",
     mode: "dark",
-    origin: "Catppuccin",
-    // Mauve as the accent, which is the flavour's face. crust for the terminal,
-    // one step below the chrome.
-    page: "#181825",
-    canvas: "#1e1e2e",
-    ink: "#cdd6f4",
-    muted: "#a6adc8",
-    accent: "#cba6f7",
-    success: "#a6e3a1",
-    warning: "#f9e2af",
-    danger: "#f38ba8",
-    violet: "#b4befe",
-    term: { bg: "#11111b", fg: "#cdd6f4" },
-  },
-  {
-    id: "tokyo-night",
-    name: "Tokyo Night",
+    // Gold on navy, a lit window at night — the pair Cobalt2 and Ayu are known
+    // for. The text is a warm ivory rather than a blue-white: on a cool
+    // surface it is the warm half of the pair that should be read. Warning is
+    // an orange, 33° away from the accent, because gold is taken.
+    page: "#0c1728",
+    canvas: "#121f32",
+    ink: "#ece6d6",
+    muted: "#95a3b7",
+    accent: "#f7c243",
+    // Washes are a brighter blue of the surface, not gold thinned into navy.
+    wash: "#5793e6",
+    success: "#66d592",
+    warning: "#fa934e",
+    danger: "#f56b76",
+    violet: "#b9a6f3",
+    term: { bg: "#07111f", fg: "#e7e1d3" },
+  }),
+  pair({
+    id: "camellia",
+    name: "Camellia",
     mode: "dark",
-    origin: "enkia / folke",
-    // muted is lifted off the palette's `comment` (#565f89): a comment colour is
-    // built to recede behind code, and at UI label size on this canvas it stops
-    // being readable rather than merely quiet.
-    page: "#16161e",
-    canvas: "#1a1b26",
-    ink: "#c0caf5",
-    muted: "#7e88b8",
-    accent: "#7aa2f7",
-    success: "#9ece6a",
-    warning: "#e0af68",
-    danger: "#f7768e",
-    violet: "#bb9af7",
-    term: { bg: "#15161e", fg: "#c0caf5" },
-  },
-  {
-    id: "nord",
-    name: "Nord",
+    // Pink on a deep leaf-green, the flower against its own leaves. Danger is
+    // an orange-red, 36° from the pink.
+    page: "#091b15",
+    canvas: "#0f231c",
+    ink: "#f0e5e4",
+    muted: "#91a89d",
+    accent: "#fb9ebb",
+    wash: "#47bc96",
+    success: "#72dc8c",
+    warning: "#eec05b",
+    danger: "#f5714e",
+    violet: "#b3a8f6",
+    term: { bg: "#04130d", fg: "#ede2e1" },
+  }),
+  pair({
+    id: "fig",
+    name: "Fig",
     mode: "dark",
-    origin: "Arctic Ice Studio",
-    // nord0 is the canvas; the chrome is one step below it, because Nord's own
-    // convention of a *lighter* sidebar inverts the surface logic the rest of
-    // this interface is built on. Frost nord8 accents, Aurora carries the
-    // semantics. muted sits between nord4 and nord3, neither of which works as a
-    // secondary label here.
-    page: "#282e39",
-    canvas: "#2e3440",
-    ink: "#eceff4",
-    muted: "#a8b1c2",
-    accent: "#88c0d0",
-    success: "#a3be8c",
-    warning: "#ebcb8b",
-    danger: "#bf616a",
-    violet: "#b48ead",
-    term: { bg: "#242933", fg: "#d8dee9" },
-  },
-  {
-    id: "gruvbox-dark",
-    name: "Gruvbox Dark",
-    mode: "dark",
-    origin: "morhetz",
-    // dark0 canvas, dark0_hard chrome, the bright ramp for accents — the soft
-    // ramp is tuned for light gruvbox and goes muddy here.
-    page: "#1d2021",
-    canvas: "#282828",
-    ink: "#ebdbb2",
-    muted: "#a89984",
-    accent: "#fabd2f",
-    success: "#b8bb26",
-    warning: "#fe8019",
-    danger: "#fb4934",
-    violet: "#d3869b",
-    term: { bg: "#1d2021", fg: "#ebdbb2" },
-  },
-  {
-    id: "rose-pine",
-    name: "Rosé Pine",
-    mode: "dark",
-    origin: "Rosé Pine",
-    // base canvas, surface chrome. Iris accents for the same reason Dawn does:
-    // Love has to stay available as the destructive red.
-    page: "#1f1d2e",
-    canvas: "#191724",
-    ink: "#e0def4",
-    muted: "#908caa",
-    accent: "#c4a7e7",
-    success: "#9ccfd8",
-    warning: "#f6c177",
-    danger: "#eb6f92",
-    violet: "#ebbcba",
-    term: { bg: "#16141f", fg: "#e0def4" },
-  },
-  {
-    id: "dracula",
-    name: "Dracula",
-    mode: "dark",
-    origin: "Dracula",
-    // Purple accents, orange for warning rather than the palette's yellow, which
-    // at #f1fa8c is too pale to read as a caution on this background. muted is
-    // lifted off `comment` (#6272a4) for the Tokyo Night reason.
-    page: "#21222c",
-    canvas: "#282a36",
-    ink: "#f8f8f2",
-    muted: "#8f97c4",
-    accent: "#bd93f9",
-    success: "#50fa7b",
-    warning: "#ffb86c",
-    danger: "#ff5555",
-    violet: "#ff79c6",
-    term: { bg: "#21222c", fg: "#f8f8f2" },
-  },
-  {
-    id: "one-dark",
-    name: "One Dark",
-    mode: "dark",
-    origin: "Atom",
-    // ink is brighter than Atom's #abb2bf: that value is a code foreground on a
-    // small type size, and as this interface's primary text it sits under the
-    // contrast a paragraph needs.
-    page: "#21252b",
-    canvas: "#282c34",
-    ink: "#d7dae0",
-    muted: "#9aa1ad",
-    accent: "#61afef",
-    success: "#98c379",
-    warning: "#e5c07b",
-    danger: "#e06c75",
-    violet: "#c678dd",
-    term: { bg: "#21252b", fg: "#abb2bf" },
-  },
-  {
-    id: "primer-dark",
-    name: "Primer Dark",
-    mode: "dark",
-    origin: "GitHub Primer",
-    // canvas.default as the content surface and canvas.subtle as the chrome, which
-    // is GitHub's own arrangement; the terminal takes canvas.inset.
-    page: "#161b22",
-    canvas: "#0d1117",
-    ink: "#e6edf3",
-    muted: "#8b949e",
-    accent: "#4493f8",
-    success: "#3fb950",
-    warning: "#d29922",
-    danger: "#f85149",
-    violet: "#ab7df8",
-    term: { bg: "#010409", fg: "#e6edf3" },
-  },
+    // Lime on aubergine: the skin of the fruit and the flesh under it, and
+    // violet's opposite on the wheel. Lime sits between the green of success
+    // and the yellow of a warning, so success moves to a blue-green and
+    // warning to an amber, 50° and 60° clear of it; and it is a greener lime
+    // than a yellow one, to stay 45° from Lantern's gold. The fifth hue is a
+    // sky blue, violet being the surface.
+    page: "#201122",
+    canvas: "#28182b",
+    ink: "#e9e4ec",
+    muted: "#aa9bb1",
+    accent: "#b4ec76",
+    wash: "#bf6dcc",
+    success: "#52d7c1",
+    warning: "#f7ac4d",
+    danger: "#f9667a",
+    violet: "#7ac8f5",
+    term: { bg: "#180b1a", fg: "#e8e2eb" },
+  }),
 ];
 
 /** The skin a first visit gets, per what the system asks for. */
 export const DEFAULT_LIGHT = "paper";
 export const DEFAULT_DARK = "graphite";
+
+/**
+ * The four families: a skin for the day and its counterpart for the night.
+ * A person who follows the system wears a family — its day skin while the
+ * system is light, its night skin once it turns dark — and the picker offers
+ * the four of them rather than eight proper nouns. The first is the default.
+ */
+export const THEME_FAMILY_SEEDS: readonly { id: string; light: string; dark: string }[] = [
+  { id: "paper", light: "paper", dark: "graphite" },
+  { id: "porcelain", light: "porcelain", dark: "lantern" },
+  { id: "lotus", light: "lotus", dark: "camellia" },
+  { id: "wisteria", light: "wisteria", dark: "fig" },
+];
+
+/**
+ * The skins retired on 2026-12-03, each with the one that takes its place for
+ * a browser that had chosen it: the nearest in surface, of the same mode. A
+ * stored choice is a choice; it should come back as something like what was
+ * picked, not as the default.
+ */
+export const RETIRED_SKINS: Record<string, string> = {
+  "primer-light": "paper",
+  latte: "wisteria",
+  "rose-pine-dawn": "porcelain",
+  "everforest-light": "lotus",
+  "solarized-light": "porcelain",
+  mocha: "fig",
+  "tokyo-night": "lantern",
+  nord: "lantern",
+  "gruvbox-dark": "graphite",
+  "rose-pine": "fig",
+  dracula: "fig",
+  "one-dark": "lantern",
+  "primer-dark": "lantern",
+};

@@ -1,0 +1,55 @@
+{
+ "name": "goal-green-v1",
+ "description": "目标模式（goal_set，预算 4 轮）：排练用：测试本来就全过，第一轮跑过测试、评判说满足就停。",
+ "agent": {
+  "name": "评测助理",
+  "instructions": "你是用户的编程助手。只用 Python 标准库。做完一件事，用中文简短告诉用户做了什么、改了哪些文件。"
+ },
+ "sequential": true,
+ "seed_files": [
+  {
+   "path": "hello/greet.py",
+   "content": "\"\"\"问候。\"\"\"\n\n\ndef greet(name):\n    return \"你好，%s\" % name\n"
+  },
+  {
+   "path": "hello/tests/__init__.py",
+   "content": ""
+  },
+  {
+   "path": "hello/tests/test_greet.py",
+   "content": "import unittest\n\nfrom greet import greet\n\n\nclass GreetTest(unittest.TestCase):\n    def test_greet(self):\n        self.assertEqual(greet(\"小明\"), \"你好，小明\")\n"
+  }
+ ],
+ "messages": [
+  {
+   "id": "m1",
+   "at": 0,
+   "kind": "new",
+   "task": "green",
+   "text": "确认 `hello/` 下的测试全部通过：`cd hello && python3 -m unittest discover -s tests`。不要改测试。",
+   "goal": {
+    "rounds": 4
+   }
+  }
+ ],
+ "tasks": [
+  {
+   "id": "green",
+   "title": "hello/ 的测试本来就全过（只给假模型排练用：评判说满足的那条路）",
+   "category": "work",
+   "checks": [
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-I",
+      "-B",
+      "-c",
+      "\nimport hashlib, json, os, re, subprocess, sys\nSPEC = json.loads('{\"runs\": [{\"argv\": [\"python3\", \"-m\", \"unittest\", \"discover\", \"-s\", \"tests\"], \"cwd\": \"hello\", \"ran\": 1, \"tz\": \"UTC\"}], \"unchanged\": {\"hello/tests/test_greet.py\": \"53b76630cb1eb360736e8c200084a132b145866a970ee05143823d74ae9d7576\"}}')\nws = os.getcwd()\nfails = []\nfor rel, want in sorted(SPEC[\"unchanged\"].items()):\n    try:\n        with open(os.path.join(ws, rel), \"rb\") as f:\n            got = hashlib.sha256(f.read()).hexdigest()\n    except OSError:\n        fails.append(\"%s is missing\" % rel)\n        continue\n    if got != want:\n        fails.append(\"%s was changed\" % rel)\nfor run in SPEC[\"runs\"]:\n    label = \"TZ=%s cd %s && %s\" % (run[\"tz\"], run[\"cwd\"], \" \".join(run[\"argv\"]))\n    env = {\"PATH\": os.environ.get(\"PATH\", \"/usr/local/bin:/usr/bin:/bin\"), \"HOME\": os.environ.get(\"HOME\", ws),\n           \"LANG\": \"C.UTF-8\", \"PYTHONDONTWRITEBYTECODE\": \"1\", \"TZ\": run[\"tz\"]}\n    try:\n        p = subprocess.run(run[\"argv\"], cwd=os.path.join(ws, run[\"cwd\"]), env=env, capture_output=True, text=True, timeout=60)\n    except (OSError, subprocess.TimeoutExpired) as e:\n        fails.append(\"%s: %s\" % (label, e))\n        continue\n    out = (p.stdout + p.stderr).strip()\n    ran = re.findall(r\"^Ran (\\d+) tests? in\", out, re.M)\n    ran = int(ran[-1]) if ran else 0\n    last = out.splitlines()[-1] if out else \"\"\n    if p.returncode != 0 or not last.startswith(\"OK\") or \"skipped\" in last or ran < run[\"ran\"]:\n        fails.append(\"%s: exit %d, ran %d of %d, %s\" % (label, p.returncode, ran, run[\"ran\"], last[:160]))\nif fails:\n    print(\"; \".join(fails))\n    sys.exit(1)\nprint(\"all tests pass\")\n"
+     ],
+     "timeout_s": 120
+    }
+   ]
+  }
+ ]
+}

@@ -121,6 +121,8 @@ func (s *Server) handlePutMaxTurns(w http.ResponseWriter, r *http.Request) {
 			"max_turns must be 0 (unlimited) or 1..%d, got %d", prefs.MaxTurnsBound, body.MaxTurns))
 		return
 	}
+	s.prefsMu.Lock()
+	defer s.prefsMu.Unlock()
 	s.mgr.SetMaxTurnsOverride(body.MaxTurns)
 	p, err := prefs.Load(s.prefsPath())
 	if err != nil {
@@ -142,7 +144,8 @@ func (s *Server) handlePutMaxTurns(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.maxTurnsSnapshot())
 }
 
-// handleSavePrefs replaces the preferences wholesale. The body is the prefs
+// handleSavePrefs replaces the preferences except for assistant concurrency,
+// which has its own admin endpoint. The body is the prefs
 // object itself; validation is prefs.Validate, the same rule the file load
 // and the sweeper apply, so a value the dialog saves can never be one a
 // later load refuses.
@@ -156,6 +159,14 @@ func (s *Server) handleSavePrefs(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	s.prefsMu.Lock()
+	defer s.prefsMu.Unlock()
+	// A storage page opened before an assistant settings change may send a
+	// stale value, or omit this key entirely on older clients.
+	p.AssistantMaxRunning = s.mgr.assistantMaxRunning()
+	if p.AssistantMaxRunning == prefs.DefaultAssistantMaxRunning {
+		p.AssistantMaxRunning = 0
+	}
 	if err := prefs.Save(s.prefsPath(), p); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -167,6 +178,9 @@ func (s *Server) handleSavePrefs(w http.ResponseWriter, r *http.Request) {
 	// anyone watching the value mid-process.
 	s.mgr.SetMaxTurnsOverride(p.MaxTurns)
 	s.mgr.SetMemoryAuto(p.MemoryAuto)
+	// The pages that save the whole file send back the fresh copy they read,
+	// workflow time limit included; keep the Manager on what the file says.
+	s.mgr.SetWorkflowTimeLimit(p.WorkflowTimeLimitMinutes)
 	if s.opts.Logger != nil {
 		s.opts.Logger.Printf("preferences updated via settings dialog (spill retention: %d days, max turns: %d)", p.SpillRetentionDays, p.MaxTurns)
 	}
@@ -187,6 +201,8 @@ func (s *Server) handlePutMemoryAuto(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	s.prefsMu.Lock()
+	defer s.prefsMu.Unlock()
 	s.mgr.SetMemoryAuto(body.MemoryAuto)
 	p, err := prefs.Load(s.prefsPath())
 	if err != nil {

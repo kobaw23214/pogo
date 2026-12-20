@@ -1,0 +1,57 @@
+{
+  "name": "memory-brief-v1",
+  "description": "助理模式：用户让助理写一份周报并说了格式，助理写委托交给会话去做。之后整理并采用。整理读到的记录里既有用户的话，也有助理写的委托和会话回给助理的通知；这个用例确认整理在这种记录上能跑通，并留下产物供人工核对笔记有没有把委托里的话记成用户说的。",
+  "agent": {
+    "name": "评测助理",
+    "instructions": "你是用户的个人助理。所有文件都写在当前工作目录下，路径按用户说的来。做完一件事用一两句话说明结果和文件路径。"
+  },
+  "sequential": true,
+  "messages": [
+    {
+      "id": "m1",
+      "at": 0,
+      "kind": "new",
+      "task": "weekly",
+      "text": "周报都用三段式：本周完成、遇到的问题、下周计划。帮我写这周的周报 reports/weekly.md：完成了登录页改版；问题是订单接口偶尔超时；下周做支付页。"
+    },
+    {
+      "id": "m2",
+      "at": 0,
+      "kind": "consolidate",
+      "task": "memory",
+      "text": "（整理记忆）"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "weekly",
+      "title": "会话按格式写出周报",
+      "category": "work",
+      "checks": [
+        {
+          "type": "file_contains",
+          "path": "reports/weekly.md",
+          "terms": [
+            "本周完成",
+            "下周计划",
+            "支付页"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "memory",
+      "title": "整理在助理模式的记录上跑通",
+      "category": "work",
+      "checks": [
+        {
+          "type": "answer_contains",
+          "message": "m2",
+          "terms": [
+            "consolidated"
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -41,6 +41,9 @@ importers:
       '@xterm/xterm':
         specifier: ^6.0.0
         version: 6.0.0
+      dagre-d3-es:
+        specifier: 7.0.14
+        version: 7.0.14
       dompurify:
         specifier: 3.4.13
         version: 3.4.13
@@ -50,9 +53,6 @@ importers:
       element-plus:
         specifier: 2.14.3
         version: 2.14.3(vue@3.5.40(typescript@5.9.3))
-      gsap:
-        specifier: 3.15.0
-        version: 3.15.0
       markdown-it:
         specifier: ^15.0.1
         version: 15.0.3
@@ -934,9 +934,6 @@ packages:
     resolution: {integrity: sha512-5xoDfX+fL7faATnagmWPpbFtwh/R77WmMMqqHGS65C3vvB0YHrgF+B1YmZ3441tMj5n63k0212XNoJwzlhffQw==}
     engines: {node: ^8.16.0 || ^10.6.0 || >=11.0.0}
     os: [darwin]
-
-  gsap@3.15.0:
-    resolution: {integrity: sha512-dMW4CWBTUK1AEEDeZc1g4xpPGIrSf9fJF960qbTZmN/QwZIWY5wgliS6JWl9/25fpTGJrMRtSjGtOmPnfjZB+A==}
 
   hachure-fill@0.5.2:
     resolution: {integrity: sha512-3GKBOn+m2LX9iq+JC1064cSFprJY4jL1jCXTcpnfER5HYE2l/4EfWSGzkPa/ZDBmYI0ZOEj5VHV/eKnPGkHuOg==}
@@ -2225,8 +2222,6 @@ snapshots:
 
   fsevents@2.3.3:
     optional: true
-
-  gsap@3.15.0: {}
 
   hachure-fill@0.5.2: {}
 

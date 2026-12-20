@@ -11,6 +11,10 @@ type AnswerReviewStatus struct {
 	DurationMS int64  `json:"duration_ms,omitempty"`
 	Reason     string `json:"reason,omitempty"`
 	MessageID  string `json:"message_id,omitempty"`
+	// Places is how many sentences, list items or table rows of an answer
+	// that cites nothing restate what its run read, for a "missing" note.
+	// Zero on every other state, and on notes written before it was counted.
+	Places int `json:"places,omitempty"`
 }
 
 func (s *AnswerReviewStatus) Clone() *AnswerReviewStatus {

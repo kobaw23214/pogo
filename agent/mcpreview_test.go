@@ -13,7 +13,7 @@ func TestMCPEvidenceReviewIsBoundedAndPreservesCallsAndFinalAnswer(t *testing.T)
 	registry, _ := guideCatalog(t, caller)
 	client := &viewClient{}
 	gates := 0
-	a := New(Config{Client: client, Registry: registry, Citations: true,
+	a := newWithEvidence(Config{Client: client, Registry: registry, Citations: true,
 		Gate: gateFunc(func(GateRequest) GateDecision { gates++; return Allow }),
 	})
 	for run := 0; run < 2; run++ {

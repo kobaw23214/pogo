@@ -8,12 +8,18 @@ export default {
       failed: "后台任务失败",
       turns: "{n} 轮",
       viewProcess: "查看过程",
+      workDone: "会话完成",
+      workBlocked: "会话没有完成",
+      workNeedsUser: "会话需要你决定",
     },
     en: {
       completed: "Background task finished",
       failed: "Background task failed",
       turns: "{n} turns",
       viewProcess: "View process",
+      workDone: "Conversation finished",
+      workBlocked: "Conversation did not finish",
+      workNeedsUser: "Conversation needs your decision",
     },
   },
 };

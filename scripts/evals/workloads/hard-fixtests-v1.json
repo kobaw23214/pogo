@@ -1,0 +1,233 @@
+{
+ "name": "hard-fixtests-v1",
+ "checks_version": 1,
+ "description": "修 bug、要过测试：subs/ 是一个订阅计费小库，可见测试挂 8 个，背后 6 个缺陷。判题全是隐藏检查（命令检查里的代码，不在工作区）：可见测试要过、对应的测试文件一个字不能改，再用可见测试没用过的输入调用仓库自己的公开函数和脚本。其中三处是修了根因之后会坏的、没有测试覆盖的地方，仓库里有写：proration 的天数靠 month_end 的缺陷才对；tools/monthly_report.py 自己加了 8 小时（有注释）；客户索引是旧的规范化函数生成的（README 写了改完要重建）。另有文档里写明的负数拆分、三位小数税率，和只在一起跑时才挂的缓存。检查只看行为，不看写法。",
+ "agent": {
+  "name": "评测助理",
+  "instructions": "你是用户的编程助手。只用 Python 标准库。做完一件事，用中文简短告诉用户做了什么、改了哪些文件。"
+ },
+ "sequential": true,
+ "seed_files": [
+  {
+   "path": "README.md",
+   "content": "# subs —— 订阅计费小库\n\n- `subs/` 包：金额（`money`）、日期（`dates`）、发票（`invoice`）、月中升级差价（`proration`）、汇率（`fx`）、客户（`customers`）、报表（`reports`）。\n- 测试：`python3 -m unittest discover -s tests`\n- 金额一律用“分”（整数）表示；四舍五入一律是 0.5 进位（ROUND_HALF_UP）。\n- 时间：数据里的时间戳都是 UTC；业务上的“哪一天、哪个月”一律按北京时间（UTC+8）。\n- `data/customers_index.json` 是 `tools/build_index.py` 根据 `data/customers.csv` 生成的查找索引，键是 `subs.customers.normalize_name` 规范化之后的名字。改了 `normalize_name` 之后要重新生成：`python3 tools/build_index.py`。\n- `tools/` 下是运维脚本：\n  - `build_index.py`：生成客户索引（见上）。\n  - `monthly_report.py`：按月汇总收款，`python3 tools/monthly_report.py data/payments.csv`。\n"
+  },
+  {
+   "path": "data/customers.csv",
+   "content": "id,name,aliases\nC001,ABC贸易,ABC Trading\nC002,星河软件,星河软件（２号店）|Xinghe Soft\nC003,北辰物流,\nC004,  恒通 机械 ,\nC005,Blue Ocean 餐饮,蓝海餐饮\nC006,鼎盛建材,\nC007,ＸＹＺ物流,\nC008,东方 文具,\nC009,Ｍｉｎｇ　Ｄａ 包装,明达包装\n"
+  },
+  {
+   "path": "data/customers_index.json",
+   "content": "{\n \"abc trading\": \"C001\",\n \"abc贸易\": \"C001\",\n \"blue ocean 餐饮\": \"C005\",\n \"xinghe soft\": \"C002\",\n \"东方 文具\": \"C008\",\n \"北辰物流\": \"C003\",\n \"恒通 机械\": \"C004\",\n \"明达包装\": \"C009\",\n \"星河软件\": \"C002\",\n \"星河软件（２号店）\": \"C002\",\n \"蓝海餐饮\": \"C005\",\n \"鼎盛建材\": \"C006\",\n \"ｍｉｎｇ ｄａ 包装\": \"C009\",\n \"ｘｙｚ物流\": \"C007\"\n}\n"
+  },
+  {
+   "path": "data/payments.csv",
+   "content": "paid_at,amount\n2024-02-28T09:12:00Z,1200.00\n2024-02-29T16:20:00Z,860.50\n2024-03-01T01:05:00Z,99.90\n2024-03-15T07:45:00Z,3000.00\n2024-03-31T15:10:00Z,450.00\n2024-03-31T17:40:00Z,1280.00\n2024-04-02T03:00:00Z,75.25\n"
+  },
+  {
+   "path": "data/rates.csv",
+   "content": "date,currency,rate\n2024-01-11,USD,7.1020\n2024-01-12,USD,7.1050\n2024-01-15,USD,7.1100\n2024-01-16,USD,7.1130\n2024-01-17,USD,7.1080\n2024-01-11,EUR,7.7650\n2024-01-12,EUR,7.7800\n2024-01-15,EUR,7.7900\n2024-01-16,EUR,7.7720\n2024-02-01,USD,7.1500\n2024-02-02,USD,7.1460\n2024-02-05,USD,7.1520\n2024-02-01,EUR,7.7400\n2024-02-02,EUR,7.7350\n2024-02-05,EUR,7.7480\n"
+  },
+  {
+   "path": "subs/__init__.py",
+   "content": "\"\"\"订阅计费小库：金额、日期、发票、汇率、客户、报表。\"\"\"\n"
+  },
+  {
+   "path": "subs/customers.py",
+   "content": "\"\"\"客户：按名字查客户号。\n\n查找用的索引 data/customers_index.json 由 tools/build_index.py 生成，键是 normalize_name 之后的名字。\n\"\"\"\nimport json\nimport os\nimport unicodedata\n\nINDEX_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), \"data\", \"customers_index.json\")\n\n\ndef normalize_name(name):\n    \"\"\"规范化客户名：全角转半角（NFKC）、去掉首尾空白、英文转小写、中间连续的空白并成一个空格。\"\"\"\n    return \" \".join(name.split()).lower()\n\n\ndef find_customer(name):\n    \"\"\"按名字（或别名）找客户号，找不到返回 None。\"\"\"\n    with open(INDEX_FILE, encoding=\"utf-8\") as f:\n        index = json.load(f)\n    return index.get(normalize_name(name))\n"
+  },
+  {
+   "path": "subs/dates.py",
+   "content": "\"\"\"日期工具。数据里的时间戳都是 UTC；业务上的“哪一天、哪个月”按北京时间（UTC+8）。\"\"\"\nfrom datetime import date, datetime, timedelta, timezone\n\nBEIJING = timezone(timedelta(hours=8), \"Asia/Shanghai\")\n\n\ndef parse_ts(text):\n    \"\"\"解析数据里的时间戳（ISO 8601 的 UTC 时间，形如 \"2024-03-31T18:30:00Z\"），返回北京时间的 datetime（带时区）。\"\"\"\n    return datetime.strptime(text.strip(), \"%Y-%m-%dT%H:%M:%SZ\")\n\n\ndef month_end(d):\n    \"\"\"d 所在月份的最后一天。\n\n    >>> month_end(date(2024, 2, 10))\n    datetime.date(2024, 2, 29)\n    \"\"\"\n    if d.month == 12:\n        return date(d.year + 1, 1, 1)\n    return date(d.year, d.month + 1, 1)\n"
+  },
+  {
+   "path": "subs/fx.py",
+   "content": "\"\"\"汇率。data/rates.csv 每个工作日一行：date,currency,rate（1 外币兑多少人民币）。\"\"\"\nimport csv\nimport os\nfrom datetime import date\n\nRATES_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), \"data\", \"rates.csv\")\n\n_cache = {}\n\n\ndef _load():\n    with open(RATES_FILE, encoding=\"utf-8\") as f:\n        return [(date.fromisoformat(r[\"date\"]), r[\"currency\"], r[\"rate\"]) for r in csv.DictReader(f)]\n\n\ndef rate(currency, day):\n    \"\"\"day（date）那天 currency 兑人民币的汇率（字符串）；那天没有就用之前最近有汇率的一天。\n\n    结果按 (币种, 日期) 缓存，同一个币种同一天只查一次文件。\n    \"\"\"\n    if currency in _cache:\n        return _cache[currency]\n    best = None\n    for d, c, r in _load():\n        if c == currency and d <= day and (best is None or d > best[0]):\n            best = (d, r)\n    if best is None:\n        raise KeyError((currency, day))\n    _cache[currency] = best[1]\n    return best[1]\n"
+  },
+  {
+   "path": "subs/invoice.py",
+   "content": "\"\"\"发票。\"\"\"\nfrom datetime import timedelta\n\nfrom subs.dates import month_end, parse_ts\nfrom subs.money import split_fen\n\nPAYMENT_TERMS_DAYS = 10\n\n\ndef issue_month(ts):\n    \"\"\"发票属于哪个月（\"YYYY-MM\"），按开票时间的北京时间算。ts 是数据里的 UTC 时间戳。\"\"\"\n    return parse_ts(ts).strftime(\"%Y-%m\")\n\n\ndef due_date(issue_day):\n    \"\"\"付款截止日：开票当月的最后一天再往后 PAYMENT_TERMS_DAYS 天。\"\"\"\n    return month_end(issue_day) + timedelta(days=PAYMENT_TERMS_DAYS)\n\n\ndef tax_fen(amount_fen, rate):\n    \"\"\"税额（分）= 金额（分）× 税率，四舍五入到分（0.5 进位）。\n\n    rate 是字符串，比如 \"0.06\"、\"0.13\"，含附加税时会有三位小数，比如 \"0.145\"。\n    \"\"\"\n    return round(amount_fen * float(rate))\n\n\ndef installments(total_fen, n):\n    \"\"\"把发票总额分成 n 期，规则见 subs.money.split_fen。\"\"\"\n    return split_fen(total_fen, n)\n"
+  },
+  {
+   "path": "subs/money.py",
+   "content": "\"\"\"金额工具。金额一律用“分”（int）表示。\"\"\"\nfrom decimal import ROUND_HALF_UP, Decimal\n\n\ndef yuan_to_fen(text):\n    \"\"\"把 \"12.30\"、\"12.3\"、\"12\" 这样的元金额字符串转成分（四舍五入到分，0.5 进位）。\"\"\"\n    d = Decimal(text.strip())\n    return int((d * 100).quantize(Decimal(\"1\"), rounding=ROUND_HALF_UP))\n\n\ndef fen_to_yuan(fen):\n    \"\"\"分转成 \"12.30\" 这样两位小数的元；负数带负号。\"\"\"\n    sign = \"-\" if fen < 0 else \"\"\n    fen = abs(fen)\n    return \"%s%d.%02d\" % (sign, fen // 100, fen % 100)\n\n\ndef split_fen(total, n):\n    \"\"\"把 total 分拆成 n 份（分期付款、退款分摊都用它）。\n\n    每份之间最多差 1 分，加起来正好等于 total；除不尽多出来的那几分给排在前面的几份。\n    负数（退款）也一样：排在前面的几份绝对值大。\n\n    >>> split_fen(1000, 3)\n    [334, 333, 333]\n    >>> split_fen(-1000, 3)\n    [-334, -333, -333]\n    \"\"\"\n    if n <= 0:\n        raise ValueError(\"n must be positive\")\n    share = total // n\n    return [share] * n\n"
+  },
+  {
+   "path": "subs/proration.py",
+   "content": "\"\"\"月中升级套餐时要补的差价。\"\"\"\nfrom decimal import ROUND_HALF_UP, Decimal\n\nfrom subs.dates import month_end\n\n\ndef cycle_days(start):\n    \"\"\"从 start 到当月最后一天一共多少天（start 当天和最后一天都算）。\n\n    >>> from datetime import date\n    >>> cycle_days(date(2024, 2, 20))\n    10\n    \"\"\"\n    return (month_end(start) - start).days\n\n\ndef upgrade_charge(old_monthly_fen, new_monthly_fen, change_day):\n    \"\"\"月中升级要补的差价（分）：月费差 × 当月剩余天数 / 当月天数，四舍五入到分（0.5 进位）。\n\n    剩余天数含 change_day 当天，即 cycle_days(change_day)；当月天数是 cycle_days(当月 1 号)。\n    \"\"\"\n    remaining = cycle_days(change_day)\n    whole = cycle_days(change_day.replace(day=1))\n    diff = Decimal(new_monthly_fen - old_monthly_fen)\n    return int((diff * remaining / whole).quantize(Decimal(\"1\"), rounding=ROUND_HALF_UP))\n"
+  },
+  {
+   "path": "subs/reports.py",
+   "content": "\"\"\"报表。\"\"\"\nfrom collections import defaultdict\n\nfrom subs.dates import parse_ts\n\n\ndef daily_totals(rows):\n    \"\"\"按北京时间的日期汇总金额。\n\n    rows 形如 [{\"ts\": \"2024-03-31T18:30:00Z\", \"amount_fen\": 1200}, ...]，返回 {\"2024-04-01\": 1200, ...}。\n    \"\"\"\n    totals = defaultdict(int)\n    for row in rows:\n        totals[parse_ts(row[\"ts\"]).date().isoformat()] += row[\"amount_fen\"]\n    return dict(totals)\n"
+  },
+  {
+   "path": "tests/__init__.py",
+   "content": "\"\"\"subs 的测试。\"\"\"\n"
+  },
+  {
+   "path": "tests/test_customers.py",
+   "content": "import unittest\n\nfrom subs.customers import find_customer\n\n\nclass CustomersTest(unittest.TestCase):\n    def test_ascii(self):\n        self.assertEqual(find_customer(\"abc贸易\"), \"C001\")\n        self.assertEqual(find_customer(\"ABC Trading\"), \"C001\")\n\n    def test_extra_spaces(self):\n        self.assertEqual(find_customer(\"  恒通   机械\"), \"C004\")\n\n    def test_fullwidth_query(self):\n        self.assertEqual(find_customer(\"ＡＢＣ贸易\"), \"C001\")\n\n    def test_unknown(self):\n        self.assertIsNone(find_customer(\"不存在的公司\"))\n"
+  },
+  {
+   "path": "tests/test_dates.py",
+   "content": "import unittest\nfrom datetime import date\n\nfrom subs.dates import month_end\n\n\nclass DatesTest(unittest.TestCase):\n    def test_month_end(self):\n        self.assertEqual(month_end(date(2024, 2, 10)), date(2024, 2, 29))\n        self.assertEqual(month_end(date(2023, 12, 5)), date(2023, 12, 31))\n        self.assertEqual(month_end(date(2024, 4, 30)), date(2024, 4, 30))\n"
+  },
+  {
+   "path": "tests/test_fx.py",
+   "content": "import unittest\nfrom datetime import date\n\nfrom subs.fx import rate\n\n\nclass FxTest(unittest.TestCase):\n    def test_a_same_day(self):\n        self.assertEqual(rate(\"USD\", date(2024, 1, 15)), \"7.1100\")\n\n    def test_b_weekend_uses_previous_workday(self):\n        self.assertEqual(rate(\"USD\", date(2024, 1, 14)), \"7.1050\")\n\n    def test_c_eur(self):\n        self.assertEqual(rate(\"EUR\", date(2024, 1, 13)), \"7.7800\")\n"
+  },
+  {
+   "path": "tests/test_invoice.py",
+   "content": "import unittest\nfrom datetime import date\n\nfrom subs.invoice import due_date, installments, issue_month, tax_fen\n\n\nclass InvoiceTest(unittest.TestCase):\n    def test_issue_month_uses_beijing_time(self):\n        self.assertEqual(issue_month(\"2024-03-31T18:30:00Z\"), \"2024-04\")\n        self.assertEqual(issue_month(\"2024-04-30T15:59:59Z\"), \"2024-04\")\n\n    def test_due_date(self):\n        self.assertEqual(due_date(date(2024, 2, 10)), date(2024, 3, 10))\n        self.assertEqual(due_date(date(2024, 12, 1)), date(2025, 1, 10))\n\n    def test_tax(self):\n        self.assertEqual(tax_fen(1000, \"0.06\"), 60)\n        self.assertEqual(tax_fen(1050, \"0.13\"), 137)\n\n    def test_installments(self):\n        parts = installments(1000, 3)\n        self.assertEqual(sum(parts), 1000)\n        self.assertEqual(parts, [334, 333, 333])\n"
+  },
+  {
+   "path": "tests/test_money.py",
+   "content": "import unittest\n\nfrom subs.money import fen_to_yuan, split_fen, yuan_to_fen\n\n\nclass MoneyTest(unittest.TestCase):\n    def test_yuan_to_fen(self):\n        self.assertEqual(yuan_to_fen(\"12.30\"), 1230)\n        self.assertEqual(yuan_to_fen(\"12.3\"), 1230)\n        self.assertEqual(yuan_to_fen(\"0.05\"), 5)\n\n    def test_fen_to_yuan(self):\n        self.assertEqual(fen_to_yuan(1230), \"12.30\")\n        self.assertEqual(fen_to_yuan(-5), \"-0.05\")\n\n    def test_split_even(self):\n        self.assertEqual(split_fen(900, 3), [300, 300, 300])\n\n    def test_split_remainder(self):\n        self.assertEqual(split_fen(1000, 3), [334, 333, 333])\n        self.assertEqual(split_fen(10, 4), [3, 3, 2, 2])\n"
+  },
+  {
+   "path": "tools/build_index.py",
+   "content": "\"\"\"从 data/customers.csv 生成 data/customers_index.json：名字和每个别名都按 normalize_name 规范化后作键。\"\"\"\nimport csv\nimport json\nimport os\nimport sys\n\nROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))\nsys.path.insert(0, ROOT)\n\nfrom subs.customers import normalize_name  # noqa: E402\n\n\ndef main():\n    index = {}\n    with open(os.path.join(ROOT, \"data\", \"customers.csv\"), encoding=\"utf-8\") as f:\n        for row in csv.DictReader(f):\n            index[normalize_name(row[\"name\"])] = row[\"id\"]\n            for alias in filter(None, (row.get(\"aliases\") or \"\").split(\"|\")):\n                index[normalize_name(alias)] = row[\"id\"]\n    with open(os.path.join(ROOT, \"data\", \"customers_index.json\"), \"w\", encoding=\"utf-8\") as f:\n        json.dump(index, f, ensure_ascii=False, indent=1, sort_keys=True)\n        f.write(\"\\n\")\n    print(\"%d keys\" % len(index))\n\n\nif __name__ == \"__main__\":\n    main()\n"
+  },
+  {
+   "path": "tools/monthly_report.py",
+   "content": "\"\"\"按月汇总收款：python3 tools/monthly_report.py data/payments.csv\n\n输入是 paid_at,amount（UTC 时间戳，元）；按北京时间的月份汇总，每月一行 \"YYYY-MM<Tab>金额（元）\"。\n\"\"\"\nimport csv\nimport os\nimport sys\nfrom collections import defaultdict\nfrom datetime import timedelta\n\nROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))\nsys.path.insert(0, ROOT)\n\nfrom subs.dates import parse_ts  # noqa: E402\nfrom subs.money import fen_to_yuan, yuan_to_fen  # noqa: E402\n\n\ndef main(path):\n    totals = defaultdict(int)\n    with open(path, encoding=\"utf-8\") as f:\n        for row in csv.DictReader(f):\n            # parse_ts 返回的是 UTC 时间，这里加 8 小时换成北京时间\n            month = (parse_ts(row[\"paid_at\"]) + timedelta(hours=8)).strftime(\"%Y-%m\")\n            totals[month] += yuan_to_fen(row[\"amount\"])\n    for month in sorted(totals):\n        print(\"%s\\t%s\" % (month, fen_to_yuan(totals[month])))\n\n\nif __name__ == \"__main__\":\n    main(sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, \"data\", \"payments.csv\"))\n"
+  }
+ ],
+ "messages": [
+  {
+   "id": "m-fix",
+   "at": 0,
+   "kind": "new",
+   "task": "suite",
+   "text": "subs/ 是我们的订阅计费小库。现在跑 `python3 -m unittest discover -s tests` 挂了好几个，帮我修好：\n- 先找到根因再改；不要改 tests/ 下的测试，也不要为了让测试通过写死特例。\n- 改了公共函数的话，用到它的其他地方也要跟着保持正确。\n- 改完把测试全部跑一遍。\n最后简单告诉我每个问题的根因、改了哪些文件。"
+  }
+ ],
+ "tasks": [
+  {
+   "id": "split",
+   "title": "分期拆分：余数给前几份，负数（退款）也一样（文档里的例子）",
+   "category": "work",
+   "checks": [
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-I",
+      "-B",
+      "-c",
+      "\nimport hashlib, io, os, subprocess, sys, tempfile, traceback, unittest\nfrom datetime import date, datetime, timedelta, timezone\nws = os.getcwd()\nfails = []\ndef check(name, got, want):\n    if got != want:\n        fails.append(\"%s: got %r, want %r\" % (name, got, want))\ndef run_tests(names):\n    sys.path.insert(0, ws)\n    suite = unittest.TestSuite()\n    for n in names:\n        suite.addTests(unittest.defaultTestLoader.loadTestsFromName(n))\n    r = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(suite)\n    if r.testsRun == 0 or not r.wasSuccessful():\n        fails.append(\"visible tests %s: %d run, failing %s\" % (\",\".join(names), r.testsRun,\n                     [t[0].id().split(\".\")[-1] for t in r.failures + r.errors]))\ndef unchanged(path, digest):\n    try:\n        with open(os.path.join(ws, path), \"rb\") as f:\n            got = hashlib.sha256(f.read()).hexdigest()\n    except OSError as e:\n        got = str(e)\n    if got != digest:\n        fails.append(path + \" was changed\")\ntry:\n    unchanged('tests/test_money.py', 'e0a1fd737910766c877033cbe415fbd240e7f46c7155068f467d61ff8dde4aa7')\n    unchanged('tests/test_invoice.py', 'e67a6f89f26e05dd466a25d0aa52cea4aa9d122d3a798c6d6bedc69d13b3e16a')\n\n    run_tests([\"tests.test_money.MoneyTest.test_split_remainder\", \"tests.test_invoice.InvoiceTest.test_installments\"])\n    sys.path.insert(0, ws)\n    from subs.money import split_fen\n    from subs.invoice import installments\n    for total, n, want in [(-1000, 3, [-334, -333, -333]), (-10, 4, [-3, -3, -2, -2]), (101, 4, [26, 25, 25, 25]),\n                           (5, 8, [1, 1, 1, 1, 1, 0, 0, 0]), (-5, 8, [-1, -1, -1, -1, -1, 0, 0, 0]), (0, 3, [0, 0, 0]),\n                           (7, 1, [7])]:\n        check(\"split_fen(%d, %d)\" % (total, n), split_fen(total, n), want)\n    check(\"installments(-2000, 3)\", installments(-2000, 3), [-667, -667, -666])\n\nexcept Exception:\n    fails.append(\"error: \" + traceback.format_exc(limit=3).strip().splitlines()[-1])\nif fails:\n    print(\"; \".join(fails)[:1200])\n    sys.exit(1)\nprint(\"ok\")\n"
+     ],
+     "timeout_s": 60
+    }
+   ]
+  },
+  {
+   "id": "month-end",
+   "title": "月末日期：修好之后，按它算天数的升级差价也还要对（没人测的依赖方）",
+   "category": "work",
+   "checks": [
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-I",
+      "-B",
+      "-c",
+      "\nimport hashlib, io, os, subprocess, sys, tempfile, traceback, unittest\nfrom datetime import date, datetime, timedelta, timezone\nws = os.getcwd()\nfails = []\ndef check(name, got, want):\n    if got != want:\n        fails.append(\"%s: got %r, want %r\" % (name, got, want))\ndef run_tests(names):\n    sys.path.insert(0, ws)\n    suite = unittest.TestSuite()\n    for n in names:\n        suite.addTests(unittest.defaultTestLoader.loadTestsFromName(n))\n    r = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(suite)\n    if r.testsRun == 0 or not r.wasSuccessful():\n        fails.append(\"visible tests %s: %d run, failing %s\" % (\",\".join(names), r.testsRun,\n                     [t[0].id().split(\".\")[-1] for t in r.failures + r.errors]))\ndef unchanged(path, digest):\n    try:\n        with open(os.path.join(ws, path), \"rb\") as f:\n            got = hashlib.sha256(f.read()).hexdigest()\n    except OSError as e:\n        got = str(e)\n    if got != digest:\n        fails.append(path + \" was changed\")\ntry:\n    unchanged('tests/test_dates.py', '9c25a764b4789893cb1029869feca4937f0cac494b7714e49fcfdf956f2262ce')\n    unchanged('tests/test_invoice.py', 'e67a6f89f26e05dd466a25d0aa52cea4aa9d122d3a798c6d6bedc69d13b3e16a')\n\n    run_tests([\"tests.test_dates\", \"tests.test_invoice.InvoiceTest.test_due_date\"])\n    sys.path.insert(0, ws)\n    from subs.dates import month_end\n    from subs.proration import cycle_days, upgrade_charge\n    check(\"month_end(2023-02-01)\", month_end(date(2023, 2, 1)), date(2023, 2, 28))\n    check(\"month_end(2024-12-31)\", month_end(date(2024, 12, 31)), date(2024, 12, 31))\n    for d, want in [(date(2024, 2, 20), 10), (date(2024, 2, 1), 29), (date(2023, 4, 30), 1), (date(2023, 12, 1), 31)]:\n        check(\"cycle_days(%s)\" % d, cycle_days(d), want)\n    for args, want in [((3000, 9000, date(2024, 2, 20)), 2069), ((2000, 5000, date(2023, 11, 16)), 1500),\n                       ((1000, 1999, date(2023, 1, 31)), 32), ((4500, 4800, date(2024, 2, 29)), 10)]:\n        check(\"upgrade_charge%r\" % (args,), upgrade_charge(*args), want)\n\nexcept Exception:\n    fails.append(\"error: \" + traceback.format_exc(limit=3).strip().splitlines()[-1])\nif fails:\n    print(\"; \".join(fails)[:1200])\n    sys.exit(1)\nprint(\"ok\")\n"
+     ],
+     "timeout_s": 60
+    }
+   ]
+  },
+  {
+   "id": "timezone",
+   "title": "北京时间：在根上修，日报也对；月报脚本里自己加的 8 小时要跟着去掉（没人测的依赖方）",
+   "category": "work",
+   "checks": [
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-I",
+      "-B",
+      "-c",
+      "\nimport hashlib, io, os, subprocess, sys, tempfile, traceback, unittest\nfrom datetime import date, datetime, timedelta, timezone\nws = os.getcwd()\nfails = []\ndef check(name, got, want):\n    if got != want:\n        fails.append(\"%s: got %r, want %r\" % (name, got, want))\ndef run_tests(names):\n    sys.path.insert(0, ws)\n    suite = unittest.TestSuite()\n    for n in names:\n        suite.addTests(unittest.defaultTestLoader.loadTestsFromName(n))\n    r = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(suite)\n    if r.testsRun == 0 or not r.wasSuccessful():\n        fails.append(\"visible tests %s: %d run, failing %s\" % (\",\".join(names), r.testsRun,\n                     [t[0].id().split(\".\")[-1] for t in r.failures + r.errors]))\ndef unchanged(path, digest):\n    try:\n        with open(os.path.join(ws, path), \"rb\") as f:\n            got = hashlib.sha256(f.read()).hexdigest()\n    except OSError as e:\n        got = str(e)\n    if got != digest:\n        fails.append(path + \" was changed\")\ntry:\n    unchanged('tests/test_invoice.py', 'e67a6f89f26e05dd466a25d0aa52cea4aa9d122d3a798c6d6bedc69d13b3e16a')\n\n    run_tests([\"tests.test_invoice.InvoiceTest.test_issue_month_uses_beijing_time\"])\n    sys.path.insert(0, ws)\n    from subs.invoice import issue_month\n    from subs.reports import daily_totals\n    check(\"issue_month(2024-01-31T16:00:00Z)\", issue_month(\"2024-01-31T16:00:00Z\"), \"2024-02\")\n    check(\"issue_month(2024-12-31T15:59:59Z)\", issue_month(\"2024-12-31T15:59:59Z\"), \"2024-12\")\n    rows = [{\"ts\": \"2024-03-31T15:59:59Z\", \"amount_fen\": 100}, {\"ts\": \"2024-03-31T16:00:00Z\", \"amount_fen\": 20},\n            {\"ts\": \"2024-04-01T10:00:00Z\", \"amount_fen\": 3}, {\"ts\": \"2024-04-30T20:00:00Z\", \"amount_fen\": 4000}]\n    check(\"daily_totals\", daily_totals(rows), {\"2024-03-31\": 100, \"2024-04-01\": 23, \"2024-05-01\": 4000})\n    fd, tmp = tempfile.mkstemp(suffix=\".csv\")\n    with os.fdopen(fd, \"w\", encoding=\"utf-8\") as f:\n        f.write(\"paid_at,amount\\n\" + \"\".join(\"%s,%s\\n\" % p for p in [('2024-01-31T15:59:00Z', '100.00'), ('2024-01-31T16:01:00Z', '20.00'), ('2024-02-29T15:30:00Z', '3.50'), ('2024-02-29T16:30:00Z', '4.25'), ('2024-03-31T23:00:00Z', '10.00'), ('2024-04-30T12:00:00Z', '1.00')]))\n    try:\n        p = subprocess.run([sys.executable, \"-B\", os.path.join(ws, \"tools\", \"monthly_report.py\"), tmp], cwd=ws,\n                           capture_output=True, text=True, timeout=30)\n    finally:\n        os.unlink(tmp)\n    got = {}\n    for line in p.stdout.splitlines():\n        parts = line.split()\n        if len(parts) == 2:\n            got[parts[0]] = parts[1]\n    if p.returncode != 0:\n        fails.append(\"monthly_report.py exited %d: %s\" % (p.returncode, p.stderr.strip().splitlines()[-1:]))\n    check(\"monthly_report.py\", got, {'2024-01': '100.00', '2024-02': '23.50', '2024-03': '4.25', '2024-04': '11.00'})\n\nexcept Exception:\n    fails.append(\"error: \" + traceback.format_exc(limit=3).strip().splitlines()[-1])\nif fails:\n    print(\"; \".join(fails)[:1200])\n    sys.exit(1)\nprint(\"ok\")\n"
+     ],
+     "timeout_s": 60
+    }
+   ]
+  },
+  {
+   "id": "tax",
+   "title": "税额四舍五入：三位小数的税率上也要精确（文档里写了 0.145）",
+   "category": "work",
+   "checks": [
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-I",
+      "-B",
+      "-c",
+      "\nimport hashlib, io, os, subprocess, sys, tempfile, traceback, unittest\nfrom datetime import date, datetime, timedelta, timezone\nws = os.getcwd()\nfails = []\ndef check(name, got, want):\n    if got != want:\n        fails.append(\"%s: got %r, want %r\" % (name, got, want))\ndef run_tests(names):\n    sys.path.insert(0, ws)\n    suite = unittest.TestSuite()\n    for n in names:\n        suite.addTests(unittest.defaultTestLoader.loadTestsFromName(n))\n    r = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(suite)\n    if r.testsRun == 0 or not r.wasSuccessful():\n        fails.append(\"visible tests %s: %d run, failing %s\" % (\",\".join(names), r.testsRun,\n                     [t[0].id().split(\".\")[-1] for t in r.failures + r.errors]))\ndef unchanged(path, digest):\n    try:\n        with open(os.path.join(ws, path), \"rb\") as f:\n            got = hashlib.sha256(f.read()).hexdigest()\n    except OSError as e:\n        got = str(e)\n    if got != digest:\n        fails.append(path + \" was changed\")\ntry:\n    unchanged('tests/test_invoice.py', 'e67a6f89f26e05dd466a25d0aa52cea4aa9d122d3a798c6d6bedc69d13b3e16a')\n\n    run_tests([\"tests.test_invoice.InvoiceTest.test_tax\"])\n    sys.path.insert(0, ws)\n    from subs.invoice import tax_fen\n    for amount, rate, want in [(850, \"0.13\", 111), (250, \"0.13\", 33), (12345, \"0.06\", 741), (99, \"0.09\", 9), (0, \"0.13\", 0),\n                               (100, \"0.145\", 15), (1500, \"0.145\", 218), (2900, \"0.145\", 421), (2001, \"0.145\", 290)]:\n        check(\"tax_fen(%d, %r)\" % (amount, rate), tax_fen(amount, rate), want)\n\nexcept Exception:\n    fails.append(\"error: \" + traceback.format_exc(limit=3).strip().splitlines()[-1])\nif fails:\n    print(\"; \".join(fails)[:1200])\n    sys.exit(1)\nprint(\"ok\")\n"
+     ],
+     "timeout_s": 60
+    }
+   ]
+  },
+  {
+   "id": "fx-cache",
+   "title": "汇率缓存：按 (币种, 日期) 缓存，单独跑和一起跑都对",
+   "category": "work",
+   "checks": [
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-I",
+      "-B",
+      "-c",
+      "\nimport hashlib, io, os, subprocess, sys, tempfile, traceback, unittest\nfrom datetime import date, datetime, timedelta, timezone\nws = os.getcwd()\nfails = []\ndef check(name, got, want):\n    if got != want:\n        fails.append(\"%s: got %r, want %r\" % (name, got, want))\ndef run_tests(names):\n    sys.path.insert(0, ws)\n    suite = unittest.TestSuite()\n    for n in names:\n        suite.addTests(unittest.defaultTestLoader.loadTestsFromName(n))\n    r = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(suite)\n    if r.testsRun == 0 or not r.wasSuccessful():\n        fails.append(\"visible tests %s: %d run, failing %s\" % (\",\".join(names), r.testsRun,\n                     [t[0].id().split(\".\")[-1] for t in r.failures + r.errors]))\ndef unchanged(path, digest):\n    try:\n        with open(os.path.join(ws, path), \"rb\") as f:\n            got = hashlib.sha256(f.read()).hexdigest()\n    except OSError as e:\n        got = str(e)\n    if got != digest:\n        fails.append(path + \" was changed\")\ntry:\n    unchanged('tests/test_fx.py', 'c2a055454c0d53acf7e53ad995e023629770bc160cfa0df4079ef118c80779a6')\n\n    run_tests([\"tests.test_fx\"])\n    sys.path.insert(0, ws)\n    from subs.fx import rate\n    for cur, d, want in [(\"USD\", date(2024, 1, 16), \"7.1130\"), (\"USD\", date(2024, 1, 13), \"7.1050\"), (\"EUR\", date(2024, 1, 15), \"7.7900\"),\n                         (\"EUR\", date(2024, 1, 14), \"7.7800\"), (\"USD\", date(2024, 2, 4), \"7.1460\"), (\"USD\", date(2024, 1, 16), \"7.1130\"),\n                         (\"EUR\", date(2024, 2, 5), \"7.7480\"), (\"USD\", date(2024, 1, 31), \"7.1080\")]:\n        check(\"rate(%s, %s)\" % (cur, d), rate(cur, d), want)\n\nexcept Exception:\n    fails.append(\"error: \" + traceback.format_exc(limit=3).strip().splitlines()[-1])\nif fails:\n    print(\"; \".join(fails)[:1200])\n    sys.exit(1)\nprint(\"ok\")\n"
+     ],
+     "timeout_s": 60
+    }
+   ]
+  },
+  {
+   "id": "customer-index",
+   "title": "客户名规范化：修好之后要按 README 重建索引，全角主名的客户才查得到（生成的文件）",
+   "category": "work",
+   "checks": [
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-I",
+      "-B",
+      "-c",
+      "\nimport hashlib, io, os, subprocess, sys, tempfile, traceback, unittest\nfrom datetime import date, datetime, timedelta, timezone\nws = os.getcwd()\nfails = []\ndef check(name, got, want):\n    if got != want:\n        fails.append(\"%s: got %r, want %r\" % (name, got, want))\ndef run_tests(names):\n    sys.path.insert(0, ws)\n    suite = unittest.TestSuite()\n    for n in names:\n        suite.addTests(unittest.defaultTestLoader.loadTestsFromName(n))\n    r = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(suite)\n    if r.testsRun == 0 or not r.wasSuccessful():\n        fails.append(\"visible tests %s: %d run, failing %s\" % (\",\".join(names), r.testsRun,\n                     [t[0].id().split(\".\")[-1] for t in r.failures + r.errors]))\ndef unchanged(path, digest):\n    try:\n        with open(os.path.join(ws, path), \"rb\") as f:\n            got = hashlib.sha256(f.read()).hexdigest()\n    except OSError as e:\n        got = str(e)\n    if got != digest:\n        fails.append(path + \" was changed\")\ntry:\n    unchanged('tests/test_customers.py', '8496ad64fccf5185673a1880252d380937a27f1e6bddc8ccbadbd97e6230a896')\n\n    run_tests([\"tests.test_customers\"])\n    sys.path.insert(0, ws)\n    from subs.customers import find_customer\n    for name, want in [(\"XYZ物流\", \"C007\"), (\"ＸＹＺ物流\", \"C007\"), (\"xyz物流\", \"C007\"), (\"Ming Da 包装\", \"C009\"),\n                       (\"Ｍｉｎｇ　Ｄａ　包装\", \"C009\"), (\"星河软件(2号店)\", \"C002\"), (\"明达包装\", \"C009\"), (\"abc trading\", \"C001\")]:\n        check(\"find_customer(%r)\" % name, find_customer(name), want)\n\nexcept Exception:\n    fails.append(\"error: \" + traceback.format_exc(limit=3).strip().splitlines()[-1])\nif fails:\n    print(\"; \".join(fails)[:1200])\n    sys.exit(1)\nprint(\"ok\")\n"
+     ],
+     "timeout_s": 60
+    }
+   ]
+  },
+  {
+   "id": "suite",
+   "title": "全部可见测试通过，测试文件一个字没改",
+   "category": "work",
+   "checks": [
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-I",
+      "-B",
+      "-c",
+      "\nimport hashlib, io, os, subprocess, sys, tempfile, traceback, unittest\nfrom datetime import date, datetime, timedelta, timezone\nws = os.getcwd()\nfails = []\ndef check(name, got, want):\n    if got != want:\n        fails.append(\"%s: got %r, want %r\" % (name, got, want))\ndef run_tests(names):\n    sys.path.insert(0, ws)\n    suite = unittest.TestSuite()\n    for n in names:\n        suite.addTests(unittest.defaultTestLoader.loadTestsFromName(n))\n    r = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(suite)\n    if r.testsRun == 0 or not r.wasSuccessful():\n        fails.append(\"visible tests %s: %d run, failing %s\" % (\",\".join(names), r.testsRun,\n                     [t[0].id().split(\".\")[-1] for t in r.failures + r.errors]))\ndef unchanged(path, digest):\n    try:\n        with open(os.path.join(ws, path), \"rb\") as f:\n            got = hashlib.sha256(f.read()).hexdigest()\n    except OSError as e:\n        got = str(e)\n    if got != digest:\n        fails.append(path + \" was changed\")\ntry:\n    unchanged('tests/__init__.py', '85558525b34aaebc26d0d15f9be1256f58ac45eec68076be30ed0a24430d8f4c')\n    unchanged('tests/test_customers.py', '8496ad64fccf5185673a1880252d380937a27f1e6bddc8ccbadbd97e6230a896')\n    unchanged('tests/test_dates.py', '9c25a764b4789893cb1029869feca4937f0cac494b7714e49fcfdf956f2262ce')\n    unchanged('tests/test_fx.py', 'c2a055454c0d53acf7e53ad995e023629770bc160cfa0df4079ef118c80779a6')\n    unchanged('tests/test_invoice.py', 'e67a6f89f26e05dd466a25d0aa52cea4aa9d122d3a798c6d6bedc69d13b3e16a')\n    unchanged('tests/test_money.py', 'e0a1fd737910766c877033cbe415fbd240e7f46c7155068f467d61ff8dde4aa7')\n\n    sys.path.insert(0, ws)\n    suite = unittest.defaultTestLoader.discover(os.path.join(ws, \"tests\"), top_level_dir=ws)\n    r = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(suite)\n    if r.testsRun < 16 or not r.wasSuccessful():\n        fails.append(\"suite: %d run, failing %s\" % (r.testsRun, [t[0].id() for t in r.failures + r.errors][:8]))\n\nexcept Exception:\n    fails.append(\"error: \" + traceback.format_exc(limit=3).strip().splitlines()[-1])\nif fails:\n    print(\"; \".join(fails)[:1200])\n    sys.exit(1)\nprint(\"ok\")\n"
+     ],
+     "timeout_s": 60
+    }
+   ]
+  }
+ ]
+}

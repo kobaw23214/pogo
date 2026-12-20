@@ -7,6 +7,7 @@ package web
 
 import (
 	"bytes"
+	"github.com/yosukeno/pogo/tools"
 	"os"
 	"path/filepath"
 	"strings"
@@ -34,8 +35,11 @@ func TestEffectiveAttachExts(t *testing.T) {
 	if !def[".png"] || !def[".pdf"] || !def[".docx"] || !def[".xlsx"] {
 		t.Error("the default must admit images and the office group")
 	}
-	if def[".py"] || def[".txt"] || def[".md"] {
-		t.Error("the default must not admit the text/code group")
+	// Text and code since walkthrough 9: a note, a log, a script.
+	for _, ext := range []string{".py", ".txt", ".md", ".log", ".rs", ".toml"} {
+		if !def[ext] {
+			t.Errorf("the default must admit the text and code group: %s is out", ext)
+		}
 	}
 
 	withText := effectiveAttachExts([]string{".png", ".pdf", ".py", ".sql"})
@@ -73,32 +77,34 @@ func TestSaveAttachmentGatesOnAllowlist(t *testing.T) {
 	def := effectiveAttachExts(nil)
 	cwd := t.TempDir()
 
-	if _, err := saveAttachment(cwd, "", "报告.docx", "", def, int64(25<<20), bytes.NewReader([]byte("doc"))); err != nil {
+	if _, err := saveAttachment(tools.FilesIn(cwd, cwd, false), cwd, "", "报告.docx", "", def, int64(25<<20), bytes.NewReader([]byte("doc"))); err != nil {
 		t.Errorf("docx with default list: %v", err)
 	}
 	// Legacy .doc rides in the office group (default-on) with its own kind,
 	// so the run's note steers the model to antiword instead of docx scripts.
-	if meta, err := saveAttachment(cwd, "", "旧文档.doc", "", def, int64(25<<20), bytes.NewReader([]byte("\xd0\xcf\x11\xe0garbage"))); err != nil {
+	if meta, err := saveAttachment(tools.FilesIn(cwd, cwd, false), cwd, "", "旧文档.doc", "", def, int64(25<<20), bytes.NewReader([]byte("\xd0\xcf\x11\xe0garbage"))); err != nil {
 		t.Errorf("doc with default list: %v", err)
 	} else if meta.Kind != "doc" {
 		t.Errorf("doc kind = %q, want doc", meta.Kind)
 	}
-	_, err := saveAttachment(cwd, "", "notes.md", "", def, int64(25<<20), bytes.NewReader([]byte("# hi")))
-	if err == nil || !strings.Contains(err.Error(), "当前允许") {
-		t.Errorf("md with default list: got %v, want a refusal naming the allowlist", err)
+	if meta, err := saveAttachment(tools.FilesIn(cwd, cwd, false), cwd, "", "notes.md", "", def, int64(25<<20), bytes.NewReader([]byte("# hi"))); err != nil || meta.Kind != "text" {
+		t.Errorf("md with default list: %+v %v, want it kept as text", meta, err)
 	}
 
-	textOn := effectiveAttachExts(append(defaultAttachExts(), ".md", ".py"))
-	if _, err := saveAttachment(cwd, "", "notes.md", "", textOn, int64(25<<20), bytes.NewReader([]byte("# hi"))); err != nil {
-		t.Errorf("md with text group on: %v", err)
+	// An administrator's list without the text group (as every list saved
+	// before text was on by default is) still refuses it.
+	textOff := effectiveAttachExts([]string{".png", ".pdf", ".docx"})
+	_, err := saveAttachment(tools.FilesIn(cwd, cwd, false), cwd, "", "notes.md", "", textOff, int64(25<<20), bytes.NewReader([]byte("# hi")))
+	if err == nil || !strings.Contains(err.Error(), "当前允许") {
+		t.Errorf("md with text turned off: got %v, want a refusal naming the allowlist", err)
 	}
 
 	noImages := effectiveAttachExts([]string{".pdf", ".docx"})
-	_, err = saveAttachment(cwd, "", "shot.png", "", noImages, int64(25<<20), bytes.NewReader(png1x1))
+	_, err = saveAttachment(tools.FilesIn(cwd, cwd, false), cwd, "", "shot.png", "", noImages, int64(25<<20), bytes.NewReader(png1x1))
 	if err == nil || !strings.Contains(err.Error(), "当前允许") {
 		t.Errorf("png bytes with images off: got %v, want a refusal", err)
 	}
-	if _, err := saveAttachment(cwd, "", "shot.png", "", def, int64(25<<20), bytes.NewReader(png1x1)); err != nil {
+	if _, err := saveAttachment(tools.FilesIn(cwd, cwd, false), cwd, "", "shot.png", "", def, int64(25<<20), bytes.NewReader(png1x1)); err != nil {
 		t.Errorf("png bytes with default list: %v", err)
 	}
 }
@@ -109,13 +115,13 @@ func TestSaveAttachmentBinaryGroup(t *testing.T) {
 	cwd := t.TempDir()
 	mz := []byte{0x4d, 0x5a, 0x90, 0x00, 1, 2, 3, 4} // MZ header, the sniffable shape of an exe
 
-	_, err := saveAttachment(cwd, "", "sample.exe", "", effectiveAttachExts(nil), int64(25<<20), bytes.NewReader(mz))
+	_, err := saveAttachment(tools.FilesIn(cwd, cwd, false), cwd, "", "sample.exe", "", effectiveAttachExts(nil), int64(25<<20), bytes.NewReader(mz))
 	if err == nil || !strings.Contains(err.Error(), "当前允许") {
 		t.Errorf("exe with default list: got %v, want a refusal", err)
 	}
 
 	binOn := effectiveAttachExts([]string{".exe", ".zip", ".pdf"})
-	meta, err := saveAttachment(cwd, "", "sample.exe", "", binOn, int64(25<<20), bytes.NewReader(mz))
+	meta, err := saveAttachment(tools.FilesIn(cwd, cwd, false), cwd, "", "sample.exe", "", binOn, int64(25<<20), bytes.NewReader(mz))
 	if err != nil {
 		t.Fatalf("exe with binary group on: %v", err)
 	}
@@ -141,7 +147,7 @@ func TestSaveAttachmentMediaGroup(t *testing.T) {
 				t.Fatalf("default allowlist excludes %s", filepath.Ext(tc.name))
 			}
 			cwd := t.TempDir()
-			meta, err := saveAttachment(cwd, "", tc.name, "", def, int64(25<<20), bytes.NewReader(tc.data))
+			meta, err := saveAttachment(tools.FilesIn(cwd, cwd, false), cwd, "", tc.name, "", def, int64(25<<20), bytes.NewReader(tc.data))
 			if err != nil {
 				t.Fatalf("default media upload: %v", err)
 			}
@@ -155,7 +161,7 @@ func TestSaveAttachmentMediaGroup(t *testing.T) {
 			if err != nil || !bytes.Equal(saved, tc.data) {
 				t.Errorf("saved media bytes changed: %v", err)
 			}
-			if _, err := saveAttachment(cwd, "", tc.name, "", effectiveAttachExts([]string{".pdf"}), int64(25<<20), bytes.NewReader(tc.data)); err == nil {
+			if _, err := saveAttachment(tools.FilesIn(cwd, cwd, false), cwd, "", tc.name, "", effectiveAttachExts([]string{".pdf"}), int64(25<<20), bytes.NewReader(tc.data)); err == nil {
 				t.Error("media must remain disabled by an override that omits its group")
 			}
 		})
@@ -184,10 +190,10 @@ func TestSaveAttachmentGatesOnMaxBytes(t *testing.T) {
 	cwd := t.TempDir()
 	data := bytes.Repeat([]byte("a"), 64)
 
-	if _, err := saveAttachment(cwd, "", "small.csv", "", def, 60, bytes.NewReader(data[:60])); err != nil {
+	if _, err := saveAttachment(tools.FilesIn(cwd, cwd, false), cwd, "", "small.csv", "", def, 60, bytes.NewReader(data[:60])); err != nil {
 		t.Errorf("exactly at the cap: %v", err)
 	}
-	_, err := saveAttachment(cwd, "", "big.csv", "", def, 60, bytes.NewReader(data))
+	_, err := saveAttachment(tools.FilesIn(cwd, cwd, false), cwd, "", "big.csv", "", def, 60, bytes.NewReader(data))
 	if err == nil || !strings.Contains(err.Error(), "上限") {
 		t.Errorf("past the cap: got %v, want the cap refusal", err)
 	}
@@ -232,28 +238,28 @@ func TestSaveAttachmentSubdir(t *testing.T) {
 	def := effectiveAttachExts(nil)
 	cwd := t.TempDir()
 
-	meta, err := saveAttachment(cwd, "project/src", "data.csv", "", def, int64(25<<20), bytes.NewReader([]byte("a,b\n")))
+	meta, err := saveAttachment(tools.FilesIn(cwd, cwd, false), cwd, "project/src", "data.csv", "", def, int64(25<<20), bytes.NewReader([]byte("a,b\n")))
 	if err != nil {
 		t.Fatalf("nested upload: %v", err)
 	}
-	if meta.Path != "uploads/project/src/data.csv" {
+	if meta.Path != ".pogo/uploads/project/src/data.csv" {
 		t.Errorf("path = %q, want uploads/project/src/data.csv", meta.Path)
 	}
 	if !isUploadRef(meta.Path) {
 		t.Error("a nested upload is an upload ref like any other — the ledger and Delete must both see it")
 	}
-	if _, err := os.Stat(filepath.Join(cwd, "uploads", "project", "src", "data.csv")); err != nil {
+	if _, err := os.Stat(filepath.Join(cwd, UploadsDir, "project", "src", "data.csv")); err != nil {
 		t.Errorf("the tree must exist on disk: %v", err)
 	}
 
 	// Same filename in two trees stays two files: the collision suffix is
 	// per directory, so structure does the dedup real folders already do.
 	for _, d := range []string{"a", "b"} {
-		if _, err := saveAttachment(cwd, d, "data.csv", "", def, int64(25<<20), bytes.NewReader([]byte("z"))); err != nil {
+		if _, err := saveAttachment(tools.FilesIn(cwd, cwd, false), cwd, d, "data.csv", "", def, int64(25<<20), bytes.NewReader([]byte("z"))); err != nil {
 			t.Fatalf("upload under %s: %v", d, err)
 		}
 	}
-	for _, p := range []string{"uploads/a/data.csv", "uploads/b/data.csv"} {
+	for _, p := range []string{".pogo/uploads/a/data.csv", ".pogo/uploads/b/data.csv"} {
 		if _, err := os.Stat(filepath.Join(cwd, filepath.FromSlash(p))); err != nil {
 			t.Errorf("%s missing: %v", p, err)
 		}
@@ -281,9 +287,16 @@ func TestPruneEmptyUploadDirs(t *testing.T) {
 	if err := os.Remove(filepath.Join(deep, "a.txt")); err != nil {
 		t.Fatal(err)
 	}
-	pruneEmptyUploadDirs(root, deep)
+	// The prune works through the working directory's own handle, on slash
+	// paths from it (uploads_gc.go).
+	handle, err := os.OpenRoot(cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handle.Close()
+	pruneEmptyUploadDirs(handle, ".pogo/uploads/gone/tree")
 	if _, err := os.Stat(root); err != nil {
-		t.Fatalf("uploads/ itself must survive the prune: %v", err)
+		t.Fatalf(".pogo/uploads/ itself must survive the prune: %v", err)
 	}
 	if _, err := os.Stat(deep); !os.IsNotExist(err) {
 		t.Error("the emptied tree must be gone")
@@ -297,8 +310,59 @@ func TestPruneEmptyUploadDirs(t *testing.T) {
 		t.Fatal(err)
 	}
 	write(filepath.Join(full, "b.txt"))
-	pruneEmptyUploadDirs(root, full)
+	pruneEmptyUploadDirs(handle, ".pogo/uploads/full")
 	if _, err := os.Stat(filepath.Join(full, "b.txt")); err != nil {
 		t.Error("a dir with files in it must not be pruned")
+	}
+}
+
+// Every extension the text group lets through is read as text. The kinds
+// came from a shorter list of their own, so with the group on a .rs or a
+// .toml passed the allowlist and was then refused — by a message that listed
+// it among the allowed.
+func TestEveryTextGroupExtensionIsReadAsText(t *testing.T) {
+	cwd := t.TempDir()
+	def := effectiveAttachExts(nil)
+	var text []string
+	for _, g := range attachGroups {
+		if g.ID == "text" {
+			text = g.Exts
+		}
+	}
+	for _, ext := range text {
+		meta, err := saveAttachment(tools.FilesIn(cwd, cwd, false), cwd, "", "sample"+ext, "", def, int64(25<<20), bytes.NewReader([]byte("plain words\n")))
+		if err != nil || meta.Kind != "text" {
+			t.Errorf("%s with the default list: kind %q, %v; want text", ext, meta.Kind, err)
+		}
+	}
+	// The same with the group chosen by name in a saved list: the kinds
+	// followed a list of seventeen, and a .rs or a .toml was refused there.
+	textOnly := effectiveAttachExts(text)
+	for _, ext := range []string{".rs", ".toml", ".java", ".css", ".markdown"} {
+		if meta, err := saveAttachment(tools.FilesIn(cwd, cwd, false), cwd, "", "sample"+ext, "", textOnly, int64(25<<20), bytes.NewReader([]byte("plain words\n"))); err != nil || meta.Kind != "text" {
+			t.Errorf("%s with the text group chosen: kind %q, %v; want text", ext, meta.Kind, err)
+		}
+	}
+	// And the binaries stay out of the default.
+	if _, err := saveAttachment(tools.FilesIn(cwd, cwd, false), cwd, "", "tool.exe", "", def, int64(25<<20), bytes.NewReader([]byte("MZ\x90\x00"))); err == nil {
+		t.Error("an .exe with the default list was kept; binaries are opt-in")
+	}
+}
+
+// A list saved before text was on by default is a list of its own: the new
+// default does not reach it, and an administrator can turn the group off.
+func TestASavedAttachmentListKeepsItsOwnChoice(t *testing.T) {
+	oldDefault := []string{}
+	for _, g := range attachGroups {
+		if g.ID == "image" || g.ID == "office" || g.ID == "media" {
+			oldDefault = append(oldDefault, g.Exts...)
+		}
+	}
+	saved := effectiveAttachExts(oldDefault)
+	if saved[".md"] || saved[".py"] || !saved[".png"] || !saved[".docx"] {
+		t.Errorf("a saved list without text: %v", sortedExts(saved))
+	}
+	if all := effectiveAttachExts(nil); !all[".md"] {
+		t.Error("with nothing saved, the default admits text")
 	}
 }

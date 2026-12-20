@@ -71,6 +71,26 @@ func TestShellReceiptNamespaceCannotCollideWithHumanInbox(t *testing.T) {
 	}
 }
 
+func TestShellCompletionCannotGrantProjectGit(t *testing.T) {
+	h := newHarness(t, scriptedTurns(toolTurn(tools.ProjectGitName, `{"action":"status"}`), textTurn("done")))
+	sid := h.createSession()
+	stream := h.stream(sid, "")
+	defer stream.close()
+	stream.next(t)
+	bash, ok := h.session(sid).agent.Tool("bash")
+	if !ok {
+		t.Fatal("expected a session shell")
+	}
+	if _, err := bash.Execute(context.Background(), json.RawMessage(`{"command":"true","run_in_background":true}`)); err != nil {
+		t.Fatal(err)
+	}
+	result := stream.wait(t, EvToolEnd)
+	if result.Name != tools.ProjectGitName || !result.IsError || !strings.Contains(result.Text, "forbidden") {
+		t.Fatalf("background shell completion obtained interactive Git access: %+v", result)
+	}
+	stream.wait(t, EvRunEnd)
+}
+
 func TestShellRestoreAcknowledgesCommittedResultWithoutRedelivery(t *testing.T) {
 	s, record := shellNotificationFixture(t)
 	if !s.BgActive() {

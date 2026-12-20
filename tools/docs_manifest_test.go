@@ -20,7 +20,10 @@ func TestDocsManifestLoadsClean(t *testing.T) {
 		}
 		t.FailNow()
 	}
+	// One declared tool reads all three formats; the seven it replaced stay
+	// registered, never declared, so an older conversation's calls still run.
 	want := map[string]bool{
+		"docs.read":     true,
 		"docs.pdf-info": true, "docs.pdf-text": true, "docs.pdf-links": true,
 		"docs.docx-info": true, "docs.docx-text": true,
 		"docs.xlsx-info": true, "docs.xlsx-sheet": true,
@@ -38,19 +41,34 @@ func TestDocsManifestLoadsClean(t *testing.T) {
 		if !info.ReadOnly {
 			t.Errorf("%q should carry the readOnly hint — every docs script only reads and prints", info.Name)
 		}
+		if info.Undeclared != (info.Name != "docs.read") {
+			t.Errorf("%q: undeclared %v", info.Name, info.Undeclared)
+		}
 		want[info.Name] = false
 	}
 	if len(toolsOut) != len(catalog) {
 		t.Fatalf("registered %d tools, catalog has %d", len(toolsOut), len(catalog))
+	}
+	expanded := func(name string, argv []string) {
+		script := argv[len(argv)-1]
+		if script == SkillDirToken || script == "" || !strings.Contains(script, "/scripts/") {
+			t.Errorf("%q argv was not expanded under the skill dir: %v", name, argv)
+		}
 	}
 	for _, tool := range toolsOut {
 		st, ok := tool.(*SynthTool)
 		if !ok {
 			t.Fatalf("tool %T is not a SynthTool", tool)
 		}
-		script := st.exec.argv[len(st.exec.argv)-1]
-		if script == SkillDirToken || script == "" || !strings.Contains(script, "/scripts/") {
-			t.Errorf("%q argv was not expanded under the skill dir: %v", st.info.Name, st.exec.argv)
+		if Declared(st) != (st.info.Name == "docs.read") {
+			t.Errorf("%q: declared %v", st.info.Name, Declared(st))
+		}
+		if st.actions == nil {
+			expanded(st.info.Name, st.exec.argv)
+			continue
+		}
+		for action, a := range st.actions {
+			expanded(st.info.Name+" "+action, a.exec.argv)
 		}
 	}
 }

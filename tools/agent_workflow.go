@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 
 	af "github.com/yosukeno/pogo/agentworkflow"
@@ -63,15 +64,42 @@ func (t *agentWorkflowTool) ExecutionMode() ExecutionMode {
 }
 
 func (t *agentWorkflowTool) Description() string {
+	// Declared on every request once the agent-workflows Skill is read, so each
+	// says what the tool does, what it needs and the rules a call must not
+	// break. Field shapes and the longer rules are in the Skill's
+	// references/fields.md; every call is checked against the complete schema
+	// (validationSchema), and a refusal names the field.
 	switch t.group {
 	case "read":
-		return "Read private internal workflows belonging to the current user and this Agent. action=capabilities returns actual available capabilities and limits (max_steps, max_parallel_nodes), supported tool_approval_modes and default_tool_approval_mode. action=resources discovers this Agent's authorized Skill, shortcut and source-file catalog; optional source_session_id narrows source-chat materials. Bind returned stable resource IDs to agent-step skills/shortcuts; never invent IDs or treat a name in task prose as a resource binding. Resource binding does not grant tools or external access. list/get read definitions and exact revision/hash; list with include_deleted=true additionally returns deleted/archived workflows for read-only history; validate checks a saved workflow or proposed definition without executing or saving; runs/run read persistent history; artifact reads a recorded step output, never an arbitrary path. get, runs and saved validate require workflow_id. run requires BOTH workflow_id and run_id; run_id alone is invalid. artifact additionally requires step_id; for an iteration Agent item add its zero-based item_index to read that exact recorded artifact. Use workflow.id or run.workflow_id for workflow_id, run.id for run_id, and definition step.id or run.steps[].step_id for step_id; these IDs are not interchangeable. capabilities/list/resources need no workflow IDs, and an unsaved candidate validate uses definition. Workflows are reusable across this Agent's conversations. Use real returned IDs; the host supplies user and Agent identity. Queued, waiting_confirmation and interrupted are not successful completion."
+		return "Read this Agent's private internal workflows. action: capabilities (limits, tool_approval_modes and the default); " +
+			"resources (this Agent's authorized Skill, shortcut and source-file catalog, optionally for source_session_id: bind the returned stable resource IDs to agent steps, never invented IDs or names in task prose; a binding does not grant tools or external access); " +
+			"list (include_deleted adds archived history); get; validate (a saved workflow_id, or a definition, with expected_revision when both; optional inputs; nothing runs or saves); runs; run (BOTH workflow_id and run_id); " +
+			"artifact (workflow_id, run_id, step_id, and zero-based item_index for an iteration Agent item; never a path). " +
+			"versions; version (version_id, target_revision from versions); export_template (template_json). " +
+			"Event triggers: event_sources, event_types, event_bindings, event_preview, event_history; see references/triggers.md. " +
+			"workflow_id is workflow.id or run.workflow_id, run_id is run.id, step_id is step.id or run.steps[].step_id: not interchangeable. " +
+			"Queued, waiting_confirmation and interrupted are not successful completion."
 	case "edit":
-		return "Create, locally patch, archive or delete this Agent's private internal workflow: at most 200 nodes, at most 10 Agent nodes executing concurrently per Run. create needs name, steps and request_id; patch needs workflow_id, expected_revision, request_id and operations. Keep step IDs stable: add_step(step,index?), update_step(step_id,patch), remove_step(step_id), move_step(step_id,index), set_metadata(name?/description?/inputs?/tool_approval_mode?), set_graph(graph). Omitted code fields remain unchanged, but a supplied code.inputs or code.outputs replaces that entire map, so include every field to retain. Inputs: text (legacy default), boolean (yes/no strings; typed bool at code boundaries), number/integer/object/array JSON values, select with options [{value,label}]; prefer choices over typed yes/no. Only agent steps, including an iteration Agent body, accept skills/shortcuts stable IDs from read resources; empty lists clear bindings, and binding a Skill never grants tools. Without graph, steps execute sequentially. Opt-in graph.version=1 uses explicit edges with __input/__output, condition (branch=true/false only on condition edges), parallel and join, and rejects cycles; graph connections control execution and move_step does not rewire them, so change steps and graph in one atomic patch. Read only guaranteed completed predecessors; reference join outputs for paths that may be skipped. iteration maps an array through one bounded Agent/code body; loop repeats a code body until a literal condition holds, at most 100 rounds; bodies cannot nest control nodes and count toward the node limit. A code step runs saved Python/JavaScript directly without an LLM and never receives Agent tools or credentials; only pure-data code accepts policy (at most two retries or schema-checked fallback), and cancelled, revoked or uncertain external Agent actions are never retried automatically. An agent step uses this Agent's capabilities; a confirm step waits for the actual user. The same request_id retries one unchanged intent; conflicting revisions never overwrite newer drafts. Saving does not enable or run. tool_approval_mode standard/strict/auto is a versioned default inherited by every Agent node (omitted keeps legacy standard; Runs and retries keep their frozen mode); set it only for an explicit user choice, never to bypass a pending review; it never skips confirm nodes or grants missing tools, files or external access. archive retains versions and history. delete requires workflow_id, exact expected_revision and request_id; it hides and disables the workflow but retains all versions, Runs and artifacts, is refused while any Run or execution is unfinished (end the Run explicitly first), and deleted workflows cannot be edited, restored, enabled or executed. Graph, code, iteration and loop details: the agent-workflows Skill."
+		return "Edit private internal workflows (200 nodes, 10 concurrent Agent nodes per Run). " +
+			"create: name, steps, request_id. patch: workflow_id, expected_revision (from read/validate), request_id and atomic operations: add_step(step,index?), update_step(step_id,patch), remove_step(step_id), move_step(step_id,index), set_metadata(name?,description?,inputs?,tool_approval_mode?,start_mode?), set_graph(graph). " +
+			"Keep step IDs stable. Steps run in order unless edges specify execution; move_step preserves edges. Patch graph and steps together. " +
+			"Only agent steps and iteration Agent bodies take skills/shortcuts, as IDs from read resources; a binding never grants tools. " +
+			"Reuse request_id for unchanged intent. Stale revisions fail. Saves do not enable or run. " +
+			"Set tool_approval_mode only on an explicit user choice; it never skips confirm steps or grants anything. " +
+			"archive/delete need workflow_id, expected_revision and request_id. Both keep history and artifacts. Delete is final and requires all Runs to finish. " +
+			"restore makes an old version (version_id, target_revision from read versions) the draft; import_template creates one from path, a workspace template file. " +
+			"See references/fields.md."
 	case "enable":
-		return "Enable or disable the exact reviewed internal workflow version for this Agent. Supply workflow_id, expected_revision and the 64-character expected_hash from read/validate; action=enable freezes/selects that saved version, action=disable prevents new normal starts without cancelling existing Runs. This is internal activation, not platform publication, external embedding or a permission grant. If the draft changed, read and review it again before enabling. Report validation and actual trial results separately."
+		return "Enable or disable the exact reviewed version of this Agent's internal workflow, given workflow_id, expected_revision and the 64-character expected_hash from read/validate. " +
+			"enable freezes and selects that saved version; disable stops new normal starts without cancelling existing Runs. " +
+			"Internal activation only: not platform publication, external embedding or a permission grant. If the draft changed, read and review it again first. Report validation and actual trial results separately. " +
+			"Event triggers (references/triggers.md): bind_event saves a draft binding to the enabled dataflow version; update_binding changes mapping or version_id; " +
+			"it, enable_binding, pause_binding, archive_binding and skip_event (a blocked_event_id) take binding_id and binding_revision from read event_bindings."
 	case "run":
-		return "Trial, test one code node, start, cancel or explicitly retry this Agent's private internal workflow. test_node needs exact expected_revision/expected_hash, step_id and explicit node_inputs matching code.inputs; it records an independent trial Run, executes only that code node, skips all others, and does not activate or alter the draft. Code tests run real isolated code, not the model; inspect output/code_inputs/code_execution logs with read run. trial needs exact expected_revision/expected_hash and executes a frozen draft without changing activation; start uses the enabled version and optionally version_id. Supply workflow_id, request_id, optional typed inputs matching the declared schema and files relative to the authorized Agent/source-chat workspace; the host copies selected files into the Run. This is real model and tool execution, not a side-effect-free simulation. cancel/retry need run_id. Start returns a durable Run receipt, not completion; use agent_workflow_read to follow it. Retry creates a linked new Run and may repeat previous effects. Only the actual user can handle human confirmation in the workflow panel; this tool cannot confirm, approve, alter identities or recursively launch workflows from an execution session."
+		return "Run private workflows with real tools and models. Manual: run_saved (draft) or start (enabled). Dataflow: bound events only. Use trial for an explicit test. " +
+			"run_saved, trial and test_node need exact expected_revision and expected_hash from read/validate; test_node also needs step_id and node_inputs and runs only that code node, in an independent trial Run. For start, version_id can pin the enabled version. " +
+			"Supply workflow_id, request_id, inputs for the declared inputs and files relative to the authorized workspace. cancel and retry need run_id; retry makes a linked new Run and may repeat earlier effects. " +
+			"Follow the Run receipt with agent_workflow_read. Only the actual user confirms human steps, in the workflow panel; this tool cannot confirm, approve or launch workflows from inside a Run."
 	}
 	return ""
 }
@@ -83,6 +111,42 @@ func agentWorkflowInputSchema() map[string]any {
 		"options": map[string]any{"type": "array", "maxItems": af.MaxInputOptions, "items": closedObject([]string{"value"}, map[string]any{"value": prop("string", "Stable nonempty choice value, not its display label"), "label": prop("string", "User-facing choice label")}), "description": "Select choices; boolean may provide exactly yes/no with custom labels. Text inputs cannot have choices."},
 		"default": prop("string", "Optional default runtime string; boolean must be yes/no and select must match an option value"),
 	})
+}
+
+// The declaration's shapes. Each names every field the matching complete
+// shape accepts (TestAgentWorkflowDeclarationsNameEveryAcceptedField), and
+// the rules once written into every field's description are in the Skill's
+// references/fields.md: declaring them cost 26 KB on every request of a
+// conversation that read the Skill. The complete shapes below them are what
+// each call is checked against, and their descriptions are not sent.
+
+const agentWorkflowInputsDeclared = "Each {key, label?, required?, type?: text|boolean|select|number|integer|object|array (omit for text), options?: [{value, label?}] (select only), default?}"
+
+const agentWorkflowGraphDeclared = "{version: 1, edges: [{source: step ID or __input, target: step ID or __output, branch?: \"true\" or \"false\", only on a condition's edges}]}"
+
+func agentWorkflowStepDeclaration() map[string]any {
+	str, obj := map[string]any{"type": "string"}, map[string]any{"type": "object"}
+	ids := map[string]any{"type": "array", "maxItems": af.MaxStepResources, "items": str}
+	step := closedObject([]string{"id", "kind"}, map[string]any{
+		"kind": map[string]any{"type": "string", "enum": []string{"agent", "confirm", "code", "condition", "parallel", "join", "iteration", "loop"}},
+		"id":   str, "title": str, "task": str, "prompt": str, "output_file": str, "skills": ids, "shortcuts": ids,
+		"condition": obj, "code": obj, "policy": obj, "iteration": obj, "loop": obj,
+	})
+	step["description"] = "By kind. agent: task, output_file?, skills?, shortcuts?. confirm: prompt. " +
+		"condition: condition {source, operator, value?}. code: code {language, source, inputs, outputs, timeout_seconds?}, policy?. " +
+		"iteration: iteration {items, body, concurrency?, max_items?, on_item_error?}. loop: loop {initial, body, until, max_iterations}."
+	return step
+}
+
+func agentWorkflowOperationDeclaration(approval map[string]any) map[string]any {
+	str, obj := map[string]any{"type": "string"}, map[string]any{"type": "object"}
+	operation := closedObject([]string{"op"}, map[string]any{
+		"op":      map[string]any{"type": "string", "enum": []string{"set_metadata", "add_step", "update_step", "remove_step", "move_step", "set_graph"}},
+		"step_id": str, "index": map[string]any{"type": "integer"}, "step": obj, "patch": obj,
+		"name": str, "description": str, "inputs": map[string]any{"type": "array"}, "tool_approval_mode": approval, "start_mode": agentWorkflowStartModeSchema(), "graph": obj,
+	})
+	operation["description"] = "step: a complete steps[] item; patch: only the fields to change, not id (a supplied code.inputs or code.outputs replaces that whole map); index: zero-based; inputs and graph: complete replacements."
+	return operation
 }
 
 func agentWorkflowJSONValueSchema() map[string]any {
@@ -227,6 +291,10 @@ func agentWorkflowGraphSchema() map[string]any {
 	})
 }
 
+func agentWorkflowStartModeSchema() map[string]any {
+	return map[string]any{"type": "string", "enum": []string{af.StartManual, af.StartDataflow}}
+}
+
 func agentWorkflowToolApprovalModeSchema() map[string]any {
 	return map[string]any{"type": "string", "enum": []string{af.ToolApprovalStandard, af.ToolApprovalStrict, af.ToolApprovalAuto}, "description": "Default tool review behavior inherited by every Agent node: standard reviews Bash and other sensitive tools; strict reviews mutations; auto skips ordinary tool reviews. Omitted keeps legacy standard. This never skips human-confirmation nodes or grants missing capabilities. Only set an explicitly requested user choice."}
 }
@@ -238,7 +306,23 @@ func agentWorkflowDefinitionSchema() map[string]any {
 		"steps":              map[string]any{"type": "array", "minItems": 1, "maxItems": af.MaxSteps, "items": agentWorkflowStepSchema(false, false)},
 		"graph":              agentWorkflowGraphSchema(),
 		"tool_approval_mode": agentWorkflowToolApprovalModeSchema(),
+		"start_mode":         agentWorkflowStartModeSchema(),
 	})
+}
+
+// agentWorkflowEventFields are the fields of an event binding, as read's
+// event_preview and enable's bind_event and update_binding take them.
+func agentWorkflowEventFields(props map[string]any, compact bool) {
+	props["source_id"] = prop("string", "Event source ID from read event_sources")
+	props["event_name"] = prop("string", "Event type name from read event_types")
+	props["binding_id"] = prop("string", "Binding ID from read event_bindings")
+	props["arguments"] = map[string]any{"type": "object", "description": "Subscription arguments matching the event type's arguments_schema"}
+	props["mapping"] = map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "Declared workflow input key to a JSON Pointer into the event: /data/..., /eventId, /name or /timestamp"}
+	if compact {
+		for _, name := range []string{"source_id", "event_name", "binding_id", "arguments", "mapping"} {
+			props[name] = map[string]any{"type": props[name].(map[string]any)["type"]}
+		}
+	}
 }
 
 // InputSchema is the declaration the model and MCP clients see. Every call is
@@ -255,57 +339,104 @@ func agentWorkflowSchema(group string, compact bool) map[string]any {
 	revision := prop("integer", "Exact saved draft revision returned by read/validate")
 	hash := prop("string", "Exact 64-character lowercase definition hash returned by read/validate")
 	inputs := map[string]any{"type": "object", "additionalProperties": agentWorkflowJSONValueSchema(), "description": "Explicit values matching declared inputs. Legacy text/select accept strings; boolean accepts yes/no (or a JSON boolean); numeric/object/array inputs accept native JSON values or JSON text. Source conversations are not copied automatically."}
+	approval := agentWorkflowToolApprovalModeSchema()
+	inputList := map[string]any{"type": "array", "items": agentWorkflowInputSchema()}
+	graph := agentWorkflowGraphSchema()
+	if compact {
+		id, revision, hash = map[string]any{"type": "string"}, map[string]any{"type": "integer"}, map[string]any{"type": "string"}
+		inputs = map[string]any{"type": "object"}
+		approval = map[string]any{"type": "string", "enum": []string{af.ToolApprovalStandard, af.ToolApprovalStrict, af.ToolApprovalAuto}}
+		inputList = map[string]any{"type": "array", "items": map[string]any{"type": "object"}, "description": agentWorkflowInputsDeclared}
+		graph = agentWorkflowShapeRef(agentWorkflowGraphDeclared)
+	}
 	props := map[string]any{"workflow_id": id}
+	positive := func(description string) map[string]any {
+		return map[string]any{"type": "integer", "minimum": 1, "description": description}
+	}
 	switch group {
 	case "read":
-		props["action"] = map[string]any{"type": "string", "enum": []string{"capabilities", "resources", "list", "get", "validate", "runs", "run", "artifact"}}
-		props["include_deleted"] = prop("boolean", "Only for list: include deleted/archived workflows for read-only history; false or omitted hides them")
-		props["source_session_id"] = prop("string", "Optional authorized source-chat session for resources discovery; must belong to the current Agent and user")
-		props["run_id"], props["step_id"] = prop("string", "Logical Run ID"), prop("string", "Step whose recorded output to read")
-		props["item_index"] = map[string]any{"type": "integer", "minimum": 0, "maximum": af.MaxRepeatItems - 1, "description": "Optional zero-based iteration item for artifact; host verifies the exact recorded item snapshot, never an arbitrary path."}
+		props["action"] = map[string]any{"type": "string", "enum": []string{"capabilities", "resources", "list", "get", "validate", "runs", "run", "artifact", "versions", "version", "export_template", "event_sources", "event_types", "event_bindings", "event_preview", "event_history"}}
+		props["include_deleted"] = prop("boolean", "list: include deleted/archived workflows")
+		props["source_session_id"] = prop("string", "resources: a source-chat session of this Agent and user")
+		props["run_id"], props["step_id"] = prop("string", "Run ID"), prop("string", "Step ID")
+		props["item_index"] = map[string]any{"type": "integer", "minimum": 0, "maximum": af.MaxRepeatItems - 1, "description": "artifact: zero-based iteration item"}
 		props["expected_revision"], props["definition"], props["inputs"] = revision, agentWorkflowDefinitionSchema(), inputs
+		props["before_revision"] = positive("versions: next_before_revision of the previous page")
+		props["target_revision"] = positive("version: the revision versions returns with version_id")
+		props["version_id"] = prop("string", "version: a saved version's 64-character definition hash; event_preview: the enabled version")
+		props["before"] = positive("event_history: next_before of the previous page")
+		props["sample"] = closedObject([]string{"data"}, map[string]any{
+			"event_id":  prop("string", "Sample event ID, preview by default"),
+			"name":      prop("string", "Event name, event_name by default"),
+			"timestamp": prop("string", "ISO 8601 event time"),
+			"data":      map[string]any{"type": "object", "description": "The event's data object"},
+		})
+		agentWorkflowEventFields(props, compact)
 		if compact {
-			props["definition"] = agentWorkflowShapeRef("Unsaved candidate for validate: the same name/description/inputs/steps/graph/tool_approval_mode fields agent_workflow_edit create accepts")
+			props["definition"] = agentWorkflowShapeRef("The fields agent_workflow_edit create takes")
+			props["sample"] = agentWorkflowShapeRef("event_preview: {event_id?, name?, timestamp?, data}")
+			for _, name := range []string{"include_deleted", "source_session_id", "run_id", "step_id", "item_index", "before_revision", "target_revision", "version_id", "before"} {
+				props[name] = map[string]any{"type": props[name].(map[string]any)["type"]}
+			}
 		}
 		return closedObject([]string{"action"}, props)
 	case "edit":
-		props["action"] = map[string]any{"type": "string", "enum": []string{"create", "patch", "archive", "delete"}}
+		props["action"] = map[string]any{"type": "string", "enum": []string{"create", "patch", "archive", "delete", "restore", "import_template"}}
 		props["request_id"], props["expected_revision"] = prop("string", "Unique 1-128 character key for one unchanged edit intent"), revision
-		props["name"], props["description"] = prop("string", "Workflow name"), prop("string", "Reusable purpose")
-		props["inputs"] = map[string]any{"type": "array", "items": agentWorkflowInputSchema()}
-		props["steps"] = map[string]any{"type": "array", "minItems": 1, "maxItems": af.MaxSteps, "items": agentWorkflowStepSchema(false, compact)}
-		props["graph"] = agentWorkflowGraphSchema()
-		props["tool_approval_mode"] = agentWorkflowToolApprovalModeSchema()
-		opInputs := map[string]any{"type": "array", "items": agentWorkflowInputSchema()}
-		step, patch, graph := agentWorkflowStepSchema(false, false), agentWorkflowStepSchema(true, false), agentWorkflowGraphSchema()
+		props["version_id"] = prop("string", "restore: the version's 64-character definition hash from read versions")
+		props["target_revision"] = positive("restore: the revision read versions returns with version_id")
+		props["path"] = prop("string", "import_template: a template file relative to this conversation's workspace")
 		if compact {
-			opInputs = map[string]any{"type": "array", "items": agentWorkflowShapeRef("Same fields as top-level inputs items"), "description": "Replacement inputs for set_metadata"}
-			step = agentWorkflowShapeRef("add_step: a complete new step with the same fields as steps[] items")
-			patch = agentWorkflowShapeRef("update_step: only the step fields to change, with the same shapes as steps[] items; id cannot change. code is patched field by field, but a supplied code.inputs or code.outputs replaces that whole map")
-			graph = agentWorkflowShapeRef("set_graph: the complete replacement graph, same fields as top-level graph")
+			props["version_id"], props["target_revision"], props["path"] = map[string]any{"type": "string"}, map[string]any{"type": "integer"}, map[string]any{"type": "string"}
 		}
-		operation := closedObject([]string{"op"}, map[string]any{
+		props["name"], props["description"] = prop("string", "Workflow name"), prop("string", "Reusable purpose")
+		props["inputs"], props["graph"], props["tool_approval_mode"] = inputList, graph, approval
+		props["start_mode"] = agentWorkflowStartModeSchema()
+		step, operation := agentWorkflowStepSchema(false, false), closedObject([]string{"op"}, map[string]any{
 			"op":   map[string]any{"type": "string", "enum": []string{"set_metadata", "add_step", "update_step", "remove_step", "move_step", "set_graph"}},
 			"name": prop("string", "Replacement name for set_metadata"), "description": prop("string", "Replacement description for set_metadata"),
-			"tool_approval_mode": agentWorkflowToolApprovalModeSchema(),
-			"inputs":             opInputs,
-			"step":               step, "step_id": prop("string", "Existing stable step ID"),
-			"patch": patch, "index": prop("integer", "Zero-based insertion or destination index"),
+			"tool_approval_mode": approval,
+			"start_mode":         agentWorkflowStartModeSchema(),
+			"inputs":             inputList,
+			"step":               agentWorkflowStepSchema(false, false), "step_id": prop("string", "Existing stable step ID"),
+			"patch": agentWorkflowStepSchema(true, false), "index": prop("integer", "Zero-based insertion or destination index"),
 			"graph": graph,
 		})
+		if compact {
+			step, operation = agentWorkflowStepDeclaration(), agentWorkflowOperationDeclaration(approval)
+			props["request_id"] = prop("string", "1-128 characters")
+			props["name"], props["description"] = map[string]any{"type": "string"}, map[string]any{"type": "string"}
+		}
+		props["steps"] = map[string]any{"type": "array", "minItems": 1, "maxItems": af.MaxSteps, "items": step}
 		props["operations"] = map[string]any{"type": "array", "minItems": 1, "maxItems": af.MaxPatchOperations, "items": operation}
 		return closedObject([]string{"action", "request_id"}, props)
 	case "enable":
-		props["action"] = map[string]any{"type": "string", "enum": []string{"enable", "disable"}}
+		props["action"] = map[string]any{"type": "string", "enum": []string{"enable", "disable", "bind_event", "update_binding", "enable_binding", "pause_binding", "archive_binding", "skip_event"}}
 		props["expected_revision"], props["expected_hash"] = revision, hash
-		return closedObject([]string{"action", "workflow_id", "expected_revision", "expected_hash"}, props)
+		props["request_id"] = prop("string", "bind_event: unique 1-128 character key for this binding")
+		props["version_id"] = prop("string", "bind_event, update_binding: the workflow's enabled version, read get's enabled_version")
+		props["binding_revision"] = positive("binding_revision from read event_bindings")
+		props["event_id"] = prop("string", "skip_event: the binding's blocked_event_id")
+		props["reason"] = prop("string", "skip_event: why the event is skipped, at most 512 bytes")
+		agentWorkflowEventFields(props, compact)
+		if compact {
+			for _, name := range []string{"request_id", "version_id", "binding_revision", "event_id", "reason"} {
+				props[name] = map[string]any{"type": props[name].(map[string]any)["type"]}
+			}
+		}
+		return closedObject([]string{"action"}, props)
 	case "run":
-		props["action"] = map[string]any{"type": "string", "enum": []string{"trial", "test_node", "start", "cancel", "retry"}}
-		props["request_id"], props["run_id"] = prop("string", "Unique 1-128 character key for this unchanged execution/control intent"), prop("string", "Original logical Run ID for cancel or retry")
+		props["action"] = map[string]any{"type": "string", "enum": []string{"run_saved", "trial", "test_node", "start", "cancel", "retry"}}
+		props["request_id"], props["run_id"] = prop("string", "Unique 1-128 character key for this unchanged execution/control intent"), prop("string", "cancel/retry: the original Run ID")
 		props["expected_revision"], props["expected_hash"], props["version_id"], props["inputs"] = revision, hash, hash, inputs
-		props["files"] = stringArraySchema("Explicit selected files relative to the authorized Agent/source-chat workspace; host validates and snapshots them")
-		props["step_id"] = prop("string", "Exact saved code step ID to test independently; only for test_node")
+		props["files"] = stringArraySchema("Files relative to the authorized Agent/source-chat workspace")
+		props["step_id"] = prop("string", "test_node: the saved code step ID")
 		props["node_inputs"] = map[string]any{"type": "object", "additionalProperties": agentWorkflowJSONValueSchema(), "description": "Explicit code function sample arguments for test_node, not workflow inputs. Must exactly match code.inputs names/types; upstream references are not executed or copied from other Runs."}
+		if compact {
+			props["request_id"], props["version_id"] = prop("string", "1-128 characters"), prop("string", "start: a saved version's definition hash")
+			props["node_inputs"] = map[string]any{"type": "object", "description": "test_node: arguments exactly matching that code node's inputs"}
+			props["run_id"], props["step_id"], props["files"] = map[string]any{"type": "string"}, map[string]any{"type": "string"}, map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
+		}
 		return closedObject([]string{"action", "workflow_id", "request_id"}, props)
 	}
 	return closedObject(nil, nil)
@@ -359,6 +490,14 @@ func (t *agentWorkflowTool) ValidateArgs(raw json.RawMessage) error {
 			return errors.New("item_index must be a zero-based item index from 0 to 99")
 		}
 	}
+	for _, key := range []string{"before_revision", "target_revision", "before", "binding_revision"} {
+		if value, exists := fields[key]; exists {
+			var n int64
+			if json.Unmarshal(value, &n) != nil || n < 1 {
+				return fmt.Errorf("%s must be a positive number this tool returned", key)
+			}
+		}
+	}
 	if _, exists := fields["request_id"]; exists && !skillRequestID(get("request_id")) {
 		return errors.New("request_id must be 1-128 letters/digits/underscore/dot/colon/hyphen and start with a letter or digit")
 	}
@@ -410,6 +549,46 @@ func (t *agentWorkflowTool) ValidateArgs(raw json.RawMessage) error {
 			if _, exists := fields["definition"]; exists && get("workflow_id") != "" {
 				return require("expected_revision")
 			}
+		case "versions":
+			if err := allowFields("workflow_id", "before_revision"); err != nil {
+				return err
+			}
+			return require("workflow_id")
+		case "version":
+			if err := allowFields("workflow_id", "version_id", "target_revision"); err != nil {
+				return err
+			}
+			return require("workflow_id", "version_id", "target_revision")
+		case "export_template":
+			if err := allowFields("workflow_id"); err != nil {
+				return err
+			}
+			return require("workflow_id")
+		case "event_sources":
+			return allowFields()
+		case "event_types":
+			if err := allowFields("source_id"); err != nil {
+				return err
+			}
+			return require("source_id")
+		case "event_bindings":
+			return allowFields("workflow_id")
+		case "event_history":
+			if err := allowFields("binding_id", "before"); err != nil {
+				return err
+			}
+			return require("binding_id")
+		case "event_preview":
+			if err := allowFields("binding_id", "source_id", "event_name", "workflow_id", "version_id", "arguments", "mapping", "sample"); err != nil {
+				return err
+			}
+			if err := require("sample"); err != nil {
+				return err
+			}
+			if _, saved := fields["binding_id"]; saved {
+				return require("binding_id")
+			}
+			return require("source_id", "event_name", "workflow_id", "version_id")
 		}
 	case "edit":
 		if mode, supplied := fields["tool_approval_mode"]; supplied {
@@ -419,6 +598,29 @@ func (t *agentWorkflowTool) ValidateArgs(raw json.RawMessage) error {
 			}
 		}
 		action := get("action")
+		switch action {
+		case "import_template":
+			if err := allowFields("request_id", "path"); err != nil {
+				return err
+			}
+			if err := require("path"); err != nil {
+				return err
+			}
+			if path := get("path"); strings.HasPrefix(path, "/") || strings.Contains(path, "\\") || slices.Contains(strings.Split(path, "/"), "..") {
+				return errors.New("path must be a template file relative to this conversation's workspace")
+			}
+			return nil
+		case "restore":
+			if err := allowFields("request_id", "workflow_id", "expected_revision", "version_id", "target_revision"); err != nil {
+				return err
+			}
+			return require("workflow_id", "expected_revision", "version_id", "target_revision")
+		}
+		for _, key := range []string{"version_id", "target_revision", "path"} {
+			if _, exists := fields[key]; exists {
+				return fmt.Errorf("%s does not accept %s", action, key)
+			}
+		}
 		if action == "create" {
 			if err := require("name", "steps"); err != nil {
 				return err
@@ -433,7 +635,7 @@ func (t *agentWorkflowTool) ValidateArgs(raw json.RawMessage) error {
 		if err := require("workflow_id", "expected_revision"); err != nil {
 			return err
 		}
-		for _, key := range []string{"name", "description", "steps", "inputs", "graph", "tool_approval_mode"} {
+		for _, key := range []string{"name", "description", "steps", "inputs", "graph", "tool_approval_mode", "start_mode"} {
 			if _, exists := fields[key]; exists {
 				return fmt.Errorf("%s uses operations, not top-level %s", action, key)
 			}
@@ -453,6 +655,44 @@ func (t *agentWorkflowTool) ValidateArgs(raw json.RawMessage) error {
 				return err
 			}
 		}
+	case "enable":
+		switch get("action") {
+		case "enable", "disable":
+			if err := allowFields("workflow_id", "expected_revision", "expected_hash"); err != nil {
+				return err
+			}
+			return require("workflow_id", "expected_revision", "expected_hash")
+		case "bind_event":
+			if err := allowFields("request_id", "source_id", "event_name", "workflow_id", "version_id", "arguments", "mapping"); err != nil {
+				return err
+			}
+			return require("request_id", "source_id", "event_name", "workflow_id", "version_id")
+		case "update_binding":
+			if err := allowFields("binding_id", "binding_revision", "version_id", "mapping"); err != nil {
+				return err
+			}
+			if err := require("binding_id", "binding_revision"); err != nil {
+				return err
+			}
+			if fields["version_id"] == nil && fields["mapping"] == nil {
+				return errors.New("update_binding changes mapping or version_id; to change the source, event, arguments or workflow, bind_event a new binding and archive_binding this one")
+			}
+		case "enable_binding", "pause_binding", "archive_binding":
+			if err := allowFields("binding_id", "binding_revision"); err != nil {
+				return err
+			}
+			return require("binding_id", "binding_revision")
+		case "skip_event":
+			if err := allowFields("binding_id", "binding_revision", "event_id", "reason"); err != nil {
+				return err
+			}
+			if err := require("binding_id", "binding_revision", "event_id", "reason"); err != nil {
+				return err
+			}
+			if len(get("reason")) > 512 {
+				return errors.New("reason must be at most 512 bytes")
+			}
+		}
 	case "run":
 		switch get("action") {
 		case "test_node":
@@ -460,7 +700,7 @@ func (t *agentWorkflowTool) ValidateArgs(raw json.RawMessage) error {
 				return err
 			}
 			return require("expected_revision", "expected_hash", "step_id", "node_inputs")
-		case "trial":
+		case "trial", "run_saved":
 			if err := allowFields("workflow_id", "request_id", "expected_revision", "expected_hash", "inputs", "files"); err != nil {
 				return err
 			}
@@ -494,9 +734,9 @@ func validateAgentWorkflowOperation(op map[string]json.RawMessage) error {
 				return errors.New("tool_approval_mode needs standard, strict or auto")
 			}
 		}
-		allowed["name"], allowed["description"], allowed["inputs"], allowed["tool_approval_mode"] = true, true, true, true
+		allowed["name"], allowed["description"], allowed["inputs"], allowed["tool_approval_mode"], allowed["start_mode"] = true, true, true, true, true
 		if len(op) == 1 {
-			return errors.New("set_metadata needs name, description, inputs or tool_approval_mode")
+			return errors.New("set_metadata needs name, description, inputs, start_mode or tool_approval_mode")
 		}
 	case "add_step":
 		allowed["step"], allowed["index"] = true, true

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -25,18 +26,37 @@ type fakeDockerRuntime struct {
 	ID, Name, Network string
 	Labels            map[string]string
 	Running           bool
+	Entrypoint        any
+	HostConfig        any
+	Address           string // fixed; otherwise the fake chooses
+	State             map[string]any
+	Stats             string
 	Files             map[string]map[string][]byte
+	Modes             map[string]string // of files put into the container, as "mode uid:gid"
 	MeterOutput       []byte
 }
+
+// fakeLogLine is one message of a container's log, with when Docker took it.
+type fakeLogLine struct {
+	at   time.Time
+	text string
+}
+
 type fakeDocker struct {
 	mu                      sync.Mutex
 	containers              map[string]*fakeDockerRuntime
 	networks                map[string]map[string]string
+	networkBodies           map[string]map[string]any // as asked for, after networkChange
+	networkChange           func(map[string]any)      // an engine that does not do as asked
+	networkCreates          int
+	networkCreateErr        int
 	networkIDs              map[string]string
 	volumes                 map[string]map[string]string
 	creates                 int
 	lastCreate              map[string]any
 	imageLabels             map[string]map[string]string
+	imageArch               map[string]string
+	missingImages           map[string]bool
 	lastInitCreate          map[string]any
 	initCreates             int
 	initStarts              int
@@ -45,6 +65,7 @@ type fakeDocker struct {
 	initWaitEntered         chan struct{}
 	priority                int
 	gatewayID               string
+	gatewayArgs             []string
 	gatewayNetworks         map[string]int
 	gatewayConnects         int
 	gatewayConnectErr       int
@@ -52,7 +73,10 @@ type fakeDocker struct {
 	gatewayReplaceOnConnect bool
 	lastGatewayConnect      map[string]any
 	log                     string
+	logLines                []fakeLogLine // instead of log: a message at a time, stamped when asked
 	archiveDelay            time.Duration
+	archiveReadErr          int
+	startState              map[string]any // of an application container once started
 	starts                  int
 	storageSizes            map[string]int64
 	storageTmp              map[string]int64
@@ -66,11 +90,12 @@ type fakeDocker struct {
 	meterWaitRelease        <-chan struct{}
 	removeMeterOnStop       bool
 	stopGrace               map[string]string
+	egressGateway           map[string]any // what the egress gateway's container is said to be, if there is one
 }
 
 func newFakeDocker(t *testing.T) (*DockerRunner, *fakeDocker) {
 	t.Helper()
-	f := &fakeDocker{containers: map[string]*fakeDockerRuntime{}, networks: map[string]map[string]string{}, volumes: map[string]map[string]string{}, storageSizes: map[string]int64{}, storageTmp: map[string]int64{}, storageDeleted: map[string][]storageDeletedFile{}, execOutputs: map[string][]byte{}, stopGrace: map[string]string{}, priority: 100, gatewayID: "gateway-id", gatewayNetworks: map[string]int{}, log: "log-one\nlog-two\n"}
+	f := &fakeDocker{containers: map[string]*fakeDockerRuntime{}, networks: map[string]map[string]string{}, networkBodies: map[string]map[string]any{}, volumes: map[string]map[string]string{}, storageSizes: map[string]int64{}, storageTmp: map[string]int64{}, storageDeleted: map[string][]storageDeletedFile{}, execOutputs: map[string][]byte{}, stopGrace: map[string]string{}, priority: 100, gatewayID: "gateway-id", gatewayArgs: []string{"-listen", "0.0.0.0:19770", "-website-pool", DefaultWebsitePool}, gatewayNetworks: map[string]int{}, log: "log-one\nlog-two\n"}
 	dir, err := os.MkdirTemp("", "pwr-")
 	if err != nil {
 		t.Fatal(err)
@@ -92,6 +117,14 @@ func newFakeDocker(t *testing.T) (*DockerRunner, *fakeDocker) {
 	return r, f
 }
 
+func fakeSubnet(network map[string]any) any {
+	ipam, _ := network["IPAM"].(map[string]any)
+	if configs, ok := ipam["Config"].([]any); ok && len(configs) > 0 {
+		return configs[0].(map[string]any)["Subnet"]
+	}
+	return nil
+}
+
 func stringMap(v any) map[string]string {
 	out := map[string]string{}
 	for k, x := range v.(map[string]any) {
@@ -102,7 +135,7 @@ func stringMap(v any) map[string]string {
 func (f *fakeDocker) serve(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	p := strings.TrimPrefix(r.URL.Path, "/v1.48")
+	p := fakeAPIVersion.ReplaceAllString(r.URL.Path, "")
 	parts := strings.Split(strings.Trim(p, "/"), "/")
 	write := func(v any) { w.Header().Set("Content-Type", "application/json"); _ = json.NewEncoder(w).Encode(v) }
 	notFound := func() { w.WriteHeader(404); write(map[string]string{"message": "not found"}) }
@@ -113,6 +146,16 @@ func (f *fakeDocker) serve(w http.ResponseWriter, r *http.Request) {
 		binary.BigEndian.PutUint32(header[4:], uint32(len(data)))
 		_, _ = w.Write(header)
 		_, _ = w.Write(data)
+	}
+	if p == "/volumes" {
+		rows := []any{}
+		for name, labels := range f.volumes {
+			if labelsMatch(labels, r.URL.Query().Get("filters")) {
+				rows = append(rows, map[string]any{"Name": name, "Labels": labels})
+			}
+		}
+		write(map[string]any{"Volumes": rows})
+		return
 	}
 	if p == "/containers/json" {
 		var filters map[string][]string
@@ -135,24 +178,53 @@ func (f *fakeDocker) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.HasPrefix(p, "/images/") {
 		image := strings.TrimSuffix(strings.TrimPrefix(p, "/images/"), "/json")
-		write(map[string]any{"Id": image, "Config": map[string]any{"Labels": f.imageLabels[image]}})
+		if f.missingImages[image] {
+			notFound()
+			return
+		}
+		write(map[string]any{"Id": image, "Architecture": f.imageArch[image], "Config": map[string]any{"Labels": f.imageLabels[image]}})
 		return
 	}
-	if p == "/containers/gateway/json" {
+	if p == "/containers/gateway/json" || p == "/containers/"+f.gatewayID+"/json" {
 		networks := map[string]any{"edge": map[string]any{"NetworkID": "edge-id", "GwPriority": f.priority}}
 		for name, priority := range f.gatewayNetworks {
 			networks[name] = map[string]any{"NetworkID": name + "-id", "GwPriority": priority}
 		}
-		write(map[string]any{"Id": f.gatewayID, "State": map[string]any{"Running": true}, "NetworkSettings": map[string]any{"Networks": networks}})
+		write(map[string]any{"Id": f.gatewayID, "Path": "pogo-web-gateway", "Args": f.gatewayArgs, "State": map[string]any{"Running": true}, "NetworkSettings": map[string]any{"Networks": networks}})
 		return
 	}
 	if p == "/networks/edge-id" {
 		write(map[string]any{"Internal": false})
 		return
 	}
+	if p == "/containers/pogo-web-egress/json" && f.egressGateway != nil {
+		write(f.egressGateway)
+		return
+	}
+	if p == "/networks/egress-out-id" && f.egressGateway != nil {
+		write(map[string]any{"Id": "egress-out-id", "Name": "pogo-0-egress-out", "Internal": false})
+		return
+	}
 	if p == "/networks/create" {
 		v := decode()
 		name := v["Name"].(string)
+		f.networkCreates++
+		if f.networkCreateErr != 0 {
+			w.WriteHeader(f.networkCreateErr)
+			write(map[string]any{"message": "fixture network failure"})
+			return
+		}
+		for _, other := range f.networkBodies {
+			if v["IPAM"] != nil && fakeSubnet(v) == fakeSubnet(other) {
+				w.WriteHeader(403)
+				write(map[string]any{"message": "invalid pool request: Pool overlaps with other one on this address space"})
+				return
+			}
+		}
+		if f.networkChange != nil {
+			f.networkChange(v)
+		}
+		f.networkBodies[name] = v
 		f.networks[name] = stringMap(v["Labels"])
 		write(map[string]string{"Id": name + "-id"})
 		return
@@ -184,6 +256,11 @@ func (f *fakeDocker) serve(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			} else if parts[2] == "disconnect" {
+				if _, ok := f.gatewayNetworks[name]; !ok {
+					w.WriteHeader(500)
+					write(map[string]any{"message": "container " + f.gatewayID + " is not connected to network " + name})
+					return
+				}
 				delete(f.gatewayNetworks, name)
 			}
 			write(map[string]any{})
@@ -191,6 +268,7 @@ func (f *fakeDocker) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		if r.Method == "DELETE" {
 			delete(f.networks, name)
+			delete(f.networkBodies, name)
 			delete(f.gatewayNetworks, name)
 			w.WriteHeader(204)
 			return
@@ -199,7 +277,8 @@ func (f *fakeDocker) serve(w http.ResponseWriter, r *http.Request) {
 		if f.networkIDs[name] != "" {
 			id = f.networkIDs[name]
 		}
-		write(map[string]any{"Id": id, "Name": name, "Driver": "bridge", "Labels": labels, "Internal": true})
+		body := f.networkBodies[name]
+		write(map[string]any{"Id": id, "Name": name, "Driver": body["Driver"], "Labels": labels, "Internal": body["Internal"], "EnableIPv6": body["EnableIPv6"] == true, "Options": body["Options"], "IPAM": body["IPAM"]})
 		return
 	}
 	if p == "/volumes/create" {
@@ -239,7 +318,13 @@ func (f *fakeDocker) serve(w http.ResponseWriter, r *http.Request) {
 			f.creates++
 			f.lastCreate = v
 		}
-		f.containers[name] = &fakeDockerRuntime{ID: "id-" + name, Name: name, Network: network, Labels: stringMap(v["Labels"]), Files: map[string]map[string][]byte{}}
+		f.containers[name] = &fakeDockerRuntime{ID: "id-" + name, Name: name, Network: network, Labels: stringMap(v["Labels"]), Entrypoint: v["Entrypoint"], HostConfig: v["HostConfig"], Files: map[string]map[string][]byte{}, Modes: map[string]string{}}
+		if networking, ok := v["NetworkingConfig"].(map[string]any); ok {
+			endpoint := networking["EndpointsConfig"].(map[string]any)[network].(map[string]any)
+			if ipam, ok := endpoint["IPAMConfig"].(map[string]any); ok {
+				f.containers[name].Address = ipam["IPv4Address"].(string)
+			}
+		}
 		if isMeter {
 			values := []int64{}
 			for _, mount := range v["HostConfig"].(map[string]any)["Mounts"].([]any) {
@@ -272,8 +357,36 @@ func (f *fakeDocker) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		switch parts[2] {
 		case "json":
-			write(map[string]any{"Id": c.ID, "Config": map[string]any{"Labels": c.Labels}, "State": map[string]any{"Running": c.Running, "Status": "running", "ExitCode": 0}, "NetworkSettings": map[string]any{"Networks": map[string]any{c.Network: map[string]any{"NetworkID": c.Network + "-id", "IPAddress": "172.29.0.2"}}}})
+			state := map[string]any{"Running": c.Running, "Status": "running", "ExitCode": 0}
+			for k, v := range c.State {
+				state[k] = v
+			}
+			endpoint := map[string]any{"NetworkID": c.Network + "-id", "IPAddress": "172.29.0.2"}
+			if c.Address != "" {
+				endpoint["IPAMConfig"] = map[string]any{"IPv4Address": c.Address}
+				endpoint["IPAddress"] = ""
+				if c.Running {
+					endpoint["IPAddress"] = c.Address
+				}
+			}
+			write(map[string]any{"Id": c.ID, "Config": map[string]any{"Labels": c.Labels, "Entrypoint": c.Entrypoint}, "HostConfig": c.HostConfig, "State": state, "NetworkSettings": map[string]any{"Networks": map[string]any{c.Network: endpoint}}})
 		case "archive":
+			if r.Method == "GET" {
+				dir, file := filepath.Split(r.URL.Query().Get("path"))
+				data, ok := c.Files[strings.TrimSuffix(dir, "/")][file]
+				if f.archiveReadErr != 0 {
+					w.WriteHeader(f.archiveReadErr)
+					write(map[string]any{"message": "fixture archive failure"})
+				} else if !ok {
+					notFound()
+				} else {
+					tw := tar.NewWriter(w)
+					_ = tw.WriteHeader(&tar.Header{Name: file, Typeflag: tar.TypeReg, Mode: 0600, Size: int64(len(data))})
+					_, _ = tw.Write(data)
+					_ = tw.Close()
+				}
+				return
+			}
 			if r.URL.Query().Get("copyUIDGID") != "false" {
 				http.Error(w, "preserving sanitized archive UID/GID is required", 400)
 				return
@@ -298,6 +411,7 @@ func (f *fakeDocker) serve(w http.ResponseWriter, r *http.Request) {
 				if h.Typeflag == tar.TypeReg {
 					data, _ := io.ReadAll(tr)
 					c.Files[target][h.Name] = data
+					c.Modes[target+"/"+h.Name] = fmt.Sprintf("%o %d:%d", h.Mode, h.Uid, h.Gid)
 				}
 			}
 			w.WriteHeader(200)
@@ -310,8 +424,15 @@ func (f *fakeDocker) serve(w http.ResponseWriter, r *http.Request) {
 			} else {
 				f.starts++
 				c.Running = true
+				c.State = f.startState
 			}
 			w.WriteHeader(204)
+		case "stats":
+			if c.Stats == "" {
+				notFound()
+				return
+			}
+			_, _ = io.WriteString(w, c.Stats)
 		case "wait":
 			if c.Labels["pogo.web.role"] == "storage-meter" {
 				if f.meterWaitEntered != nil {
@@ -358,6 +479,16 @@ func (f *fakeDocker) serve(w http.ResponseWriter, r *http.Request) {
 		case "logs":
 			if c.Labels["pogo.web.role"] == "storage-meter" {
 				frame(c.MeterOutput)
+				return
+			}
+			if f.logLines != nil {
+				for _, line := range f.logLines {
+					text := line.text
+					if r.URL.Query().Get("timestamps") == "1" {
+						text = line.at.UTC().Format("2006-01-02T15:04:05.000000000Z07:00") + " " + text
+					}
+					frame([]byte(text))
+				}
 				return
 			}
 			header := make([]byte, 8)
@@ -541,6 +672,48 @@ func TestDockerRunnerRejectsIdentityMismatchAndUnstableEdge(t *testing.T) {
 	}
 }
 
+// fakeAPIVersion is the version in front of a path, whichever the runner speaks.
+var fakeAPIVersion = regexp.MustCompile(`^/v1\.\d+`)
+
+// A Docker before 28 reports no gateway priority. There the gateway is sound
+// while the edge is its only network that is not internal, however many of the
+// websites' (internal) networks it is on; one more that is not internal could
+// become its way out, and is refused.
+func TestDockerRunnerBeforeGatewayPriorityNeedsOneWayOut(t *testing.T) {
+	r, f := newFakeDocker(t)
+	r.opts.APIVersion = "1.45"
+	ctx := context.Background()
+	f.mu.Lock()
+	f.priority = 0
+	f.mu.Unlock()
+	if err := r.Preflight(ctx); err != nil {
+		t.Fatal("gateway with the edge as its one way out was refused:", err)
+	}
+	rec := startStorageFixture(t, r, runnerRecord())
+	_, network, _, _, _ := r.names(rec)
+	f.mu.Lock()
+	attached, joined := f.gatewayNetworks[network]
+	f.mu.Unlock()
+	if !joined || attached != 0 {
+		t.Fatalf("gateway was not joined to the website's network: %v %d", joined, attached)
+	}
+	if err := r.Preflight(ctx); err != nil {
+		t.Fatal("an internal website network was taken for a second way out:", err)
+	}
+	f.mu.Lock()
+	f.networks["lan"] = map[string]string{}
+	f.networkBodies["lan"] = map[string]any{"Driver": "bridge", "Internal": false}
+	f.gatewayNetworks["lan"] = 0
+	f.mu.Unlock()
+	if err := r.Preflight(ctx); err == nil || !strings.Contains(err.Error(), "exactly one network that is not internal") {
+		t.Fatal("gateway with two ways out accepted before Docker 28:", err)
+	}
+	r.opts.APIVersion = "1.48"
+	if err := r.Preflight(ctx); err == nil {
+		t.Fatal("Docker 28 accepted a gateway without gateway priority")
+	}
+}
+
 func TestDockerRunnerRestoresRecreatedGatewayWithoutRestartingApplication(t *testing.T) {
 	for _, via := range []string{"inspect", "reconcile", "start-replay"} {
 		t.Run(via, func(t *testing.T) {
@@ -698,7 +871,8 @@ func TestRunnerArchiveRejectsEscapesSecretsLinksAndDependencies(t *testing.T) {
 	reader := tar.NewReader(bytes.NewReader(data))
 	_, _ = reader.Next()
 	header, err := reader.Next()
-	if err != nil || header.Uid != 1000 || header.Gid != 1000 || header.Mode != 0644 {
+	// projectTar marks every bit, including set-user-ID; only "executable" stays.
+	if err != nil || header.Uid != 1000 || header.Gid != 1000 || header.Mode != 0755 {
 		t.Fatal("untrusted ownership/mode preserved", header, err)
 	}
 }

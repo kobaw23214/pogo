@@ -12,14 +12,19 @@ import {
   embedAgentUrl,
   embedSnippet,
   filterAgents,
+  formatAgentDate,
   formatAgentTime,
   initialCapabilities,
   managedChatPath,
   modelLabel,
   publishedAgentUrl,
+  publishedWorkflowUrl,
+  workflowEmbedSnippet,
   sectionForSettingsSection,
   setDefaultModel,
   settingsSectionFor,
+  settingsPathForTab,
+  studioSettingsTabs,
   toggleId,
   toggleModelSelection,
   toolsetWarning,
@@ -29,6 +34,7 @@ import {
   withTemplate,
   studioPathForSection,
   visibleSection,
+  visibleSettingsTab,
   visibleStudioNav,
   type CapabilitySelection,
   type AgentFormState,
@@ -94,29 +100,48 @@ const blank: AgentFormState = {
 };
 
 describe("Studio navigation modules", () => {
-  it("declares the management modules including memory, agents first", () => {    expect(STUDIO_NAV.map((n) => n.section)).toEqual(["agents", "information", "models", "mcp", "skills", "memory", "account", "settings"]);
+  it("declares the management modules including memory, agents first", () => {    expect(STUDIO_NAV.map((n) => n.section)).toEqual(["agents", "rooms", "information", "models", "mcp", "skills", "plugins", "computers", "memory", "me", "account", "settings"]);
     expect(STUDIO_NAV.map((n) => n.path)).toEqual([
       "/",
+      "/manage/rooms",
       "/manage/information",
       "/manage/models",
       "/manage/mcp",
       "/manage/skills",
+      "/manage/plugins",
+      "/manage/computers",
       "/manage/memory",
+      "/manage/me",
       "/manage/account",
       "/manage/settings",
     ]);
+    // The computer module explicitly distinguishes device management from acting.
     expect(STUDIO_NAV.map((n) => n.label)).toEqual([
-      "我的 Agents",
+      "我的 Agent",
+      "群聊",
       "信息库",
-      "模型配置",
-      "MCP 管理",
-      "Skill 管理",
+      "模型",
+      "MCP",
+      "技能",
+      "DSH 插件",
+      "电脑管理",
       "记忆与偏好",
+      "我的账号",
       "账号与安全",
       "设置",
     ]);
+    expect(STUDIO_NAV.filter((n) => n.section !== "computers" && /管理|配置/.test(n.label))).toEqual([]);
     // 模板灵感 is deliberately absent: templates live inside the creation dialog.
     expect(STUDIO_NAV.some((n) => n.label.includes("模板"))).toBe(false);
+  });
+
+  it("gates the computer rail entry and route on the same service capability", () => {
+    for (const admin of [true, false]) for (const accounts of [true, false]) {
+      expect(visibleStudioNav(accounts, admin, true).find(n => n.section === "computers")?.path).toBe("/manage/computers");
+      expect(visibleSection("computers", accounts, admin, true)).toBe("computers");
+      expect(visibleStudioNav(accounts, admin, false).some(n => n.section === "computers")).toBe(false);
+      expect(visibleSection("computers", accounts, admin, false)).toBe("agents");
+    }
   });
 
   it("maps modules onto SettingsDialog sections, settings being the general sheet", () => {
@@ -138,8 +163,39 @@ describe("Studio navigation modules", () => {
     expect(studioPathForSection("memory")).toBe("/manage/memory");
     expect(studioPathForSection("mcp")).toBe("/manage/mcp");
     expect(studioPathForSection("skills")).toBe("/manage/skills");
+    expect(studioPathForSection("plugins")).toBe("/manage/plugins");
     // The home address is the agents surface; /manage stays a valid alias.
     expect(studioPathForSection("agents")).toBe("/");
+  });
+
+  it("gives every account personal tabs and only the operator the deployment tabs", () => {
+    expect(studioSettingsTabs(false)).toEqual([
+      { value: "appearance", label: "外观与语言" },
+      { value: "notify", label: "通知" },
+      { value: "about", label: "关于" },
+    ]);
+    expect(studioSettingsTabs(true)).toEqual([
+      ...studioSettingsTabs(false),
+      { value: "general", label: "工作区" },
+      { value: "runtime", label: "运行环境" },
+    ]);
+  });
+
+  it("restores allowed URL tabs, falling back for missing, unknown and forbidden tabs", () => {
+    for (const admin of [false, true]) {
+      for (const tab of ["appearance", "notify", "about"] as const) {
+        expect(visibleSettingsTab(tab, admin)).toBe(tab);
+        expect(settingsPathForTab(tab)).toBe(`/manage/settings?tab=${tab}`);
+      }
+      for (const tab of [undefined, null, "", "other"]) {
+        expect(visibleSettingsTab(tab, admin)).toBe("appearance");
+      }
+    }
+    for (const tab of ["general", "runtime"] as const) {
+      expect(visibleSettingsTab(tab, true)).toBe(tab);
+      expect(visibleSettingsTab(tab, false)).toBe("appearance");
+      expect(settingsPathForTab(tab)).toBe(`/manage/settings?tab=${tab}`);
+    }
   });
 });
 
@@ -156,6 +212,18 @@ describe("published and managed links", () => {
     expect(snippet.startsWith("<iframe ")).toBe(true);
   });
 
+  it("links to the workflow list or a single workflow on the published Agent", () => {
+    const origin = "https://pogo.example";
+    const list = origin + "/a/ag_9/workflows";
+    expect(publishedWorkflowUrl(origin, "ag_9")).toBe(list);
+    expect(publishedWorkflowUrl(origin, "ag_9", "")).toBe(list);
+    expect(publishedWorkflowUrl(origin, "ag_9", "flow_1")).toBe(list + "/flow_1");
+    expect(publishedWorkflowUrl(origin, "ag/1", 'A "B"/?')).toBe(origin + "/a/ag%2F1/workflows/A%20%22B%22%2F%3F");
+    expect(workflowEmbedSnippet(origin, "ag_9")).toContain(`src="${list}?embed=1"`);
+    expect(workflowEmbedSnippet(origin, "ag_9", "flow_1")).toContain(`src="${list}/flow_1?embed=1"`);
+    expect(workflowEmbedSnippet(origin, "ag_9", "flow_1")).toContain('title="Pogo Workflows"');
+  });
+
   it("keeps the admin preview on the management route, never the published one", () => {
     expect(managedChatPath("ag_1")).toBe("/manage/agents/ag_1/chat");
   });
@@ -165,6 +233,8 @@ describe("published and managed links", () => {
       publishedAgentUrl("https://pogo.example", "ag_1"),
       embedAgentUrl("https://pogo.example", "ag_1"),
       embedSnippet("https://pogo.example", "ag_1"),
+      publishedWorkflowUrl("https://pogo.example", "ag_1", "flow_1"),
+      workflowEmbedSnippet("https://pogo.example", "ag_1", "flow_1"),
       managedChatPath("ag_1"),
     ]) {
       expect(url).not.toMatch(/token|key|secret|password|session/i);
@@ -270,14 +340,14 @@ describe("builtin tool selection", () => {
   it.each([
     "write", "edit", "bash", "browser", "shortcut_manage", "shortcut_create", "shortcut_update",
     "shortcut_folder_create", "shortcut_folder_rename", "shortcut_move", "shortcut_delete", "shortcut_merge",
-    "skill_save", "watch", "background_task", "watch_test",
+    "skill_save",
   ])("recognizes the optional host action %s without requiring unrelated tools", name => {
     expect(toolsetWarning({ tools: ["read", name], skills: [], mcpServers: [] }, capabilities)).toBe("");
   });
 
   it.each([
     "read", "ls", "find", "grep", "tool_result", "shortcut_query", "shortcut_search", "shortcut_read",
-    "shortcut_list", "skill_search", "skill_read", "todo",
+    "shortcut_list", "skill_search", "skill_read", "todo", "watch", "watch_test", "background_task",
   ])("keeps the hint for read/discussion selection %s", name => {
     expect(toolsetWarning({ tools: [name], skills: [], mcpServers: [] }, capabilities)).not.toBe("");
   });
@@ -397,7 +467,7 @@ describe("agent capability selection", () => {
   });
 
   it("summarizes models and either explicit grants or legacy inheritance for cards", () => {
-    expect(agentCapabilitySummary(agent({}))).toBe("1 个模型 · Skill/MCP 继承工作空间");
+    expect(agentCapabilitySummary(agent({}))).toBe("1 个模型 · 技能/MCP 继承工作空间");
     expect(agentCapabilitySummary(agent({ models: ["k3", "glm-5.3"], skills: [], mcp_servers: [] }))).toBe(
       "2 个模型 · 0 Skill · 0 MCP",
     );
@@ -417,6 +487,8 @@ describe("timestamps", () => {
     expect(formatAgentTime("2026-03-02T09:05:00", now)).toBe("2026-03-02");
     expect(formatAgentTime("2025-12-31T23:59:00", now)).toBe("2025-12-31");
     expect(formatAgentTime("not-a-date", now)).toBe("");
+    expect(formatAgentDate("2026-09-23T09:05:00")).toBe("2026.09.23");
+    expect(formatAgentDate("not-a-date")).toBe("");
   });
 });
 
@@ -472,13 +544,13 @@ describe("templates", () => {
 describe("Account surfaces without the account system", () => {
   it("keeps every module when password login is enabled", () => {
     expect(visibleStudioNav(true).map((n) => n.section)).toEqual([
-      "agents", "information", "models", "mcp", "skills", "memory", "account", "settings",
+      "agents", "rooms", "information", "models", "mcp", "skills", "plugins", "memory", "account", "settings",
     ]);
   });
 
-  it("drops the account and settings modules on a token-only deployment", () => {
+  it("drops the account, settings and group chat modules on a token-only deployment", () => {
     expect(visibleStudioNav(false).map((n) => n.section)).toEqual([
-      "agents", "information", "models", "mcp", "skills", "memory",
+      "agents", "information", "models", "mcp", "skills", "plugins", "memory",
     ]);
   });
 
@@ -488,6 +560,28 @@ describe("Account surfaces without the account system", () => {
     expect(visibleSection("account", true)).toBe("account");
     expect(visibleSection("skills", false)).toBe("skills");
     expect(visibleSection("memory", false)).toBe("memory");
+  });
+
+  it("keeps the workspace modules from an ordinary account", () => {
+    // "My account" is the ordinary account's; an administrator has "Account and security" (walkthrough #5).
+    expect(visibleStudioNav(true, false).map((n) => n.section)).toEqual([
+      "agents", "rooms", "information", "skills", "memory", "me", "settings",
+    ]);
+    expect(visibleStudioNav(true)).toEqual(visibleStudioNav(true, true));
+    // A token-only deployment must also establish the operator grant before exposing plugins.
+    expect(visibleStudioNav(false, false)).toEqual(visibleStudioNav(false).filter(n => n.section !== "plugins"));
+    expect(visibleSection("plugins", false, false)).toBe("agents");
+    expect(visibleSection("plugins", false, true)).toBe("plugins");
+  });
+
+  it("falls an ordinary account's deep link to an operator module back to the Agents page", () => {
+    for (const section of ["models", "mcp", "plugins", "account"] as const) {
+      expect(visibleSection(section, true, false)).toBe("agents");
+      expect(visibleSection(section, true, true)).toBe(section);
+    }
+    for (const section of ["agents", "rooms", "information", "skills", "memory", "me", "settings"] as const) {
+      expect(visibleSection(section, true, false)).toBe(section);
+    }
   });
 });
 

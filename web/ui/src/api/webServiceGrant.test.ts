@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { validWebServiceGrant, type WebServiceGrant, type WebServiceRecord } from "./webServices";
+import { validWebServiceGrant, websitePageAddress, type WebServiceGrant, type WebServiceRecord } from "./webServices";
 
 const origin = "http://192.168.1.10:19770", token = "a".repeat(48);
 const pathURL = `${origin}/_pogo/web/${token}/`;
@@ -37,6 +37,51 @@ describe("managed preview grant URL boundary", () => {
     for (const change of [{ service_id: "ws_other" }, { generation: 2 }, { grant_expires_at: "2026-11-05T12:00:00Z" }, { grant_expires_at: "2026-11-05T15:00:00Z" }]) {
       expect(validWebServiceGrant({ ...receipt(), ...change }, record)).toBe(false);
     }
+  });
+});
+
+describe("websites on a separate port", () => {
+  const websiteOrigin = "http://192.168.1.10:19771";
+  const separateReceipt = (overrides: Partial<WebServiceGrant> = {}): WebServiceGrant => ({
+    ...receipt(`${websiteOrigin}/_pogo/web/${token}/`), canonical_origin: websiteOrigin,
+    allowed_parent_origins: [origin, "http://192.168.1.11:19770", "http://localhost:19770", "http://127.0.0.1:19770", "http://[::1]:19770"], ...overrides,
+  });
+
+  it.each([
+    ["http://localhost:19770", "http://localhost:19771"], [origin, websiteOrigin],
+    ["http://192.168.1.11:19770", "http://192.168.1.11:19771"],
+    ["http://127.0.0.1:19770", "http://127.0.0.1:19771"], ["http://[::1]:19770", "http://[::1]:19771"],
+  ])("uses the current workbench hostname for %s", (parent, expectedOrigin) => {
+    vi.stubGlobal("location", new URL(parent));
+    const grant = separateReceipt();
+    expect(validWebServiceGrant(grant, record)).toBe(true);
+    expect(websitePageAddress(grant)).toBe(`${expectedOrigin}/_pogo/web/${token}/`);
+    expect(grant.preview_url).toBe(`${websiteOrigin}/_pogo/web/${token}/`);
+  });
+
+  it.each([
+    { parent: "http://192.168.1.12:19770", overrides: {} },
+    { parent: "http://localhost:19770", overrides: { canonical_origin: origin } },
+    { parent: "https://localhost:19770", overrides: { allowed_parent_origins: [origin, "https://localhost:19770"] } },
+    { parent: "http://localhost:19771", overrides: { allowed_parent_origins: [origin, "http://localhost:19771"] } },
+    { parent: "http://localhost:19770", overrides: { allowed_parent_origins: [origin, "http://localhost:19770", "null"] } },
+    { parent: "http://localhost:19770", overrides: { allowed_parent_origins: [origin, "http://localhost:19770", `${origin}/`] } },
+  ])("rejects inconsistent separate-port metadata: %j", ({ parent, overrides }) => {
+    vi.stubGlobal("location", new URL(parent));
+    const grant = separateReceipt(overrides);
+    expect(validWebServiceGrant(grant, record)).toBe(false);
+    expect(websitePageAddress(grant)).toBe(grant.preview_url);
+  });
+
+  it("uses the trusted workbench alias for path previews and preserves canonical sharing URLs", () => {
+    vi.stubGlobal("location", new URL("http://localhost:19770"));
+    const old = { ...receipt(), canonical_origin: origin, allowed_parent_origins: [origin, location.origin] };
+    expect(validWebServiceGrant(old, record)).toBe(true);
+    expect(websitePageAddress(old)).toBe(`${location.origin}/_pogo/web/${token}/`);
+    expect(old.preview_url).toBe(pathURL);
+    const domain = receipt(`https://${token}.preview.example.test/`);
+    expect(validWebServiceGrant(domain, record)).toBe(true);
+    expect(websitePageAddress(domain)).toBe(domain.preview_url);
   });
 });
 

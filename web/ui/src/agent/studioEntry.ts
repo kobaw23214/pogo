@@ -23,7 +23,6 @@ export function createStudioEntryState(options: {
     // Keep settled transcripts during later switches, but never expose an
     // empty page while the entry route is still choosing its destination.
     loading: computed(() => enabled && (!contentReady.value || !!resolving?.value)),
-    emptyReady: computed(() => !enabled || destinationReady.value),
     reset() {
       draftReady.value = false;
       if (enabled) contentReady.value = !resolving?.value && snapshotReady.value;

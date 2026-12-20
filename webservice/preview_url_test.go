@@ -45,14 +45,49 @@ func TestPathPreviewURLReceiptAndRedaction(t *testing.T) {
 
 type pathReceiptGateway struct {
 	*memoryGateway
-	address string
-	closed  int
+	address   string
+	canonical string
+	parents   []string
+	closed    int
 }
 
 func (g *pathReceiptGateway) Open(ctx context.Context, rec Record) (Grant, error) {
 	grant, err := g.memoryGateway.Open(ctx, rec)
 	grant.PreviewURL = g.address
+	grant.CanonicalOrigin = g.canonical
+	grant.AllowedParentOrigins = g.parents
 	return grant, err
+}
+
+func TestManagerSeparatePathGrantPreservesOriginMetadata(t *testing.T) {
+	old, scope, _, original := managerFixture(t)
+	_ = old.Close()
+	canonical := "http://192.168.1.10:19771"
+	parents := []string{"http://192.168.1.10:19770", "http://localhost:19770"}
+	gateway := &pathReceiptGateway{memoryGateway: original, address: canonical + PathPreviewPrefix + strings.Repeat("ab", 24) + "/", canonical: canonical, parents: parents}
+	opts := old.options
+	opts.Gateway = gateway
+	m, err := NewManager(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	raw, err := m.Execute(context.Background(), scope, startRequest("separate-start", "site"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := decodeRecord(t, raw).ServiceID
+	waitManager(t, m, scope, id, "ready")
+	for range 2 {
+		raw, err = m.Execute(context.Background(), scope, Request{Action: "open", ServiceID: id, OperationID: "separate-open"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var grant Grant
+		if json.Unmarshal(raw, &grant) != nil || grant.PreviewURL != gateway.address || grant.CanonicalOrigin != canonical || strings.Join(grant.AllowedParentOrigins, ",") != strings.Join(parents, ",") {
+			t.Fatalf("separate origin metadata was rejected or changed: %s", raw)
+		}
+	}
 }
 
 func (g *pathReceiptGateway) CloseGrant(context.Context, Record, string) error {

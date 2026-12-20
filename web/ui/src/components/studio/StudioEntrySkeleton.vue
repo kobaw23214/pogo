@@ -77,19 +77,14 @@ defineProps<{ area: "agent" | "sessions" | "conversation" | "composer" | "cards"
 <style scoped>
 .entry-block {
   display: block;
-  background: linear-gradient(
-    90deg,
-    var(--el-fill-color-light) 25%,
-    var(--el-fill-color-lighter) 50%,
-    var(--el-fill-color-light) 75%
-  );
-  background-size: 200% 100%;
-  animation: studio-entry-shimmer 1.8s ease-in-out infinite;
+  /* Board 31: the outline of what is coming, breathing; no sheen sweeps across it. */
+  background: var(--el-fill-color);
+  animation: var(--pg-skeleton);
 }
 .entry-agent {
   width: 76px;
   height: 12px;
-  border-radius: 6px;
+  border-radius: var(--pg-radius-tag);
 }
 .entry-sessions {
   padding: 3px 8px;
@@ -103,12 +98,12 @@ defineProps<{ area: "agent" | "sessions" | "conversation" | "composer" | "cards"
 .entry-session-title {
   width: 72%;
   height: 12px;
-  border-radius: 6px;
+  border-radius: var(--pg-radius-tag);
 }
 .entry-session-meta {
   width: 38%;
   height: 9px;
-  border-radius: 5px;
+  border-radius: var(--pg-radius-tag);
 }
 .entry-session:nth-child(2n) .entry-session-title {
   width: 56%;
@@ -136,14 +131,14 @@ defineProps<{ area: "agent" | "sessions" | "conversation" | "composer" | "cards"
 }
 .entry-question .entry-line {
   height: 42px;
-  border-radius: 18px 18px 4px 18px;
+  border-radius: var(--pg-radius-bubble) var(--pg-radius-bubble) 4px var(--pg-radius-bubble);
 }
 .entry-answer.second {
   margin-bottom: 0;
 }
 .entry-line {
   height: 13px;
-  border-radius: 7px;
+  border-radius: var(--pg-radius-control);
 }
 .w45 { width: 45%; }
 .w55 { width: 55%; }
@@ -177,7 +172,7 @@ defineProps<{ area: "agent" | "sessions" | "conversation" | "composer" | "cards"
   flex: none;
   width: 44px;
   height: 44px;
-  border-radius: 13px;
+  border-radius: var(--pg-radius-card);
 }
 .entry-card-lines {
   display: flex;
@@ -209,7 +204,7 @@ defineProps<{ area: "agent" | "sessions" | "conversation" | "composer" | "cards"
 .entry-composer-tool {
   width: 28px;
   height: 24px;
-  border-radius: 7px;
+  border-radius: var(--pg-radius-control);
 }
 .entry-composer-tool.wide {
   width: 78px;
@@ -218,7 +213,7 @@ defineProps<{ area: "agent" | "sessions" | "conversation" | "composer" | "cards"
   width: 32px;
   height: 28px;
   margin-left: auto;
-  border-radius: 9px;
+  border-radius: var(--pg-radius-control);
 }
 .entry-settings-nav,
 .entry-settings-content,
@@ -237,7 +232,7 @@ defineProps<{ area: "agent" | "sessions" | "conversation" | "composer" | "cards"
 .entry-field {
   width: 100%;
   height: 40px;
-  border-radius: 7px;
+  border-radius: var(--pg-radius-control);
 }
 .entry-field.short {
   width: 72%;
@@ -266,14 +261,10 @@ defineProps<{ area: "agent" | "sessions" | "conversation" | "composer" | "cards"
   align-self: flex-end;
   width: 58%;
   height: 42px;
-  border-radius: 12px 12px 4px;
+  border-radius: var(--pg-radius-card) var(--pg-radius-card) 4px;
 }
 .entry-document-answer {
   margin-top: 12px;
-}
-@keyframes studio-entry-shimmer {
-  from { background-position: 180% 0; }
-  to { background-position: -20% 0; }
 }
 @media (max-width: 700px) {
   .entry-conversation {

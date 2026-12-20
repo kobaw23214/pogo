@@ -98,6 +98,8 @@ func (m *Manager) scheduleSessionIdentities(infos []session.Info) (map[string]se
 			// before its binding/catalog/queue pointer has been committed. Direct
 			// result access below separately requires the complete owned binding.
 			out[info.ID] = *marker
+		} else if m.scheduleContinuesConversation(info.ID) {
+			continue
 		} else if cached, ok := m.backgroundTaskLegacy.Load(info.ID); ok {
 			identity := cached.(session.BackgroundTaskIdentity)
 			if m.backgroundTaskSessionOwned(info.ID, identity.AgentID, identity.OwnerID) {
@@ -117,7 +119,7 @@ func (m *Manager) scheduleSessionIdentities(infos []session.Info) (map[string]se
 		}
 	}
 	add := func(id string, identity session.BackgroundTaskIdentity) error {
-		if !wanted[id] || !validBackgroundTaskIdentity(&identity) || !m.backgroundTaskSessionOwned(id, identity.AgentID, identity.OwnerID) {
+		if !wanted[id] || m.scheduleContinuesConversation(id) || !validBackgroundTaskIdentity(&identity) || !m.backgroundTaskSessionOwned(id, identity.AgentID, identity.OwnerID) {
 			return nil
 		}
 		if previous, ok := out[id]; ok {
@@ -195,6 +197,9 @@ func (m *Manager) scheduleIdentity(id string) (*session.BackgroundTaskIdentity, 
 		}
 		return marker, nil
 	}
+	if m.scheduleContinuesConversation(id) {
+		return nil, nil
+	}
 	if cached, ok := m.backgroundTaskLegacy.Load(id); ok {
 		identity := cached.(session.BackgroundTaskIdentity)
 		if m.backgroundTaskSessionOwned(id, identity.AgentID, identity.OwnerID) {
@@ -240,17 +245,17 @@ func (m *Manager) backgroundWorkerSet(infos []session.Info) (map[string]string, 
 
 func (m *Manager) rejectBackgroundConversation(id string) error {
 	if marker := m.agentWorkflowMarker(id); marker != nil {
-		return errors.New("内部流程执行会话由流程控制，请在工作流面板处理确认与工具审批")
+		return errors.New("内部流程执行会话由流程控制，请在工作流面板处理确认，包括工具的确认")
 	}
 	if identity, err := m.sentinelIdentity(id); err != nil {
 		return err
 	} else if identity != nil {
-		return errors.New("哨兵会话是后台运行记录，请在主会话发送消息；审批仍可在此处理")
+		return errors.New("哨兵会话是后台运行记录，请在主会话发送消息；确认仍可在此处理")
 	}
 	if identity, err := m.scheduleIdentity(id); err != nil {
 		return err
 	} else if identity != nil {
-		return errors.New("定时任务会话是后台运行记录，请在普通会话发送消息；结果、审批与取消仍可在后台任务中处理")
+		return errors.New("定时任务会话是后台运行记录，请在普通会话发送消息；结果、确认与取消仍可在后台任务中处理")
 	}
 	return nil
 }

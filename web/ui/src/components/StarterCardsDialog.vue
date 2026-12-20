@@ -3,6 +3,7 @@ import { useI18n } from "vue-i18n";
 import { nextTick, ref, watch } from "vue";
 import type { PanelInfo, StarterCard, Starters } from "@/api/types";
 import StarterCards from "@/components/StarterCards.vue";
+import StarterDraftFooter from "@/components/StarterDraftFooter.vue";
 import { cloneStarterDraft, type PrepareStarterDraft, type StarterDraft } from "@/components/starterCardDraft";
 
 const open = defineModel<boolean>({ required: true });
@@ -16,8 +17,15 @@ const props = withDefaults(defineProps<{
   maxCards?: number;
   agentId?: string;
   fullscreen?: boolean;
-}>(), { readOnly: true });
-const emit = defineEmits<{ pick: [StarterCard]; saved: []; closed: [] }>();
+  /**
+   * The panel's last row (detail 45): saving what is in the message box as a
+   * card, which a tab at the column's edge used to do. Undefined where cards
+   * are not this person's to make; false while the box has nothing to save.
+   */
+  canSaveDraft?: boolean;
+  savingDraft?: boolean;
+}>(), { readOnly: true, canSaveDraft: undefined });
+const emit = defineEmits<{ pick: [StarterCard]; saved: []; closed: []; saveDraft: []; resetDraft: [] }>();
 const { t } = useI18n();
 const editor = ref<InstanceType<typeof StarterCards>>();
 let pendingAdd: { draft?: StarterDraft } | undefined;
@@ -65,10 +73,16 @@ defineExpose({ openAdd });
         show-downloads
         @pick="emit('pick', $event)"
         @saved="emit('saved')"
+        @reset-draft="emit('resetDraft')"
       />
     </div>
-    <template v-if="cards.length" #footer>
-      <p class="shortcut-hint">{{ t("starterCards.draftHint") }}</p>
+    <template v-if="cards.length || canSaveDraft !== undefined" #footer>
+      <StarterDraftFooter
+        :has-cards="!!cards.length"
+        :can-save-draft="canSaveDraft"
+        :saving-draft="savingDraft"
+        @save-draft="emit('saveDraft')"
+      />
     </template>
   </el-dialog>
 </template>
@@ -79,57 +93,6 @@ defineExpose({ openAdd });
   max-height: 68dvh;
   overflow-y: auto;
   padding: 8px;
-
-  :deep(.starters) { padding: 0 0 4px; gap: 18px; }
-  :deep(.heading) {
-    align-self: flex-start;
-    font-size: 13px;
-    font-weight: 400;
-    line-height: 1.6;
-    text-align: left;
-    color: var(--el-text-color-secondary);
-  }
-  :deep(.cards) { max-width: none; }
-  :deep(.toolbar) {
-    order: -2;
-    width: 100%;
-    justify-content: flex-start;
-    gap: 8px;
-  }
-  :deep(.tool) { min-height: 34px; padding: 6px 12px; }
-  :deep([data-testid="starter-add"]) {
-    border-style: solid;
-    border-color: var(--pg-accent-line);
-    background: var(--el-color-primary-light-9);
-    color: var(--el-color-primary);
-  }
-  :deep(.pager) {
-    order: -1;
-    position: sticky;
-    top: 0;
-    z-index: 2;
-    margin-top: -8px;
-    box-shadow: 0 2px 5px rgb(0 0 0 / 4%);
-  }
-  :deep(.card-title), :deep(.card-label) { overflow-wrap: anywhere; }
-  :deep(.card:focus-visible) {
-    outline: 2px solid var(--el-color-primary);
-    outline-offset: -2px;
-  }
-}
-
-.shortcut-hint {
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.6;
-  text-align: left;
-  color: var(--el-text-color-secondary);
-}
-
-@media (max-width: 560px) {
-  .shortcut-content {
-    :deep(.cards) { grid-template-columns: 1fr; }
-  }
 }
 </style>
 
@@ -141,12 +104,14 @@ defineExpose({ openAdd });
   margin-top: 4dvh;
   max-height: 92vh;
   max-height: 92dvh;
-  border-radius: 16px;
+  border-radius: var(--pg-radius-bubble);
 
   .el-dialog__body { min-height: 0; overflow: hidden; }
   .el-dialog__footer { flex: 0 0 auto; }
 }
 .starter-dialog.is-fullscreen { margin:0; max-height:100dvh; border-radius:0; .el-dialog__body { flex:1; } .shortcut-content { max-height:none; height:100%; max-width:1320px; margin:auto; padding:20px 24px; box-sizing:border-box; } }
+/* The last row lines up with the cards' column, not the window's edges. */
+.starter-dialog.is-fullscreen .shortcut-foot { max-width:1320px; margin:0 auto; padding:0 24px; box-sizing:border-box; }
 @media (max-width: 560px) {
   .starter-dialog { margin-top: 12px; max-height: calc(100dvh - 24px); }
 }

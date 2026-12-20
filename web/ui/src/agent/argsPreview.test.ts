@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createNewlineCounter, extractPath, incomingPath, previewLines } from "./argsPreview";
+import { createNewlineCounter, extractPath, extractStringField, incomingPath, incomingStringField, incomingWorkItemArgs, previewLines } from "./argsPreview";
 
 // In these fixtures the arguments are raw JSON text exactly as it streams in:
 // `\\n` is the two characters backslash + n, not a newline.
@@ -28,6 +28,38 @@ describe("extractPath", () => {
   it("does not mistake a path mention inside the content for the key", () => {
     // The real key comes first; the content's `"path": "b.ts"` is text.
     expect(extractPath('{"path": "a.ts", "content": "see \\"path\\": \\"b.ts\\""')).toBe("a.ts");
+  });
+});
+
+describe("string fields in incoming arguments", () => {
+  it("unescapes quotes, backslashes and Unicode without requiring complete JSON", () => {
+    const title = '评估 "工作区"\\notes';
+    expect(extractStringField(JSON.stringify({ title }).slice(0, -1), "title")).toBe(title);
+    expect(extractStringField('{"action":"sta\\u0072t",', "action")).toBe("start");
+  });
+
+  it("reads the head first and falls back to a key only present in the tail", () => {
+    expect(incomingStringField({ head: '{"action":"start",', tail: '"action":"send",' }, "action")).toBe("start");
+    expect(incomingStringField({ head: '{"objective":"评估', tail: '工作区","action":"start",' }, "action")).toBe("start");
+    expect(incomingStringField({ tail: '"work_id":"w2"}' }, "work_id")).toBe("w2");
+  });
+
+  it("waits for the value's closing quote, including a still incomplete escape", () => {
+    expect(extractStringField('{"action":"sta', "action")).toBeNull();
+    expect(extractStringField('{"action":"start', "action")).toBeNull();
+    expect(extractStringField('{"title":"评估\\', "title")).toBeNull();
+    const escapedQuote = JSON.stringify({ title: '评估 "工作区"' }).slice(0, -2);
+    expect(extractStringField(escapedQuote, "title")).toBeNull();
+    expect(incomingStringField({ head: '{"action":"sta', tail: '"action":"start",' }, "action")).toBe("start");
+    expect(incomingStringField({ head: '{"action":"sta', tail: "sta" }, "action")).toBeNull();
+  });
+
+  it("previews only work_item's complete naming fields", () => {
+    const incoming = { name: "work_item", head: '{"action":"start","title":"评估', tail: '"work_id":"w2",' };
+    expect(incomingWorkItemArgs(incoming)).toEqual({ action: "start", work_id: "w2" });
+    expect(incomingWorkItemArgs({ ...incoming, tail: '"title":"评估工作区",' })).toEqual({ action: "start", title: "评估工作区" });
+    expect(incomingWorkItemArgs({ ...incoming, head: '{"action":"sta' })).toBeUndefined();
+    expect(incomingWorkItemArgs({ ...incoming, name: "browser" })).toBeUndefined();
   });
 });
 

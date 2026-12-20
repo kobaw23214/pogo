@@ -5,6 +5,8 @@ import {
   type TimelineItem,
 } from "./timeline";
 import { incomingPath } from "./argsPreview";
+import { writeChangedFile } from "./turnResults";
+import { receiptCounts } from "./displayDiff";
 
 // The session changes projection: what files did this session touch, grouped
 // by the turn that touched them. Pure over the timeline — every fact here was
@@ -17,7 +19,7 @@ export interface FileChange {
   status: "added" | "modified";
   added: number;
   removed: number;
-  /** Every edit/write call on this file in this turn, in order. */
+  /** Every edit/write call that changed this file in this turn, in order. */
   calls: TimelineCall[];
 }
 
@@ -35,23 +37,12 @@ export function collectChanges(items: TimelineItem[]): TurnChanges[] {
     if (item.kind !== "turn") continue;
     const byPath = new Map<string, FileChange>();
     for (const call of item.calls) {
+      if (!writeChangedFile(call)) continue;
       const d = call.result?.details;
-      let path = "";
-      let created = false;
-      let added = 0;
-      let removed = 0;
-      if (isEditDetails(d)) {
-        path = d.path;
-        added = d.added;
-        removed = d.removed;
-      } else if (isWriteDetails(d)) {
-        path = d.path;
-        created = d.created;
-        added = d.added ?? 0;
-        removed = d.removed ?? 0;
-      } else {
-        continue;
-      }
+      if (!isEditDetails(d) && !isWriteDetails(d)) continue;
+      const path = d.path;
+      const created = isWriteDetails(d) && d.created;
+      const { added, removed } = receiptCounts(d) ?? { added: 0, removed: 0 };
       if (!path) continue;
       let fc = byPath.get(path);
       if (!fc) {

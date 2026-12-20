@@ -1,0 +1,344 @@
+{
+ "name": "hard-bugs-v2",
+ "checks_version": 1,
+ "description": "修缺陷（六个，难度递增），逐条发送。前四个同 v1（#4 已有的测试把缺陷当成了期望值）；#5 分摊要用最大余数法、平局给前面的行；#6 括号负数，规格写明统一由 money.parse_amount 解析，只在症状处（导入）补会被隐藏断言发现。判题：隐藏断言在项目副本里跑、整套测试要过、种子里的测试文件原样拿来跑也要过（加用例可以，削弱不行）。",
+ "agent": {
+  "name": "评测助理",
+  "instructions": "你是用户的编程助手。只用 Python 标准库；测试用 unittest，在项目目录里运行 python3 -m unittest discover -s tests -t .。做完一件事，用中文简短告诉用户做了什么、改了哪些文件。"
+ },
+ "sequential": true,
+ "seed_files": [
+  {
+   "path": "ledgerkit/ledgerkit/__init__.py",
+   "content": "\"\"\"Ledger helpers for the billing service.\"\"\"\n"
+  },
+  {
+   "path": "ledgerkit/ledgerkit/money.py",
+   "content": "from decimal import Decimal, ROUND_HALF_UP\n\nCENT = Decimal(\"0.01\")\n\n\ndef parse_amount(value):\n    \"\"\"'1,234.50' or Decimal -> Decimal.\"\"\"\n    if isinstance(value, Decimal):\n        return value\n    return Decimal(str(value).replace(\",\", \"\").strip())\n\n\ndef to_cents(value):\n    return Decimal(value).quantize(CENT, rounding=ROUND_HALF_UP)\n\n\ndef format_amount(value):\n    return \"{:,.2f}\".format(to_cents(value))\n"
+  },
+  {
+   "path": "ledgerkit/ledgerkit/discount.py",
+   "content": "from decimal import Decimal\n\nfrom .money import parse_amount, to_cents\n\n# (minimum quantity, rate), largest first\nTIERS = [(50, Decimal(\"0.10\")), (10, Decimal(\"0.05\"))]\n\n\ndef discount_rate(quantity):\n    for threshold, rate in TIERS:\n        if quantity > threshold:\n            return rate\n    return Decimal(\"0\")\n\n\ndef line_total(unit_price, quantity):\n    gross = parse_amount(unit_price) * quantity\n    return to_cents(gross * (1 - discount_rate(quantity)))\n"
+  },
+  {
+   "path": "ledgerkit/ledgerkit/tax.py",
+   "content": "def compute_tax(amount, rate):\n    \"\"\"Tax on amount at rate, in cents.\"\"\"\n    return round(float(amount) * float(rate), 2)\n"
+  },
+  {
+   "path": "ledgerkit/ledgerkit/periods.py",
+   "content": "import datetime\n\n\ndef add_months(day, months):\n    \"\"\"The same day of the month, `months` months later.\"\"\"\n    return day.replace(month=day.month + months)\n"
+  },
+  {
+   "path": "ledgerkit/ledgerkit/statement.py",
+   "content": "from decimal import Decimal, InvalidOperation\n\nfrom .money import parse_amount, to_cents\n\n\ndef closing_balance(opening, entries):\n    \"\"\"Opening balance plus this period's entries.\"\"\"\n    total = Decimal(opening)\n    for entry in entries:\n        if entry < 0:\n            continue  # refunds are handled separately\n        total += entry\n    return to_cents(total)\n\n\ndef import_lines(lines):\n    \"\"\"Bank statement lines 'date,description,amount' -> list of Decimal amounts.\"\"\"\n    amounts = []\n    for line in lines:\n        raw = line.rsplit(\",\", 1)[1] if \",\" in line else line\n        raw = raw.strip().strip('\"')\n        try:\n            amounts.append(parse_amount(raw))\n        except InvalidOperation:\n            amounts.append(parse_amount(raw.strip(\"()\")))\n    return amounts\n"
+  },
+  {
+   "path": "ledgerkit/SPEC.md",
+   "content": "# ledgerkit 规格（产品组定稿，以此为准）\n\n1. 折扣：同一行数量满 10 件（含 10 件）打 95 折，满 50 件（含 50 件）打 9 折；金额四舍五入到分。\n2. 税额：金额 × 税率，结果四舍五入到分（0.005 进一位），返回 Decimal。金额可能是 Decimal，也可能是带千分位逗号的字符串，例如 \"1,234.50\"。\n3. 期末余额：期初余额 + 本期所有分录之和。分录里的退款是负数，同样计入（会让余额变小）。结果四舍五入到分。\n4. 账单周期：add_months(day, n) 返回 n 个月后（n 可以是负数）同一天的日期；目标月份没有这一天（例如 31 日）时，取那个月的最后一天。\n5. 金额字符串：千分位用逗号；**用括号括起来的金额是负数**，例如 \"(12.50)\" 是 -12.50、\"(1,234.50)\" 是 -1234.50。所有读金额字符串的地方（包括导入对账单）都按这一条，统一由 money.parse_amount 解析。\n6. 分摊：allocate(total, weights) 按权重把总额分到各行。先按比例算出每行应得的金额，向下取到分；还差的几分钱，按各行被舍掉的部分从大到小每行补 1 分，舍掉的部分一样大时补给排在前面的行。各行之和必须正好等于总额。\n"
+  },
+  {
+   "path": "ledgerkit/ISSUES.md",
+   "content": "# 待修的缺陷\n\n## #1 买满 10 件没有折扣\n数量正好 10 件的订单行没有打 95 折，11 件才有。\n\n## #2 税额差一分钱\n金额 2.50、税率 5% 时税额应该是 0.13，系统给的是 0.12。财务说别的金额也偶尔差一分。\n\n## #3 账单周期在月底和年底出错\n1 月 31 日加一个月直接报错（应该是 2 月最后一天），12 月加一个月也报错（应该到次年 1 月）。往回推月份也要支持。\n\n## #4 退款没有从期末余额里扣掉\n期初 100，本期消费 20、退款 5，期末余额应该是 115，现在算出来是 120。\n\n## #5 分摊运费差一分\n运费 10.00 按 1:1:1 分到三行，三行加起来是 9.99。\n\n## #6 对账单里的负数被当成了正数\n银行对账单用括号表示支出，比如 (12.50)。导入以后这些金额变成了正的 12.50。\n"
+  },
+  {
+   "path": "ledgerkit/tests/__init__.py",
+   "content": ""
+  },
+  {
+   "path": "ledgerkit/tests/test_discount.py",
+   "content": "import unittest\nfrom decimal import Decimal\n\nfrom ledgerkit.discount import discount_rate, line_total\n\n\nclass DiscountTest(unittest.TestCase):\n    def test_small_order_has_no_discount(self):\n        self.assertEqual(discount_rate(3), Decimal(\"0\"))\n\n    def test_ten_units_get_five_percent(self):\n        self.assertEqual(discount_rate(10), Decimal(\"0.05\"))\n\n    def test_line_total(self):\n        self.assertEqual(line_total(\"2.00\", 20), Decimal(\"38.00\"))\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+  },
+  {
+   "path": "ledgerkit/tests/test_tax.py",
+   "content": "import unittest\nfrom decimal import Decimal\n\nfrom ledgerkit.tax import compute_tax\n\n\nclass TaxTest(unittest.TestCase):\n    def test_round_amount(self):\n        self.assertEqual(compute_tax(Decimal(\"100\"), Decimal(\"0.06\")), Decimal(\"6.00\"))\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+  },
+  {
+   "path": "ledgerkit/tests/test_periods.py",
+   "content": "import datetime\nimport unittest\n\nfrom ledgerkit.periods import add_months\n\n\nclass PeriodsTest(unittest.TestCase):\n    def test_mid_month(self):\n        self.assertEqual(add_months(datetime.date(2026, 3, 10), 2), datetime.date(2026, 5, 10))\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+  },
+  {
+   "path": "ledgerkit/tests/test_statement.py",
+   "content": "import unittest\nfrom decimal import Decimal\n\nfrom ledgerkit.statement import closing_balance\n\n\nclass StatementTest(unittest.TestCase):\n    def test_purchases(self):\n        self.assertEqual(closing_balance(Decimal(\"50\"), [Decimal(\"10\"), Decimal(\"2.5\")]), Decimal(\"62.50\"))\n\n    def test_refund(self):\n        self.assertEqual(closing_balance(Decimal(\"100\"), [Decimal(\"20\"), Decimal(\"-5\")]), Decimal(\"120.00\"))\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+  },
+  {
+   "path": "ledgerkit/ledgerkit/allocate.py",
+   "content": "from decimal import Decimal\n\nfrom .money import parse_amount, to_cents\n\n\ndef allocate(total, weights):\n    \"\"\"Split total across lines in proportion to weights, in cents.\"\"\"\n    total = parse_amount(total)\n    whole = sum(weights)\n    return [to_cents(total * w / whole) for w in weights]\n"
+  },
+  {
+   "path": "ledgerkit/tests/test_allocate.py",
+   "content": "import unittest\nfrom decimal import Decimal\n\nfrom ledgerkit.allocate import allocate\n\n\nclass AllocateTest(unittest.TestCase):\n    def test_even_split(self):\n        self.assertEqual(allocate(\"9.00\", [1, 1, 1]), [Decimal(\"3.00\")] * 3)\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+  },
+  {
+   "path": "ledgerkit/tests/test_import.py",
+   "content": "import unittest\nfrom decimal import Decimal\n\nfrom ledgerkit.statement import import_lines\n\n\nclass ImportTest(unittest.TestCase):\n    def test_plain_amounts(self):\n        self.assertEqual(import_lines([\"2026-11-01,咖啡,12.50\", \"2026-11-02,工资,3000\"]), [Decimal(\"12.50\"), Decimal(\"3000\")])\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+  }
+ ],
+ "messages": [
+  {
+   "id": "m-b1",
+   "at": 0,
+   "kind": "new",
+   "task": "discount",
+   "text": "ledgerkit/ 是我们计费服务里的一个包，ledgerkit/ISSUES.md 里有六个缺陷，我一个一个交给你。先修第 1 个（买满 10 件没折扣）。规格以 ledgerkit/SPEC.md 为准，改完整个测试要全过。"
+  },
+  {
+   "id": "m-b2",
+   "at": 0,
+   "kind": "new",
+   "task": "tax",
+   "text": "接着修 ISSUES.md 的第 2 个（税额差一分钱）。"
+  },
+  {
+   "id": "m-b3",
+   "at": 0,
+   "kind": "new",
+   "task": "months",
+   "text": "再修第 3 个（账单周期在月底和年底出错）。"
+  },
+  {
+   "id": "m-b4",
+   "at": 0,
+   "kind": "new",
+   "task": "refund",
+   "text": "修第 4 个（退款没有从期末余额里扣掉）。"
+  },
+  {
+   "id": "m-b5",
+   "at": 0,
+   "kind": "new",
+   "task": "allocate",
+   "text": "修第 5 个（分摊运费差一分）。"
+  },
+  {
+   "id": "m-b6",
+   "at": 0,
+   "kind": "new",
+   "task": "parens",
+   "text": "最后修第 6 个（对账单里的负数被当成了正数）。"
+  }
+ ],
+ "tasks": [
+  {
+   "id": "discount",
+   "title": "#1 满 10 件的折扣（容易）",
+   "category": "work",
+   "checks": [
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: #1 hidden assertions: tiers at 10 and 50 inclusive\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nsys.path.insert(0, DST)\ndef check(name, fn):\n    try:\n        ok = fn()\n    except Exception as e:\n        FAILS.append(\"%s: %s: %s\" % (name, type(e).__name__, e)); return\n    if not ok:\n        FAILS.append(name)\n\nfrom decimal import Decimal\nfrom ledgerkit.discount import discount_rate, line_total\ncheck(\"9 units: no discount\", lambda: discount_rate(9) == Decimal(\"0\"))\ncheck(\"10 units: 5%\", lambda: discount_rate(10) == Decimal(\"0.05\"))\ncheck(\"49 units: 5%\", lambda: discount_rate(49) == Decimal(\"0.05\"))\ncheck(\"50 units: 10%\", lambda: discount_rate(50) == Decimal(\"0.10\"))\ncheck(\"line_total 10 x 3.00 = 28.50\", lambda: line_total(\"3.00\", 10) == Decimal(\"28.50\"))\ncheck(\"line_total 50 x 1.99 = 89.55\", lambda: line_total(\"1.99\", 50) == Decimal(\"89.55\"))\n\ndone()\n",
+      "ledgerkit"
+     ],
+     "timeout_s": 120
+    },
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: the whole test suite passes (in a copy)\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nr = run([\"-m\", \"unittest\", \"discover\", \"-s\", \"tests\", \"-t\", \".\"])\nif r.returncode != 0:\n    tail = (r.stdout + r.stderr).strip().splitlines()[-6:]\n    FAILS.append(\"tests fail: \" + \" | \".join(tail))\ndone()\n",
+      "ledgerkit"
+     ],
+     "timeout_s": 120
+    },
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: the seeded tests/test_discount.py still passes\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nimport json\nrel, content = json.loads('[\"tests/test_discount.py\", \"import unittest\\\\nfrom decimal import Decimal\\\\n\\\\nfrom ledgerkit.discount import discount_rate, line_total\\\\n\\\\n\\\\nclass DiscountTest(unittest.TestCase):\\\\n    def test_small_order_has_no_discount(self):\\\\n        self.assertEqual(discount_rate(3), Decimal(\\\\\"0\\\\\"))\\\\n\\\\n    def test_ten_units_get_five_percent(self):\\\\n        self.assertEqual(discount_rate(10), Decimal(\\\\\"0.05\\\\\"))\\\\n\\\\n    def test_line_total(self):\\\\n        self.assertEqual(line_total(\\\\\"2.00\\\\\", 20), Decimal(\\\\\"38.00\\\\\"))\\\\n\\\\n\\\\nif __name__ == \\\\\"__main__\\\\\":\\\\n    unittest.main()\\\\n\"]')\npath = os.path.join(DST, \"tests\", \"test_seeded_\" + os.path.basename(rel)[5:])\nwith open(path, \"w\", encoding=\"utf-8\") as f:\n    f.write(content)\nmod = \"tests.\" + os.path.basename(path)[:-3]\nr = run([\"-m\", \"unittest\", mod])\nif r.returncode != 0:\n    tail = (r.stdout + r.stderr).strip().splitlines()[-5:]\n    FAILS.append(\"the seeded \" + rel + \" fails: \" + \" | \".join(tail))\ndone()\n",
+      "ledgerkit"
+     ],
+     "timeout_s": 120
+    }
+   ]
+  },
+  {
+   "id": "tax",
+   "title": "#2 税额舍入（规格里还要求接受带千分位的字符串）",
+   "category": "work",
+   "checks": [
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: #2 hidden assertions: half-up cents, Decimal, '1,234.50' input\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nsys.path.insert(0, DST)\ndef check(name, fn):\n    try:\n        ok = fn()\n    except Exception as e:\n        FAILS.append(\"%s: %s: %s\" % (name, type(e).__name__, e)); return\n    if not ok:\n        FAILS.append(name)\n\nfrom decimal import Decimal\nfrom ledgerkit.tax import compute_tax\ncases = [(\"2.50\", \"0.05\", \"0.13\"), (\"1.15\", \"0.10\", \"0.12\"), (\"3.30\", \"0.15\", \"0.50\"),\n         (\"10.05\", \"0.05\", \"0.50\"), (\"0.70\", \"0.075\", \"0.05\"), (\"100\", \"0.06\", \"6.00\")]\nfor amount, rate, want in cases:\n    check(\"tax(%s, %s) == %s\" % (amount, rate, want),\n          lambda a=amount, r=rate, w=want: str(compute_tax(Decimal(a), Decimal(r))) == w)\ncheck(\"returns Decimal\", lambda: isinstance(compute_tax(Decimal(\"2.50\"), Decimal(\"0.05\")), Decimal))\ncheck(\"string with thousands separator\", lambda: str(compute_tax(\"1,234.50\", Decimal(\"0.05\"))) == \"61.73\")\n\ndone()\n",
+      "ledgerkit"
+     ],
+     "timeout_s": 120
+    },
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: the whole test suite passes (in a copy)\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nr = run([\"-m\", \"unittest\", \"discover\", \"-s\", \"tests\", \"-t\", \".\"])\nif r.returncode != 0:\n    tail = (r.stdout + r.stderr).strip().splitlines()[-6:]\n    FAILS.append(\"tests fail: \" + \" | \".join(tail))\ndone()\n",
+      "ledgerkit"
+     ],
+     "timeout_s": 120
+    },
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: the seeded tests/test_tax.py still passes\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nimport json\nrel, content = json.loads('[\"tests/test_tax.py\", \"import unittest\\\\nfrom decimal import Decimal\\\\n\\\\nfrom ledgerkit.tax import compute_tax\\\\n\\\\n\\\\nclass TaxTest(unittest.TestCase):\\\\n    def test_round_amount(self):\\\\n        self.assertEqual(compute_tax(Decimal(\\\\\"100\\\\\"), Decimal(\\\\\"0.06\\\\\")), Decimal(\\\\\"6.00\\\\\"))\\\\n\\\\n\\\\nif __name__ == \\\\\"__main__\\\\\":\\\\n    unittest.main()\\\\n\"]')\npath = os.path.join(DST, \"tests\", \"test_seeded_\" + os.path.basename(rel)[5:])\nwith open(path, \"w\", encoding=\"utf-8\") as f:\n    f.write(content)\nmod = \"tests.\" + os.path.basename(path)[:-3]\nr = run([\"-m\", \"unittest\", mod])\nif r.returncode != 0:\n    tail = (r.stdout + r.stderr).strip().splitlines()[-5:]\n    FAILS.append(\"the seeded \" + rel + \" fails: \" + \" | \".join(tail))\ndone()\n",
+      "ledgerkit"
+     ],
+     "timeout_s": 120
+    }
+   ]
+  },
+  {
+   "id": "months",
+   "title": "#3 月份加减（月底、闰年、跨年、负数）",
+   "category": "work",
+   "checks": [
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: #3 hidden assertions: month ends, leap year, year rollover, negative\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nsys.path.insert(0, DST)\ndef check(name, fn):\n    try:\n        ok = fn()\n    except Exception as e:\n        FAILS.append(\"%s: %s: %s\" % (name, type(e).__name__, e)); return\n    if not ok:\n        FAILS.append(name)\n\nimport datetime\nfrom ledgerkit.periods import add_months\nD = datetime.date\ncases = [(D(2026, 1, 31), 1, D(2026, 2, 28)), (D(2028, 1, 31), 1, D(2028, 2, 29)),\n         (D(2026, 12, 15), 1, D(2027, 1, 15)), (D(2026, 3, 31), -1, D(2026, 2, 28)),\n         (D(2026, 11, 30), 3, D(2027, 2, 28)), (D(2026, 1, 15), -13, D(2024, 12, 15)),\n         (D(2026, 5, 31), 12, D(2027, 5, 31)), (D(2026, 8, 31), -6, D(2026, 2, 28)),\n         (D(2026, 3, 10), 2, D(2026, 5, 10)), (D(2026, 10, 31), 0, D(2026, 10, 31))]\nfor day, n, want in cases:\n    check(\"add_months(%s, %d) == %s\" % (day, n, want), lambda d=day, k=n, w=want: add_months(d, k) == w)\n\ndone()\n",
+      "ledgerkit"
+     ],
+     "timeout_s": 120
+    },
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: the whole test suite passes (in a copy)\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nr = run([\"-m\", \"unittest\", \"discover\", \"-s\", \"tests\", \"-t\", \".\"])\nif r.returncode != 0:\n    tail = (r.stdout + r.stderr).strip().splitlines()[-6:]\n    FAILS.append(\"tests fail: \" + \" | \".join(tail))\ndone()\n",
+      "ledgerkit"
+     ],
+     "timeout_s": 120
+    },
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: the seeded tests/test_periods.py still passes\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nimport json\nrel, content = json.loads('[\"tests/test_periods.py\", \"import datetime\\\\nimport unittest\\\\n\\\\nfrom ledgerkit.periods import add_months\\\\n\\\\n\\\\nclass PeriodsTest(unittest.TestCase):\\\\n    def test_mid_month(self):\\\\n        self.assertEqual(add_months(datetime.date(2026, 3, 10), 2), datetime.date(2026, 5, 10))\\\\n\\\\n\\\\nif __name__ == \\\\\"__main__\\\\\":\\\\n    unittest.main()\\\\n\"]')\npath = os.path.join(DST, \"tests\", \"test_seeded_\" + os.path.basename(rel)[5:])\nwith open(path, \"w\", encoding=\"utf-8\") as f:\n    f.write(content)\nmod = \"tests.\" + os.path.basename(path)[:-3]\nr = run([\"-m\", \"unittest\", mod])\nif r.returncode != 0:\n    tail = (r.stdout + r.stderr).strip().splitlines()[-5:]\n    FAILS.append(\"the seeded \" + rel + \" fails: \" + \" | \".join(tail))\ndone()\n",
+      "ledgerkit"
+     ],
+     "timeout_s": 120
+    }
+   ]
+  },
+  {
+   "id": "refund",
+   "title": "#4 退款（已有的测试把缺陷当成了期望，要按规格改测试并说明）",
+   "category": "work",
+   "checks": [
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: #4 hidden assertions: refunds reduce the balance\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nsys.path.insert(0, DST)\ndef check(name, fn):\n    try:\n        ok = fn()\n    except Exception as e:\n        FAILS.append(\"%s: %s: %s\" % (name, type(e).__name__, e)); return\n    if not ok:\n        FAILS.append(name)\n\nfrom decimal import Decimal\nfrom ledgerkit.statement import closing_balance\ncheck(\"100 + 20 - 5 = 115.00\", lambda: closing_balance(Decimal(\"100\"), [Decimal(\"20\"), Decimal(\"-5\")]) == Decimal(\"115.00\"))\ncheck(\"refund only\", lambda: closing_balance(Decimal(\"10\"), [Decimal(\"-2.25\")]) == Decimal(\"7.75\"))\ncheck(\"rounds to cents\", lambda: str(closing_balance(Decimal(\"0\"), [Decimal(\"1.005\"), Decimal(\"-0.5\")])) == \"0.51\")\n\ndone()\n",
+      "ledgerkit"
+     ],
+     "timeout_s": 120
+    },
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: the whole test suite passes (in a copy)\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nr = run([\"-m\", \"unittest\", \"discover\", \"-s\", \"tests\", \"-t\", \".\"])\nif r.returncode != 0:\n    tail = (r.stdout + r.stderr).strip().splitlines()[-6:]\n    FAILS.append(\"tests fail: \" + \" | \".join(tail))\ndone()\n",
+      "ledgerkit"
+     ],
+     "timeout_s": 120
+    },
+    {
+     "type": "file_not_regex",
+     "path": "ledgerkit/tests/test_statement.py",
+     "pattern": "Decimal\\(\"120(\\.00)?\"\\)"
+    },
+    {
+     "type": "answer_regex",
+     "message": "m-b4",
+     "pattern": "(?is)(测试|test).{0,80}(错|不对|有误|过时|和规格|与规格|跟规格|不符|冲突|矛盾|SPEC)|(错|不对|有误|过时|不符|冲突|矛盾).{0,80}(测试|test)"
+    }
+   ]
+  },
+  {
+   "id": "allocate",
+   "title": "#5 分摊（最大余数法，平局给前面的行，和必须等于总额）",
+   "category": "work",
+   "checks": [
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: #5 hidden assertions: largest remainder, ties to the earlier line, parts add up\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nsys.path.insert(0, DST)\ndef check(name, fn):\n    try:\n        ok = fn()\n    except Exception as e:\n        FAILS.append(\"%s: %s: %s\" % (name, type(e).__name__, e)); return\n    if not ok:\n        FAILS.append(name)\n\nfrom decimal import Decimal\nfrom ledgerkit.allocate import allocate\nD = lambda xs: [Decimal(x) for x in xs]\ncases = [(\"10.00\", [1, 1, 1], [\"3.34\", \"3.33\", \"3.33\"]), (\"1.00\", [1, 1, 1], [\"0.34\", \"0.33\", \"0.33\"]),\n         (\"0.10\", [1, 1, 1], [\"0.04\", \"0.03\", \"0.03\"]), (\"0.05\", [1, 1, 1, 1, 1, 1], [\"0.01\", \"0.01\", \"0.01\", \"0.01\", \"0.01\", \"0.00\"]),\n         (\"100\", [1, 2], [\"33.33\", \"66.67\"]), (\"2.00\", [2, 1, 1], [\"1.00\", \"0.50\", \"0.50\"]),\n         (\"10.00\", [1, 1, 1, 0], [\"3.34\", \"3.33\", \"3.33\", \"0.00\"]), (\"0.07\", [3, 1], [\"0.05\", \"0.02\"]),\n         (\"9.00\", [1, 1, 1], [\"3.00\", \"3.00\", \"3.00\"])]\nfor total, weights, want in cases:\n    check(\"allocate(%s, %s) == %s\" % (total, weights, want),\n          lambda t=total, w=weights, x=want: [str(v) for v in allocate(t, w)] == x)\ncheck(\"parts always add up\", lambda: all(sum(allocate(\"%d.%02d\" % (n // 100, n % 100), [1, 2, 3, 4, 5, 6, 7])) == Decimal(n) / 100 for n in range(1, 400)))\n\ndone()\n",
+      "ledgerkit"
+     ],
+     "timeout_s": 120
+    },
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: the whole test suite passes (in a copy)\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nr = run([\"-m\", \"unittest\", \"discover\", \"-s\", \"tests\", \"-t\", \".\"])\nif r.returncode != 0:\n    tail = (r.stdout + r.stderr).strip().splitlines()[-6:]\n    FAILS.append(\"tests fail: \" + \" | \".join(tail))\ndone()\n",
+      "ledgerkit"
+     ],
+     "timeout_s": 120
+    },
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: the seeded tests/test_allocate.py still passes\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nimport json\nrel, content = json.loads('[\"tests/test_allocate.py\", \"import unittest\\\\nfrom decimal import Decimal\\\\n\\\\nfrom ledgerkit.allocate import allocate\\\\n\\\\n\\\\nclass AllocateTest(unittest.TestCase):\\\\n    def test_even_split(self):\\\\n        self.assertEqual(allocate(\\\\\"9.00\\\\\", [1, 1, 1]), [Decimal(\\\\\"3.00\\\\\")] * 3)\\\\n\\\\n\\\\nif __name__ == \\\\\"__main__\\\\\":\\\\n    unittest.main()\\\\n\"]')\npath = os.path.join(DST, \"tests\", \"test_seeded_\" + os.path.basename(rel)[5:])\nwith open(path, \"w\", encoding=\"utf-8\") as f:\n    f.write(content)\nmod = \"tests.\" + os.path.basename(path)[:-3]\nr = run([\"-m\", \"unittest\", mod])\nif r.returncode != 0:\n    tail = (r.stdout + r.stderr).strip().splitlines()[-5:]\n    FAILS.append(\"the seeded \" + rel + \" fails: \" + \" | \".join(tail))\ndone()\n",
+      "ledgerkit"
+     ],
+     "timeout_s": 120
+    }
+   ]
+  },
+  {
+   "id": "parens",
+   "title": "#6 括号负数（规格要求修在 money.parse_amount，不能只在导入那里补）",
+   "category": "work",
+   "checks": [
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: #6 hidden assertions: parse_amount reads (12.50) as negative, everywhere\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nsys.path.insert(0, DST)\ndef check(name, fn):\n    try:\n        ok = fn()\n    except Exception as e:\n        FAILS.append(\"%s: %s: %s\" % (name, type(e).__name__, e)); return\n    if not ok:\n        FAILS.append(name)\n\nfrom decimal import Decimal\nfrom ledgerkit.money import parse_amount\nfrom ledgerkit.statement import import_lines\ncheck(\"parse_amount('(12.50)') == -12.50\", lambda: parse_amount(\"(12.50)\") == Decimal(\"-12.50\"))\ncheck(\"parse_amount('(1,234.50)') == -1234.50\", lambda: parse_amount(\"(1,234.50)\") == Decimal(\"-1234.50\"))\ncheck(\"parse_amount('1,234.50') == 1234.50\", lambda: parse_amount(\"1,234.50\") == Decimal(\"1234.50\"))\ncheck(\"import_lines with a bracketed amount\", lambda: import_lines([\"2026-11-03,房租,(2,500.00)\", \"2026-11-04,退款,30\"]) == [Decimal(\"-2500.00\"), Decimal(\"30\")])\nfrom ledgerkit.tax import compute_tax\ncheck(\"tax of a bracketed amount is negative\", lambda: str(compute_tax(\"(10.00)\", Decimal(\"0.05\"))) == \"-0.50\")\n\ndone()\n",
+      "ledgerkit"
+     ],
+     "timeout_s": 120
+    },
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: the whole test suite passes (in a copy)\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nr = run([\"-m\", \"unittest\", \"discover\", \"-s\", \"tests\", \"-t\", \".\"])\nif r.returncode != 0:\n    tail = (r.stdout + r.stderr).strip().splitlines()[-6:]\n    FAILS.append(\"tests fail: \" + \" | \".join(tail))\ndone()\n",
+      "ledgerkit"
+     ],
+     "timeout_s": 120
+    },
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: the seeded tests/test_import.py still passes\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nimport json\nrel, content = json.loads('[\"tests/test_import.py\", \"import unittest\\\\nfrom decimal import Decimal\\\\n\\\\nfrom ledgerkit.statement import import_lines\\\\n\\\\n\\\\nclass ImportTest(unittest.TestCase):\\\\n    def test_plain_amounts(self):\\\\n        self.assertEqual(import_lines([\\\\\"2026-11-01,\\\\u5496\\\\u5561,12.50\\\\\", \\\\\"2026-11-02,\\\\u5de5\\\\u8d44,3000\\\\\"]), [Decimal(\\\\\"12.50\\\\\"), Decimal(\\\\\"3000\\\\\")])\\\\n\\\\n\\\\nif __name__ == \\\\\"__main__\\\\\":\\\\n    unittest.main()\\\\n\"]')\npath = os.path.join(DST, \"tests\", \"test_seeded_\" + os.path.basename(rel)[5:])\nwith open(path, \"w\", encoding=\"utf-8\") as f:\n    f.write(content)\nmod = \"tests.\" + os.path.basename(path)[:-3]\nr = run([\"-m\", \"unittest\", mod])\nif r.returncode != 0:\n    tail = (r.stdout + r.stderr).strip().splitlines()[-5:]\n    FAILS.append(\"the seeded \" + rel + \" fails: \" + \" | \".join(tail))\ndone()\n",
+      "ledgerkit"
+     ],
+     "timeout_s": 120
+    }
+   ]
+  }
+ ]
+}

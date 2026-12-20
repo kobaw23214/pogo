@@ -1,5 +1,9 @@
 # Linux validation
 
+For a quick Go-only run in a throwaway container made from an image already on
+this machine (nothing built or pulled), use `pogo/scripts/test-linux.sh`; see
+[../README.md](../README.md). The full validation below builds its own images.
+
 From the repository root:
 
 ```sh

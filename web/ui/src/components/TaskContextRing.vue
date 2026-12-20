@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { vTip } from "@/components/base/tip";
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { contextRingPercent } from '@/agent/contextUsage';
@@ -21,7 +22,7 @@ const description = computed(() => {
 </script>
 
 <template>
-  <span class="task-context-ring" :class="[level, { estimated: reading?.source === 'estimated', stale: reading?.stale }]" role="img" tabindex="0" :title="description" :aria-label="description" data-testid="task-context-ring" :data-source="reading?.source || 'unknown'">
+  <span class="task-context-ring" :class="[level, { estimated: reading?.source === 'estimated', stale: reading?.stale }]" role="img" tabindex="0" v-tip="description" :aria-label="description" data-testid="task-context-ring" :data-source="reading?.source || 'unknown'">
     <svg viewBox="0 0 36 36" aria-hidden="true"><circle class="tcr-track" cx="18" cy="18" r="14" pathLength="100" /><circle v-if="percent !== null" class="tcr-value" cx="18" cy="18" r="14" pathLength="100" :stroke-dasharray="`${percent} 100`" /><text x="18" y="18">{{ label }}</text></svg>
   </span>
 </template>

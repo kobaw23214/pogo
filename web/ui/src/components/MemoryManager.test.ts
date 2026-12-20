@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { effectScope, reactive, ref, type ComputedRef, type Ref } from "vue";
+import { effectScope, nextTick, reactive, ref, type ComputedRef, type Ref } from "vue";
 import { api } from "@/api/client";
 import type { ManagedMemoryCatalog, ManagedMemoryScope, MemoryNote, MemoryNoteType } from "@/api/types";
 import MemoryManager from "./MemoryManager.vue";
@@ -7,7 +7,7 @@ import MemoryManager from "./MemoryManager.vue";
 vi.mock("vue", async original => ({ ...await original<typeof import("vue")>(), useSSRContext: () => ({ modules: new Set() }) }));
 vi.mock("vue-i18n", () => ({ useI18n: () => ({ t: (key: string) => key, locale: ref("en") }) }));
 vi.mock("@/api/client", () => ({ api: {
-  managedMemoryCatalog: vi.fn(), saveManagedMemoryNote: vi.fn(), deleteManagedMemoryNote: vi.fn(), setMemoryAuto: vi.fn(),
+  managedMemoryCatalog: vi.fn(), saveManagedMemoryNote: vi.fn(), deleteManagedMemoryNote: vi.fn(), setMemoryAuto: vi.fn(), setMemoryConsolidate: vi.fn(),
 } }));
 const uuid = vi.hoisted(() => vi.fn(() => "12345678-1234-4123-8123-123456789abc"));
 vi.mock("@/utils/uuid", () => ({ randomUUID: uuid }));
@@ -54,6 +54,9 @@ interface Controller {
   forget(): Promise<void>;
   confirmLeave(): Promise<boolean>;
   setAuto(value: boolean): Promise<void>;
+  setConsolidate(value: boolean): Promise<void>;
+  consolidateOn: Ref<boolean>;
+  draftDescription: Ref<string>;
   continueWithLatest(): void;
   saveDraftAsNew(): Promise<void>;
 }
@@ -88,23 +91,23 @@ describe("platform memory management", () => {
     expect(controller.title(userNote)).toBe("My writing preferences");
   });
 
-  it("shows the Agent and its readable personal memories through the Agent shortcut", async () => {
+  it("shows only the selected Agent through its shortcut", async () => {
     const { controller } = await ready("ag_a");
     expect(controller.scopeFilter.value).toBe("agent:ag_a");
-    expect(controller.filtered.value.map(entry => entry.scope.id).sort()).toEqual(["agent:ag_a", "user"]);
+    expect(controller.filtered.value.map(entry => entry.scope.id).sort()).toEqual(["agent:ag_a"]);
     expect(controller.selected.value?.scope.id).toBe("agent:ag_a");
     await controller.changeScope("");
     expect(controller.filtered.value).toHaveLength(2);
   });
 
-  it("includes project memories for the selected Agent while keeping personal-only filters narrow", async () => {
+  it("keeps Agent, project and personal filters separate", async () => {
     const result = catalog();
     result.scopes.push({ id: "project", scope: "project", directory: "/project/.pogo/memory", writable: true, notes: [{ ...agentNote, content: "Project convention" }] });
     result.scopes[2].notes = [{ ...agentNote, content: "Another Agent's fact" }];
     vi.mocked(api.managedMemoryCatalog).mockResolvedValueOnce(result);
     const { controller } = mount("ag_a");
     await vi.waitFor(() => expect(controller.scopes.value).toHaveLength(4));
-    expect(controller.filtered.value.map(entry => entry.scope.id).sort()).toEqual(["agent:ag_a", "project", "user"]);
+    expect(controller.filtered.value.map(entry => entry.scope.id).sort()).toEqual(["agent:ag_a"]);
     await controller.changeScope("user");
     expect(controller.filtered.value.map(entry => entry.scope.id)).toEqual(["user"]);
     await controller.changeScope("project");
@@ -124,6 +127,39 @@ describe("platform memory management", () => {
     expect(controller.filtered.value.map(entry => entry.scope.id)).toEqual(["agent:ag_a"]);
     controller.search.value = "Research assistant";
     expect(controller.filtered.value).toHaveLength(1);
+  });
+
+  it("follows filtered summaries and paths in the reader but keeps a draft attached to its note", async () => {
+    const result = catalog();
+    result.scopes[1].notes[0] = { ...agentNote, path: "hosts.md", description: "Production fleet" };
+    vi.mocked(api.managedMemoryCatalog).mockResolvedValueOnce(result);
+    const { controller } = await ready();
+    for (const [text, path] of [["fleet", "hosts.md"], ["preferences.md", "preferences.md"], ["hosts.md", "hosts.md"]]) {
+      controller.search.value = text;
+      await nextTick();
+      expect(controller.filtered.value).toHaveLength(1);
+      expect(controller.selected.value?.note.path).toBe(path);
+    }
+    controller.editNote();
+    controller.draft.value = "A draft";
+    controller.search.value = "no results";
+    await nextTick();
+    expect(controller.selected.value?.note.path).toBe("hosts.md");
+    expect(controller.draft.value).toBe("A draft");
+    controller.leaveConfirm.value = { ask: async () => true };
+    await controller.confirmLeave();
+    await nextTick();
+    expect(controller.selected.value).toBeNull();
+  });
+
+  it("asks before discarding a new summary even if the body is still empty", async () => {
+    const { controller } = await ready();
+    await controller.createNote();
+    controller.draftDescription.value = "Draft summary";
+    controller.leaveConfirm.value = { ask: async () => false };
+    expect(await controller.confirmLeave()).toBe(false);
+    expect(controller.draftDescription.value).toBe("Draft summary");
+    expect(controller.dirty.value).toBe(true);
   });
 
   it("creates a memory with an automatic safe filename in the explicitly chosen scope", async () => {
@@ -150,6 +186,19 @@ describe("platform memory management", () => {
       path: "preferences.md", type: "project", content: "Use x86 Linux now.\n", expected_modified: agentNote.modified,
     });
     expect(controller.entries.value.find(entry => entry.scope.id === "user")?.note.content).toBe(userNote.content);
+  });
+
+  it("translates a budget rejection and retains the editable draft", async () => {
+    const { controller } = await ready("ag_a");
+    controller.editNote();
+    controller.draft.value = "A note that does not fit.";
+    vi.mocked(api.saveManagedMemoryNote).mockRejectedValueOnce(Object.assign(new Error("memory_budget_exceeded"), {
+      status: 413, details: { error: "memory_budget_exceeded" },
+    }));
+    await controller.save();
+    expect(controller.notice.value).toEqual({ kind: "error", text: "memoryPanel.budgetExceeded" });
+    expect(controller.draft.value).toBe("A note that does not fit.");
+    expect(controller.editing.value).toBe(true);
   });
 
   it("keeps a rejected save editable", async () => {
@@ -369,4 +418,30 @@ describe("platform memory management", () => {
     props.active = true;
     await vi.waitFor(() => expect(controller.scopes.value).toHaveLength(3));
   });
+
+  it("edits a note's summary and sends it only when it changed", async () => {
+    vi.mocked(api.saveManagedMemoryNote).mockImplementation(async (_scope, input) => ({ ...agentNote, ...input, modified: "2026-11-06T01:00:00Z", origin: "manual", size_bytes: 1 }));
+    const { controller } = await ready("ag_a");
+    controller.editNote();
+    expect(controller.draftDescription.value).toBe("");
+    controller.draft.value = "# Server architecture\nUse ARM64 Linux.\n";
+    await controller.save();
+    expect(vi.mocked(api.saveManagedMemoryNote).mock.calls[0]![1]).not.toHaveProperty("description");
+    controller.editNote();
+    controller.draftDescription.value = "  服务器架构  ";
+    expect(controller.dirty.value).toBe(true);
+    await controller.save();
+    expect(vi.mocked(api.saveManagedMemoryNote).mock.calls[1]![1]).toMatchObject({ description: "服务器架构" });
+  });
+
+  it("switches the automatic consolidation for admins", async () => {
+    vi.mocked(api.setMemoryConsolidate).mockResolvedValue({ memory_consolidate: true });
+    vi.mocked(api.managedMemoryCatalog).mockImplementation(async () => ({ ...catalog(), consolidate: false }));
+    const { controller } = await ready();
+    expect(controller.consolidateOn.value).toBe(false);
+    await controller.setConsolidate(true);
+    expect(api.setMemoryConsolidate).toHaveBeenCalledExactlyOnceWith(true);
+    expect(controller.consolidateOn.value).toBe(true);
+  });
 });
+

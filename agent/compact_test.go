@@ -45,7 +45,7 @@ func (c *summariser) Stream(
 // and four read call/result pairs.
 func compacting(t *testing.T, c llm.Client) *Agent {
 	t.Helper()
-	a := New(Config{Client: c, Registry: emptyRegistry()})
+	a := newWithEvidence(Config{Client: c, Registry: emptyRegistry()})
 	a.SetMessages(history(4, 2_000))
 	return a
 }
@@ -90,7 +90,7 @@ func TestCompactReplacesTheConversationWithASingleMessage(t *testing.T) {
 // stated.
 func TestCompactPinsTheOpeningRequestVerbatim(t *testing.T) {
 	c := &summariser{reply: "a summary"}
-	a := New(Config{Client: c, Registry: emptyRegistry()})
+	a := newWithEvidence(Config{Client: c, Registry: emptyRegistry()})
 	msgs := history(4, 2_000)
 	msgs[0] = llm.UserText("refactor this, and never touch vendor/")
 	a.SetMessages(msgs)
@@ -186,7 +186,7 @@ func TestCompactRefusesAnEmptySummary(t *testing.T) {
 // worse. The usual cause is a long opening message, which is pinned on purpose.
 func TestCompactRefusesWhenItWouldNotBeSmaller(t *testing.T) {
 	c := &summariser{reply: strings.Repeat("verbose ", 2_000)}
-	a := New(Config{Client: c, Registry: emptyRegistry()})
+	a := newWithEvidence(Config{Client: c, Registry: emptyRegistry()})
 	a.SetMessages([]llm.Message{llm.UserText("hi"), llm.UserText("there")})
 	before := a.Messages()
 
@@ -204,7 +204,7 @@ func TestCompactRefusesWhenItWouldNotBeSmaller(t *testing.T) {
 func TestCompactRefusesWithNothingToCompact(t *testing.T) {
 	for _, msgs := range [][]llm.Message{nil, {llm.UserText("only one")}} {
 		c := &summariser{reply: "a summary"}
-		a := New(Config{Client: c, Registry: emptyRegistry()})
+		a := newWithEvidence(Config{Client: c, Registry: emptyRegistry()})
 		a.SetMessages(msgs)
 
 		if _, err := a.Compact(context.Background()); !errors.Is(err, ErrNothingToCompact) {
@@ -259,7 +259,7 @@ func TestCompactCountsWhatTheSummaryCost(t *testing.T) {
 	})
 	t.Run("refused", func(t *testing.T) {
 		c := &summariser{reply: strings.Repeat("verbose ", 2_000), usage: llm.Usage{Input: 900}}
-		a := New(Config{Client: c, Registry: emptyRegistry()})
+		a := newWithEvidence(Config{Client: c, Registry: emptyRegistry()})
 		a.SetMessages([]llm.Message{llm.UserText("hi"), llm.UserText("there")})
 		if _, err := a.Compact(context.Background()); !errors.Is(err, ErrNotSmaller) {
 			t.Fatal(err)
@@ -437,6 +437,65 @@ func TestCompactKeepMovesTheCutBackToAnAssistantMessage(t *testing.T) {
 	}
 }
 
+// A tail that would be most of the history leaves a head with little to
+// summarise: the compaction would write the summary again and save almost
+// nothing. Then everything is summarised, as when the budget covers it all;
+// at half or less the tail is kept as before.
+func TestCompactKeepSummarisesEverythingWhenTheTailWouldBeMostOfIt(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		keep     int64
+		wantTail bool
+	}{
+		{"three of four turns", 5_900, false},
+		{"two of four turns", 3_900, true},
+		{"one of four turns", 1_900, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &summariser{reply: "the work so far"}
+			a := compacting(t, c) // [user, 4×(use, result of 2000 tokens)]
+			res, err := a.CompactKeep(context.Background(), tc.keep)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := res.Kept > 0; got != tc.wantTail {
+				t.Fatalf("kept a tail = %v (After=%d Kept=%d), want %v", got, res.After, res.Kept, tc.wantTail)
+			}
+			if !tc.wantTail && res.After != 1 {
+				t.Errorf("After=%d, want the one continuation of a full summary", res.After)
+			}
+		})
+	}
+}
+
+// The case it was written for: an earlier compaction's continuation, the
+// person's next message, and one long run. The tail budget covers the run, so
+// the head would be the continuation and that message: nothing to summarise
+// but the summary. The whole history is summarised instead, with the earlier
+// summary handed to the summariser to update.
+func TestCompactKeepDoesNotRewriteASummaryToKeepOneLongRun(t *testing.T) {
+	c := &summariser{reply: "the work so far, with the run"}
+	a := newWithEvidence(Config{Client: c, Registry: emptyRegistry()})
+	run := history(6, 2_000)[1:] // six turns of a use and a 2000-token result
+	msgs := append([]llm.Message{
+		llm.UserText(continuation("make a report tool", "## 1. What was asked\nA report tool; alerts go to alerts-<week>.txt.")),
+		{Role: llm.RoleAssistant, Content: []llm.Block{{Type: llm.BlockText, Text: "step one is done"}}},
+		llm.UserText("now the weekly report"),
+	}, run...)
+	a.SetMessages(msgs)
+
+	res, err := a.CompactKeep(context.Background(), 11_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Kept != 0 || res.After != 1 {
+		t.Fatalf("After=%d Kept=%d, want the whole history summarised", res.After, res.Kept)
+	}
+	if got := c.history[len(c.history)-1].Text(); !strings.Contains(got, "<previous-summary>") || !strings.Contains(got, "alerts-<week>.txt") {
+		t.Errorf("the summariser was not handed the earlier summary to update:\n%.400s", got)
+	}
+}
+
 // A budget that covers the whole history has nothing to summarise; the shape
 // degrades to the manual one rather than to a wrong cut, and ErrNotSmaller then
 // refuses the degenerate case where nothing would be saved.
@@ -458,7 +517,7 @@ func TestCompactKeepDegradesToFullSummaryWhenTheBudgetCoversEverything(t *testin
 // round.
 func TestRepeatedCompactionUpdatesRatherThanStacks(t *testing.T) {
 	c := &summariser{reply: "second summary"}
-	a := New(Config{Client: c, Registry: emptyRegistry()})
+	a := newWithEvidence(Config{Client: c, Registry: emptyRegistry()})
 	// A session that has been compacted once: continuation + two more whole turns.
 	once := append([]llm.Message{
 		llm.UserText(continuation("refactor this, and never touch vendor/", "first summary")),
@@ -498,7 +557,7 @@ func TestRepeatedCompactionUpdatesRatherThanStacks(t *testing.T) {
 // which is what the E2E run verified on a young session.
 func TestCompactKeepTakesTheFullSummaryOnATwoMessageHistory(t *testing.T) {
 	c := &summariser{reply: "summary"}
-	a := New(Config{Client: c, Registry: emptyRegistry()})
+	a := newWithEvidence(Config{Client: c, Registry: emptyRegistry()})
 	a.SetMessages([]llm.Message{
 		llm.UserText("what does the auth module do"),
 		{Role: llm.RoleAssistant, Content: []llm.Block{{Type: llm.BlockText, Text: big(25_000)}}},

@@ -37,7 +37,9 @@ type Source struct {
 	// FullPath names the spill file holding the whole output when it did not fit
 	// (BashDetails.FullOutputPath and the same field on MCP/Synth/browser).
 	FullPath string `json:"full_path,omitempty"`
-	Time     int64  `json:"ts"`
+	// CommandStatus records the process state observed by a Bash dispatch receipt.
+	CommandStatus string `json:"command_status,omitempty"`
+	Time          int64  `json:"ts"`
 	// Information identifies the exact host-read library version. It is an
 	// internal reference, never a browser URL or another session's file grant.
 	Information *tools.InformationCitation `json:"information,omitempty"`
@@ -177,6 +179,7 @@ func (s *SourceStore) Next(toolName string, details any, callID, rawOutput strin
 		src.Locator = "file://" + src.Title
 	case tools.BashDetails:
 		src.Type = SourceCommand
+		src.CommandStatus = d.DispatchStatus()
 		src.Title = clipRunes(oneLine(d.Command), 60)
 		src.Locator = "cmd://" + clipRunes(oneLine(d.Command), 40)
 		src.FullPath = d.FullOutputPath
@@ -474,6 +477,9 @@ func citeSummary(details any, src *Source) string {
 	case tools.ToolResultReadDetails:
 		return savedResultSummary(d, src)
 	case tools.BashDetails:
+		if status := d.DispatchStatus(); status != "" {
+			return fmt.Sprintf("background %s | %s", status, clipRunes(oneLine(d.Command), 60))
+		}
 		return fmt.Sprintf("exit %d | %s", d.ExitCode, clipRunes(oneLine(d.Command), 60))
 	case tools.ReadDetails:
 		if d.ShownLines > 0 {
@@ -485,6 +491,39 @@ func citeSummary(details any, src *Source) string {
 		}
 	}
 	return src.Title
+}
+
+// Old versions stamped a zero exit on a background dispatch. Match only the
+// original host header and structured receipt. Keep all historical bytes on disk.
+func legacyBashCiteHeaders(messages []llm.Message) map[*llm.Block]string {
+	var headers map[*llm.Block]string
+	for _, msg := range messages {
+		for i := range msg.Content {
+			b := &msg.Content[i]
+			if b.Type != llm.BlockToolResult || !strings.HasPrefix(b.Text, "[cite:") {
+				continue
+			}
+			head, _, ok := strings.Cut(b.Text, "\n")
+			if !ok || !strings.Contains(head, " | bash | exit 0 | ") {
+				continue
+			}
+			var src Source
+			var d tools.BashDetails
+			if json.Unmarshal(b.Source, &src) != nil || src.Type != SourceCommand || src.CallID != b.ToolUseID ||
+				json.Unmarshal(b.Details, &d) != nil || d.DispatchStatus() == "" || d.TaskID == "" {
+				continue
+			}
+			prefix := "[cite:" + src.Label + " | bash | "
+			if head != prefix+"exit 0 | "+clipRunes(oneLine(d.Command), 60)+"]" {
+				continue
+			}
+			if headers == nil {
+				headers = make(map[*llm.Block]string)
+			}
+			headers[b] = prefix + citeSummary(d, &src) + "]"
+		}
+	}
+	return headers
 }
 
 // StripCiteHeader removes the stamped first line from a persisted tool result's

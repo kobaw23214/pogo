@@ -10,7 +10,18 @@ func TestMCPInputReferencesValidateShapeWithoutClientInstructions(t *testing.T) 
 	if err := ValidateInputParts([]StarterInputPart{valid}, "inline", "workspace"); err != "" {
 		t.Fatal(err)
 	}
+	pkg := StarterInputPart{Type: "mcp", Server: "plugin-lens", PluginID: "lens"}
+	for _, mode := range []string{"workspace", "starter", "shortcut", "information"} {
+		if err := ValidateInputParts([]StarterInputPart{pkg}, "top", mode); err != "" || MCPPartText(pkg) != "/plugin:lens" {
+			t.Fatalf("package reference in %s: %q %s", mode, MCPPartText(pkg), err)
+		}
+	}
 	for _, change := range []StarterInputPart{
+		{Type: "mcp", Server: "plugin-lens"},
+		{Type: "mcp", PluginID: "lens"},
+		{Type: "mcp", Server: "plugin-lens", PluginID: "lens/"},
+		{Type: "mcp", Server: "plugin-lens", PluginID: "lens", Text: "CLIENT_INSTRUCTIONS"},
+		{Type: "mcp", Server: "plugin-lens", PluginID: "lens", Name: " "},
 		{Type: "mcp", Server: "remote", Name: "search", Text: "CLIENT_INSTRUCTIONS"},
 		{Type: "mcp", Server: "remote", Name: "search", Path: "uploads/private.txt"},
 		{Type: "mcp", Server: "remote", Name: "search", AsFile: true},

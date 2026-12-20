@@ -1,6 +1,6 @@
 # Browser-use 改造交接文档
 
-2026-10-02 后续：等待作用域、弹窗归属、回执事实描述与鼠标事件归因已提交为 `55af543`，Compose 参数透传为 `d96c337`，均尚未部署；验证与重复评测见[运行时补充](native-browser-runtime.md#等待范围与观察准确性2026-10-02源码改动)和[评测记录](browser-evaluation.md)。下表镜像仍指当前线上版本。更晚的 STU/WF 正确性修复、CI 与发布工具见根 [HANDOFF.md 第 12 节](../../HANDOFF.md#12-正确性与发布准备2026-10-02-后续)。
+2026-10-02 后续：等待作用域、弹窗归属、回执事实描述与鼠标事件归因已提交为 `55af543`，Compose 参数透传为 `d96c337`，均尚未部署；验证与重复评测见[运行时补充](native-browser-runtime.md#等待范围与观察准确性2026-10-02源码改动)和[评测记录](browser-evaluation.md)。下表镜像仍指当前线上版本。更晚的 STU/WF 正确性修复、CI 与发布工具见根 HANDOFF.md 第 12 节。
 
 更新日期：2026-10-02。面向接手优化、修复和部署的 Agent。本文覆盖原生浏览器、沉浸模式、元素选取、能力声明与真实模型评测。
 
@@ -14,7 +14,7 @@
 
 | 项目 | 交接时状态 |
 | --- | --- |
-| 本机源码 | `/Users/wangy/Documents/DiscoverAgent`；下文代码路径相对仓库根 |
+| 本机源码 | `$HOME/Documents/DiscoverAgent`；下文代码路径相对仓库根 |
 | Git | GitLab 分支 `feat/browser-use-native`（基于 `main` `d937029`，未合入）：`e9fa5c9` 浏览器改造（混合文件按 hunk 拆分），`93a721b` w_deploy 浏览器叠加与双镜像平台预检，`6af3d07` 动作后有界等待与定向参数提示；`450e0ac`…`ebf4d15` 线上镜像所含的其余改动（Dockerfile 镜像源、声明式工具工作区、Skill 平台、Git 退役与子 Agent 串行、引用阅读、首页路由、gitignore、dist 重建）；`443c7f1`…`2f58f40` 测试基线修复；另有文档提交。工作区只剩本机部署状态 `w_deploy/.env`、`w_deploy/compose.yml` 未提交 |
 | 访问入口 | <http://127.0.0.1:19777>；实际绑定 `0.0.0.0:19777 → 7777/tcp` |
 | 主服务 | 容器 `pogo-base`，镜像 `pogo:browser-settle-20261001-arm64`，运行中 |
@@ -146,9 +146,9 @@ Go 对前端公开的路径位于 `/api/sessions/{sid}/browser`：状态为 GET/
 - `pogo/browser-runtime/eval/runs/glm-5.3-capabilities-20261001/`：`summary.json`、`report.html`、20 份 trace、95 张截图；`comparison.html` / `comparison.json` 是离线对比。
 - summary 保存工作区源码和实际二进制指纹；结束事件保存模型/工具声明/提示词信息。对比器在模型评测后补充了协议核对，属于后处理，未重新调用模型或重写历史成绩。
 
-本机可直接打开[能力声明对照报告](../browser-runtime/eval/runs/glm-5.3-capabilities-20261001/comparison.html)。新克隆不带这些被忽略的产物，需要重新生成或单独迁移。
+本机可直接打开能力声明对照报告。新克隆不带这些被忽略的产物，需要重新生成或单独迁移。
 
-异步观察改造后又按同一协议跑了两次（`glm-5.3-settle-20261001`、`glm-5.3-settle-v2-20261001`，均 20/20）。修正版相对能力声明轮：工具调用 88 → 75、中途错误 2 → 1、实际步骤 112 → 104、input tokens 219,406 → 191,000；中位数 / P95 为 18.84 / 37.33 秒，没有可确认的提速。首版暴露并修正了“页面不读取响应体的请求被误判为未完成”的问题。详见[评测文档](browser-evaluation.md#异步动作观察改造后的对照2026-10-01)和[修正版对照报告](../browser-runtime/eval/runs/glm-5.3-settle-v2-20261001/comparison-vs-capabilities.html)。
+异步观察改造后又按同一协议跑了两次（`glm-5.3-settle-20261001`、`glm-5.3-settle-v2-20261001`，均 20/20）。修正版相对能力声明轮：工具调用 88 → 75、中途错误 2 → 1、实际步骤 112 → 104、input tokens 219,406 → 191,000；中位数 / P95 为 18.84 / 37.33 秒，没有可确认的提速。首版暴露并修正了“页面不读取响应体的请求被误判为未完成”的问题。详见[评测文档](browser-evaluation.md#异步动作观察改造后的对照2026-10-01)和修正版对照报告。
 
 评测 profile 为 `pogo-agent-browser-only`，不加载生产 Skill、历史对话、其他工具或视觉辅助模型。它不等于完整生产会话评分，也不是公开网站基准。费用没有配置单价时为 null；不能据此写“免费”。
 

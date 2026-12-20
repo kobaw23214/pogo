@@ -92,3 +92,10 @@ func MaterializeEmbedded(dst string) ([]string, error) {
 	}
 	return dirs, nil
 }
+
+// BuiltinFile is one file of a built-in Skill, by its path under the
+// Skill's folder ("work-report/template.html"): what the host itself uses of
+// a Skill, such as a template it fills in.
+func BuiltinFile(rel string) ([]byte, error) {
+	return fs.ReadFile(builtinFS, path.Join("builtin", rel))
+}

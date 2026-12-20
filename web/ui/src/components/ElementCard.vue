@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { vTip } from "@/components/base/tip";
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import Chevron from "./Chevron.vue";
@@ -31,7 +32,7 @@ const frameEl = ref<HTMLIFrameElement | null>(null);
 // HTML by construction: whitelisted attributes, escaped text, and it is
 // embedded verbatim — never unescaped, which would be the actual bug.
 const PREVIEW_BASE = `<!doctype html><html><head><meta charset="utf-8"><style>
-body{margin:0;padding:8px;font:14px/1.6 system-ui,-apple-system,sans-serif;color:#303133;word-break:break-word}
+body{margin:0;padding:8px;font:0.875rem/1.6 system-ui,-apple-system,sans-serif;color:#303133;word-break:break-word}
 img{max-width:100%}a{color:#409eff}
 </style></head><body>`;
 const PREVIEW_REPORT = `<script>
@@ -104,7 +105,7 @@ function openPage() {
         <span class="k">{{ t('uiCoverage.element.data') }}</span>
         <pre class="v mono data">{{ prettyData }}</pre>
       </div>
-      <div v-if="card.html" class="preview" :title="t('agentView.elementCard.preview')">
+      <div v-if="card.html" class="preview" v-tip="t('agentView.elementCard.preview')">
         <!-- Height arrives from the frame's own reporter; until then it stays
              collapsed to a sliver rather than flashing tall. -->
         <iframe
@@ -127,7 +128,7 @@ function openPage() {
 .elcard {
   margin-top: 8px;
   border: 1px solid var(--el-border-color-lighter);
-  border-radius: 8px;
+  border-radius: var(--pg-radius-control);
   background: color-mix(in srgb, var(--el-bg-color) 55%, transparent);
   overflow: hidden;
   text-align: left;
@@ -142,7 +143,7 @@ function openPage() {
   border: 0;
   background: transparent;
   font: inherit;
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--el-text-color-primary);
   cursor: pointer;
 
@@ -176,7 +177,7 @@ function openPage() {
 .pos {
   margin-left: auto;
   flex: 0 0 auto;
-  font-size: 11px;
+  font-size: var(--pg-font-note);
   color: var(--el-text-color-secondary);
 }
 
@@ -189,7 +190,7 @@ function openPage() {
   display: flex;
   gap: 8px;
   padding: 3px 0;
-  font-size: 12px;
+  font-size: 0.75rem;
   line-height: 1.5;
 
   .k {
@@ -215,12 +216,12 @@ function openPage() {
     max-height: 200px;
     overflow: auto;
     white-space: pre-wrap;
-    font-size: 11px;
+    font-size: var(--pg-font-note);
     line-height: 1.5;
   }
 
   .link {
-    color: var(--el-color-primary);
+    color: var(--pg-accent-text);
     text-decoration: none;
     cursor: pointer;
 
@@ -233,7 +234,7 @@ function openPage() {
 .preview {
   margin-top: 4px;
   border: 1px solid var(--el-border-color-extra-light);
-  border-radius: 6px;
+  border-radius: var(--pg-radius-tag);
   overflow: hidden;
   background: #fff;
 }

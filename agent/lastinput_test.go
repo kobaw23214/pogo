@@ -20,7 +20,7 @@ func TestLastInputIsTheLatestTurnNotTheTotal(t *testing.T) {
 		withUsage(toolCalls("probe"), llm.Usage{Input: 2500, Output: 20}),
 		withUsage(final("done"), llm.Usage{Input: 4000, Output: 30}),
 	}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(tool)})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool)})
 	drain(a.Run(context.Background(), "go"))
 
 	if got := a.LastInput(); got != 4000 {
@@ -35,7 +35,7 @@ func TestLastInputIsTheLatestTurnNotTheTotal(t *testing.T) {
 // recorded for a run whose first call failed has no provider count to calibrate
 // against, and reporting one would be worse than reporting none.
 func TestLastInputIsZeroBeforeAnyCall(t *testing.T) {
-	a := New(Config{Client: &fakeClient{}, Registry: tools.NewRegistry()})
+	a := newWithEvidence(Config{Client: &fakeClient{}, Registry: tools.NewRegistry()})
 	if got := a.LastInput(); got != 0 {
 		t.Errorf("LastInput = %d before any run, want 0", got)
 	}
@@ -48,7 +48,7 @@ func TestLastInputPersistsAcrossRuns(t *testing.T) {
 		withUsage(final("one"), llm.Usage{Input: 900, Output: 5}),
 		withUsage(final("two"), llm.Usage{Input: 1800, Output: 5}),
 	}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry()})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry()})
 	drain(a.Run(context.Background(), "first"))
 	if got := a.LastInput(); got != 900 {
 		t.Fatalf("after run 1: LastInput = %d, want 900", got)

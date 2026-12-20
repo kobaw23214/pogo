@@ -1,8 +1,9 @@
 <script setup lang="ts">
+import { vTip } from "@/components/base/tip";
 import { getLocale } from "@/i18n";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { Connection, Refresh } from "@element-plus/icons-vue";
+import { Connection, Refresh } from "@/components/icons/lineIcons";
 import { sentinelSessionsApi, type SentinelSessionSummary } from "@/api/sentinelSessions";
 
 const props = defineProps<{ parentSession: string | null; agentId: string; enabled: boolean }>();
@@ -75,19 +76,19 @@ onBeforeUnmount(() => {
 
 <template>
   <template v-if="watches.length">
-    <button v-if="watches.length === 1" type="button" class="sentinel-access" :class="{ 'is-active': hasActive }" :title="title" :aria-label="title" data-testid="sentinel-access" @click="open(watches[0]!)">
+    <button v-if="watches.length === 1" type="button" class="sentinel-access" :class="{ 'is-active': hasActive }" v-tip="title" :aria-label="title" data-testid="sentinel-access" @click="open(watches[0]!)">
       <el-icon><Connection /></el-icon><span>{{ t('sentinelAccess.label') }}</span><span class="sa-count">{{ watches.length }}</span>
     </button>
     <el-popover v-else v-model:visible="expanded" trigger="click" placement="top-end" :width="320" popper-class="sentinel-access-popover">
       <template #reference>
-        <button type="button" class="sentinel-access" :class="{ 'is-active': hasActive }" :title="title" :aria-label="title" :aria-expanded="expanded" data-testid="sentinel-access">
+        <button type="button" class="sentinel-access" :class="{ 'is-active': hasActive }" v-tip="title" :aria-label="title" :aria-expanded="expanded" data-testid="sentinel-access">
           <el-icon><Connection /></el-icon><span>{{ t('sentinelAccess.label') }}</span><span class="sa-count">{{ watches.length }}</span>
         </button>
       </template>
-      <header class="sa-heading"><span>{{ t('sentinelAccess.heading') }}</span><button type="button" class="sa-refresh" :disabled="loading" :title="t('sentinelAccess.refresh')" :aria-label="t('sentinelAccess.refresh')" @click="load"><el-icon :class="{ 'is-loading': loading }"><Refresh /></el-icon></button></header>
+      <header class="sa-heading"><span>{{ t('sentinelAccess.heading') }}</span><button type="button" class="sa-refresh" :disabled="loading" v-tip="t('sentinelAccess.refresh')" :aria-label="t('sentinelAccess.refresh')" @click="load"><el-icon :class="{ 'is-loading': loading }"><Refresh /></el-icon></button></header>
       <p v-if="error" class="sa-error" role="status">{{ t('sentinelAccess.refreshFailed') }}</p>
       <div class="sa-list">
-        <button v-for="item in sortedWatches" :key="item.id" type="button" class="sa-row" :title="item.title" @click="open(item)">
+        <button v-for="item in sortedWatches" :key="item.id" type="button" class="sa-row" v-tip="item.title" @click="open(item)">
           <span class="sa-dot" :class="{ 'is-active': active(item) }" aria-hidden="true" /><span class="sa-name">{{ item.title }}</span><span class="sa-status">{{ t(`sentinelAccess.state_${state(item)}`) }}</span>
         </button>
       </div>
@@ -96,23 +97,23 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.sentinel-access { display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 10px; border: 1px solid var(--el-border-color-lighter); border-radius: 8px; background: var(--el-bg-color); color: var(--el-text-color-secondary); cursor: pointer; font: inherit; font-size: 12px; line-height: 1; box-shadow: 0 2px 8px rgb(0 0 0 / 8%); transition: color var(--pg-transition), border-color var(--pg-transition), background-color var(--pg-transition); }
-.sentinel-access:hover { color: var(--el-color-primary); border-color: var(--el-color-primary-light-5); background: var(--el-color-primary-light-9); }
+.sentinel-access { display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 10px; border: 1px solid var(--el-border-color-lighter); border-radius: var(--pg-radius-control); background: var(--el-bg-color); color: var(--el-text-color-secondary); cursor: pointer; font: inherit; font-size: 0.75rem; line-height: 1; box-shadow: 0 2px 8px rgb(0 0 0 / 8%); transition: color var(--pg-transition), border-color var(--pg-transition), background-color var(--pg-transition); }
+.sentinel-access:hover { color: var(--pg-accent-text); border-color: var(--el-color-primary-light-5); background: var(--el-color-primary-light-9); }
 .sentinel-access:focus-visible, .sa-refresh:focus-visible, .sa-row:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: 2px; }
-.sentinel-access > .el-icon { width: 16px; height: 16px; flex: none; font-size: 16px; }
-.sa-count { min-width: 16px; height: 16px; padding: 0 5px; border-radius: 8px; background: var(--el-fill-color); color: var(--el-text-color-secondary); font-size: 10px; font-weight: 600; line-height: 16px; text-align: center; }
-.is-active .sa-count { background: var(--el-color-primary); color: var(--el-color-white); }
-.sa-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 7px; color: var(--el-text-color-secondary); font-size: 12px; }
-.sa-refresh { display: grid; place-items: center; width: 25px; height: 25px; border: 0; border-radius: 6px; background: none; color: var(--el-text-color-secondary); cursor: pointer; }
+.sentinel-access > .el-icon { width: 16px; height: 16px; flex: none; font-size: 1rem; }
+.sa-count { min-width: 16px; height: 16px; padding: 0 5px; border-radius: var(--pg-radius-control); background: var(--el-fill-color); color: var(--el-text-color-secondary); font-size: var(--pg-font-note); font-weight: 600; line-height: 1rem; text-align: center; }
+.is-active .sa-count { background: var(--pg-accent-text); color: var(--el-bg-color); }
+.sa-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 7px; color: var(--el-text-color-secondary); font-size: 0.75rem; }
+.sa-refresh { display: grid; place-items: center; width: 25px; height: 25px; border: 0; border-radius: var(--pg-radius-tag); background: none; color: var(--el-text-color-secondary); cursor: pointer; }
 .sa-refresh:hover { background: var(--el-fill-color-light); }
 .sa-refresh:disabled { opacity: .45; cursor: default; }
 .sa-list { display: flex; flex-direction: column; gap: 3px; max-height: 280px; overflow: auto; }
-.sa-row { display: flex; align-items: center; gap: 8px; width: 100%; padding: 9px 7px; border: 0; border-radius: 7px; background: none; color: var(--el-text-color-primary); text-align: left; cursor: pointer; font: inherit; font-size: 12px; }
+.sa-row { display: flex; align-items: center; gap: 8px; width: 100%; padding: 9px 7px; border: 0; border-radius: var(--pg-radius-control); background: none; color: var(--el-text-color-primary); text-align: left; cursor: pointer; font: inherit; font-size: 0.75rem; }
 .sa-row:hover { background: var(--el-fill-color-light); }
 .sa-dot { width: 5px; height: 5px; flex: none; border-radius: 50%; background: var(--el-text-color-placeholder); }
 .sa-dot.is-active { background: var(--el-color-primary); }
 .sa-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.sa-status { flex: none; color: var(--el-text-color-secondary); font-size: 10px; }
-.sa-error { margin: 0 0 8px; color: var(--el-color-warning); font-size: 11px; line-height: 1.6; }
+.sa-status { flex: none; color: var(--el-text-color-secondary); font-size: var(--pg-font-note); }
+.sa-error { margin: 0 0 8px; color: var(--pg-warning-text); font-size: var(--pg-font-note); line-height: 1.6; }
 @media (prefers-reduced-motion: reduce) { .sentinel-access { transition: none; } }
 </style>

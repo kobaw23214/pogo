@@ -145,7 +145,7 @@ func TestSourceResumeRestoresMetadataAndValidatesCitations(t *testing.T) {
 		}}},
 		StopReason: llm.StopEndTurn,
 	}}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(), Citations: true})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(), Citations: true})
 	a.SetMessages([]llm.Message{
 		{Role: llm.RoleAssistant, Content: []llm.Block{{Type: llm.BlockToolUse, ID: want.CallID, Name: "read", Input: json.RawMessage(`{"path":"report.txt"}`)}}},
 		{Role: llm.RoleUser, Content: []llm.Block{sourceResultBlock(t, want)}},
@@ -308,5 +308,35 @@ func TestCiteSummary(t *testing.T) {
 	got := citeSummary(tools.BashDetails{Command: "echo a\n\n  echo b"}, multi)
 	if strings.Contains(got, "\n") {
 		t.Errorf("summary carries a newline: %q", got)
+	}
+}
+
+func TestBackgroundBashCitationIsAReceiptOnLaunchAndReplay(t *testing.T) {
+	for _, status := range []string{"queued", "running"} {
+		t.Run(status, func(t *testing.T) {
+			d := tools.BashDetails{TaskID: "shell_one", Command: "sleep 180 && date", Background: true, Status: status}
+			src := newSourceStore("").Next("bash", d, "call", "ACK", nil)
+			want := "background " + status + " | " + d.Command
+			if src.CommandStatus != status || citeSummary(d, src) != want {
+				t.Fatalf("fresh citation misrepresented a launch: %+v %s", src, citeSummary(d, src))
+			}
+			header := "[cite:S1 | bash | exit 0 | " + d.Command + "]"
+			old := llm.Block{Type: llm.BlockToolResult, ToolUseID: "call", Text: header + "\nACK"}
+			old.Details = json.RawMessage(`{"task_id":"shell_one","command":"sleep 180 && date","background":true,"exit_code":0,"status":"` + status + `"}`)
+			old.Source = json.RawMessage(`{"label":"S1","type":"command_exec","call_id":"call"}`)
+			a := newWithEvidence(Config{Registry: tools.NewRegistry()})
+			a.SetMessages([]llm.Message{{Role: llm.RoleUser, Content: []llm.Block{old}}})
+			wantHeader := "[cite:S1 | bash | " + want + "]\n"
+			if got := a.cachedToolPrompt(a.Messages())[0].Content[0]; got.Text != wantHeader+"ACK" {
+				t.Fatalf("unbudgeted replay: %q", got.Text)
+			}
+			a.toolResultViews = map[toolResultPosition]cachedToolResultView{{0, 0}: {originalText: old.Text, callID: "call", text: header + "\nshort preview", resultID: "new-id"}}
+			if got := a.cachedToolPrompt(a.Messages())[0].Content[0]; got.Text != wantHeader+"short preview" || got.ResultID != "new-id" {
+				t.Fatalf("budgeted replay: %+v", got)
+			}
+			if a.Messages()[0].Content[0].Text != old.Text {
+				t.Fatal("rewrote the saved launch record")
+			}
+		})
 	}
 }

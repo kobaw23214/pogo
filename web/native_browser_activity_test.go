@@ -204,3 +204,38 @@ func TestNativeBrowserFrameOverlayIsBoundedAndMatchesPixels(t *testing.T) {
 		}
 	}
 }
+
+func TestNativeBrowserFramePickVersionNamesOnlyTheScreenshot(t *testing.T) {
+	version, pick := "", ""
+	cfg := nativeTestConfig(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/frame") {
+			w.Header().Set("X-Browser-Frame-Identity", "1:t1:1")
+			if version != "" {
+				w.Header().Set("X-Browser-Version", version)
+			}
+			if pick != "" {
+				w.Header().Set("X-Browser-Pick-Version", pick)
+			}
+			_, _ = w.Write([]byte{0xff, 0xd8, 0xff, 0x01})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})
+	b := newNativeBrowser(cfg)
+	t.Cleanup(b.Close)
+	for _, tc := range []struct{ version, pick, wantVersion, wantPick string }{
+		// A changing page: view-only for input, still named for selection.
+		{"", "1:t1:1:2:u-0123:0:1280x800", "", "1:t1:1:2:u-0123:0:1280x800"},
+		// A stable capture names the same version for both uses.
+		{"1:t1:1:2:abc:0:1280x800", "1:t1:1:2:abc:0:1280x800", "1:t1:1:2:abc:0:1280x800", "1:t1:1:2:abc:0:1280x800"},
+		// A stable capture never pairs with a different selection name.
+		{"1:t1:1:2:abc:0:1280x800", "1:t1:1:2:u-0123:0:1280x800", "1:t1:1:2:abc:0:1280x800", ""},
+		{"", strings.Repeat("1", 257), "", ""},
+	} {
+		version, pick = tc.version, tc.pick
+		frame, err := b.Frame(context.Background())
+		if err != nil || frame.Version != tc.wantVersion || frame.PickVersion != tc.wantPick {
+			t.Fatalf("frame %+v: got version %q pick %q (%v)", tc, frame.Version, frame.PickVersion, err)
+		}
+	}
+}

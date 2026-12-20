@@ -128,9 +128,9 @@ defineExpose({ importAccountBookmarks, add: () => edit(), edit, repair, remove, 
 
 <style scoped>
 .bookmark-form { display:flex; flex-direction:column; gap:16px; }
-.bookmark-form label { display:flex; flex-direction:column; gap:7px; color:var(--el-text-color-regular); font-size:13px; }
-.bookmark-form input { box-sizing:border-box; width:100%; padding:9px 11px; border:1px solid var(--el-border-color); border-radius:7px; background:var(--el-bg-color); font:inherit; color:var(--el-text-color-primary); }
+.bookmark-form label { display:flex; flex-direction:column; gap:7px; color:var(--el-text-color-regular); font-size:0.8125rem; }
+.bookmark-form input { box-sizing:border-box; width:100%; padding:9px 11px; border:1px solid var(--el-border-color); border-radius:var(--pg-radius-control); background:var(--el-bg-color); font:inherit; color:var(--el-text-color-primary); }
 .bookmark-form-actions { display:flex; justify-content:flex-end; margin-top:4px; }
-.bookmark-notice { margin:0; color:var(--el-color-warning); font-size:12px; }
+.bookmark-notice { margin:0; color:var(--pg-warning-text); font-size:0.75rem; }
 input:focus-visible { outline:2px solid var(--el-color-primary); outline-offset:2px; }
 </style>

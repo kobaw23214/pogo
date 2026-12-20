@@ -52,10 +52,21 @@ func (a *Agent) OverheadBreakdown() (int64, []OverheadPart) {
 // one part, a lone one is listed as itself.
 func (a *Agent) overheadPartsFor(schemas []llm.ToolSchema) []OverheadPart {
 	var out []OverheadPart
+	// One entry per key: a key can label more than one part (the citation
+	// rules a tool brings share the citations key), and an interface lists
+	// entries by key.
+	promptAt := map[string]int{}
 	for _, p := range append(append([]PromptPart(nil), a.systemPromptParts...), a.systemPromptHints()...) {
-		if tokens := int64(len(p.Text) / llm.BytesPerToken); tokens > 0 {
-			out = append(out, OverheadPart{Kind: OverheadPrompt, Name: p.Key, Tokens: tokens})
+		tokens := int64(len(p.Text) / llm.BytesPerToken)
+		if tokens <= 0 {
+			continue
 		}
+		if i, ok := promptAt[p.Key]; ok {
+			out[i].Tokens += tokens
+			continue
+		}
+		promptAt[p.Key] = len(out)
+		out = append(out, OverheadPart{Kind: OverheadPrompt, Name: p.Key, Tokens: tokens})
 	}
 
 	type group struct {

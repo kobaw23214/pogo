@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/yosukeno/pogo/webservice"
@@ -76,7 +77,10 @@ type Registry struct {
 	spillDir         string
 	results          *ResultStore
 	scopedOutputRoot string
-	resultDelivery   ResultDeliveryPolicy
+	// commandScope is the session's per-session command boundary, kept for
+	// the declared tools a later skill-context update binds.
+	commandScope   *CommandScope
+	resultDelivery ResultDeliveryPolicy
 	// Host-created optional built-ins survive selection updates without losing
 	// their workspace, protection wrappers, browser link or private store.
 	nativeTools map[string]Tool
@@ -101,6 +105,31 @@ func (r *Registry) Get(name string) (Tool, bool) {
 
 func (r *Registry) All() []Tool { return r.order }
 
+// UndeclaredTool is a tool that runs when called but is never declared to a
+// model: a retired name kept so that a conversation which used it still
+// works. Whatever builds declarations from a registry skips it (Declared).
+type UndeclaredTool interface {
+	Undeclared() bool
+}
+
+// Declared reports whether a tool is one to declare to a model.
+func Declared(t Tool) bool {
+	u, ok := t.(UndeclaredTool)
+	return !ok || !u.Undeclared()
+}
+
+// Declarable lists the registry's tools that are declared to a model, in
+// registry order: All without the undeclared ones.
+func (r *Registry) Declarable() []Tool {
+	out := make([]Tool, 0, len(r.order))
+	for _, t := range r.order {
+		if Declared(t) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
 // WithMCP creates a new registry for a new run. Only MCP entries are replaced;
 // built-in and skill tool instances retain their state and order. The old
 // registry remains usable by the run that captured it.
@@ -124,7 +153,7 @@ func (r *Registry) WithMCP(projected []Tool) *Registry {
 	ts := append([]Tool(nil), base[:start]...)
 	for _, t := range projected {
 		mt, ok := t.(*MCPTool)
-		if !ok || taken[t.Name()] || hostShellJobName(t.Name()) || hostShortcutName(t.Name()) || hostSkillAuthorName(t.Name()) || hostWatchName(t.Name()) || hostWorkflowName(t.Name()) || hostUserInputName(t.Name()) || t.Name() == WebServiceName || (r.readOnly && !mt.IsReadOnly()) {
+		if !ok || taken[t.Name()] || hostReservedName(t.Name()) || hostSkillAuthorName(t.Name()) || hostPolicyName(t.Name()) || (r.readOnly && !mt.IsReadOnly()) {
 			continue
 		}
 		taken[t.Name()] = true
@@ -136,7 +165,7 @@ func (r *Registry) WithMCP(projected []Tool) *Registry {
 	ts = append(ts, base[start:]...)
 	next := NewRegistry(ts...)
 	next.mcpStart, next.readOnly, next.spillDir = start, r.readOnly, r.spillDir
-	next.results, next.scopedOutputRoot = r.results, r.scopedOutputRoot
+	next.results, next.scopedOutputRoot, next.commandScope = r.results, r.scopedOutputRoot, r.commandScope
 	next.resultDelivery = CloneResultDeliveryPolicy(r.resultDelivery)
 	next.nativeTools = r.nativeTools
 	next.sentinelEvent = r.sentinelEvent
@@ -184,13 +213,47 @@ const EnvReadRoots = "POGO_READ_ROOTS"
 type Options struct {
 	// WebServices is an optional host-bound managed runtime, absent in children and hosted runs.
 	WebServices webservice.Backend
+	// WebSearch is the search source the operator configured (search.json,
+	// read when the server starts). Nil: web_search is not declared, whatever
+	// a selection says, and the model sees exactly the tools it saw before
+	// there was a search tool.
+	WebSearch *WebSearchConfig
+	// Assistant mode (see assistant.go). WorkItems, Recall and Sessions are set
+	// only on a Router conversation; every other conversation leaves them nil
+	// and registers none of the tools.
+	WorkItems WorkBackend
+	Recall    RecallBackend
+	Sessions  SessionsBackend
+	// Preferences, also Router-only, keeps the user's standing preferences.
+	Preferences PreferenceBackend
+	// MemoryNotes, Router-only, corrects the Agent's memory on the user's word.
+	MemoryNotes MemoryNoteBackend
+	// MemorySearch is a read-only host projection of currently authorized notes.
+	MemorySearch *MemorySearch
+	// ActivityReport, set only on the account's own assistant window, counts
+	// what the user did over a period (activity_report.go).
+	ActivityReport ActivityReportBackend
+	// ReportPage saves an HTML report in the assistant's own workspace.
+	ReportPage ReportPageBackend
+	// Room, set for a group conversation's Agents only, reads the group they
+	// are in (room.go): a host grant like the assistant verbs.
+	Room       RoomBackend
+	ProjectGit ProjectGitBackend
+	// DSHPlugins is bound by the web host for private administrator chats only.
+	DSHPlugins Tool
 	// ShellJobs is the host-owned process and notification lifetime for this session.
 	ShellJobs *ShellJobRunner
-	Cwd       string
+	// CommandSlots is where this session's foreground commands — the bash
+	// tool's and declared tools' — wait for room to run (command_slots.go).
+	// Nil: they run at once, as they always did.
+	CommandSlots *CommandSlots
+	Cwd          string
 	// FileAccess may widen ordinary file reads and writes to the authenticated
 	// owner's workspace while that session is in full-access mode. Nil keeps
 	// the existing working-directory/read-root rules, including CLI callers.
 	FileAccess *FileAccess
+	// Attachments resolves versioned text-file references within the owner session.
+	Attachments AttachmentReader
 	// Scope is an optional strict per-session OS boundary for Bash. It does
 	// not enable shell tools in ReadOnly mode or change unscoped behavior.
 	Scope *CommandScope
@@ -225,6 +288,9 @@ type Options struct {
 	// Nil in unattended runs and subagent children, where the tool is not registered.
 	UserInput      UserInputBroker
 	AsyncUserInput AsyncUserInputBroker
+	// Plan binds the main conversation to a person who can approve a plan.
+	// Nil wherever UserInput is nil, and then submit_plan is not registered.
+	Plan PlanBroker
 	// Todo registers the task-list tool. Set for a top-level session and withheld
 	// from a subagent child, which is what every comparable harness does: OpenCode
 	// denies todowrite to a spawned agent by default in the same rule that denies
@@ -298,7 +364,8 @@ type Options struct {
 	// Registered even for read-only sessions, unlike write/edit/bash: a
 	// snapshot cannot change the page, and the link (not the registry) enforces
 	// the armed-task gate that keeps ordinary conversations from driving pages.
-	Browser BrowserLink
+	Computer bool
+	Browser  BrowserLink
 	// Information is the host-selected workspace library. It has no mutation
 	// actions and is inherited independently of optional Skills or MCP servers.
 	Information *Information
@@ -319,9 +386,6 @@ type Options struct {
 	// Ordinary conversations do not receive the current-batch decision tool,
 	// even if an old selection explicitly lists watch_decide.
 	SentinelEvent bool
-	// BackgroundTasks is a separate optional grant; selecting watch alone must
-	// never add permission to create scheduled Agent executions.
-	BackgroundTasks BackgroundTaskBackend
 	// AgentWorkflows manages procedures bound to the current user and Agent.
 	AgentWorkflows AgentWorkflowBackend
 	// BrowserImageMode describes the actual image delivery path. A configured
@@ -382,7 +446,9 @@ func New(o Options) *Registry {
 	// Writable roots are readable too — a note you cannot read is not a note — so the
 	// read-only four get the union while write and edit get only the writable half.
 	// Canonicalised once here rather than per call, like ReadRoots.
-	writeRoots := CanonicalRoots(o.WriteRoots)
+	// A conversation held to an account's workspace gets no writable root that
+	// resolves outside it (FileAccess.heldRoots).
+	writeRoots := o.FileAccess.heldRoots(CanonicalRoots(o.WriteRoots))
 	readRoots := append(CanonicalRoots(o.ReadRoots), writeRoots...)
 	readRoots = append(readRoots, legacyRoots...)
 	// The spill directory joins the readable roots, and this is the line that makes
@@ -399,6 +465,13 @@ func New(o Options) *Registry {
 	if abs, err := filepath.Abs(spillDir); err == nil {
 		readRoots = append(readRoots, canonical(abs))
 	}
+	// Where the conversation has a command boundary, a command can be changing
+	// the workspace while a file tool looks at a path and then opens it. The
+	// six file tools then work beneath directory handles (file_ops.go),
+	// unless POGO_FILE_HANDLES=0. Decided here from the scope, so that a subagent's
+	// process, which builds its own registry from the same scope and the same
+	// environment, decides the same.
+	handles := FileHandlesEnabled() && o.Scope != nil && !o.Scope.Refuses()
 	ts := []Tool{
 		// The read-only four are truncated and deliberately never spilled. What
 		// they were reading is still there: read takes an offset, grep and find
@@ -407,11 +480,14 @@ func New(o Options) *Registry {
 		// moment anything edits the original, and — since the spill file is itself
 		// read with these tools — set up a truncate-spill-read-truncate cascade
 		// with nothing at the bottom of it.
-		&Read{Cwd: o.Cwd, Roots: readRoots, FileAccess: o.FileAccess, skillReads: skillReadIndex(o.SkillReads)},
-		&Ls{Cwd: o.Cwd, Roots: readRoots, FileAccess: o.FileAccess},
-		&Find{Cwd: o.Cwd, Roots: readRoots, FileAccess: o.FileAccess},
-		&Grep{Cwd: o.Cwd, Roots: readRoots, FileAccess: o.FileAccess},
+		&Read{Cwd: o.Cwd, Roots: readRoots, FileAccess: o.FileAccess, Attachments: o.Attachments, handles: handles, skillReads: skillReadIndex(o.SkillReads)},
+		&Ls{Cwd: o.Cwd, Roots: readRoots, FileAccess: o.FileAccess, handles: handles},
+		&Find{Cwd: o.Cwd, Roots: readRoots, FileAccess: o.FileAccess, handles: handles},
+		&Grep{Cwd: o.Cwd, Roots: readRoots, FileAccess: o.FileAccess, handles: handles},
 		&ToolResultRead{Store: resultStore},
+	}
+	if o.FileAccess != nil && o.FileAccess.Workspace != nil {
+		ts = append(ts, &WorkspaceInfo{cwd: o.Cwd, access: o.FileAccess, attachments: o.Attachments, handles: handles})
 	}
 	if o.Information != nil {
 		copy := *o.Information
@@ -435,21 +511,43 @@ func New(o Options) *Registry {
 			}
 		}
 	}
-	if o.Watches != nil && !o.ReadOnly {
-		for _, t := range NewWatchTools(o.Watches) {
-			if t.Name() == WatchDecideName && !o.SentinelEvent {
-				continue
-			}
-			if o.keeps(t.Name()) {
-				ts = append(ts, t)
-			}
-		}
+	if o.Watches != nil && !o.ReadOnly && o.SentinelEvent {
+		ts = append(ts, &WatchDecide{Backend: o.Watches})
 	}
 	if o.WebServices != nil && !o.ReadOnly && o.keeps(WebServiceName) {
 		ts = append(ts, &WebService{Backend: o.WebServices})
 	}
-	if o.BackgroundTasks != nil && !o.ReadOnly && o.keeps(BackgroundTaskName) {
-		ts = append(ts, &BackgroundTask{Backend: o.BackgroundTasks})
+	if o.DSHPlugins != nil && !o.ReadOnly && o.DSHPlugins.Name() == DSHPluginsName {
+		ts = append(ts, o.DSHPlugins)
+	}
+	// Assistant verbs are role grants from the host, not Agent selections:
+	// the backend's presence is the decision, so Enabled does not filter them.
+	if o.WorkItems != nil && !o.ReadOnly {
+		ts = append(ts, &WorkItem{Backend: o.WorkItems})
+	}
+	if o.Preferences != nil && !o.ReadOnly {
+		ts = append(ts, &Preference{Backend: o.Preferences})
+	}
+	if o.MemorySearch != nil {
+		ts = append(ts, o.MemorySearch)
+	}
+	if o.MemoryNotes != nil && !o.ReadOnly {
+		ts = append(ts, &MemoryNote{Backend: o.MemoryNotes})
+	}
+	if o.Sessions != nil {
+		ts = append(ts, &SessionsList{Backend: o.Sessions}, &SessionRead{Backend: o.Sessions})
+	}
+	if o.Recall != nil {
+		ts = append(ts, &SessionRecall{Backend: o.Recall})
+	}
+	if o.ActivityReport != nil {
+		ts = append(ts, &ActivityReport{Backend: o.ActivityReport})
+	}
+	if o.ReportPage != nil {
+		ts = append(ts, &ReportPage{Backend: o.ReportPage})
+	}
+	if o.Room != nil {
+		ts = append(ts, &RoomTool{Backend: o.Room})
 	}
 	for _, tool := range NewAgentWorkflowTools(o.AgentWorkflows) {
 		if o.keeps(tool.Name()) && (!o.ReadOnly || tool.(ReadOnlyCapable).IsReadOnly()) {
@@ -462,19 +560,29 @@ func New(o Options) *Registry {
 			ts = append(ts, &SkillSave{Backend: o.SkillAuthor})
 		}
 	}
+	if o.keeps(WebFetchName) {
+		ts = append(ts, &WebFetch{commands: o.runsCommands()})
+	}
+	if o.WebSearch != nil && o.keeps(WebSearchName) {
+		ts = append(ts, &WebSearch{Config: o.WebSearch, Fetch: o.keeps(WebFetchName)})
+	}
 	if !o.ReadOnly {
 		// The write trio is the selectable half of the built-ins: a definition
 		// may withhold any of them (Options.Enabled), and each is filtered on
 		// its own name so e.g. a no-bash analyst keeps write and edit.
 		if o.keeps("write") {
-			ts = append(ts, &Write{Cwd: o.Cwd, Roots: writeRoots, FileAccess: o.FileAccess, Journal: o.Journal, ProtectionManifest: o.CommandProtectionManifest})
+			ts = append(ts, &Write{Cwd: o.Cwd, Roots: writeRoots, FileAccess: o.FileAccess, Journal: o.Journal, ProtectionManifest: o.CommandProtectionManifest, handles: handles})
 		}
 		if o.keeps("edit") {
-			ts = append(ts, &Edit{Cwd: o.Cwd, Roots: writeRoots, FileAccess: o.FileAccess, Journal: o.Journal, ProtectionManifest: o.CommandProtectionManifest})
+			ts = append(ts, &Edit{Cwd: o.Cwd, Roots: writeRoots, FileAccess: o.FileAccess, Journal: o.Journal, ProtectionManifest: o.CommandProtectionManifest, handles: handles})
 		}
-		if o.keeps("bash") {
-			ts = append(ts, &Bash{Cwd: o.Cwd, Guard: o.Guard, SpillDir: spillDir, Scope: o.Scope, ProtectionManifest: o.CommandProtectionManifest, Jobs: o.ShellJobs})
+		if o.runsCommands() {
+			ts = append(ts, &Bash{Cwd: o.Cwd, Guard: o.Guard, SpillDir: spillDir, Scope: o.Scope, ProtectionManifest: o.CommandProtectionManifest, Jobs: o.ShellJobs, Slots: o.CommandSlots})
+			ts = append(ts, &ShellDescribe{Scope: o.Scope})
 			ts = append(ts, shellJobTools(o.ShellJobs)...)
+			if o.ProjectGit != nil {
+				ts = append(ts, &ProjectGit{Backend: o.ProjectGit})
+			}
 		}
 	}
 	// Declared tools, filtered for a read-only session by each tool's own
@@ -482,8 +590,18 @@ func New(o Options) *Registry {
 	// on Options because the annotation lives on the tool and the filter is
 	// only ever asked here.
 	for _, t := range o.Synth {
-		if t.Name() == ToolResultReadName || hostShellJobName(t.Name()) || hostShortcutName(t.Name()) || hostWatchName(t.Name()) || hostWorkflowName(t.Name()) || hostUserInputName(t.Name()) || t.Name() == WebServiceName {
+		if _, command := t.(*SynthTool); command && o.Scope.Refuses() {
+			// A conversation that may run no commands runs none a skill's
+			// manifest declares either: with no boundary to run in, they
+			// would fall back to the generic sandbox, which sees every
+			// account's files.
+			continue
+		}
+		if hostReservedName(t.Name()) {
 			continue // the host's read-only recovery boundary cannot be replaced
+		}
+		if hostPolicyName(t.Name()) && !hostOwnTool(t) {
+			continue // a name the approval policy passes by name is the host's
 		}
 		if hostSkillAuthorName(t.Name()) {
 			// A runtime projection may supply its trusted reader only when
@@ -500,6 +618,8 @@ func New(o Options) *Registry {
 		if st, ok := t.(*SynthTool); ok {
 			clone := st.WithWorkspace(o.Cwd, spillDir)
 			clone.ProtectionManifest = o.CommandProtectionManifest
+			clone.Scope = o.Scope
+			clone.Slots = o.CommandSlots
 			t = clone
 		}
 		ts = append(ts, t)
@@ -509,7 +629,7 @@ func New(o Options) *Registry {
 	// (the pool) builds the tool while the session owns the spill directory.
 	mcpStart := len(ts)
 	for _, t := range o.MCP {
-		if t.Name() == ToolResultReadName || hostShellJobName(t.Name()) || hostShortcutName(t.Name()) || hostSkillAuthorName(t.Name()) || hostWatchName(t.Name()) || hostWorkflowName(t.Name()) || hostUserInputName(t.Name()) || t.Name() == WebServiceName {
+		if hostReservedName(t.Name()) || hostSkillAuthorName(t.Name()) || hostPolicyName(t.Name()) {
 			continue
 		}
 		if ro, ok := t.(ReadOnlyCapable); ok && o.ReadOnly && !ro.IsReadOnly() {
@@ -537,6 +657,9 @@ func New(o Options) *Registry {
 	// armed-task gate, and the policy reviews the mutating ones. A definition
 	// that withholds it (Options.Enabled) also closes the armed-task grant,
 	// because the skill that raises it selected nothing the arm would serve.
+	if o.Computer && !o.ReadOnly && o.keeps(ComputerName) {
+		ts = append(ts, &Computer{})
+	}
 	if o.Browser != nil && o.keeps("browser") {
 		mode := o.BrowserImageMode
 		if mode == BrowserImageNone && o.Images != nil {
@@ -553,11 +676,16 @@ func New(o Options) *Registry {
 	}
 	// Conversation-local coordination goes after the tools that touch files.
 	// Questions require a host-bound user; task lists belong to the main session.
-	if o.UserInput != nil {
-		ts = append(ts, &RequestUserInput{Broker: o.UserInput})
+	if o.UserInput != nil || o.AsyncUserInput != nil {
+		ts = append(ts, &RequestUserInput{Broker: o.UserInput, Async: o.AsyncUserInput})
 	}
 	if o.AsyncUserInput != nil {
+		// Under its old name, registered but never declared: see
+		// RequestUserInput.
 		ts = append(ts, &RequestUserInputAsync{Broker: o.AsyncUserInput})
+	}
+	if o.Plan != nil {
+		ts = append(ts, &SubmitPlan{Broker: o.Plan})
 	}
 	if o.Todo {
 		ts = append(ts, &Todo{})
@@ -592,6 +720,7 @@ func New(o Options) *Registry {
 	if o.Scope != nil {
 		r.scopedOutputRoot = o.Scope.Cwd
 	}
+	r.commandScope = o.Scope
 	return r
 }
 
@@ -678,12 +807,13 @@ func objectOrdered(required []string, props orderedProps) map[string]any {
 // to escape the working root. Sandboxing here is deliberately coarse: it stops
 // accidental writes outside the project, not a determined adversary.
 //
-// extraRoots widens the check for read-only tools only. It exists so that skill
-// bundles, which live outside the project by design, can be read without
-// becoming writable: write and edit never pass any, so the widened set is
-// readable and nothing more. The roots must already be canonical — see
-// CanonicalRoots — because this runs on every tool call.
+// Extra roots are granted by the caller and must already be canonical. See
+// CanonicalRoots.
 func resolve(cwd, path string, extraRoots ...string) (string, error) {
+	return resolveWithRootLabel(cwd, path, "readable roots", extraRoots...)
+}
+
+func resolveWithRootLabel(cwd, path, rootLabel string, extraRoots ...string) (string, error) {
 	if path == "" {
 		return "", fmt.Errorf("path must not be empty")
 	}
@@ -703,8 +833,8 @@ func resolve(cwd, path string, extraRoots ...string) (string, error) {
 		}
 	}
 	if len(extraRoots) > 0 {
-		return "", fmt.Errorf("path %s is outside the working directory %s and the readable roots %s",
-			path, cwd, strings.Join(extraRoots, ", "))
+		return "", fmt.Errorf("path %s is outside the working directory %s and the %s %s",
+			path, cwd, rootLabel, strings.Join(extraRoots, ", "))
 	}
 	return "", fmt.Errorf("path %s is outside the working directory %s", path, cwd)
 }
@@ -749,7 +879,21 @@ func CanonicalRoots(paths []string) []string {
 // outside it would slip through. Tolerating a non-existent tail matters because
 // write and edit legitimately target files — and, via MkdirAll, whole
 // directories — that do not exist yet.
+//
+// A link whose target is not there is neither: it exists, and what it names
+// does not. Opening it for writing creates the target, wherever the link
+// points, so the answer has to be the target and not the link's own name
+// with a tail that "is not there yet". It used to be the name: write through
+// a link, left in the workspace, to a file that did not exist outside it
+// passed the guard and created that file. followMissing walks such a path
+// component by component, the way the open would.
 func canonical(path string) string {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved
+	}
+	if filepath.IsAbs(path) && runtime.GOOS != "windows" {
+		return followMissing(path)
+	}
 	remainder := ""
 	for cur := path; ; {
 		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
@@ -762,6 +906,51 @@ func canonical(path string) string {
 		remainder = filepath.Join(filepath.Base(cur), remainder)
 		cur = parent
 	}
+}
+
+// maxLinkHops is more links than any system follows in one lookup (Linux 40,
+// macOS 32): a path that takes more here cannot be opened at all.
+const maxLinkHops = 255
+
+// followMissing resolves an absolute path that does not resolve as a whole:
+// each component in turn, links followed by hand, ".." taken from the place
+// reached and not from the spelling, until a component is not there. From
+// there on nothing can be a link, and the rest is kept as written. A link
+// whose target is missing is therefore replaced by its target. A path that
+// loops is returned as given: it cannot be opened.
+func followMissing(path string) string {
+	sep := string(os.PathSeparator)
+	pending := strings.Split(filepath.Clean(path), sep)
+	resolved := sep
+	for hops := 0; len(pending) > 0; {
+		name := pending[0]
+		pending = pending[1:]
+		switch name {
+		case "", ".":
+			continue
+		case "..":
+			resolved = filepath.Dir(resolved)
+			continue
+		}
+		next := filepath.Join(resolved, name)
+		info, err := os.Lstat(next)
+		if err != nil {
+			return filepath.Join(append([]string{next}, pending...)...)
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			resolved = next
+			continue
+		}
+		target, err := os.Readlink(next)
+		if hops++; err != nil || hops > maxLinkHops {
+			return path
+		}
+		if filepath.IsAbs(target) {
+			resolved = sep
+		}
+		pending = append(strings.Split(target, sep), pending...)
+	}
+	return resolved
 }
 
 // within reports whether path is root or sits inside it. Both are expected to have

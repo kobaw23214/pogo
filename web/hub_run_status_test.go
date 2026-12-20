@@ -4,7 +4,7 @@ import "testing"
 
 func TestHubSnapshotRetainsTerminalStatusUntilNextRun(t *testing.T) {
 	h := NewHub()
-	h.SetRunInfo("kept-model", "fixture", 128000)
+	h.SetRunInfo("kept-model", "fixture", 128000, 0)
 	h.Publish(Event{Type: EvRunStart, RunID: "first"})
 	h.Publish(Event{Type: EvRunEnd, EndReason: "transport_error", Error: "response interrupted"})
 	got := h.Snapshot().Run

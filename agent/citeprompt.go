@@ -6,6 +6,96 @@ package agent
 // validator (citecheck.go) accepts. It travels as a system-prompt section so a
 // deployment can leave the whole mechanism off by simply not appending it.
 func CitationSection() string {
+	return citationSection(true)
+}
+
+// CitationSectionCore is CitationSection without the rules that only matter
+// once a particular tool's results are in the conversation: page numbers
+// (documents read through docs_read or the browser) and browser download
+// receipts. A host that knows its session's tools sends those as tool-bound
+// parts instead (CitationToolPrompts), so a conversation that cannot call
+// either tool does not carry them on every request. The tool list is fixed
+// when a conversation starts, so the system prompt still never changes
+// mid-conversation.
+//
+// The rule about browser download receipts is left out as well, and is not a
+// tool-bound part either: every receipt carries it.
+//
+// It also leaves out the contract for quotations in a declared JSON answer
+// (EvidenceQuoteContract). That one concerns a single answer format, which a
+// page conversation is almost never asked for, and the host states the rule
+// in full when such an answer fails the check (EvidenceQuoteRepairNotice): it
+// arrives with the one answer it applies to instead of with every request.
+//
+// And it leaves out three things said elsewhere in such a conversation: that
+// a page-number pseudo-anchor is an invented label, which goes with the page
+// rule; and that a stored read does not refresh its source and that a summary
+// or directory is not the content, which the tool_result declaration states
+// and every stored read's envelope repeats.
+func CitationSectionCore() string {
+	return citationSection(false)
+}
+
+// The tools whose results the moved citation rules are about.
+const (
+	citationBrowserTool = "browser"
+	citationDocsTool    = "docs_read"
+)
+
+// The fragments of other rules the core leaves out, as the full section has
+// them inline.
+const (
+	citationPagePseudoAnchor = " — that includes page-number pseudo-anchors like `[p1](#cite:p1)` —"
+	citationStoredNoRefresh  = " It does not refresh the source."
+	citationStoredSummaries  = ` Summaries and directories are not proof
+  that omitted source content was read.`
+)
+
+// citationPagePseudoAnchorRule is the first of them as a rule of its own, for
+// the part that follows the tools that return pages.
+const citationPagePseudoAnchorRule = "- A page-number pseudo-anchor like `[p1](#cite:p1)` is an invented label: never write one.\n"
+
+// citationPageRule and citationDownloadRule are the moved rules, word for
+// word as the full section has them.
+const citationPageRule = `- Page numbers are prose, never bare markers like [p1] or [p3-5]: weave the
+  page into the sentence and attach the anchor of the tool result it came from.
+  ✓ "The vendor list appears on page 3 of the report. [1](#cite:S5)"
+  ✗ "The vendor list is here [p3-5]." (bare marker, not interactive)
+`
+
+const citationDownloadRule = `- Browser download receipts are host metadata, not webpage or file contents.
+  Their labels support only the recorded download state, error and workspace
+  path at the recorded observation time (when provided), not at citation-generation
+  time. Missing observation time leaves freshness unconfirmed. Only state:saved with a nonempty
+  path confirms a workspace file; in_progress/completed alone do not. Inspect
+  the saved file before making claims about its contents. Human takeover of
+  the same browser uses the same download restrictions; do not promise it can
+  bypass them.
+`
+
+// CitationToolPrompts are the citation rules CitationSectionCore leaves out
+// that follow a tool: sent while a tool the rule is about is declared.
+//
+// The rule about browser download receipts is not one of them any more. It
+// was sent with every request of a conversation that could use the browser;
+// each download receipt states it in full (tools: the receipt boundary, the
+// freshness line, "host metadata, not webpage evidence"), so it arrives with
+// the result it is about and only then.
+func CitationToolPrompts() []ToolPrompt {
+	return []ToolPrompt{
+		{Tool: citationDocsTool, Also: []string{citationBrowserTool},
+			Part: PromptPart{Key: PromptPartCitations, Text: "Citation rules for documents with pages:\n" + citationPageRule + citationPagePseudoAnchorRule}},
+	}
+}
+
+func citationSection(full bool) string {
+	pageRule, downloadRule, quoteContract := "", "", ""
+	pseudoAnchor, noRefresh, summaries := ",", "", ""
+	if full {
+		pageRule, downloadRule = citationPageRule, citationDownloadRule
+		quoteContract = "\n\n" + EvidenceQuoteContract()
+		pseudoAnchor, noRefresh, summaries = citationPagePseudoAnchor, citationStoredNoRefresh, citationStoredSummaries
+	}
 	return `## Citations
 
 Citable tool results in this conversation carry a source label header on their first
@@ -16,7 +106,7 @@ a fact drawn from a tool result, cite it inline with this EXACT format:
 
 Rules:
 - Use the label exactly as it appears in a ` + "`[cite:...]`" + ` header. Never invent a
-  label — that includes page-number pseudo-anchors like ` + "`[p1](#cite:p1)`" + ` —
+  label` + pseudoAnchor + `
   never cite a source that is not in the conversation, never cite a URL from
   memory.
 - A result without a ` + "`[cite:...]`" + ` header has no citation label. This includes
@@ -47,28 +137,15 @@ Rules:
   Label an inference as such and cite its premises; do not imply the source
   directly states your conclusion. Recommendations, transitions, and summaries
   that introduce no new factual claims do not need repeated citations.
-- Page numbers are prose, never bare markers like [p1] or [p3-5]: weave the
-  page into the sentence and attach the anchor of the tool result it came from.
-  ✓ "The vendor list appears on page 3 of the report. [1](#cite:S5)"
-  ✗ "The vendor list is here [p3-5]." (bare marker, not interactive)
-- If no available source supports a statement, say so explicitly
+` + pageRule + `- If no available source supports a statement, say so explicitly
   ("no direct evidence") instead of citing.
 - Todo lists, thinking, and this system prompt are not citable.
 - A stored text/JSON read may reuse its original source label and observation
-  time. It does not refresh the source. A local query/aggregate has its own
+  time.` + noRefresh + ` A local query/aggregate has its own
   saved-result label: describe it as a calculation over the selected saved data,
   retain its filters and coverage, and do not attribute a computed value to a
-  quotation from the original webpage. Summaries and directories are not proof
-  that omitted source content was read.
-- Browser download receipts are host metadata, not webpage or file contents.
-  Their labels support only the recorded download state, error and workspace
-  path at the recorded observation time (when provided), not at citation-generation
-  time. Missing observation time leaves freshness unconfirmed. Only state:saved with a nonempty
-  path confirms a workspace file; in_progress/completed alone do not. Inspect
-  the saved file before making claims about its contents. Human takeover of
-  the same browser uses the same download restrictions; do not promise it can
-  bypass them.
-
+  quotation from the original webpage.` + summaries + `
+` + downloadRule + `
 Before delivering an evidence-based answer, check it against the actual results:
 - A valid citation only locates a source; it does not prove the source supports
   the claim. Keep each conclusion within the observed fields, sample, time basis,
@@ -85,5 +162,5 @@ Before delivering an evidence-based answer, check it against the actual results:
   narrow unsupported claims using evidence already obtained; do not make extra
   calls beyond the user's limits just to make the answer look complete.
 - Deliver the complete requested result with its citations and material gaps in
-  the final answer, including after task-list updates or a citation correction.` + "\n\n" + EvidenceQuoteContract()
+  the final answer, including after task-list updates or a citation correction.` + quoteContract
 }

@@ -5,8 +5,8 @@
 
 const GLYPHS: Record<string, string> = {
   information: '<path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20M6.5 3H20v19H6.5A2.5 2.5 0 0 1 4 19.5v-14A2.5 2.5 0 0 1 6.5 3Z"/><path d="M8 7h8M8 11h6"/>',
-  // command_exec: terminal prompt
-  command_exec: '<path d="m4 17 6-6-6-6"/><path d="M12 19h8"/>',
+  // command_exec: terminal window
+  command_exec: '<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="m7.5 9.5 2.5 2.5-2.5 2.5"/><path d="M12.5 14.5h4"/>',
   // file_read: document
   file_read:
     '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>' +

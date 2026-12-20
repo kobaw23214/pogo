@@ -24,7 +24,7 @@ func newCoverageFixture(t *testing.T, body string) coverageFixture {
 	t.Helper()
 	empty := []string{}
 	r := tools.New(tools.Options{Cwd: t.TempDir(), SpillDir: filepath.Join(t.TempDir(), "spill"), ResultScope: "coverage-test", Enabled: &empty})
-	a := New(Config{Registry: r, Citations: true})
+	a := newWithEvidence(Config{Registry: r, Citations: true})
 	view := r.BudgetResultView(context.Background(), tools.ModelResultBudgetRequest{Tool: "read", Text: body, Tokens: 1})
 	if !sourceResultID(view.ResultID) {
 		t.Fatal("fixture did not save its immutable observation")

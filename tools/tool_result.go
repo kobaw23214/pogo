@@ -73,32 +73,31 @@ func (*ToolResultRead) IsReadOnly() bool             { return true }
 func (*ToolResultRead) ExecutionMode() ExecutionMode { return Parallel }
 
 func (*ToolResultRead) Description() string {
-	return "Read immutable saved tool output without repeating the original action. All views require the host result_id except list. " +
-		"list: session metadata only, optional tool/filter, scan-cursor offset, limit 20/max100. Follow next_offset, not item counts. " +
-		"retain: protect for days from now (30/max90). release removes explicit retention, not the result; neither changes source data or observation time. " +
-		"summary: bounded overview, not full evidence. text: UTF-8 byte ranges (offset 0; limit 8192/max32768). " +
-		"search: case-sensitive literal pattern (1..1024 UTF-8 bytes, no regex), context_lines 1/max5, match offset, limit 20/max200. Byte ranges allow targeted text reads. " +
-		"json: RFC 6901 pointer; arrays page by items (20/max200), strings by decoded UTF-8 bytes. Optional SHA-256 covers the saved string/actual page, not JSON escapes, upstream completeness or automatic tool-to-tool transfer. native: protocol directory or explicit pointer; media stays metadata. " +
-		"query: one saved JSON array, max100000 rows; ordered AND where filters, select, count/sum/min/max/avg over ALL matching rows. Numeric aggregates are exact integer/rational strings; missing/null/non-numeric counts stay distinct. " +
-		"sort precedes pagination; group_by requires aggregate, pages groups not source rows (max1000). Group sort uses group-object pointers, e.g. /aggregate/value. " +
-		"Aggregates omit rows unless include_rows=true. Groups forbid select/include_rows=true; offset/limit page groups. " +
-		"page_displayed=false/model_budget_omitted means NO read page: keep offset/filters, narrow or make context space; do not loop unchanged omitted requests. " +
-		"Counts/completion cover selected saved observations only, never whole remote datasets. Reads do not refresh sources; original failure/incompleteness remains visible. Missing/expired IDs are recovery gaps; never replay side effects to rebuild them."
+	// Declared on every request, so it says what each view is and leaves the
+	// rest where it is needed: defaults and limits on the parameters, the full
+	// query rules on a refused query (resultQueryRules), and what to do about
+	// a page the model budget omitted in that page's own read_more.
+	return "Read saved tool output by its host result_id without repeating the original action; list needs no id. " +
+		"Views: summary (default; an overview, not evidence); text (UTF-8 byte ranges); search (case-sensitive literal, no regex; hits give byte ranges for targeted text reads); " +
+		"json (RFC 6901 pointer; arrays page by items, strings by decoded bytes; an optional SHA-256 covers the saved string or the page actually returned, not upstream completeness or any transfer to another tool); " +
+		"native (protocol directory or pointer; media stays metadata); query (filter, sort, aggregate or group the rows of one saved JSON array, over all of them, not one page); " +
+		"list (this session's saved results, metadata only; follow next_offset); retain and release (local retention only; release never deletes the result). " +
+		"Reads never refresh or complete the source and never replay side effects: a missing or expired id is a gap to report, not something to rebuild."
 }
 
 func (*ToolResultRead) InputSchema() map[string]any {
 	return object(nil, map[string]any{
-		"result_id":     prop("string", "Except list: immutable host R + 64 lowercase hex digits, never a path"),
-		"view":          map[string]any{"type": "string", "enum": []string{"summary", "text", "json", "native", "query", "search", "list", "retain", "release"}, "description": "Default summary. list needs no ID; retain/release affect local retention only"},
-		"pointer":       prop("string", "RFC 6901, e.g. /rows; escape ~ as ~0 and / as ~1. Query selects an array. Native empty returns a directory"),
-		"offset":        map[string]any{"type": "integer", "minimum": 0, "description": "Zero-based bytes (text/strings), items (arrays/query), groups (group_by), matches (search), scan cursor (list)"},
-		"limit":         map[string]any{"type": "integer", "minimum": 1, "maximum": resultReadTextMax, "description": "Default/max: text bytes8192/32768, rows/groups/hits20/200, list20/100. Model budget may reduce pages"},
-		"pattern":       map[string]any{"type": "string", "minLength": 1, "maxLength": resultSearchPatternMax, "description": "search: required case-sensitive literal, 1..1024 UTF-8 bytes; no regex"},
-		"context_lines": map[string]any{"type": "integer", "minimum": 0, "maximum": resultSearchContextMax, "description": "search: surrounding lines each side, default1/max5; exact snippet byte ranges"},
+		"result_id":     prop("string", "Except list: the host's R + 64 lowercase hex digits, never a path"),
+		"view":          map[string]any{"type": "string", "enum": []string{"summary", "text", "json", "native", "query", "search", "list", "retain", "release"}, "description": "Default summary"},
+		"pointer":       prop("string", "RFC 6901 (~0 for ~, ~1 for /); for query, the array to read; empty for native returns a directory"),
+		"offset":        map[string]any{"type": "integer", "minimum": 0, "description": "Zero-based bytes (text, strings), items (arrays, query rows), groups (group_by), matches (search) or scan cursor (list)"},
+		"limit":         map[string]any{"type": "integer", "minimum": 1, "maximum": resultReadTextMax, "description": "Default/max: text bytes 8192/32768; rows, groups, hits 20/200; list 20/100. The model budget may shorten a page"},
+		"pattern":       map[string]any{"type": "string", "minLength": 1, "maxLength": resultSearchPatternMax, "description": "search: the literal to find"},
+		"context_lines": map[string]any{"type": "integer", "minimum": 0, "maximum": resultSearchContextMax, "description": "search: lines each side, default 1"},
 		"where":         resultQueryWhereSchema(),
-		"select":        map[string]any{"type": "array", "maxItems": resultQueryMaxSelect, "items": prop("string", "Row-relative RFC 6901 pointer"), "description": "query rows: <=32 pointers; preserves missing/null. Omit for full rows; no group_by"},
+		"select":        map[string]any{"type": "array", "maxItems": resultQueryMaxSelect, "items": prop("string", "Row pointer"), "description": "query: row pointers to keep (default whole rows); not with group_by"},
 		"aggregate":     resultQueryAggregateSchema(),
-		"include_rows":  map[string]any{"type": "boolean", "description": "query: false with aggregate, otherwise true. False forbids offset/limit/select except group pages. Groups forbid true"},
+		"include_rows":  map[string]any{"type": "boolean", "description": "query: default false with aggregate, else true"},
 		"sort":          resultQuerySortSchema(),
 		"group_by":      resultQueryGroupBySchema(),
 		"tool":          prop("string", "list: exact original tool name"),
@@ -108,6 +107,7 @@ func (*ToolResultRead) InputSchema() map[string]any {
 }
 
 func (t *ToolResultRead) Execute(ctx context.Context, raw json.RawMessage) (result Result, executeErr error) {
+	query := false
 	// JSON decoding and serialization are local operations, but they may take
 	// time for a large saved observation. A canceled read must not deliver a
 	// successful/complete page after cancellation happened during that work.
@@ -116,6 +116,12 @@ func (t *ToolResultRead) Execute(ctx context.Context, raw json.RawMessage) (resu
 			if err := ctx.Err(); err != nil {
 				result, executeErr = Result{}, err
 			}
+			return
+		}
+		// A refused query is the moment its rules are needed, so it carries
+		// them; they are not declared on every request.
+		if query && ctx.Err() == nil {
+			executeErr = &resultQueryError{err: executeErr}
 		}
 	}()
 	if err := ctx.Err(); err != nil {
@@ -125,6 +131,7 @@ func (t *ToolResultRead) Execute(ctx context.Context, raw json.RawMessage) (resu
 	if err := unmarshal(raw, &args); err != nil {
 		return Result{}, err
 	}
+	query = args.View == "query"
 	if args.View == "list" || args.View == "retain" || args.View == "release" {
 		return t.executeResultMetadata(ctx, raw, args)
 	}

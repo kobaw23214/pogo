@@ -1,12 +1,23 @@
 import { describe, expect, it } from "vitest";
 import type { ContextMessage, Message, ToolResult } from "@/api/types";
-import { contextRingPercent, createContextUsageReader, projectContextMessages } from "./contextUsage";
+import { contextRingPercent, contextUsageWindow, createContextUsageReader, projectContextMessages } from "./contextUsage";
 
 const message = (text: string): Message => ({ id: "u1", role: "user", content: [{ type: "text", text }] });
 const read = createContextUsageReader();
 const empty = { used: 0, window: 100000, overhead: 0, messages: [] as Message[], results: {} as Record<string, ToolResult> };
 
 describe("shared context reading", () => {
+  it.each([
+    { run: { working_window: 200000, context_window: 1000000 }, window: 200000, percent: 50 },
+    { run: { context_window: 1000000 }, window: 1000000, percent: 10 },
+    { run: { working_window: 0, context_window: 1000000 }, window: 1000000, percent: 10 },
+    { run: {}, window: 0, percent: null },
+  ])("uses the working budget, with an older-server fallback: $run", ({ run, window, percent }) => {
+    const reading = read({ ...empty, used: 100000, window: contextUsageWindow(run) });
+    expect(reading.window).toBe(window);
+    expect(reading.percent).toBe(percent);
+    expect(contextRingPercent(reading.percent)).toBe(percent);
+  });
   it("keeps a provider measurement even when estimated overhead is much higher", () => {
     expect(read({ ...empty, used: 500, overhead: 5000, messages: [message("x".repeat(10000))] }))
       .toEqual({ used: 500, window: 100000, source: "measured", percent: 0.5, free: 99500 });

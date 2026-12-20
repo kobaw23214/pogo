@@ -1,20 +1,22 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, ref, watch, type ComponentPublicInstance } from "vue";
 import { useI18n } from "vue-i18n";
-import { Brush, Check, CopyDocument, Download, FullScreen } from "@element-plus/icons-vue";
+import PgBreathingDot from "@/components/base/PgBreathingDot.vue";
+import PgIconButton from "@/components/base/PgIconButton.vue";
+import { toast } from "@/components/base/toast";
+import BlockCopy from "./blocks/BlockCopy.vue";
+import BlockFrame from "./blocks/BlockFrame.vue";
+import BlockGlyph from "./blocks/BlockGlyph.vue";
+import BlockRepair from "./blocks/BlockRepair.vue";
+import DiagramPaletteMenu from "./blocks/DiagramPaletteMenu.vue";
+import { useBlockRepair, withinRepairCaps, type BlockCheck } from "./blocks/blockRepair";
+import { mermaidKind } from "./blocks/diagramKind";
+import { mermaidCandidates } from "./blocks/mermaidFixes";
+import { useBlockFullscreen } from "./blocks/useBlockFullscreen";
 import CodeBlock from "./CodeBlock.vue";
-import { renderMermaid, resetMermaidTheme } from "./mermaidRuntime";
-import {
-  DIAGRAM_PALETTES,
-  applyDiagramPalette,
-  diagramPaletteId,
-  diagramPaletteVersion,
-  isDark,
-  themeVersion,
-} from "@/theme";
+import { parseMermaid, renderMermaid, resetMermaidTheme } from "./mermaidRuntime";
+import { diagramPaletteVersion, isDark, themeVersion } from "@/theme";
 
-const MAX_SOURCE_BYTES = 64 * 1024;
-const MAX_SOURCE_LINES = 1_000;
 // Fills darker than this get lightened: a diagram's own `style fill:#1f2937` is
 // authored for slide decks, not for a light chat surface. The mix keeps enough
 // saturation for the block to still read as a colour, not as a tint.
@@ -22,33 +24,69 @@ const DARK_FILL_LUMINANCE = 0.55;
 const LIGHTEN_TOWARDS_WHITE = 0.42;
 const BORDER_DARKEN = 0.25;
 
-const props = defineProps<{ source: string }>();
+const props = defineProps<{
+  source: string;
+  /** The answer is complete: a broken block may be sent to be written again. */
+  settled?: boolean;
+  /** The conversation the block belongs to; absent where nothing is sent. */
+  conversation?: string | null;
+  /** The answer stopped inside the block: its fence was never closed. */
+  cut?: boolean;
+}>();
 
 const { t } = useI18n();
+
+// A source mermaid does not draw is mended here when the slip is a common one
+// (mermaidFixes), and otherwise written again by a model once its answer is
+// complete (blocks/blockRepair.ts). Past the caps it is not even parsed.
+//
+// Drawn is what passes, not parsed: a diagram mermaid reads and still cannot
+// lay out is a diagram that does not draw, and is mended or written again as
+// one — the model is told what drawing it said. What the check drew is what
+// is shown first.
+async function checkSource(text: string): Promise<BlockCheck<string>> {
+  if (!withinRepairCaps(text)) return { ok: false, error: t("mermaidDiagram.tooLarge"), final: true };
+  let problem: string | null;
+  try {
+    problem = await parseMermaid(text);
+  } catch (cause) {
+    // Mermaid itself did not load (a tab left open across a redeploy, which
+    // staleChunk.ts heals): nothing to mend in the source.
+    return { ok: false, error: cause instanceof Error && cause.message ? cause.message : t("mermaidDiagram.failed"), final: true };
+  }
+  if (problem === null) {
+    try {
+      return { ok: true, value: await renderMermaid(text) };
+    } catch (cause) {
+      problem = cause instanceof Error ? cause.message : String(cause);
+    }
+  }
+  const message = problem || t("mermaidDiagram.failed");
+  return { ok: false, error: message, detail: message };
+}
+const repair = useBlockRepair({
+  kind: "mermaid",
+  source: () => props.source,
+  settled: () => props.settled ?? true,
+  conversation: () => props.conversation,
+  check: checkSource,
+  fixes: mermaidCandidates,
+  cut: () => !!props.cut,
+});
 const svg = ref("");
+// A diagram that drew and then does not, drawn again in another skin or
+// palette: what mermaid said.
 const error = ref("");
 const veil = ref(false);
 const canvas = ref<HTMLElement | null>(null);
+// The frame is what fills the window in fullscreen.
 const shell = ref<HTMLElement | null>(null);
-const copied = ref(false);
-const notice = ref("");
-const fullscreen = ref(false);
-const styleOpen = ref(false);
+function bindFrame(instance: unknown) {
+  shell.value = (instance as ComponentPublicInstance | null)?.$el ?? null;
+}
+const { fullscreen, toggle: toggleFullscreen } = useBlockFullscreen(shell);
+const kind = computed(() => mermaidKind(repair.phase === "drawn" ? repair.text : props.source));
 let generation = 0;
-let copyTimer: number | undefined;
-
-/** The follow-skin default has no hues of its own; its picker chips are the
- * live diagram tokens, so the row shows what the skin is actually painting. */
-const SKIN_CHIPS = ["var(--pg-diagram-node)", "var(--pg-diagram-alt)", "var(--pg-diagram-cluster)"];
-
-function paletteChips(hues: [string, string, string] | null): string[] {
-  return hues ?? SKIN_CHIPS;
-}
-
-function pickPalette(id: string) {
-  styleOpen.value = false;
-  if (id !== diagramPaletteId.value) applyDiagramPalette(id);
-}
 
 function readRGB(color: string): [number, number, number] | null {
   const match = color.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/i);
@@ -112,20 +150,18 @@ function softenPalette() {
   }
 }
 
-async function render(source: string) {
+/** Shows source drawn: drawn is what the check drew of it, when that is still the look; else it is drawn here. */
+async function render(source: string | null, drawn: string | null = null) {
   const current = ++generation;
   error.value = "";
-  notice.value = "";
-
-  const bytes = new TextEncoder().encode(source).byteLength;
-  if (bytes > MAX_SOURCE_BYTES || source.split("\n").length > MAX_SOURCE_LINES) {
+  if (source === null) {
+    // Not drawn yet, or not at all: the repair's looks stand in for it.
     svg.value = "";
-    error.value = t("mermaidDiagram.tooLarge");
     return;
   }
 
   try {
-    const safeSVG = await renderMermaid(source);
+    const safeSVG = drawn ?? await renderMermaid(source);
     if (current !== generation) return;
     // Swap, never clear: the old diagram stays on screen while its replacement
     // renders, so a skin or palette switch is a cut, not a blink to blank. The
@@ -150,17 +186,6 @@ async function render(source: string) {
   }
 }
 
-async function copySource() {
-  try {
-    await navigator.clipboard.writeText(props.source);
-    copied.value = true;
-    window.clearTimeout(copyTimer);
-    copyTimer = window.setTimeout(() => (copied.value = false), 1200);
-  } catch {
-    // Clipboard access can be denied; failing quietly is better than an alert.
-  }
-}
-
 /**
  * Export goes through a serialized copy of the rendered SVG. Labels are SVG text and
  * the markup carries no external references, so a canvas draw is enough — the
@@ -169,7 +194,6 @@ async function copySource() {
 async function downloadImage() {
   const source = canvas.value?.querySelector("svg");
   if (!source) return;
-  notice.value = "";
 
   const box = source.getBoundingClientRect();
   const width = Math.max(Math.ceil(box.width || source.viewBox.baseVal.width || 800), 1);
@@ -198,7 +222,9 @@ async function downloadImage() {
     target.height = height * scale;
     const context = target.getContext("2d");
     if (!context) throw new Error("canvas unavailable");
-    context.fillStyle = "#ffffff";
+    // The skin's own canvas goes behind the drawing: a dark skin's light
+    // labels on a white sheet would be an unreadable export.
+    context.fillStyle = (shell.value && getComputedStyle(shell.value).backgroundColor) || "#ffffff";
     context.fillRect(0, 0, target.width, target.height);
     context.setTransform(scale, 0, 0, scale, 0, 0);
     context.drawImage(image, 0, 0);
@@ -213,39 +239,9 @@ async function downloadImage() {
     link.click();
     window.setTimeout(() => URL.revokeObjectURL(pngURL), 1000);
   } catch {
-    notice.value = t("mermaidDiagram.downloadFailed");
+    toast(t("mermaidDiagram.downloadFailed"), { tone: "error" });
   } finally {
     URL.revokeObjectURL(svgURL);
-  }
-}
-
-/**
- * Native fullscreen when the browser allows it, with an in-page overlay fallback so
- * the button always does something (permissions policy can block the API in frames).
- */
-async function toggleFullscreen() {
-  const element = shell.value;
-  if (!element) return;
-  try {
-    if (document.fullscreenElement) {
-      await document.exitFullscreen();
-    } else if (element.requestFullscreen) {
-      await element.requestFullscreen();
-    } else {
-      fullscreen.value = !fullscreen.value;
-    }
-  } catch {
-    fullscreen.value = !fullscreen.value;
-  }
-}
-
-function syncFullscreen() {
-  fullscreen.value = document.fullscreenElement === shell.value;
-}
-
-function onKeydown(event: KeyboardEvent) {
-  if (event.key === "Escape" && fullscreen.value && !document.fullscreenElement) {
-    fullscreen.value = false;
   }
 }
 
@@ -255,179 +251,101 @@ function onKeydown(event: KeyboardEvent) {
 // colour palette rides the same path — it is applied at the same initialize, so
 // switching it is the same reset-and-render.
 watch(
-  [() => props.source, themeVersion, diagramPaletteVersion],
+  [() => (repair.phase === "drawn" ? repair.text : null), themeVersion, diagramPaletteVersion],
   ([source], previous) => {
-    if (previous && (previous[1] !== themeVersion.value || previous[2] !== diagramPaletteVersion.value)) {
-      resetMermaidTheme();
-    }
-    void render(source as string);
+    const restyled = !!previous && (previous[1] !== themeVersion.value || previous[2] !== diagramPaletteVersion.value);
+    if (restyled) resetMermaidTheme();
+    void render(source as string | null, restyled ? null : repair.result);
   },
   { immediate: true },
 );
-onMounted(() => {
-  document.addEventListener("fullscreenchange", syncFullscreen);
-  window.addEventListener("keydown", onKeydown);
-});
 onBeforeUnmount(() => {
   generation++;
-  window.clearTimeout(copyTimer);
-  document.removeEventListener("fullscreenchange", syncFullscreen);
-  window.removeEventListener("keydown", onKeydown);
 });
 </script>
 
 <template>
-  <div ref="shell" class="mermaid-diagram" :class="{ 'is-fullscreen': fullscreen }">
-    <div v-if="svg" class="bar">
-      <button class="act" @click="copySource">
-        <el-icon><Check v-if="copied" /><CopyDocument v-else /></el-icon>
-        <span>{{ copied ? t("common.copied") : t("mermaidDiagram.copyCode") }}</span>
-      </button>
-      <button class="act" @click="downloadImage">
-        <el-icon><Download /></el-icon>
-        <span>{{ t("mermaidDiagram.downloadImage") }}</span>
-      </button>
-      <!-- Not teleported: the popover must stay inside the shell, because in
-           fullscreen only the shell's subtree is painted. -->
-      <el-popover
-        v-model:visible="styleOpen"
-        placement="bottom-end"
-        trigger="click"
-        :width="220"
-        :teleported="false"
-        popper-class="diagram-style-pop"
-      >
-        <template #reference>
-          <button class="act">
-            <el-icon><Brush /></el-icon>
-            <span>{{ t("mermaidDiagram.styleColor") }}</span>
-          </button>
-        </template>
-        <div class="palette-list">
-          <button
-            v-for="p in DIAGRAM_PALETTES"
-            :key="p.id"
-            class="palette-item"
-            :class="{ on: p.id === diagramPaletteId }"
-            @click="pickPalette(p.id)"
-          >
-            <span class="chips" aria-hidden="true">
-              <i v-for="chip in paletteChips(p.hues)" :key="chip" :style="{ background: chip }" />
-            </span>
-            <span class="palette-text">
-              <span class="palette-name">{{ p.id === "skin" ? t("mermaidDiagram.paletteSkin") : p.name }}</span>
-              <span v-if="p.origin" class="palette-origin">{{ p.origin }}</span>
-            </span>
-            <span v-if="p.id === diagramPaletteId" class="tick">✓</span>
-          </button>
-        </div>
-      </el-popover>
-      <button class="act" @click="toggleFullscreen">
-        <el-icon><FullScreen /></el-icon>
-        <span>{{ fullscreen ? t("mermaidDiagram.exitFullscreen") : t("mermaidDiagram.fullscreen") }}</span>
-      </button>
-    </div>
-    <div v-if="notice" class="note">{{ notice }}</div>
+  <!-- A source that does not draw holds its place while a model writes it
+       again, and is otherwise shown as what it is: the reason, and the code.
+       No frame around a frame. -->
+  <BlockRepair
+    v-if="repair.phase === 'waiting' || repair.phase === 'failed' || error"
+    v-model:open="repair.sourceOpen"
+    class="mermaid-diagram"
+    :state="repair.phase === 'waiting' ? 'waiting' : 'failed'"
+    :label="t(`contentBlock.diagram.${kind}`)"
+    :source="source"
+    lang="mermaid"
+    :hint="t(repair.waitsForAnswer ? 'blockRepair.afterAnswer.mermaid' : 'blockRepair.hint.mermaid')"
+    :reason="`Mermaid: ${error || repair.error}`"
+    :retryable="repair.canRetry && !error"
+    :unavailable="repair.unavailable"
+    :cut="cut && !error"
+    @retry="repair.retry()"
+  />
+  <BlockFrame
+    v-else
+    :ref="bindFrame"
+    class="mermaid-diagram"
+    :label="t(`contentBlock.diagram.${kind}`)"
+    :fullscreen="fullscreen"
+    :role="fullscreen ? 'dialog' : undefined"
+    :aria-modal="fullscreen ? 'true' : undefined"
+  >
+    <template v-if="repair.phase === 'drawn' && repair.how !== 'source'" #status>
+      <BlockRepair v-model:open="repair.sourceOpen" :state="repair.how === 'model' ? 'redrawn' : 'fixed'" />
+    </template>
+    <template #actions>
+      <!-- What is drawn, which is what a corrected block's code now is. -->
+      <BlockCopy :content="() => repair.text" :label="t('contentBlock.copyDiagramCode')" glyph="code" />
+      <PgIconButton :label="t('contentBlock.downloadImage')" :size="28" :disabled="!svg" data-block-action="download" @click="downloadImage">
+        <BlockGlyph name="download" />
+      </PgIconButton>
+      <!-- The menu opens on the page, which a browser does not paint while
+           one element is fullscreen; the colours are chosen before going in. -->
+      <DiagramPaletteMenu v-if="!fullscreen" />
+      <PgIconButton :label="t(fullscreen ? 'contentBlock.exitFullscreen' : 'contentBlock.fullscreen')" :size="28" data-block-action="fullscreen" @click="toggleFullscreen">
+        <BlockGlyph :name="fullscreen ? 'shrink' : 'expand'" />
+      </PgIconButton>
+    </template>
     <!-- The SVG is produced in strict mode and sanitized before insertion. -->
     <div v-if="svg" ref="canvas" class="canvas" :class="{ veiled: veil }" v-html="svg" />
-    <div v-else-if="error" class="fallback">
-      <div class="note bad">Mermaid: {{ error }}</div>
-      <CodeBlock :code="source" lang="mermaid" :collapsed-height="240" />
+    <!-- Read where it stands, not announced: an answer is not read out as it is drawn (ui-details 46). -->
+    <div v-else class="canvas pending">
+      <PgBreathingDot /><span>{{ t("contentBlock.rendering") }}</span>
     </div>
-    <div v-else class="note">{{ t("mermaidDiagram.rendering") }}</div>
-  </div>
+    <CodeBlock v-if="repair.sourceOpen" class="original-source" :code="source" lang="mermaid" :collapsed-height="240" />
+  </BlockFrame>
 </template>
 
 <style scoped lang="scss">
 .mermaid-diagram {
-  position: relative;
-  margin: 0.7em 0;
   min-width: 0;
-
-  /* Fullscreen: the native backdrop is black, so the surface is painted here and
-     the canvas is allowed to use the whole viewport. The same class drives the
-     in-page fallback overlay. */
-  &.is-fullscreen {
-    position: fixed;
-    inset: 0;
-    z-index: 3000;
-    margin: 0;
-    display: flex;
-    flex-direction: column;
-    background: var(--el-bg-color);
-    padding: 44px 16px 16px;
-
-    .canvas {
-      flex: 1;
-      min-height: 0;
-      border: 0;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-    }
-
-    :deep(svg) {
-      max-width: 100%;
-      max-height: 100%;
-    }
-  }
-
-  &:fullscreen {
-    background: var(--el-bg-color);
-    padding: 44px 16px 16px;
-  }
 }
 
-.bar {
-  position: absolute;
-  top: 8px;
-  right: 10px;
-  z-index: 1;
-  display: flex;
-  gap: 6px;
-}
-
-/* Against a white page a white button is invisible: these sit on the grey fill
-   ramp, one step darker on hover. */
-.act {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  border: 1px solid var(--el-border-color);
-  border-radius: 5px;
-  background: var(--el-fill-color-dark);
-  color: var(--el-text-color-regular);
-  font-size: 11px;
-  line-height: 1.6;
-  padding: 3px 9px;
-  cursor: pointer;
-
-  .el-icon {
-    font-size: 12px;
-  }
-
-  &:hover {
-    background: var(--el-fill-color-darker);
-    border-color: var(--el-border-color-dark);
-    color: var(--el-text-color-primary);
-  }
-
-  &:active {
-    background: var(--el-border-color-light);
-  }
-}
-
+/* The drawing has the frame's whole body to itself: every control is in the
+   header above it (ui-details 06). */
 .canvas {
+  min-width: 0;
   overflow: auto;
-  padding: 10px;
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: 6px;
-  background: var(--el-bg-color);
+  /* Thirty-two above and below the drawing, twenty-four at the sides (board 06). */
+  padding: 32px 24px;
 
   /* Hidden for the one frame between insertion and the soften pass; the swap
      comment in render() has the why. Space is kept, so the page does not shift. */
   &.veiled {
     visibility: hidden;
+  }
+
+  &.pending {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    min-height: 120px;
+    color: var(--el-text-color-secondary);
+    font-size: var(--pg-font-aux);
+    line-height: var(--pg-line-aux);
   }
 
   :deep(svg) {
@@ -438,95 +356,48 @@ onBeforeUnmount(() => {
     height: auto;
     margin: 0 auto;
   }
-}
 
-.note {
-  margin-bottom: 6px;
-  font-size: 12px;
-  color: var(--el-text-color-secondary);
-
-  &.bad {
-    color: var(--el-color-danger);
+  /* A plain box has a control's corners (ui-details 06). Only the default
+     rectangle: the shapes that mean something keep their own. */
+  :deep(svg g.node rect.basic) {
+    rx: 8px;
+    ry: 8px;
   }
 }
 
-/* The palette picker rows follow the theme picker's swatch pattern: chips in
-   the order the diagram stacks them — node, accent, group — a ring so the
-   follow-skin row's pale chips stay visible on a light canvas. */
-:deep(.diagram-style-pop) {
-  padding: 6px !important;
-  border-radius: 12px !important;
-}
-
-.palette-list {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  max-height: 60vh;
-  overflow-y: auto;
-}
-
-.palette-item {
+/* Fullscreen: the drawing is centred in what the header leaves and scaled to
+   fit it, instead of scrolling. */
+.mermaid-diagram.is-fullscreen .canvas,
+.mermaid-diagram:fullscreen .canvas {
+  flex: 1 1 auto;
+  min-height: 0;
   display: flex;
   align-items: center;
-  gap: 10px;
-  width: 100%;
-  padding: 6px 8px;
+  justify-content: center;
+
+  :deep(svg) {
+    min-width: 0;
+    max-width: 100%;
+    max-height: 100%;
+  }
+}
+
+/* What was written, under a diagram drawn from a corrected source: part of
+   the frame, so the code block drops its own. */
+.original-source {
+  flex: none;
   border: 0;
-  border-radius: 8px;
-  background: transparent;
-  color: inherit;
-  text-align: left;
-  cursor: pointer;
-  transition: background var(--pg-transition);
+  border-top: 1px solid var(--el-border-color-extra-light);
+  border-radius: 0;
 
-  &:hover {
-    background: var(--el-fill-color-light);
-  }
-
-  &.on {
-    background: var(--pg-accent-wash);
+  :deep(.bar) {
+    display: none;
   }
 }
 
-.chips {
-  flex: 0 0 auto;
-  display: inline-flex;
-  border-radius: 999px;
-  overflow: hidden;
-  box-shadow: inset 0 0 0 1px var(--el-border-color);
-
-  i {
-    display: block;
-    width: 8px;
-    height: 20px;
+@media (max-width: 600px) {
+  .canvas {
+    padding: 16px;
   }
-}
-
-.palette-text {
-  flex: 1 1 auto;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-}
-
-.palette-name {
-  font-size: 12.5px;
-  font-weight: 550;
-  color: var(--el-text-color-primary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.palette-origin {
-  font-size: 10px;
-  color: var(--el-text-color-secondary);
-}
-
-.tick {
-  flex: 0 0 auto;
-  font-size: 11px;
-  color: var(--el-color-primary);
 }
 </style>

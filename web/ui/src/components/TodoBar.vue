@@ -1,8 +1,11 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import PgBreathingDot from "@/components/base/PgBreathingDot.vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { markOf } from "./tools/todoMarks";
-import Chevron from "./Chevron.vue";
+import TodoMark from "./tools/TodoMark.vue";
+import { Check, ChevronUp } from "@/components/icons/lineIcons";
+import { formatDuration } from "@/agent/timeText";
+import { vFold } from "@/agent/foldMotion";
 import type { TodoItem } from "@/api/types";
 
 /**
@@ -35,12 +38,19 @@ const props = defineProps<{
   todos: TodoItem[];
   /**
    * busy says a run is in flight. It only changes how the live step is drawn —
-   * a spinner instead of a caret, and a sheen crossing the fill — and that is
-   * worth the prop: between two of the model's own list writes nothing here
-   * moves, and a still progress bar during a four-minute tool call is
-   * indistinguishable from a stuck one.
+   * the breathing dot instead of a caret — and that is worth the prop: between
+   * two of the model's own list writes nothing else here moves, and a still
+   * bar during a four-minute tool call is indistinguishable from a stuck one.
    */
   busy?: boolean;
+  /** When this plan's question was sent (epoch ms): "took 16 s" counts from here. */
+  startedAt?: number;
+  /**
+   * When the list was last written (epoch ms), once the turn that wrote it has
+   * settled: the step in progress began then. Absent while that turn is still
+   * in flight — the bar saw the write happen and uses its own clock.
+   */
+  writtenAt?: number;
 }>();
 
 const { t } = useI18n();
@@ -48,7 +58,7 @@ const { t } = useI18n();
 // The old persisted preference. Removed rather than left behind: it is what makes
 // a returning user's bar open by itself, and reading it here is the only thing
 // that gave it meaning.
-localStorage.removeItem("pogo.todoBar.open");
+try { globalThis.localStorage?.removeItem("pogo.todoBar.open"); } catch { /* storage refused */ }
 
 const open = ref(false);
 
@@ -66,7 +76,8 @@ const settled = computed(
 );
 const done = computed(() => props.todos.filter((x) => x.status === "completed").length);
 const current = computed(() => props.todos.find((x) => x.status === "in_progress"));
-const blocked = computed(() => props.todos.filter((x) => x.status === "blocked").length);
+const stuck = computed(() => props.todos.filter((x) => x.status === "blocked"));
+const blocked = computed(() => stuck.value.length);
 const allSettled = computed(() => total.value > 0 && settled.value === total.value);
 
 /**
@@ -94,22 +105,91 @@ const pct = computed(() => {
 // The count is completions over total, unchanged: "3/4" is the plainest possible
 // statement and the one the transcript's inline cards make too. Settled-but-not-
 // completed items are the badge's job, not this number's.
-const label = computed(() => `${done.value}/${total.value}`);
+const label = computed(() => `${done.value} / ${total.value}`);
 
 // Which of the four states the head is in. One computed rather than four
 // conditions in the template, so the glyph, the tint and the text cannot end up
 // describing different things.
-const phase = computed<"done" | "blocked" | "running" | "idle">(() => {
-  // Cancelled steps are settled but were never completed. The completion copy
-  // must only appear when every step actually reports completed.
-  if (allSettled.value) return blocked.value ? "blocked" : done.value === total.value ? "done" : "idle";
+//
+// None of them is an alarm (user, 2026-12-04: a run that finished with a hitch
+// on the way is not to wear the warning mark). What the bar knows is the plan,
+// and no state of a plan needs someone this second: a confirmation or a
+// question that does has its own card above the composer.
+//
+//   done     every step settled, none blocked: done, or done and dropped.
+//   held     every step settled and some blocked. The run has gone as far as
+//            it can, and what happens to the blocked step is the person's to
+//            say — "等你决定", in the accent that says a thing waits on them
+//            (the sidebar's 等你确认, board 01), not in the warning's amber.
+//   running  a step in progress and a run on it.
+//   idle     between two steps, or stopped with steps left.
+const phase = computed<"done" | "held" | "running" | "idle">(() => {
+  // Cancelled steps settle a plan without completing it; a plan with nothing
+  // completed at all is not shown as a success.
+  if (allSettled.value) return blocked.value ? "held" : done.value ? "done" : "idle";
   if (current.value) return props.busy ? "running" : "idle";
   return "idle";
+});
+// "3 步全部完成", or what was done and what was dropped.
+const doneText = computed(() => done.value === total.value
+  ? t("todoBar.allDone", { n: total.value })
+  : t("todoBar.doneCancelled", { done: done.value, n: total.value - done.value }));
+// Held, the line names the step that is waiting — or how many are.
+const heldText = computed(() => blocked.value === 1 ? stuck.value[0].task : t("todoBar.blocked", { n: blocked.value }));
+
+// One segment per step (board 03): done, the live one, the rest.
+const segments = computed(() => props.todos.map((x) => x.status === "completed" ? "done" : x.status === "in_progress" ? "live" : x.status === "blocked" ? "blocked" : x.status === "cancelled" ? "cancelled" : "todo"));
+
+// Finished, the bar says so for a moment and then gives its place back (board
+// 03; acceptance 3: it used to stay as "4 个步骤已全部完成" for the rest of the
+// conversation). A plan that was already finished when the bar appeared — an
+// older conversation, a reload — is not shown at all. The bar is keyed by the
+// plan, so a new plan brings it back.
+const LINGER_MS = 4000;
+const hidden = ref(phase.value === "done" && !props.busy);
+let lingerTimer: ReturnType<typeof setTimeout> | undefined;
+watch([phase, () => props.busy], ([now, busy]) => {
+  clearTimeout(lingerTimer);
+  if (now === "done" && !busy) lingerTimer = setTimeout(() => { hidden.value = true; }, LINGER_MS);
+  else hidden.value = false;
+});
+onBeforeUnmount(() => clearTimeout(lingerTimer));
+
+// "用时 16 秒" on the finished bar (board 03): from the question to the moment
+// the last step was ticked, which this bar saw happen — a plan that was already
+// finished when it appeared is never shown.
+const took = ref("");
+watch(phase, (now) => {
+  if (now !== "done") { took.value = ""; return; }
+  const span = props.startedAt ? Date.now() - props.startedAt : 0;
+  const text = formatDuration(span);
+  took.value = text ? t("todoBar.took", { time: text }) : "";
+}, { immediate: true });
+
+// "进行中 · 8 秒" on the open list's live row: since the write that started the
+// step. It only counts while it can be seen — the list open, a run in flight.
+const seenAt = ref(Date.now());
+watch(() => current.value?.task, () => { seenAt.value = Date.now(); });
+const now = ref(Date.now());
+let clock: ReturnType<typeof setInterval> | undefined;
+watch([open, () => props.busy, current], ([isOpen, busy, step]) => {
+  clearInterval(clock);
+  if (!isOpen || !busy || !step) return;
+  now.value = Date.now();
+  clock = setInterval(() => { now.value = Date.now(); }, 1000);
+}, { immediate: true });
+onBeforeUnmount(() => clearInterval(clock));
+const stepState = computed(() => {
+  const since = props.writtenAt ?? seenAt.value;
+  const text = props.busy ? formatDuration(now.value - since) : "";
+  return text ? t("todoBar.inProgressFor", { time: text }) : t("todoBar.inProgress");
 });
 </script>
 
 <template>
-  <div class="todo-bar" :class="[{ open }, `is-${phase}`]">
+  <div v-if="!hidden" class="todo-bar" :class="[{ open }, `is-${phase}`]">
+    <!-- One button whether the list is open or not, so focus stays where it
+         was when it is toggled. -->
     <button
       type="button"
       class="head"
@@ -117,73 +197,91 @@ const phase = computed<"done" | "blocked" | "running" | "idle">(() => {
       :aria-label="open ? t('todoBar.collapse') : t('todoBar.expand')"
       @click="open = !open"
     >
-      <!-- The glyph is the status, so it replaces the caret rather than sitting
-           next to it: two symbols competing on the same line, one of which only
-           ever says "there is more below", is one too many. Fold state rides on
-           the chevron at the far right instead. -->
-      <span class="glyph" aria-hidden="true">
-        <span v-if="phase === 'done'" class="tick">✓</span>
-        <span v-else-if="phase === 'blocked'" class="warn">!</span>
-        <span v-else-if="phase === 'running'" class="pulse"><i /><i /></span>
-        <span v-else class="dot" />
-      </span>
+      <!-- Open, the bar is the list's heading: its name and how far along. -->
+      <template v-if="open">
+        <span class="title">{{ t("todoBar.title") }}</span>
+        <span class="count">{{ label }}</span>
+        <span v-if="blocked" class="badge bad">{{ t("todoBar.blocked", { n: blocked }) }}</span>
+        <span class="grow" />
+      </template>
+      <template v-else>
+        <!-- The glyph is the status: a breathing dot while a step is being
+             worked on, a tick when everything is done, a ring in the accent
+             when a blocked step waits on the person, a hollow grey ring in
+             the gap between two steps. -->
+        <span class="glyph" aria-hidden="true">
+          <Check v-if="phase === 'done'" class="tick" />
+          <span v-else-if="phase === 'held'" class="ring held" />
+          <PgBreathingDot v-else-if="phase === 'running'" halo />
+          <span v-else class="ring" />
+        </span>
 
-      <!-- The live item at full strength, because it is the whole reason the bar
-           is here. Finished, it says so instead: a bar that keeps naming the last
-           step it worked on is the version of this that made a completed run look
-           like it was still going. With nothing in progress and work left, the
-           gap between two steps is a real state and gets said out loud, because a
-           blank line reads as a bug. -->
-      <span v-if="phase === 'done'" class="cur muted">{{ t("todoBar.allDone", { n: total }) }}</span>
-      <span v-else-if="current" class="cur">{{ current.task }}</span>
-      <span v-else class="cur meta">{{ t("todoBar.noCurrent") }}</span>
+        <!-- The live item at full strength, because it is the whole reason the
+             bar is here. Finished, it says so instead: a bar that keeps naming
+             the last step it worked on is the version of this that made a
+             completed run look like it was still going. Held, it names the
+             step that waits. With nothing in progress and work left, the gap
+             between two steps is a real state and gets said out loud, because
+             a blank line reads as a bug. -->
+        <span v-if="phase === 'done'" class="cur">{{ doneText }}</span>
+        <span v-else-if="phase === 'held'" class="cur">{{ heldText }}</span>
+        <span v-else-if="current" class="cur">{{ current.task }}</span>
+        <span v-else class="cur meta">{{ t("todoBar.noCurrent") }}</span>
 
-      <!-- Blocked interrupts, and it survives completion: it is where the
-           completion rule sends a failure, so an unread blocked item is how a
-           failed check becomes a silent success. -->
-      <span v-if="blocked" class="badge bad">{{ t("todoBar.blocked", { n: blocked }) }}</span>
+        <!-- Blocked survives completion: it is where the completion rule sends
+             a failure, so an unread blocked item is how a failed check becomes
+             a silent success. While steps are going it is a quiet count; once
+             the run has gone as far as it can, the step is named on the line
+             and this says whose move it is. -->
+        <span v-if="phase === 'held' && !busy" class="badge ask">{{ t("todoBar.decide") }}</span>
+        <span v-else-if="blocked && phase !== 'held'" class="badge bad">{{ t("todoBar.blocked", { n: blocked }) }}</span>
 
-      <span class="count">{{ label }}</span>
-      <span class="track" role="progressbar" :aria-valuenow="pct" aria-valuemin="0" aria-valuemax="100">
-        <span class="fill" :class="{ live: phase === 'running' }" :style="{ width: pct + '%' }" />
-      </span>
-      <Chevron class="caret" :open="open" />
+        <!-- Finished: how long it took, and nothing left to count. -->
+        <span v-if="phase === 'done'" class="count">{{ took }}</span>
+        <template v-else>
+          <span class="count">{{ label }}</span>
+          <span class="track" role="progressbar" :aria-valuenow="pct" aria-valuemin="0" aria-valuemax="100" :aria-valuetext="label">
+            <span v-for="(seg, i) in segments" :key="i" class="seg" :class="seg" />
+          </span>
+        </template>
+      </template>
+      <!-- The list opens upward, so the arrow points up; open, it points back down. -->
+      <ChevronUp v-if="open || phase !== 'done'" class="caret" :class="{ open }" />
     </button>
 
     <!-- Capped and scrollable: the composer column steals its height from the
          conversation, so a twenty-item plan must not push the transcript off
          screen just because someone opened it once. -->
-    <ol v-if="open" class="list">
+    <!-- It folds open and shut like the work it summarises (v-fold): the
+         list used to be there, or gone, in one frame, a jump of a hundred and
+         fifty pixels beside folds that are all drawn. -->
+    <ol v-fold="open" class="list">
       <li v-for="(x, i) in todos" :key="i" :class="[x.status, { live: busy && x.status === 'in_progress' }]">
-        <span class="mark">{{ markOf(x.status) }}</span>
+        <TodoMark :status="x.status" :live="busy" />
         <span class="task">{{ x.task }}</span>
+        <span v-if="x.status === 'in_progress'" class="state">{{ stepState }}</span>
       </li>
     </ol>
   </div>
 </template>
 
 <style scoped lang="scss">
+/* Board 03. Closed: one line 36 high on the composer's measure, a light line
+   round it, radius 12. Open: the same box with eight of padding, a 32px
+   heading and rows of 36, lifted by the composer's shadow. A card floating
+   over the conversation, like the confirmation card and the input card it is
+   stacked with: on a dark skin the lighter surface, and no shadow (board 12). */
 .todo-bar {
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: 12px;
-  background: var(--el-bg-color);
-  box-shadow: var(--el-box-shadow-lighter);
-  margin-bottom: 8px;
   box-sizing: border-box;
   min-width: 0;
   overflow: hidden;
-  transition: border-color var(--pg-transition);
+  border: 1px solid var(--el-border-color-light);
+  border-radius: var(--pg-radius-card);
+  background: var(--el-bg-color-overlay);
 
-  &.is-running {
-    border-color: var(--pg-accent-line);
-  }
-
-  &.is-done {
-    border-color: color-mix(in srgb, var(--el-color-success) 26%, transparent);
-  }
-
-  &.is-blocked {
-    border-color: color-mix(in srgb, var(--el-color-warning) 34%, transparent);
+  &.open {
+    padding: 8px;
+    box-shadow: var(--pg-shadow-float);
   }
 }
 
@@ -192,327 +290,232 @@ const phase = computed<"done" | "blocked" | "running" | "idle">(() => {
   align-items: center;
   gap: 10px;
   width: 100%;
-  padding: 8px 12px;
-  min-height: 36px;
+  height: 34px;
+  padding: 0 12px;
   box-sizing: border-box;
   border: 0;
+  border-radius: calc(var(--pg-radius-card) - 1px);
   background: transparent;
-  color: inherit;
+  color: var(--el-text-color-primary);
   font: inherit;
-  font-size: 12px;
+  font-size: 0.8125rem;
+  line-height: 1.25rem;
   text-align: left;
   cursor: pointer;
   transition: background var(--pg-transition);
 
   &:hover {
-    background: var(--el-fill-color-extra-light);
+    background: var(--pg-float-fill);
+  }
+
+  /* The bar clips its corners, so the ring is drawn inside it. */
+  &:focus-visible {
+    outline-offset: -2px;
   }
 }
 
-/* One 14px slot whatever it holds, so the text after it does not shift when the
-   phase changes. */
+/* Open, it is the list's heading: 32 high, eight in like the rows under it,
+   the count right after the name. */
+.open .head {
+  gap: 8px;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: var(--pg-radius-control);
+}
+
+/* Phone-wide (board 13: nothing tapped is under 44 high) the bar is 44. */
+@media (max-width: 599px) {
+  .todo-bar:not(.open) .head {
+    height: 42px;
+  }
+
+  .open .head {
+    height: 44px;
+  }
+}
+
+.title {
+  flex: none;
+  font-weight: 600;
+}
+
+.grow {
+  flex: 1 1 auto;
+}
+
+/* The status: a 14px slot for the dot (eight across with three either side),
+   sixteen for the tick. */
 .glyph {
-  flex: 0 0 auto;
+  flex: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 14px;
-  height: 14px;
-  font-size: 12px;
-  line-height: 1;
+  min-width: 14px;
+  height: 16px;
 }
 
 .tick {
-  color: var(--el-color-success);
-  font-weight: 700;
+  width: 16px;
+  height: 16px;
+  color: var(--pg-success-text);
 }
 
-.warn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 14px;
-  height: 14px;
+/* Between two steps, or stopped with steps left: a hollow ring. */
+.ring {
+  box-sizing: border-box;
+  width: 12px;
+  height: 12px;
+  border: 1.5px solid var(--el-border-color-hover);
   border-radius: 50%;
-  background: var(--el-color-warning);
-  color: #fff;
-  font-size: 10px;
-  font-weight: 700;
-}
 
-.dot {
-  width: 7px;
-  height: 7px;
-  border: 1.5px solid var(--el-text-color-placeholder);
-  border-radius: 50%;
-}
-
-/* A sonar pulse, not a spinner: a breathing core with two halo rings expanding
-   out of it in stagger. Rotation reads as machinery — "the app is busy"; a pulse
-   reads as a heartbeat — "the agent is alive", which is the fact this glyph
-   carries. Same 14px slot, so nothing downstream shifts. */
-.pulse {
-  position: relative;
-  width: 14px;
-  height: 14px;
-
-  &::before {
-    content: "";
-    position: absolute;
-    inset: 4px;
-    border-radius: 50%;
-    background: var(--el-color-primary);
-    animation: todo-core 2s ease-in-out infinite;
-  }
-
-  i {
-    position: absolute;
-    inset: 0;
-    border: 1.5px solid var(--el-color-primary);
-    border-radius: 50%;
-    opacity: 0;
-    animation: todo-sonar 2s cubic-bezier(0.22, 0.61, 0.36, 1) infinite;
-
-    &:nth-child(2) {
-      animation-delay: 1s;
-    }
-  }
-}
-
-@keyframes todo-core {
-  0%,
-  100% {
-    transform: scale(1);
-  }
-
-  50% {
-    transform: scale(0.72);
-  }
-}
-
-@keyframes todo-sonar {
-  0% {
-    transform: scale(0.3);
-    opacity: 0.85;
-  }
-
-  100% {
-    transform: scale(1.05);
-    opacity: 0;
+  /* Held: the same ring in the accent, which is what waits on the person. */
+  &.held {
+    border-color: var(--el-color-primary);
   }
 }
 
 .cur {
   flex: 1 1 auto;
   min-width: 0;
-  color: var(--el-text-color-primary);
-  font-weight: 600;
   overflow: hidden;
+  font-weight: 500;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.cur.meta,
-.cur.muted {
+.cur.meta {
   color: var(--el-text-color-secondary);
-  font-weight: 500;
-}
-
-/* The shimmer: a light sweep travelling along the live task's text, the same
-   grammar chat UIs settled on for "thinking". It moves even when the item text
-   does not change for minutes, which is exactly the case the old spinner left
-   indistinguishable from stuck. Both ends of the gradient are skin tokens, so
-   the sweep reads on every skin and in both modes. */
-.is-running .cur {
-  background: linear-gradient(
-    90deg,
-    var(--el-text-color-primary) 20%,
-    var(--el-color-primary) 50%,
-    var(--el-text-color-primary) 80%
-  );
-  background-size: 220% 100%;
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-  animation: todo-shimmer 2.4s linear infinite;
-}
-
-@keyframes todo-shimmer {
-  0% {
-    background-position: 120% 0;
-  }
-
-  100% {
-    background-position: -120% 0;
-  }
 }
 
 .count {
-  flex: 0 0 auto;
-  font-family: var(--pg-mono);
-  font-size: 11px;
+  flex: none;
+  font-size: 0.75rem;
+  line-height: 1.125rem;
   font-variant-numeric: tabular-nums;
   color: var(--el-text-color-secondary);
 }
 
-/* Narrow on purpose: a progress bar wide enough to be a feature would crowd out
-   the item text, which is the part that says what is happening. */
+/* One short segment per step: done in the skin's success colour, the live one
+   half filled with the accent, the rest pale; narrow on purpose — the text is
+   what says what is happening. Done used to be the regular ink, which on a
+   dark skin is near white and read as the empty ones (user, 2026-12-04). */
 .track {
-  flex: 0 1 56px;
-  min-width: 24px;
-  height: 4px;
-  border-radius: 999px;
-  background: var(--el-fill-color);
+  flex: 0 1 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
   overflow: hidden;
 }
 
-.fill {
-  display: block;
-  height: 100%;
-  border-radius: 999px;
-  background: var(--el-color-primary);
-  /* Slow enough to be seen as motion rather than a jump-cut; the whole point of
-     the partial credit above is that this animates on both events (a step
-     starting and a step finishing) instead of once. */
-  transition: width 0.45s cubic-bezier(0.22, 0.61, 0.36, 1);
-}
+.seg {
+  flex: none;
+  width: 18px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--el-fill-color-dark);
+  transition: background var(--pg-dur-slow) var(--pg-ease);
 
-/* A sheen crossing the filled part while a run is in flight. It carries no
-   information — the width does that — and it is the difference between "waiting
-   on a tool" and "hung", which nothing else on this line can say. */
-.fill.live {
-  background-image: linear-gradient(
-    90deg,
-    transparent 0%,
-    rgba(255, 255, 255, 0.55) 50%,
-    transparent 100%
-  );
-  background-size: 60% 100%;
-  background-repeat: no-repeat;
-  animation: todo-sheen 1.6s ease-in-out infinite;
-}
-
-@keyframes todo-sheen {
-  0% {
-    background-position: -60% 0;
+  &.done {
+    background: var(--el-color-success);
   }
 
-  100% {
-    background-position: 160% 0;
+  /* Half, as the bar counts it (IN_PROGRESS_CREDIT): a shape of its own, so
+     it is told from a done one where the accent is a green too (Wisteria). */
+  &.live {
+    background: linear-gradient(90deg, var(--el-color-primary) 50%, var(--el-fill-color-dark) 50%);
   }
-}
 
-.is-done .fill {
-  background: var(--el-color-success);
-}
+  &.blocked {
+    background: var(--el-color-warning);
+  }
 
-.is-blocked .fill {
-  background: var(--el-color-warning);
+  &.cancelled {
+    background: var(--el-border-color);
+  }
 }
 
 .caret {
-  flex: 0 0 auto;
-  color: var(--el-text-color-placeholder);
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--el-text-color-secondary);
+  transition: transform var(--pg-dur-mid) var(--pg-ease);
+
+  &.open {
+    transform: rotate(180deg);
+  }
 }
 
 .badge {
-  flex: 0 0 auto;
-  font-size: 10px;
-  padding: 1px 7px;
-  border-radius: 999px;
+  flex: none;
+  font-size: var(--pg-font-note);
+  line-height: 1.125rem;
+  padding: 0 7px;
+  border-radius: var(--pg-radius-full);
   background: var(--el-fill-color);
 
   &.bad {
     background: var(--el-color-warning-light-9);
-    color: var(--el-color-warning);
+    color: var(--pg-warning-text);
+  }
+
+  /* "等你决定": the sidebar's 等你确认 chip — the accent on its wash. */
+  &.ask {
+    background: var(--pg-accent-wash);
+    color: var(--pg-accent-text);
+    font-weight: 500;
   }
 }
 
 .list {
   list-style: none;
   margin: 0;
-  padding: 2px 12px 10px;
+  padding: 0;
   max-height: var(--todo-list-max-height, min(24dvh, 200px));
   overflow-y: auto;
   overscroll-behavior: contain;
-  font-size: 12px;
-  line-height: 1.75;
-  border-top: 1px solid var(--el-border-color-extra-light);
+  font-size: 0.875rem;
+  line-height: 1.375rem;
 }
 
+/* Rows 36 high; the states are told apart by shape, not only colour: a tick,
+   a dot, a hollow ring. */
 .list li {
   display: flex;
-  gap: 9px;
-  padding: 1px 0;
+  align-items: center;
+  gap: 10px;
+  min-height: 36px;
+  padding: 0 8px;
+  border-radius: var(--pg-radius-control);
   color: var(--el-text-color-regular);
 }
 
-.mark {
-  flex: 0 0 auto;
-  width: 1em;
-  font-family: var(--pg-mono);
-  color: var(--el-text-color-placeholder);
-}
-
 .task {
+  flex: 1 1 auto;
+  min-width: 0;
   overflow-wrap: anywhere;
 }
 
-/* The same reading as the inline card, deliberately: done work recedes, the live
-   item is the only one at full contrast, blocked is the one state that shouts. */
+.state {
+  flex: none;
+  font-size: 0.75rem;
+  line-height: 1.125rem;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  color: var(--pg-accent-text);
+}
+
+/* Done work recedes, the live item is the only one at full strength, blocked
+   is the one state that shouts. */
 li.completed {
   color: var(--el-text-color-secondary);
-
-  .mark {
-    color: var(--el-color-success);
-  }
-
-  .task {
-    text-decoration: line-through;
-    text-decoration-color: var(--el-border-color);
-  }
 }
 
 li.in_progress {
+  background: var(--pg-float-fill);
   color: var(--el-text-color-primary);
-  font-weight: 600;
-
-  .mark {
-    color: var(--el-color-primary);
-  }
-
-  /* Mid-run the live row breathes with the head's pulse: with the list open the
-     head is the part that scrolled out of sight. The text gets the same sweep
-     the head's current-task line does, so the two copies of the list never
-     disagree about which item is alive. */
-  &.live .mark {
-    animation: todo-pulse 1.4s ease-in-out infinite;
-  }
-
-  &.live .task {
-    background: linear-gradient(
-      90deg,
-      var(--el-text-color-primary) 20%,
-      var(--el-color-primary) 50%,
-      var(--el-text-color-primary) 80%
-    );
-    background-size: 220% 100%;
-    -webkit-background-clip: text;
-    background-clip: text;
-    color: transparent;
-    animation: todo-shimmer 2.4s linear infinite;
-  }
-}
-
-@keyframes todo-pulse {
-  0%,
-  100% {
-    opacity: 1;
-  }
-
-  50% {
-    opacity: 0.35;
-  }
+  font-weight: 500;
 }
 
 li.cancelled {
@@ -524,30 +527,6 @@ li.cancelled {
 }
 
 li.blocked {
-  color: var(--el-color-warning);
-
-  .mark {
-    color: var(--el-color-warning);
-  }
-}
-
-/* Reduced motion: the state must survive the animation. The shimmer's text is
-   transparent by construction, so freezing it without restoring a colour would
-   blank the one line that says what is happening — the accent takes over, and
-   the pulse collapses to its still core. */
-@media (prefers-reduced-motion: reduce) {
-  .pulse::before,
-  .pulse i,
-  .fill.live,
-  li.in_progress.live .mark {
-    animation: none;
-  }
-
-  .is-running .cur,
-  li.in_progress.live .task {
-    animation: none;
-    background: none;
-    color: var(--el-color-primary);
-  }
+  color: var(--pg-warning-text);
 }
 </style>

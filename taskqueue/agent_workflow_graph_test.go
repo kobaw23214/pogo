@@ -62,6 +62,10 @@ func TestAgentWorkflowGraphConcurrentConfirmationsMergeWithWorkerReceipt(t *test
 	r = awGraphNode(t, s, r, q, "left", af.WaitingConfirmation)
 	r = awGraphNode(t, s, r, q, "right", af.WaitingConfirmation)
 	r = awGraphNode(t, s, r, q, "work", af.Running)
+	pending, err := s.AWReviewRuns(r.OwnerID, r.AgentID, false)
+	if err != nil || len(pending) != 2 || pending[0].StepID != "left" || pending[1].StepID != "right" {
+		t.Fatalf("parallel review steps while a sibling runs: %+v, %v", pending, err)
+	}
 	before := r.Steps[awGraphStepIndex(r, "work")]
 	after := before
 	after.Status = af.Completed

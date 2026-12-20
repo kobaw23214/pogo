@@ -214,6 +214,101 @@ func TestPoolReconcileRemovesAndReconnects(t *testing.T) {
 	}
 }
 
+// TestPoolReconnect: a server that would not answer is redialed on request,
+// without waiting for the keeper's backoff, and only a connection the pool
+// actually holds can be redialed.
+func TestPoolReconnect(t *testing.T) {
+	inner := newFixture(t)
+	// A door in front of the fixture: shut, every request is a 503, which is
+	// what "the other side is not up yet" looks like to the client.
+	var open sync.Mutex
+	shut := true
+	target, err := http.NewRequest(http.MethodGet, inner, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	door := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		open.Lock()
+		closed := shut
+		open.Unlock()
+		if closed {
+			http.Error(w, "not up yet", http.StatusServiceUnavailable)
+			return
+		}
+		out := r.Clone(r.Context())
+		out.RequestURI = ""
+		out.URL.Scheme, out.URL.Host = target.URL.Scheme, target.URL.Host
+		resp, err := http.DefaultTransport.RoundTrip(out)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		for k, vs := range resp.Header {
+			w.Header()[k] = vs
+		}
+		w.WriteHeader(resp.StatusCode)
+		buf := make([]byte, 4096)
+		for {
+			n, rerr := resp.Body.Read(buf)
+			if n > 0 {
+				_, _ = w.Write(buf[:n])
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(door.Close)
+
+	p := newPool(t)
+	bg := context.Background()
+	p.Reconcile(bg, Config{Servers: map[string]*ServerConfig{
+		"fx":     {URL: door.URL},
+		"parked": {URL: door.URL, Enabled: new(bool)},
+	}})
+	// The first attempt fails against the shut door.
+	if err := p.WaitReady(bg); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, status := p.Snapshot(); len(status) != 1 || status[0].State != StateDisconnected || status[0].LastError == "" {
+		t.Fatalf("behind a shut door, status = %#v", status)
+	}
+
+	if p.Reconnect(bg, "nobody") {
+		t.Error("Reconnect reported a connection for a name that is not configured")
+	}
+	if p.Reconnect(bg, "parked") {
+		t.Error("Reconnect reported a connection for a disabled server")
+	}
+
+	open.Lock()
+	shut = false
+	open.Unlock()
+	if !p.Reconnect(bg, "fx") {
+		t.Fatal("Reconnect found no connection for a configured server")
+	}
+	// The new connection is the one WaitReady now waits on.
+	if err := p.WaitReady(bg); err != nil {
+		t.Fatal(err)
+	}
+	tools, _, status := p.Snapshot()
+	if len(status) != 1 || status[0].State != StateConnected || status[0].LastError != "" {
+		t.Fatalf("after Reconnect, status = %#v", status)
+	}
+	if len(tools) != 3 {
+		t.Fatalf("after Reconnect, tools = %v", toolNames(tools))
+	}
+
+	p.Close()
+	if p.Reconnect(bg, "fx") {
+		t.Error("Reconnect redialed on a closed pool")
+	}
+}
+
 func TestPoolRequiredFailure(t *testing.T) {
 	p := newPool(t)
 	p.Reconcile(context.Background(), Config{Servers: map[string]*ServerConfig{

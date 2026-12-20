@@ -32,7 +32,7 @@ func TestObserveToolCallIDInjection(t *testing.T) {
 	}
 	slow, fast := capture("slow"), capture("fast")
 	c := &fakeClient{responses: []llm.Response{toolCalls("slow", "fast")}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(slow, fast)})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(slow, fast)})
 
 	base := mcpobserve.WithMetadata(context.Background(), mcpobserve.Metadata{
 		TraceID: "trace-run", SessionID: "sess-1", RunID: "run-1", TaskID: "task-1",
@@ -71,7 +71,7 @@ func TestObserveToolCallIDWithoutMetadata(t *testing.T) {
 		return tools.Result{Text: "ok"}, nil
 	}}
 	c := &fakeClient{responses: []llm.Response{toolCalls("probe")}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(tool)})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool)})
 	drain(a.Run(context.Background(), "go"))
 	if got.ToolCallID != "call0" {
 		t.Fatalf("ToolCallID = %q, want call0", got.ToolCallID)

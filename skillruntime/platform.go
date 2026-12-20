@@ -70,7 +70,7 @@ func detectPlatform(goos, goarch, expected string) platformState {
 	var ok bool
 	p.spec, ok = localPlatformSpec(p.host)
 	if !ok {
-		p.issue = executionError("UNSUPPORTED_HOST_PLATFORM", "当前 Pogo 运行于 %s；上传式 Skill 执行需要 Linux/amd64 或 Linux/arm64 与 bubblewrap，请使用匹配的 Pogo 容器", p.host)
+		p.issue = executionError("UNSUPPORTED_HOST_PLATFORM", "当前 Pogo 运行于 %s；上传式技能执行需要 Linux/amd64 或 Linux/arm64 与 bubblewrap，请使用匹配的 Pogo 容器", p.host)
 	}
 	return p
 }
@@ -95,7 +95,7 @@ func (p platformSpec) validateELFHeader(header []byte) error {
 	}
 	actual := elf.Machine(binary.LittleEndian.Uint16(header[18:20]))
 	if actual != p.machine {
-		return executionError("UNSUPPORTED_PLATFORM", "provider ELF 架构 %s 与当前执行平台 %s 不匹配；请安装对应架构的 Skill 包", actual, p.name)
+		return executionError("UNSUPPORTED_PLATFORM", "provider ELF 架构 %s 与当前执行平台 %s 不匹配；请安装对应架构的技能包", actual, p.name)
 	}
 	return nil
 }
@@ -120,10 +120,10 @@ func (s *Service) executionPlatform() string {
 func runtimePlatformIssue(p core.Platform, target string) *ExecutionError {
 	name := p.OS + "/" + p.Arch
 	if _, ok := localPlatformSpec(name); !ok || p.Libc != "glibc" || p.MinLibcVersion != "2.36" {
-		return executionError("UNSUPPORTED_PLATFORM", "Skill 声明 %s、%s %s；当前支持 Linux/amd64 或 Linux/arm64 的 glibc 2.36 运行配置", name, p.Libc, p.MinLibcVersion)
+		return executionError("UNSUPPORTED_PLATFORM", "技能声明 %s、%s %s；当前支持 Linux/amd64 或 Linux/arm64 的 glibc 2.36 运行配置", name, p.Libc, p.MinLibcVersion)
 	}
 	if name != target {
-		return executionError("UNSUPPORTED_PLATFORM", "Skill 需要 %s，当前执行平台为 %s；请安装 %s 版本的 Skill 包，或在匹配的部署中运行", name, target, target)
+		return executionError("UNSUPPORTED_PLATFORM", "技能需要 %s，当前执行平台为 %s；请安装 %s 版本的技能包，或在匹配的部署中运行", name, target, target)
 	}
 	return nil
 }

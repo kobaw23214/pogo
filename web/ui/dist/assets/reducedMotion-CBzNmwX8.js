@@ -1,0 +1,1 @@
+function e(){return typeof globalThis.matchMedia==`function`&&globalThis.matchMedia(`(prefers-reduced-motion: reduce)`).matches}function t(){return e()?`auto`:`smooth`}export{t as n,e as t};

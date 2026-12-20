@@ -38,6 +38,9 @@ type UserInputRequest struct {
 	CallID    string              `json:"-"`
 	RunID     string              `json:"-"`
 	Questions []UserInputQuestion `json:"questions"`
+	// Plan is set when the question is the decision on a submitted plan
+	// (plan.go), so that an interface can draw the plan with it.
+	Plan *PlanProposal `json:"-"`
 }
 
 // UserInputBroker is implemented only by a host with a real person attached.
@@ -60,35 +63,52 @@ type UserInputDetails struct {
 	Answers   map[string][]string `json:"answers"`
 }
 
+// RequestUserInput is the one question tool. With wait (the default) it
+// blocks until the person answers; with wait false it registers the questions
+// and returns at once, and the answer arrives later as a host notification.
+// The second form used to be a tool of its own, request_user_input_async,
+// declared beside this one with the same parameters and a description of the
+// same length; one tool with a switch says the same in half the bytes, on
+// every request. The old name stays registered, never declared, so a
+// conversation that used it still runs its calls (RequestUserInputAsync).
 type RequestUserInput struct {
 	Broker UserInputBroker
+	// Async takes the questions of a call with wait false. Without it such a
+	// call is refused with a message that says to wait instead.
+	Async AsyncUserInputBroker
 }
 
 func (*RequestUserInput) Name() string { return RequestUserInputName }
 
 func (*RequestUserInput) Description() string {
-	return "Ask the user one to four structured questions and wait for their answers. Use only when a decision is genuinely theirs and changes what you do next; infer routine choices and verify facts yourself instead. " +
-		"Prefer one question with 2-4 distinct options and a clear tradeoff in each description. Put a recommended option first and suffix its label with (Recommended). " +
+	return "Ask the user one to four structured questions. Use only when a decision is genuinely theirs; infer routine choices and verify facts yourself instead. " +
+		"By default this waits for the answers: use that when the answer decides what you do next. Set wait to false for an optional preference that does not block the next step: " +
+		"the questions are registered and you continue at once on a clearly stated assumption, never claiming the user chose, and the answer arrives later as a host notification tied to this call. " +
+		"Prefer one question with 2-4 distinct options and a clear tradeoff in each description; put a recommended option first and suffix its label with (Recommended). " +
 		"Set multi_select only when choices can be combined. The interface always offers a custom answer, so do not add an Other option. " +
-		"This collects preferences, never permission to execute a command or another tool. Do not use it for routine progress updates or to ask whether obvious work should proceed."
+		"This collects preferences, never permission to execute a command or another tool, and is not for routine progress updates."
 }
 
 func (*RequestUserInput) ExecutionMode() ExecutionMode { return Sequential }
 
+// The parameter notes say only what the description does not: how many
+// questions, what wait and multi_select mean and that no Other option is
+// wanted are stated there once, and this text is sent with every request.
 func (*RequestUserInput) InputSchema() map[string]any {
 	return object([]string{"questions"}, map[string]any{
+		"wait": prop("boolean", "Default true."),
 		"questions": map[string]any{
 			"type": "array", "minItems": 1, "maxItems": MaxUserInputQuestions,
-			"description": "One to four short, independent questions. Prefer asking only one.",
+			"description": "Short, independent questions.",
 			"items": object([]string{"id", "header", "question", "options", "multi_select"}, map[string]any{
 				"id":           prop("string", "Stable snake_case identifier used to map the answer, unique within this call."),
 				"header":       prop("string", "Very short category label, at most 12 characters."),
 				"question":     prop("string", "One complete, specific question in the user's language."),
-				"multi_select": prop("boolean", "True when several options may be selected; false for mutually exclusive choices."),
+				"multi_select": map[string]any{"type": "boolean"},
 				"options": map[string]any{
 					"type": "array", "minItems": 2, "maxItems": MaxUserInputOptions,
 					"items": object([]string{"label", "description"}, map[string]any{
-						"label":       prop("string", "Concise option label, preferably 1-5 words. Do not add an Other option."),
+						"label":       prop("string", "Concise option label, preferably 1-5 words."),
 						"description": prop("string", "One short sentence explaining the impact or tradeoff of this choice."),
 					}),
 				},
@@ -174,7 +194,25 @@ func validUserInputID(id string) bool {
 	return true
 }
 
+// waits reports whether a call's arguments ask to wait: anything but an
+// explicit false does.
+func waits(raw json.RawMessage) bool {
+	var args struct {
+		Wait *bool `json:"wait"`
+	}
+	if json.Unmarshal(raw, &args) != nil || args.Wait == nil {
+		return true
+	}
+	return *args.Wait
+}
+
 func (t *RequestUserInput) Execute(ctx context.Context, raw json.RawMessage) (Result, error) {
+	if !waits(raw) {
+		if t.Async == nil {
+			return Result{}, fmt.Errorf("%s with wait false is unavailable here; ask with wait true if the answer is needed", RequestUserInputName)
+		}
+		return (&RequestUserInputAsync{Broker: t.Async}).execute(ctx, raw, RequestUserInputName)
+	}
 	if t.Broker == nil {
 		return Result{}, fmt.Errorf("%s is unavailable without an interactive user", RequestUserInputName)
 	}

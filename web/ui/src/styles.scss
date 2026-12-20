@@ -33,7 +33,22 @@
  * they read as part of the same set: danger is a true red rather than a second
  * clay, and warning is amber rather than orange, so neither can be mistaken for
  * the accent in a corner of the eye.
+ *
+ * This file is the colours and the handful of global rules. The structural
+ * tokens (type, radii, motion), the motion keyframes with the reduced-motion
+ * rule, and the corrections to Element Plus each have a partial under styles/.
  */
+@use "./styles/tokens";
+@use "./styles/motion";
+@use "./styles/element";
+@use "./styles/forms";
+@use "./styles/a11y";
+@use "./styles/forced-colors";
+@use "./styles/touch";
+@use "./styles/press";
+@use "./styles/icons";
+@use "./styles/sheet";
+
 :root {
   color-scheme: light;
 
@@ -58,30 +73,35 @@
   --el-color-success-light-7: #b0d7c1;
   --el-color-success-light-8: #c6e2d3;
   --el-color-success-light-9: #ebf5f0;
+  --el-color-success-dark-2: #28734d;
   --el-color-warning: #b07d1c;
   --el-color-warning-light-3: #c39a4f;
   --el-color-warning-light-5: #d7b782;
   --el-color-warning-light-7: #ead4b5;
   --el-color-warning-light-8: #f1e3cf;
   --el-color-warning-light-9: #faf2e4;
+  --el-color-warning-dark-2: #976c18;
   --el-color-danger: #c0392b;
   --el-color-danger-light-3: #d06255;
   --el-color-danger-light-5: #df8b81;
   --el-color-danger-light-7: #edb5ad;
   --el-color-danger-light-8: #f4cac4;
   --el-color-danger-light-9: #fbedeb;
+  --el-color-danger-dark-2: #a53125;
   --el-color-error: #c0392b;
   --el-color-error-light-3: #d06255;
   --el-color-error-light-5: #df8b81;
   --el-color-error-light-7: #edb5ad;
   --el-color-error-light-8: #f4cac4;
   --el-color-error-light-9: #fbedeb;
-  --el-color-info: #79736a;
-  --el-color-info-light-3: #9b968f;
-  --el-color-info-light-5: #bcb9b4;
-  --el-color-info-light-7: #dedcd9;
-  --el-color-info-light-8: #eceae8;
-  --el-color-info-light-9: #f6f5f4;
+  --el-color-error-dark-2: #a53125;
+  --el-color-info: #6b655d;
+  --el-color-info-light-3: #97938e;
+  --el-color-info-light-5: #b5b2ae;
+  --el-color-info-light-7: #d3d1ce;
+  --el-color-info-light-8: #e1e0df;
+  --el-color-info-light-9: #f0f0ef;
+  --el-color-info-dark-2: #5c5750;
 
   /* ── Surfaces ───────────────────────────────────────────────────────────
      Two levels, and the difference between them is the layout: paper is where
@@ -92,11 +112,16 @@
   --el-bg-color-overlay: #ffffff;
 
   /* ── Ink ────────────────────────────────────────────────────────────────
-     Warm near-black rather than #000: on paper, pure black vibrates. */
+     Warm near-black rather than #000: on paper, pure black vibrates.
+
+     Every level reads at 4.5:1 or better on the surfaces it rests on (the
+     canvas, the chrome, the hover and selected fills) — secondary is 5.3:1 on
+     the chrome, and placeholder, which only ever sits in an input, is 4.7:1 on
+     white. theme/contrast.test.ts holds every skin to the same bar. */
   --el-text-color-primary: #22201d;
   --el-text-color-regular: #46423c;
-  --el-text-color-secondary: #79736a;
-  --el-text-color-placeholder: #a9a29a;
+  --el-text-color-secondary: #6b655d;
+  --el-text-color-placeholder: #79736a;
   --el-text-color-disabled: #c2bbb2;
 
   /* ── Lines ──────────────────────────────────────────────────────────────
@@ -119,6 +144,17 @@
   --el-fill-color: #ece8e2;
   --el-fill-color-dark: #e3ded6;
   --el-fill-color-darker: #d9d3c9;
+
+  /* A row on the chrome, hovered and current. The fills above are mixed from
+     the canvas; on a skin whose chrome is darker than its canvas they would
+     vanish against it, so a skin derives these two from the chrome. On Paper
+     they are the same two fills. */
+  --pg-chrome-hover: #f2efea;
+  --pg-chrome-active: #ece8e2;
+  /* The edge of a control that is off — an empty checkbox, a switch at rest.
+     It is what tells the control from the page, so it is held to 3:1 where
+     the borders above are dividers at half of that. */
+  --pg-control-edge: #948d82;
 
   --el-disabled-bg-color: var(--el-fill-color-light);
   --el-disabled-text-color: var(--el-text-color-disabled);
@@ -144,15 +180,14 @@
      What Element has no variable for. Prefixed --pg- so the two sets never get
      confused: an --el- name is a framework contract, a --pg- name is ours. */
 
-  /* The reading column. A conversation is prose, and prose set to a 1900px
-     window is unreadable — the eye loses the line. Both the transcript and the
-     composer are capped by this, so the answer and the box you reply in share
-     one measure. 1440 keeps lines readable while not parking half of a wide
-     window as empty margin (1040 left ~600px gutters on a 2.5K display). */
-  --pg-measure: 1440px;
-
-  --pg-radius-card: 14px;
-  --pg-radius-bubble: 18px;
+  /* Outside the conversation container, Studio entry pages, skeletons and
+     shared panels keep their original measure. AgentView's chat column
+     overrides these locally with its own width (board 04). */
+  --pg-measure: 840px;
+  /* The composer, and the cards that stand on it (a confirmation, a question,
+     the task list), are one step wider: their own padding puts what is typed
+     in them back on the text's edge. */
+  --pg-measure-wide: 888px;
 
   /* The focus ring, as one token: every focusable surface in the app draws the
      same one, which is the only way a keyboard user can learn it. */
@@ -163,8 +198,32 @@
   --pg-accent-wash: #f9eee8;
   --pg-accent-line: rgba(189, 95, 60, 0.28);
 
+  /* The accent and the status colours as TEXT. The raw ones are for dots,
+     fills and borders: clay is 4.3:1 on white, fine for a live dot and too
+     light for a word. A component that writes a word in one of these colours
+     uses the -text token. */
+  --pg-accent-text: #9c4b2d;
+  --pg-success-text: #28734d;
+  --pg-warning-text: #8a6113;
+  --pg-danger-text: #a3271b;
+
+  /* The segmented control: its track is --el-fill-color, and the chosen
+     segment is this surface with this lift under it. */
+  --pg-segment-thumb: #ffffff;
+  --pg-shadow-raised: 0 1px 2px rgba(43, 35, 26, 0.08);
+  /* A card floating over the conversation (the composer, a card waiting on
+     the person) and the sheet it becomes on a phone. A dark skin sets both to
+     nothing: there the card is a lighter surface inside its line (board 12). */
+  --pg-shadow-float: 0 1px 2px rgba(43, 35, 26, 0.04), 0 6px 18px rgba(43, 35, 26, 0.06);
+  --pg-shadow-sheet: 0 -8px 24px rgba(43, 35, 26, 0.08);
+  /* On such a card: a hovered row or the step in progress, a chosen option or
+     an icon's tile, and a block set into the card (a command, a change). On
+     Paper they are the pale fills; a dark skin mixes them from the card. */
+  --pg-float-fill: #f7f5f1;
+  --pg-float-fill-strong: #f2efea;
+  --pg-float-well: #f7f5f1;
+
   --pg-mono: ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Mono", "Consolas", monospace;
-  --pg-transition: 0.15s ease;
 
   /* The rest of the Paper fallback: the tokens that carry a colour a skin decides.
      Their real values come from src/theme/build.ts — these exist so a component
@@ -176,21 +235,56 @@
   --pg-tooltip-fg: #f6f5f2;
   --pg-term-bg: #23201d;
   --pg-term-fg: #d9d5cf;
-  --pg-term-line: #3a352f;
-  --pg-term-fill: #332f2a;
-  --pg-syn-comment: #79736a;
-  --pg-syn-string: #2b7a52;
-  --pg-syn-keyword: #b0352a;
-  --pg-syn-number: #ab5738;
-  --pg-syn-type: #6f568f;
-  --pg-syn-func: #a0731c;
+  --pg-term-line: #3c3936;
+  --pg-term-fill: #35322f;
+  --pg-syn-comment: #6b655d;
+  --pg-syn-string: #2d7a52;
+  --pg-syn-keyword: #ad3629;
+  --pg-syn-number: #aa5738;
+  --pg-syn-type: #6f5797;
+  --pg-syn-func: #91671a;
+  --pg-ansi-black: #22201d;
+  --pg-ansi-red: #a3271b;
+  --pg-ansi-green: #28734d;
+  --pg-ansi-yellow: #8a6113;
+  --pg-ansi-blue: #20588a;
+  --pg-ansi-magenta: #873980;
+  --pg-ansi-cyan: #225f62;
+  --pg-ansi-white: #46423c;
+  --pg-ansi-bright-black: #6b655d;
+  --pg-ansi-bright-red: #ac4a40;
+  --pg-ansi-bright-green: #3b7457;
+  --pg-ansi-bright-yellow: #82642b;
+  --pg-ansi-bright-blue: #3e6c95;
+  --pg-ansi-bright-magenta: #93508d;
+  --pg-ansi-bright-cyan: #3d7173;
+  --pg-ansi-bright-white: #22201d;
   --pg-chart-overhead: #7a5ea8;
   --pg-chart-user: #bd5f3c;
   --pg-chart-assistant: #2f8659;
   --pg-chart-tools: #b07d1c;
-  --pg-scroll-thumb: rgba(121, 115, 106, 0.28);
-  --pg-scroll-thumb-strong: rgba(121, 115, 106, 0.4);
-  --pg-scroll-thumb-hover: rgba(121, 115, 106, 0.62);
+  --pg-ctx-messages: #2a78d6;
+  --pg-ctx-system-tools: #eb6834;
+  --pg-ctx-mcp-tools: #1baf7a;
+  --pg-ctx-system-prompt: #eda100;
+  --pg-ctx-skills: #e87ba4;
+  --pg-ctx-memory: #008300;
+  --pg-ctx-mcp-instructions: #6250d6;
+  --pg-ctx-reserve: rgba(107, 101, 93, 0.55);
+  /* An Agent's colours, their day steps (theme/agentColors.ts). */
+  --pg-agent-indigo: #5965e8;
+  --pg-agent-green: #058662;
+  --pg-agent-orange: #c5521c;
+  --pg-agent-blue: #327bac;
+  --pg-agent-red: #ac2531;
+  --pg-agent-teal: #046869;
+  --pg-agent-amber: #966c01;
+  --pg-agent-slate: #3f4855;
+  --pg-agent-pink: #ba5285;
+  --pg-agent-violet: #6e32a8;
+  --pg-scroll-thumb: rgba(107, 101, 93, 0.28);
+  --pg-scroll-thumb-strong: rgba(107, 101, 93, 0.4);
+  --pg-scroll-thumb-hover: rgba(107, 101, 93, 0.62);
   --pg-selection-bg: #f1dbd0;
   --pg-diagram-node: #f2efea;
   --pg-diagram-alt: #f8f2e4;
@@ -198,8 +292,14 @@
   --pg-cite-bg: #f4f4f4;
   --pg-cite-bg-hover: #ebebeb;
   --pg-cite-fg: #793d26;
-  --pg-link-color: #245887;
+  --pg-link-color: #20588a;
   --pg-cite-line: rgba(189, 95, 60, 0.35);
+  --pg-activity-text: #43413f;
+  --pg-activity-muted: #6b655d;
+  --pg-activity-live: #aa5536;
+  --pg-activity-error: #c0392b;
+  --pg-activity-warning: #8f6517;
+  --pg-activity-link: #20588a;
 
   /* ── Workflow canvas ────────────────────────────────────────────────────
      The orchestration editor's semantic set. The neutral ones derive from the
@@ -210,7 +310,6 @@
   --pg-wf-dot: var(--el-fill-color-darker);
   --pg-wf-node-bg: var(--el-bg-color);
   --pg-wf-node-border: var(--el-border-color-lighter);
-  --pg-wf-node-radius: 10px;
   --pg-wf-edge: var(--el-border-color-hover);
   --pg-wf-edge-selected: var(--el-color-primary);
   --pg-wf-connection: var(--el-color-primary);
@@ -237,6 +336,7 @@
   --pg-wf-controls-hover: var(--el-fill-color-light);
 }
 
+
 * {
   box-sizing: border-box;
 }
@@ -253,7 +353,7 @@ body {
     -apple-system, BlinkMacSystemFont, "Segoe UI Variable Display", "Segoe UI", "PingFang SC",
     "PingFang TC", "Hiragino Sans", "Hiragino Sans GB", "Yu Gothic UI", "Malgun Gothic",
     "Microsoft YaHei", "Microsoft JhengHei", sans-serif;
-  font-size: 14px;
+  font-size: 0.875rem;
   color: var(--el-text-color-primary);
   background: var(--el-bg-color-page);
   -webkit-font-smoothing: antialiased;
@@ -296,7 +396,7 @@ html:lang(ko) body {
 ::-webkit-scrollbar-thumb {
   background: transparent;
   border: 3px solid transparent;
-  border-radius: 999px;
+  border-radius: var(--pg-radius-full);
   background-clip: content-box;
   box-shadow: inset 0 0 0 10px var(--pg-scroll-thumb);
 }
@@ -309,109 +409,79 @@ html:lang(ko) body {
   box-shadow: inset 0 0 0 10px var(--pg-scroll-thumb-hover);
 }
 
-/* One focus ring for the whole app, on :focus-visible only — a mouse click must
-   not leave a ring behind, or every button looks selected after being pressed. */
+/* One focus ring for the whole app: 2px of the accent, 2px off the control, on
+   :focus-visible only — a mouse click must not leave a ring behind, or every
+   button looks selected after being pressed.
+
+   A component does not draw its own. The two things it may do are pull the ring
+   inside (outline-offset: -2px) when its container clips, and — for a text
+   field, where the caret already says where focus is — swap it for the field's
+   own border and glow (see .el-input below). Nothing sets outline: none without
+   one of those. */
 :focus-visible {
   outline: 2px solid var(--el-color-primary);
   outline-offset: 2px;
 }
 
-/* Fast hover tooltip, replacing the native title= bubble: the OS tooltip
-   takes over a second to appear and cannot be styled. Usage: class="tip" plus
-   data-tip="…". Binding the attribute to undefined suppresses the tooltip,
-   which is how an open popover keeps its trigger quiet. */
+/* Something that cannot be seen cannot be tabbed to. A control hidden by
+   opacity (a row's hover actions, a collapsed rail) is still in the tab order
+   and takes focus with no ring to show for it; the inert attribute takes the
+   whole subtree out, and this is its fallback paint. */
+[inert] {
+  pointer-events: none;
+  user-select: none;
+}
+
+/* The hover tip in pure CSS: class="tip" plus data-tip="…". It predates the
+   v-tip directive (components/base/tip.ts), which is what new code uses — the
+   directive also opens on keyboard focus without clipping, names icon-only
+   buttons for screen readers and skips the wait between neighbours. This stays
+   for the places not moved over yet, drawn the same way: a dark chip that
+   appears after half a second. */
 .tip {
   position: relative;
 
-  &::before,
-  &::after {
-    position: absolute;
-    left: 50%;
-    z-index: 3000;
-    opacity: 0;
-    pointer-events: none;
-    transition: opacity 0.12s ease;
-  }
-
   &::after {
     content: attr(data-tip);
-    bottom: calc(100% + 8px);
+    position: absolute;
+    left: 50%;
+    bottom: calc(100% + 6px);
+    z-index: var(--pg-z-tip);
     transform: translateX(-50%);
     width: max-content;
     max-width: 280px;
-    padding: 6px 10px;
-    border-radius: 8px;
+    padding: 4px 8px;
+    border-radius: var(--pg-radius-tag);
     background: var(--pg-tooltip-bg);
-    box-shadow: var(--el-box-shadow-light);
     color: var(--pg-tooltip-fg);
     font-family:
       -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB",
       "Microsoft YaHei", sans-serif;
-    font-size: 11px;
+    font-size: var(--pg-font-note);
     font-weight: 400;
-    line-height: 1.45;
+    line-height: var(--pg-line-note);
     text-align: left;
     white-space: normal;
-  }
-
-  &::before {
-    content: "";
-    bottom: calc(100% + 3px);
-    transform: translateX(-50%);
-    border: 5px solid transparent;
-    border-bottom: 0;
-    border-top-color: var(--pg-tooltip-bg);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity var(--pg-dur-fast) var(--pg-ease);
   }
 
   /* The same bubble for controls that sit at the top of the page, where the
      default upward opening would cover the header actions above them. */
   &.tip-down::after {
     bottom: auto;
-    top: calc(100% + 8px);
+    top: calc(100% + 6px);
   }
 
-  &.tip-down::before {
-    bottom: auto;
-    top: calc(100% + 3px);
-    border-bottom: 5px solid transparent;
-    border-top: 0;
-    border-bottom-color: var(--pg-tooltip-bg);
-  }
-
-  &[data-tip]:hover::before,
   &[data-tip]:hover::after {
     opacity: 1;
+    transition-delay: 0.5s;
   }
-}
 
-/* Element's own chrome, brought in line with the tokens above. Scoped styles
-   cannot reach a teleported dialog or dropdown, so the few places where the
-   framework hardcodes its own geometry are corrected here. */
-.el-dropdown__popper,
-.el-popper {
-  --el-popper-border-radius: 10px;
-}
-
-.el-dropdown-menu {
-  padding: 4px;
-
-  .el-dropdown-menu__item {
-    border-radius: 6px;
-    font-size: 13px;
-
-    &:not(.is-disabled):focus {
-      background: var(--el-fill-color-light);
-      color: var(--el-text-color-primary);
-    }
+  &[data-tip]:focus-visible::after {
+    opacity: 1;
   }
-}
-
-.el-message-box {
-  border-radius: var(--pg-radius-card);
-}
-
-.el-button {
-  font-weight: 500;
 }
 
 /* The in-conversation search paint (agent/searchHighlight.ts): the Custom
@@ -470,7 +540,7 @@ html:lang(ko) body {
 
 .vue-flow__controls {
   box-shadow: var(--el-box-shadow-light);
-  border-radius: 8px;
+  border-radius: var(--pg-radius-control);
   overflow: hidden;
 }
 
@@ -489,7 +559,7 @@ html:lang(ko) body {
 
 .vue-flow__minimap {
   background: var(--pg-wf-minimap-bg);
-  border-radius: 8px;
+  border-radius: var(--pg-radius-control);
   overflow: hidden;
   box-shadow: var(--el-box-shadow-light);
 }
@@ -527,7 +597,7 @@ html:lang(ko) body {
   pointer-events: none;
 }
 .vue-flow__edge-text {
-  font-size: 10px;
+  font-size: var(--pg-font-note);
   font-weight: 600;
 }
 .vue-flow__edge.wf-edge-success .vue-flow__edge-text {

@@ -16,6 +16,25 @@ describe("unfinished model runs", () => {
     return stream;
   }
 
+  it.each(["completed", "computer_decision"])("attaches the click outcome only to the matching direct request after %s", end_reason => {
+    const stream = create();
+    stream.apply({ type: "run_start", seq: 1, ts: 1, run_id: "run" });
+    stream.apply({ type: "user_message", seq: 2, ts: 2, run_id: "run", text: "点一下那个图标", message_origin: "person" });
+    const outcome = end_reason === "completed" ? "needs_target" : "failed";
+    stream.apply({ type: "run_end", seq: 3, ts: 3, run_id: "run", end_reason,
+      error: end_reason === "computer_decision" ? "computer_decision/action" : undefined,
+      dive_timing: { run_id: "run", total_ms: 500, steps: [], outcome } });
+    expect(stream.run.value.active).toBe(false);
+    expect(stream.endedRunId.value).toBe("run");
+    expect(stream.messages.value[0].dive_timing?.outcome).toBe(outcome);
+    stream.apply({ type: "run_start", seq: 4, ts: 4, run_id: "next" });
+    stream.apply({ type: "user_message", seq: 5, ts: 5, run_id: "next", text: "你好", message_origin: "person" });
+    stream.apply({ type: "run_end", seq: 6, ts: 6, run_id: "next", end_reason: "completed",
+      dive_timing: { run_id: "run", total_ms: 500, steps: [], outcome: "failed" } });
+    expect(stream.messages.value[0].dive_timing?.outcome).toBe(outcome);
+    expect(stream.messages.value[1].dive_timing).toBeUndefined();
+  });
+
   it("shows an output-limit notice even if the provider returned no error or answer", () => {
     const stream = create();
     stream.apply({ type: "run_start", seq: 1, ts: 1, run_id: "first" });
@@ -37,6 +56,32 @@ describe("unfinished model runs", () => {
     const stream = create();
     stream.apply({ type: "run_end", seq: 1, ts: 1, end_reason: "token_budget", stop_reason: "max_tokens", error: "budget exceeded" });
     expect(stream.streamError.value).toBe("budget exceeded");
+  });
+
+  it("keeps desktop failures distinct in the stream, a restored snapshot and a real provider refusal", () => {
+    const stream = create();
+    const legacy = { end_reason: "transport_error", error: "computer session requires one permitted decision; no action was sent" };
+    stream.apply({ type: "run_end", seq: 1, ts: 1, ...legacy });
+    expect(stream.run.value.end_reason).toBe("computer_decision");
+    expect(stream.streamError.value).toBe(gt("runNotice.reason.computerDecision"));
+    stream.apply(snapshot(2, { active: false, end_reason: "transport_error", error: "computer observation no longer current" }));
+    expect(stream.run.value.end_reason).toBe("computer_control");
+    expect(stream.streamError.value).toBe(gt("runNotice.reason.computerStale"));
+    stream.apply(snapshot(3, { active: false, end_reason: "computer_decision", error: "computer_decision/key_unavailable" }));
+    expect(stream.streamError.value).toBe(gt("runNotice.reason.computerKey"));
+    stream.apply({ type: "run_end", seq: 4, ts: 4, ...legacy, http_status: 429 });
+    expect(stream.run.value.end_reason).toBe("transport_error");
+    expect(stream.run.value.http_status).toBe(429);
+    expect(stream.messages.value).toHaveLength(0);
+  });
+
+  it("does not forward an arbitrary model response into a computer compatibility notice", () => {
+    const stream = create();
+    stream.apply({ type: "run_end", seq: 1, ts: 1, end_reason: "computer_decision", error: "computer_decision/model_tools" });
+    expect(stream.streamError.value).toBe(gt("runNotice.reason.computerModelTools"));
+    stream.apply(snapshot(2, { active: false, end_reason: "computer_decision", error: "computer_decision/model_tools: secret" }));
+    expect(stream.streamError.value).toBe(gt("runNotice.reason.computerModelIncompatible"));
+    expect(stream.run.value.error).toBe("computer_decision/model_incompatible");
   });
 
   it("clears the interruption notice when the user starts a continuation", () => {

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { vTip } from "@/components/base/tip";
 import { computed, ref, useId } from "vue";
 import { useI18n } from "vue-i18n";
 import Chevron from "./Chevron.vue";
@@ -19,7 +20,7 @@ const open = ref(false);
 <template>
   <div class="skill-block" data-testid="skill-message">
     <div class="skill-header">
-      <span class="skill-badge command-token-surface skill" :title="`/skill:${block.name}`">
+      <span class="skill-badge command-token-surface skill" v-tip="`/skill:${block.name}`">
         <span class="command-token-copy">
           <CommandTokenIcon kind="skill" />
           <span class="command-token-type">{{ t('agentView.commands.skillTokenLabel') }}</span>
@@ -65,18 +66,18 @@ const open = ref(false);
   min-height: 32px;
   padding: 5px 6px;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--pg-radius-tag);
   background: transparent;
   color: var(--el-text-color-secondary);
   font: inherit;
-  font-size: 12px;
+  font-size: 0.75rem;
   cursor: pointer;
 }
 .details-toggle:hover { background: var(--el-fill-color-light); color: var(--el-text-color-primary); }
 .details-toggle:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: 1px; }
 .caret { color: inherit; }
-.details { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--el-border-color-lighter); border-radius: 10px; background: var(--el-fill-color-lighter); }
-.location { display: flex; flex-wrap: wrap; gap: 5px 8px; font-size: 12px; line-height: 1.5; }
+.details { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--el-border-color-lighter); border-radius: var(--pg-radius-card); background: var(--el-fill-color-lighter); }
+.location { display: flex; flex-wrap: wrap; gap: 5px 8px; font-size: 0.75rem; line-height: 1.5; }
 .source-label { color: var(--el-text-color-secondary); }
 .location code { min-width: 0; color: var(--el-text-color-regular); overflow-wrap: anywhere; }
 
@@ -86,13 +87,13 @@ const open = ref(false);
   max-height: 320px;
   overflow: auto;
   color: var(--el-text-color-regular);
-  font: 12px/1.55 ui-monospace, monospace;
+  font: 0.75rem/1.55 ui-monospace, monospace;
   white-space: pre-wrap;
 }
 
 .trailing {
   margin-top: 10px;
-  font-size: 14px;
+  font-size: 0.875rem;
   line-height: 1.7;
   white-space: pre-wrap;
   overflow-wrap: anywhere;

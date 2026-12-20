@@ -246,3 +246,19 @@ describe("retained subagent tab identity", () => {
     expect(restored.agentId).toBeUndefined();expect(restored.parentSession).toBeUndefined();
   });
 });
+
+describe("a file opened from a round's card (first-use list #18)", () => {
+  const preview = (extra: Record<string, unknown> = {}) => ({ id: "preview:agents/a/README.md", label: "README.md", kind: "preview" as const, path: "agents/a/README.md", closable: true, ...extra });
+  it("keeps the round on the tab, and shows that round's change again each time it is opened from the card", () => {
+    const opened = openTab([], preview({ round: "u1" }));
+    expect(opened[0]).toMatchObject({ round: "u1" });
+    const again = openTab(opened, preview({ round: "u2" }));
+    expect(again).toHaveLength(1);
+    expect(again[0]).toMatchObject({ round: "u2", roundVersion: 1 });
+    expect(openTab(again, preview({ round: "u2" }))[0]).toMatchObject({ round: "u2", roundVersion: 2 });
+  });
+  it("leaves an open tab as it is when the file is opened from anywhere else", () => {
+    const opened = openTab([], preview({ round: "u1" }));
+    expect(openTab(opened, preview())).toBe(opened);
+  });
+});

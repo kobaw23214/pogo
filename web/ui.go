@@ -2,11 +2,12 @@ package web
 
 import (
 	"embed"
-	"io"
 	"io/fs"
 	"net/http"
 	"path"
+	"regexp"
 	"strings"
+	"sync"
 )
 
 // The built front end is compiled into the binary, so `pogo -web` needs nothing
@@ -27,22 +28,44 @@ var uiFS embed.FS
 // placeholderMarker appears in the committed stand-in index.html only.
 const placeholderMarker = "pogo-ui-not-built"
 
-func uiRoot() (fs.FS, bool) {
+// embeddedUI is the build as compiled into this binary, or nil when the tree
+// holds only the placeholder. The embedded files cannot change while the
+// process runs, so the answer is worked out once.
+var embeddedUI = sync.OnceValue(func() *staticFiles {
 	sub, err := fs.Sub(uiFS, "ui/dist")
 	if err != nil {
-		return nil, false
+		return nil
 	}
 	index, err := fs.ReadFile(sub, "index.html")
-	if err != nil {
-		return nil, false
+	if err != nil || strings.Contains(string(index), placeholderMarker) {
+		return nil
 	}
-	return sub, !strings.Contains(string(index), placeholderMarker)
+	return newStaticFiles(sub)
+})
+
+// Keep the optional workflow path in sync with studioRoutes.ts. Malformed
+// paths, Studio management pages and the retired platform routes stay closed.
+var publishedAgentPage = regexp.MustCompile(`^/a/[a-zA-Z0-9_-]+/?$`)
+var publishedWorkflowPage = regexp.MustCompile(`^/a/[a-zA-Z0-9_-]{1,160}/workflows(/[a-zA-Z0-9_-]{1,160})?/?$`)
+
+// Only explicit embeds of published Agent pages and the delegated mount
+// may appear in a frame on another site.
+func frameableAppPage(r *http.Request) bool {
+	if r.URL.Path == "/embed/" {
+		return true
+	}
+	return r.URL.Query().Get("embed") == "1" &&
+		(publishedAgentPage.MatchString(r.URL.Path) || publishedWorkflowPage.MatchString(r.URL.Path))
 }
 
 // handleUI serves the built app, falling back to index.html for any path the
 // bundle does not contain. There is no router in the app yet, but the fallback
 // costs nothing and stops a stray URL from returning a bare 404.
 func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, diveSpeechPrefix) {
+		serveDiveSpeech(w, r, "/opt/pogo-dive-asr")
+		return
+	}
 	// Retired platform routes must not fall through to the SPA or dev proxy.
 	// Agent chat embedding and Agent-private workflow routes remain separate.
 	for _, prefix := range []string{"/manage/workflows", "/embed/workflows", "/api/manage/workflows", "/api/workflows", "/api/workflow-embed"} {
@@ -50,6 +73,14 @@ func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
+	}
+	// Another site cannot put a page of the app, signed in, under its own and
+	// steer clicks into it: the app frames its own pages (the browser pane,
+	// previews), nothing else does. A published Agent's embed and the /embed/
+	// mount are the exceptions, made for that.
+	if !frameableAppPage(r) {
+		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+		w.Header().Set("Content-Security-Policy", "frame-ancestors 'self'")
 	}
 	// "/" is the home address: the client route table maps it to the manage
 	// surface (我的 Agents), same view as /manage. Any ?token= query rides on
@@ -60,8 +91,8 @@ func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	root, built := uiRoot()
-	if !built {
+	ui := embeddedUI()
+	if ui == nil {
 		s.handleAPIListing(w, r)
 		return
 	}
@@ -70,8 +101,11 @@ func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = "index.html"
 	}
-	f, err := root.Open(name)
-	if err != nil {
+	if ui.isDir(name) {
+		http.Error(w, "ui not available", http.StatusNotFound)
+		return
+	}
+	if !ui.has(name) {
 		// A missing bundle asset is not a route: answering index.html here
 		// sends HTML where a module was asked for, and the browser reports
 		// "failed to fetch dynamically imported module" for a request the
@@ -84,30 +118,6 @@ func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 		}
 		// Unknown path: hand back the app shell rather than a 404.
 		name = "index.html"
-		if f, err = root.Open(name); err != nil {
-			http.Error(w, "ui not available", http.StatusNotFound)
-			return
-		}
 	}
-	defer f.Close()
-
-	st, err := f.Stat()
-	if err != nil || st.IsDir() {
-		http.Error(w, "ui not available", http.StatusNotFound)
-		return
-	}
-	// Hashed asset names make them safe to cache hard; index.html must not be.
-	if strings.HasPrefix(name, "assets/") {
-		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-	} else {
-		w.Header().Set("Cache-Control", "no-cache")
-	}
-	// Files from an embed.FS are seekable, which is what lets ServeContent handle
-	// range requests and content types for us.
-	rs, ok := f.(io.ReadSeeker)
-	if !ok {
-		http.Error(w, "ui not available", http.StatusInternalServerError)
-		return
-	}
-	http.ServeContent(w, r, name, st.ModTime(), rs)
+	ui.serve(w, r, name)
 }

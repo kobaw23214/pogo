@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { effectScope, nextTick, reactive } from "vue";
 import type { WebServiceGrant, WebServiceRecord } from "@/api/webServices";
-const host = vi.hoisted(() => ({ status: vi.fn(), open: vi.fn(), revoke: vi.fn() }));
+const host = vi.hoisted(() => ({ status: vi.fn(), open: vi.fn(), revoke: vi.fn(), unit: vi.fn(), openUnit: vi.fn() }));
 vi.mock("@/api/client", () => ({ api: { webService: host.status, openWebService: host.open, revokeWebService: host.revoke } }));
+vi.mock("@/api/webUnits", async original => ({ ...await original<object>(), webUnitsApi: { get: host.unit, open: host.openUnit } }));
 vi.mock("@/i18n", () => ({ gt: (key: string) => key }));
 import { useWebServicePreview } from "./useWebServicePreview";
+import { aUnit } from "@/components/web-services/testing";
 const scopes: ReturnType<typeof effectScope>[] = [];
 const record = (id = "ws_first", generation = 1): WebServiceRecord => ({ service_id: id, generation, revision: generation, state: "ready", name: id, slot_name: id, lease_id: `lease_${id}`, profile: "python-web", project_root: "app", lease_expires_at: new Date(Date.now() + 7200000).toISOString() });
 const grant = (id = "grant_one", service = "ws_first", generation = 1): WebServiceGrant => ({ service_id: service, generation, grant_id: id, preview_url: `http://${"a".repeat(48)}.preview.localhost:12345/`, grant_expires_at: record().lease_expires_at, lease_expires_at: record().lease_expires_at, browser_url: null, limitations: [] });
@@ -260,5 +262,50 @@ describe("managed website lifecycle views", () => {
     host.status.mockResolvedValue(ending); host.open.mockResolvedValue({ ...grant(), lease_expires_at: ending.lease_expires_at, grant_expires_at: ending.lease_expires_at });
     const { p } = mount(); await flush(); await p.open(); vi.setSystemTime(Date.now() + 61000); await p.refresh();
     expect(p.grant.value).toBeNull(); expect(p.issue.value).toBe("webServices.previewExpired");
+  });
+});
+describe("a standing service's page", () => {
+  const unit = (extra: Parameters<typeof aUnit>[0] = {}) => aUnit({ service_id: "ws_first", generation: 1, ...extra });
+  function mountUnit(openRequest?: number) {
+    const scope = effectScope(); scopes.push(scope);
+    const context = reactive({ sessionId: "", serviceId: "", unitId: "unit-1" as string | undefined, active: true, openRequest });
+    // The pane's context is built anew each time it is read.
+    return { p: scope.run(() => useWebServicePreview(() => ({ ...context })))!, context };
+  }
+  // A standing service's grant does not end with a lease of hours.
+  const standingGrant = (extra: Partial<WebServiceGrant> = {}): WebServiceGrant => ({ ...grant(), grant_expires_at: "2999-01-01T00:00:00Z", lease_expires_at: "2999-01-01T00:00:00Z", ...extra });
+  beforeEach(() => { host.unit.mockReset().mockResolvedValue(unit()); host.openUnit.mockReset().mockResolvedValue(standingGrant()); });
+  it("is asked for and opened by the service's own ID, whatever the conversation", async () => {
+    const { p, context } = mountUnit(1); await flush();
+    expect(host.unit).toHaveBeenCalledWith("unit-1"); expect(host.openUnit).toHaveBeenCalledExactlyOnceWith("unit-1");
+    expect(p.issue.value).toBe(""); expect(p.grant.value?.preview_url).toBe(standingGrant().preview_url); expect(p.record.value).toMatchObject({ service_id: "ws_first", name: "Orders", state: "ready" });
+    expect(host.status).not.toHaveBeenCalled(); expect(host.open).not.toHaveBeenCalled();
+    // Out of sight and back: what is open stays open.
+    context.active = false; await flush(); context.active = true; await flush(); expect(p.grant.value).not.toBeNull(); expect(host.openUnit).toHaveBeenCalledOnce();
+  });
+  it("is not there to open before its first start", async () => {
+    host.unit.mockResolvedValue(unit({ service_id: "", state: "stopped", running: false, generation: 0, current_version: 0 }));
+    const { p } = mountUnit(1); await flush();
+    expect(p.record.value).toBeNull(); expect(p.issue.value).toBe("webServices.previewUnavailable"); expect(host.openUnit).not.toHaveBeenCalled();
+    host.unit.mockResolvedValue(unit()); await p.refresh(); await p.open(); expect(p.grant.value).not.toBeNull(); expect(p.issue.value).toBe("");
+  });
+  it("is told to be under way while the service is still getting ready", async () => {
+    host.openUnit.mockResolvedValueOnce({ ...record(), operation_id: "op_server", operation_status: "running", accepted: true });
+    const { p } = mountUnit(1); await flush();
+    expect(p.grant.value).toBeNull(); expect(p.issue.value).toBe("webServices.previewPending");
+    await p.open(); expect(p.grant.value).not.toBeNull(); expect(p.issue.value).toBe("");
+  });
+  it("is another service's once the tab is, and nothing of the one before stays", async () => {
+    const late = deferred<WebServiceGrant>(); host.openUnit.mockReturnValueOnce(late.promise);
+    const { p, context } = mountUnit(1); await flush();
+    host.unit.mockResolvedValue(unit({ id: "unit-2", service_id: "ws_second", name: "另一个" })); context.unitId = "unit-2"; await flush();
+    late.resolve(standingGrant()); await flush();
+    expect(p.grant.value).toBeNull(); expect(p.record.value?.name).toBe("另一个");
+  });
+  it("is gone with the service", async () => {
+    const { p } = mountUnit(1); await flush();
+    host.unit.mockRejectedValue(Object.assign(new Error("gone"), { status: 404, code: "NOT_FOUND" })); await p.refresh();
+    expect(p.grant.value).toBeNull(); expect(p.record.value).toBeNull(); expect(p.issue.value).toBe("webServices.notFound");
+    const calls = host.unit.mock.calls.length; await vi.advanceTimersByTimeAsync(60_000); expect(host.unit.mock.calls.length).toBe(calls);
   });
 });

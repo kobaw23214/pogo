@@ -1,5 +1,5 @@
 // Import mapping for the MCP sheet's "import JSON" dialog (the UI lives in
-// SettingsDialog.vue). Pure functions with no Vue imports, so the mapping
+// settings/McpConnectionDialog.vue). Pure functions with no Vue imports, so the mapping
 // rules are unit-testable — see mcpImport.test.ts.
 //
 // The importer is the door for foreign data, not the file format itself, so

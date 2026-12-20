@@ -40,6 +40,12 @@ type InboxItem struct {
 	RunID       string             `json:"run_id,omitempty"`
 	MessageID   string             `json:"message_id,omitempty"`
 	Note        string             `json:"note,omitempty"`
+	// Author is who sent the message in a group conversation. Only the
+	// author (or the room's owner) may edit, withdraw or steer it.
+	Author *llm.Author `json:"author,omitempty"`
+	// FromPage identifies a browser submission, so host-generated work and
+	// older receipts without origin keep their original delivery behavior.
+	FromPage bool `json:"from_page,omitempty"`
 }
 
 type inboxFile struct {
@@ -209,6 +215,16 @@ func inboxPartsDigest(text, mode, layout string, parts []MessageInputPart) strin
 }
 
 func (s *Session) ReceiveParts(id, text string, parts []MessageInputPart, layout, mode, expectedRun string) (InboxItem, error) {
+	return s.receiveParts(nil, id, text, parts, layout, mode, expectedRun, false)
+}
+
+// ReceivePartsAs is ReceiveParts for a group conversation, where the queued
+// message keeps its author through queueing, steering and delivery.
+func (s *Session) ReceivePartsAs(author *llm.Author, id, text string, parts []MessageInputPart, layout, mode, expectedRun string) (InboxItem, error) {
+	return s.receiveParts(author, id, text, parts, layout, mode, expectedRun, true)
+}
+
+func (s *Session) receiveParts(author *llm.Author, id, text string, parts []MessageInputPart, layout, mode, expectedRun string, fromPage bool) (InboxItem, error) {
 	var err error
 	parts, err = canonicalMCPInput(text, nil, parts, layout)
 	if err != nil {
@@ -243,6 +259,10 @@ func (s *Session) ReceiveParts(id, text string, parts []MessageInputPart, layout
 		}
 		return item, nil
 	}
+	if mode == "steer" && s.active != nil && s.active.computer != nil {
+		s.mu.Unlock()
+		return InboxItem{}, errInboxConflict
+	}
 	if err := s.validateInputFiles(parts); err != nil {
 		s.mu.Unlock()
 		return InboxItem{}, fmt.Errorf("%w: %v", errInboxInvalid, err)
@@ -257,7 +277,7 @@ func (s *Session) ReceiveParts(id, text string, parts []MessageInputPart, layout
 		s.mu.Unlock()
 		return InboxItem{}, errors.New("待处理消息过多，请先处理或撤回已有消息")
 	}
-	item := InboxItem{ID: id, Text: text, Parts: inputref.Clone(parts), InputLayout: layout, Mode: mode, Status: "queued", Revision: 1, CreatedAt: nowMS(), UpdatedAt: nowMS()}
+	item := InboxItem{ID: id, Text: text, Parts: inputref.Clone(parts), InputLayout: layout, Mode: mode, Status: "queued", Revision: 1, CreatedAt: nowMS(), UpdatedAt: nowMS(), Author: author.Clone(), FromPage: fromPage}
 	s.inbox = append(s.inbox, item)
 	s.inboxHashes[id] = digest
 	if err := s.saveInboxLocked(); err != nil {
@@ -344,6 +364,10 @@ func (s *Session) EditParts(id, text string, parts []MessageInputPart, layout st
 
 func (s *Session) activateInput(id string, revision int, expectedRun string, queuedOnly bool) (InboxItem, error) {
 	s.mu.Lock()
+	if s.active != nil && s.active.computer != nil {
+		s.mu.Unlock()
+		return InboxItem{}, errInboxConflict
+	}
 	if err := s.loadInboxLocked(); err != nil {
 		s.mu.Unlock()
 		return InboxItem{}, err
@@ -393,7 +417,7 @@ func (s *Session) activateInput(id string, revision int, expectedRun string, que
 	// An ordinary /messages request may have occupied the idle slot while we
 	// released the lock. No active-run content was prepared in that case; let
 	// the durable receipt be retried instead of delivering an empty message.
-	if !hadActive && s.active != nil {
+	if s.active != nil && (!hadActive || s.active.computer != nil) {
 		s.mu.Unlock()
 		return InboxItem{}, errInboxConflict
 	}
@@ -423,10 +447,32 @@ func (s *Session) activateInput(id string, revision int, expectedRun string, que
 		return InboxItem{}, err
 	}
 	s.publishInboxLocked(item)
+	var pageText *string
+	if item.FromPage {
+		text := webServiceInputText(item.Text, item.Parts)
+		pageText = &text
+	}
 	if s.active != nil {
-		m := llm.Message{Role: llm.RoleUser, Content: content, InputLayout: item.InputLayout}
-		s.images = append(s.images, handles...)
+		m := llm.Message{Role: llm.RoleUser, Content: content, InputLayout: item.InputLayout, Author: item.Author.Clone()}
+		if item.FromPage {
+			sentByPerson(&m)
+		}
+		if pageText != nil && s.active.pageText != nil {
+			m.RequestSuffix = s.webServiceInputSuffix(*pageText)
+		}
+		// In a group conversation a message pushed into a running task brings
+		// along what members said since the model last looked, as a run's
+		// opening request does: "do it the way bob just said" needs bob's line.
+		// Shared images are only named by path here: a message joining a
+		// run under way does not go through the describe step.
+		var roomImages []tools.ImageHandle
+		m.Content, m.RoomThrough, roomImages = s.withRoomEvents(m.Content, false)
+		s.images = append(append(s.images, handles...), roomImages...)
 		m.InboxID, m.RunID, m.Steering = item.ID, s.active.id, true
+		if item.Author != nil {
+			// In a group conversation whoever steers a run takes it over.
+			s.driver = item.Author.Clone()
+		}
 		wasArmed := s.Browser().Armed()
 		if armBrowser {
 			s.Browser().Arm()
@@ -436,6 +482,15 @@ func (s *Session) activateInput(id string, revision int, expectedRun string, que
 			s.active.steering = append(s.active.steering, m)
 		} else {
 			accepted = s.agent.SteerMessage(m)
+		}
+		if accepted {
+			// A person steered into the run: if a background command's
+			// result started it, it has someone in it now (gate.go).
+			s.gate.RunUnattended(false)
+			// Only now is the chat certain to reach the model; a message that
+			// falls back to the queue shows it again when it starts a run.
+			s.markRoomShown(m.RoomThrough)
+			s.audit(RoomAuditEntry{Kind: roomAuditSteer, Actor: authorName(item.Author), RunID: s.active.id, Detail: auditLine(item.Text, roomAuditExcerpt)})
 		}
 		if !accepted {
 			if armBrowser && !wasArmed {
@@ -456,18 +511,18 @@ func (s *Session) activateInput(id string, revision int, expectedRun string, que
 	}
 	// Reserve the idle slot before releasing the receipt lock. Two simultaneous
 	// sends must not start the second accepted item before the first.
-	s.inboxStarting = id
+	s.setInboxStartingLocked(id)
 	s.mu.Unlock()
-	_, err := s.startOrderedInput(item.Text, nil, item.Parts, item.InputLayout, "", mcpobserve.Metadata{}, id)
+	_, err := s.startOrderedInput(item.Text, nil, item.Parts, item.InputLayout, "", mcpobserve.Metadata{}, id, func(run *activeRun) { run.pageText = pageText })
 	if err != nil {
 		s.mu.Lock()
 		if s.inboxStarting == id {
-			s.inboxStarting = ""
+			s.setInboxStartingLocked("")
 		}
 		if i := s.inboxIndexLocked(id); i >= 0 && s.inbox[i].Status == "steering" {
 			item = s.inbox[i]
 			item.Status = "queued"
-			item.Note = "尚未开始执行，请点击发送重试。"
+			item.Note = inboxStartFailureNote(err)
 			item.Revision++
 			item.UpdatedAt = nowMS()
 			s.inbox[i] = item
@@ -566,6 +621,39 @@ func (s *Session) reconcileInboxLocked(messages []llm.Message, note string) {
 	}
 }
 
+// inboxStartFailureNote tells the sender why an accepted message did not start.
+// POST /messages already returns this error to the same caller; a queued
+// message used to drop it, which left a retry button and no way to learn that
+// retrying could never succeed (a configuration error, for example).
+func inboxStartFailureNote(err error) string {
+	const prefix, suffix, maxReason = "尚未开始执行", "请点击发送重试。", 300
+	if err == nil {
+		return prefix + "，" + suffix
+	}
+	reason := []rune(strings.TrimSpace(err.Error()))
+	if len(reason) == 0 {
+		return prefix + "，" + suffix
+	}
+	if len(reason) > maxReason {
+		reason = append(reason[:maxReason], '…')
+	}
+	return prefix + "：" + string(reason) + "。" + suffix
+}
+
+// inputWaitingBehindRun reports a message the user has queued for after the run
+// in progress: what startNextQueuedInput takes up when the run ends. The loop
+// asks before it spends a round on the completion audit (agent.Config.InputWaiting).
+func (s *Session) inputWaitingBehindRun() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, item := range s.inbox {
+		if item.Status == "queued" && item.Mode == "queued" {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Session) startNextQueuedInput() {
 	s.mu.Lock()
 	if s.closing || s.compacting || s.active != nil || s.inboxStarting != "" || s.inboxErr != nil {
@@ -589,6 +677,10 @@ func (s *Session) startNextQueuedInput() {
 func (s *Session) holdQueuedInputs(note string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.holdQueuedInputsLocked(note)
+}
+
+func (s *Session) holdQueuedInputsLocked(note string) {
 	changed := false
 	for i := range s.inbox {
 		if s.inbox[i].Status == "queued" && s.inbox[i].Mode == "queued" {
@@ -609,7 +701,7 @@ func (s *Session) holdQueuedInputs(note string) {
 
 func (s *Session) cancelStartingInputLocked() bool {
 	id := s.inboxStarting
-	s.inboxStarting = ""
+	s.setInboxStartingLocked("")
 	changed := false
 	for i := range s.inbox {
 		if s.inbox[i].ID == id || s.inbox[i].Status == "queued" {

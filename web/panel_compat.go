@@ -301,7 +301,7 @@ func adaptPanelCookies(res *http.Response, m panelURLMapper) error {
 		if err != nil {
 			return panelUnsupported("The upstream returned an invalid cookie.")
 		}
-		if c.Name == sessionCookie || strings.HasPrefix(c.Name, "__Host-") || strings.HasPrefix(c.Name, "__Host-Http-") {
+		if c.Name == sessionCookie || c.Name == panelGrantCookie || strings.HasPrefix(c.Name, "__Host-") || strings.HasPrefix(c.Name, "__Host-Http-") {
 			return panelUnsupported("This login cookie requires an independent site origin. Use original forwarding or a real browser.")
 		}
 		if c.Domain != "" {

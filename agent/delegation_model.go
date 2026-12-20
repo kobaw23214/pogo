@@ -14,12 +14,16 @@ func (a *Agent) SetDelegationParentModel(model string) error {
 	if a.running {
 		return fmt.Errorf("cannot change delegation model during an active run")
 	}
+	a.setDelegationParentModel(model)
+	return nil
+}
+
+func (a *Agent) setDelegationParentModel(model string) {
 	tool, ok := a.registry.Get("subagent")
 	if !ok {
-		return nil
+		return
 	}
 	if child, ok := tool.(*tools.Subagent); ok {
 		child.SetParentModel(model)
 	}
-	return nil
 }

@@ -1,16 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import type { PlatformCapabilities, PlatformSkill } from './platformTypes';
-import { boundNativeSkills, boundSkillState, canToggleNativeTool, defaultNativeTools, linkedNativeTools, setSkillToolBinding, toggleSkillToolBinding } from './skillToolBindings';
+import { boundNativeSkills, boundSkillState, canToggleNativeTool, defaultNativeTools, inheritedNativeTools, linkedNativeTools, setSkillToolBinding, toggleSkillToolBinding } from './skillToolBindings';
 import { buildAgentInput, emptyStarters, initialCapabilities, initialCreateSkills, type AgentFormState } from './studioPresentation';
 import { starterGenerationInput } from './starterGeneration';
 
 const workflow: PlatformSkill = { id: 'embedded-flow', name: 'agent-workflows', source: 'embedded', builtin: true, builtin_required: false, description: '流程', hidden: false, tool_count: 0, native_tools: ['agent_workflow_read', 'agent_workflow_edit', 'agent_workflow_run', 'agent_workflow_enable'] };
-const background: PlatformSkill = { id: 'embedded-background', name: 'background-tasks', source: 'embedded', builtin: true, builtin_required: false, description: '后台', hidden: false, tool_count: 0, native_tools: ['background_task'], legacy_native_tools: ['watch', 'watch_test'] };
+const legacyBackground: PlatformSkill = { id: 'embedded-background', name: 'background-tasks', source: 'embedded', builtin: true, builtin_required: false, description: '后台', hidden: false, tool_count: 0, native_tools: ['background_task'], legacy_native_tools: ['watch', 'watch_test'] };
 const office: PlatformSkill = { id: 'embedded-office', name: 'office', source: 'embedded', builtin: true, builtin_required: true, description: '文档', hidden: false, tool_count: 1 };
-const catalog: PlatformCapabilities = { skills: [workflow, background, office], mcp_servers: [], builtin_tools: [
+const catalog: PlatformCapabilities = { skills: [workflow, office], mcp_servers: [], builtin_tools: [
   { name: 'read', description: '读取', protected: true }, { name: 'write', description: '写入' }, { name: 'shortcut_delete', description: '删除' },
   ...workflow.native_tools!.map(name => ({ name, description: '内部流程', skill_binding: workflow.name })),
-  { name: 'background_task', description: '后台任务', skill_binding: background.name },
 ] };
 
 describe('trusted Skill and native tool selection', () => {
@@ -19,6 +18,14 @@ describe('trusted Skill and native tool selection', () => {
     expect(skills).toEqual([office.id]);
     expect(defaultNativeTools(catalog, skills)).toEqual(['read', 'write', 'shortcut_delete']);
     expect(defaultNativeTools(catalog, [...skills, workflow.id])).toEqual(['read', 'write', 'shortcut_delete', ...workflow.native_tools!]);
+  });
+
+  it('leaves an opt-in tool unchecked for new drafts and out of an inherited selection', () => {
+    const withFetch: PlatformCapabilities = { ...catalog, builtin_tools: [...catalog.builtin_tools!, { name: 'web_fetch', description: '抓取', read_only: true, opt_in: true }] };
+    expect(defaultNativeTools(withFetch, initialCreateSkills(withFetch))).not.toContain('web_fetch');
+    expect(inheritedNativeTools(withFetch)).not.toContain('web_fetch');
+    expect(initialCapabilities({ model: 'model', mcp_servers: [] }, withFetch).tools).not.toContain('web_fetch');
+    expect(initialCapabilities({ model: 'model', mcp_servers: [], tools: ['read', 'web_fetch'] }, withFetch).tools).toContain('web_fetch');
   });
 
   it('does not let a custom same-name Skill establish native bindings', () => {
@@ -49,33 +56,26 @@ describe('trusted Skill and native tool selection', () => {
     expect(old.tools).toEqual(['read', 'write', 'agent_workflow_read']);
   });
 
-  it('keeps legacy watch-only permission until explicit adoption and never treats it as full background permission', () => {
-    const old = { skills: [background.id], tools: ['read', 'watch_test', 'shortcut_delete'] };
-    expect(linkedNativeTools(old, catalog)).toEqual(old.tools);
-    expect(boundSkillState(background, old)).toMatchObject({ mixed: true, granted: [], legacy: ['watch_test'] });
-    expect(toggleSkillToolBinding(old, background).tools).toEqual(['read', 'shortcut_delete', 'background_task']);
-    expect(setSkillToolBinding(old, background, false).tools).toEqual(['read', 'shortcut_delete']);
+  it('keeps Bash opt-out when opening an old Agent with scheduler permissions', () => {
+    const current = { ...catalog, builtin_tools: [...catalog.builtin_tools!, { name: 'bash', description: 'Bash' }] };
+    const opened = initialCapabilities({ model: 'model', skills: [legacyBackground.id], tools: ['read', 'watch_test', 'background_task'] }, current);
+    expect(linkedNativeTools(opened, current)).not.toContain('bash');
+    expect(inheritedNativeTools(current)).not.toContain('background_task');
+    expect(boundNativeSkills(current)).toEqual([workflow]);
   });
 
-  it('materializes hidden compatibility grants for old nil inheritance before ordinary edits', () => {
-    const opened = initialCapabilities({ model: 'model' }, catalog);
-    expect(opened.toolsInherited).toBe(true);
-    expect(opened.tools).toContain('background_task');
-    expect(opened.tools).toContain('watch');
-    expect(opened.tools).toContain('watch_test');
-    const withoutWrite = { ...opened, tools: opened.tools.filter(name => name !== 'write'), toolsInherited: false };
-    expect(linkedNativeTools(withoutWrite, catalog)).toEqual(withoutWrite.tools);
-    expect(withoutWrite.tools).toEqual(expect.arrayContaining(['watch', 'watch_test', 'background_task']));
-    const adopted = setSkillToolBinding(withoutWrite, background, true);
-    expect(adopted.tools).toContain('background_task');
-    expect(adopted.tools).not.toContain('watch');
-    expect(adopted.tools).not.toContain('watch_test');
+  it('respects legacy metadata when connected to an older host', () => {
+    const oldCatalog = { ...catalog, skills: [...catalog.skills, legacyBackground] };
+    const old = { skills: [legacyBackground.id], tools: ['read', 'watch_test'] };
+    expect(linkedNativeTools(old, oldCatalog)).toEqual(old.tools);
+    expect(boundSkillState(legacyBackground, old)).toMatchObject({ mixed: true, granted: [], legacy: ['watch_test'] });
+    expect(setSkillToolBinding(old, legacyBackground, false).tools).toEqual(['read']);
   });
 
-  it('normalizes only managed groups while preserving other independent and legacy rights', () => {
-    const selection = { skills: [workflow.id], tools: ['read', 'write', 'background_task'], skillToolBindings: [workflow.name] };
-    expect(linkedNativeTools(selection, catalog)).toEqual(['read', 'write', 'background_task', ...workflow.native_tools!]);
-    expect(linkedNativeTools({ ...selection, skills: [], skillToolBindings: [workflow.name, background.name] }, catalog)).toEqual(['read', 'write']);
+  it('normalizes only managed groups while preserving independent tools', () => {
+    const selection = { skills: [workflow.id], tools: ['read', 'write', 'bash'], skillToolBindings: [workflow.name] };
+    expect(linkedNativeTools(selection, catalog)).toEqual(['read', 'write', 'bash', ...workflow.native_tools!]);
+    expect(linkedNativeTools({ ...selection, skills: [] }, catalog)).toEqual(['read', 'write', 'bash']);
   });
 
   it('locks linked and core tools but leaves general tools independently configurable', () => {

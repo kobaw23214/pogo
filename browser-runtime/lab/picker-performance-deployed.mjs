@@ -1,5 +1,6 @@
 // Actual Studio -> Go -> Docker picker latency and read-only correctness.
 // The test owns every fixture, Agent, session and UI-only browser it creates.
+import { readAgentDeleteKey } from '../../scripts/agent-delete-key.cjs';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import {readFile, writeFile, mkdir} from 'node:fs/promises';
@@ -14,12 +15,13 @@ assert.ok(configFile && output && process.argv.length === 4, 'PRIVATE_CONFIG NEW
 const cfg = JSON.parse(await readFile(configFile, 'utf8'));
 assert.match(cfg.appURL, /^http:\/\/(?:127\.0\.0\.1|localhost):[0-9]+$/);
 const mode = cfg.pickerMode === 'baseline' ? 'baseline' : 'optimized';
+const deleteKey = readAgentDeleteKey();
 await mkdir(output, {mode: 0o700});
 const report = {kind:'actual-docker-picker-performance',mode,passed:false,checks:[],requests:{preview:0,pick:0,frame:0,input:0},
   scope:'Owned static fixture with 10000 extra DOM elements, open Shadow DOM and a cross-origin iframe. Trusted synthetic pointer in a headless Studio client; pointer event to correct outline at requestAnimationFrame, not physical input-to-photon.'};
 const headers={Authorization:'Bearer '+cfg.token,Origin:cfg.appURL,...(cfg.releaseToken?{'X-Pogo-Release':cfg.releaseToken}:{})};
 const api=async(route,body,method=body===undefined?'GET':'POST')=>{
-  const r=await fetch(cfg.appURL+route,{method,headers:{...headers,...(body===undefined?{}:{'Content-Type':'application/json'})},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(30000)});
+  const r=await fetch(cfg.appURL+route,{method,redirect:body?.credential?'error':'follow',headers:{...headers,...(body===undefined?{}:{'Content-Type':'application/json'})},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(30000)});
   assert.ok(r.ok,`${method} ${route}: HTTP ${r.status}`);return r.status===204?null:r.json();
 };
 const check=(label,yes)=>{assert.ok(yes,label);report.checks.push(label);};
@@ -118,7 +120,7 @@ try {
 finally{
   report.failures=failures;report.request_duration_ms=requestDurations;await browser?.close();
   if(session)try{await api(`/api/sessions/${session.id}`,undefined,'DELETE');report.session_cleaned=true;}catch{report.session_cleaned=false;report.passed=false;}
-  if(agent)try{await api(`/api/manage/agents/${agent.id}`,undefined,'DELETE');report.agent_cleaned=true;}catch{report.agent_cleaned=false;report.passed=false;}
+  if(agent)try{await api(`/api/manage/agents/${agent.id}`,{credential:deleteKey},'DELETE');report.agent_cleaned=true;}catch{report.agent_cleaned=false;report.passed=false;}
   await close(fixture);await close(childFixture);
   await writeFile(path.join(output,'summary.json'),JSON.stringify(report,null,2)+'\n',{mode:0o600});
 }

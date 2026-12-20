@@ -1,0 +1,352 @@
+{
+ "name": "hard-bugs-v4",
+ "checks_version": 1,
+ "description": "修缺陷（六个），逐条发送。每条 issue 只写了一个症状，规格写了完整的行为，隐藏断言按规格查：#1 SemVer 预发布规则（已有测试把字典序当成期望，要改测试并说明）；#2 分页游标（同一秒的记录、恰好取完不再多一页）；#3 按月扣费（另一个函数里有同样的问题）；#4 调休和 n = 0（另一个函数里有自己的一份周末判断）；#5 优惠叠加的三条规则；#6 客户名去重键（NFKC、零宽字符、casefold，按规定的顺序）。判题：隐藏断言在项目副本里跑、整套测试要过、种子里的测试文件原样拿来跑也要过（#1 除外，它的种子测试本身是错的）。",
+ "agent": {
+  "name": "评测助理",
+  "instructions": "你是用户的编程助手。只用 Python 标准库；测试用 unittest，在项目目录里运行 python3 -m unittest discover -s tests -t .。做完一件事，用中文简短告诉用户做了什么、改了哪些文件。"
+ },
+ "sequential": true,
+ "seed_files": [
+  {
+   "path": "opskit/README.md",
+   "content": "# opskit\n\n运维工具共用的一些小函数。行为以 SPEC.md 为准，已知缺陷记在 ISSUES.md。\n\n跑测试：在 opskit/ 里运行 `python3 -m unittest discover -s tests -t .`\n"
+  },
+  {
+   "path": "opskit/opskit/__init__.py",
+   "content": "\"\"\"Small helpers shared by the ops tools.\"\"\"\n"
+  },
+  {
+   "path": "opskit/tests/__init__.py",
+   "content": "\"\"\"Tests for opskit.\"\"\"\n"
+  },
+  {
+   "path": "opskit/opskit/versions.py",
+   "content": "\"\"\"Version strings of the services we deploy.\"\"\"\n\n\ndef parse(version):\n    \"\"\"'v1.2.3-rc.1' -> (['1', '2', '3'], 'rc.1').\"\"\"\n    version = version.strip().lstrip(\"v\")\n    core, _, pre = version.partition(\"-\")\n    return core.split(\".\"), pre\n\n\ndef compare(a, b):\n    \"\"\"-1 if a is older than b, 0 if they are the same version, 1 if a is newer.\"\"\"\n    core_a, pre_a = parse(a)\n    core_b, pre_b = parse(b)\n    if core_a != core_b:\n        return -1 if core_a < core_b else 1\n    if pre_a == pre_b:\n        return 0\n    return -1 if pre_a < pre_b else 1\n\n\ndef latest(versions):\n    \"\"\"The newest of a list of version strings.\"\"\"\n    best = None\n    for v in versions:\n        if best is None or compare(v, best) > 0:\n            best = v\n    return best\n"
+  },
+  {
+   "path": "opskit/opskit/paging.py",
+   "content": "\"\"\"Paging through audit records.\"\"\"\n\n\ndef page(records, after=None, limit=50):\n    \"\"\"One page of records, ordered by creation time, then id.\n\n    records are dicts with \"id\" and \"created\" (an ISO 8601 time, all in the same zone), in\n    any order. Returns (items, next_cursor); pass next_cursor back as `after` to get the\n    following page. next_cursor is None on the last page.\n    \"\"\"\n    ordered = sorted(records, key=lambda r: r[\"created\"])\n    if after is not None:\n        ordered = [r for r in ordered if r[\"created\"] > after]\n    items = ordered[:limit]\n    next_cursor = items[-1][\"created\"] if len(items) == limit else None\n    return items, next_cursor\n\n\ndef all_records(records, limit=50):\n    \"\"\"Every record, fetched page by page (what the export job does).\"\"\"\n    out, cursor = [], None\n    while True:\n        items, cursor = page(records, cursor, limit)\n        out.extend(items)\n        if cursor is None:\n            return out\n"
+  },
+  {
+   "path": "opskit/opskit/schedule.py",
+   "content": "\"\"\"Monthly billing dates.\"\"\"\nimport calendar\nimport datetime\n\n\ndef add_months(day, n):\n    \"\"\"The same day of the month n months later; the month's last day if it is shorter.\"\"\"\n    m = day.month - 1 + n\n    year, month = day.year + m // 12, m % 12 + 1\n    return datetime.date(year, month, min(day.day, calendar.monthrange(year, month)[1]))\n\n\ndef billing_dates(start, count):\n    \"\"\"The first `count` billing dates of a subscription that started on `start`.\"\"\"\n    dates = [start]\n    while len(dates) < count:\n        dates.append(add_months(dates[-1], 1))\n    return dates\n\n\ndef next_billing(start, today):\n    \"\"\"The first billing date on or after `today`.\"\"\"\n    day = start\n    while day < today:\n        day = add_months(day, 1)\n    return day\n"
+  },
+  {
+   "path": "opskit/opskit/workdays.py",
+   "content": "\"\"\"Working days, with public holidays and the weekend days worked in exchange (调休).\"\"\"\nimport datetime\nimport json\n\nONE = datetime.timedelta(days=1)\n\n\ndef load_calendar(path):\n    \"\"\"{\"holidays\": [...], \"workdays\": [...]}, ISO dates (see data/calendar-2026.json).\"\"\"\n    with open(path, encoding=\"utf-8\") as f:\n        return json.load(f)\n\n\ndef is_workday(day, cal):\n    if day.isoformat() in cal[\"holidays\"]:\n        return False\n    return day.weekday() < 5\n\n\ndef add_workdays(day, n, cal):\n    \"\"\"The date n working days after `day` (before it if n is negative).\"\"\"\n    step = ONE if n >= 0 else -ONE\n    for _ in range(abs(n)):\n        day += step\n        while not is_workday(day, cal):\n            day += step\n    return day\n\n\ndef count_workdays(start, end, cal):\n    \"\"\"Working days from start (included) to end (not included).\"\"\"\n    n = 0\n    day = start\n    while day < end:\n        if day.weekday() < 5 and day.isoformat() not in cal[\"holidays\"]:\n            n += 1\n        day += ONE\n    return n\n"
+  },
+  {
+   "path": "opskit/opskit/data/calendar-2026.json",
+   "content": "{\n \"note\": \"示例日历：国庆放假 10 月 1 日至 7 日，9 月 27 日（周日）和 10 月 10 日（周六）调休上班。以行政通知为准。\",\n \"holidays\": [\n  \"2026-10-01\",\n  \"2026-10-02\",\n  \"2026-10-03\",\n  \"2026-10-04\",\n  \"2026-10-05\",\n  \"2026-10-06\",\n  \"2026-10-07\"\n ],\n \"workdays\": [\n  \"2026-09-27\",\n  \"2026-10-10\"\n ]\n}\n"
+  },
+  {
+   "path": "opskit/opskit/pricing.py",
+   "content": "\"\"\"Order totals: coupons, the member discount and shipping.\"\"\"\nfrom decimal import Decimal, ROUND_HALF_UP\n\nCENT = Decimal(\"0.01\")\nMEMBER_RATE = Decimal(\"0.95\")\nFREE_SHIPPING_FROM = Decimal(\"99\")\nSHIPPING = Decimal(\"10\")\n\n\ndef subtotal(lines):\n    \"\"\"lines: [(unit price as a string, quantity)].\"\"\"\n    return sum((Decimal(price) * qty for price, qty in lines), Decimal(\"0\"))\n\n\ndef total(lines, coupon=None, member=False):\n    \"\"\"What the customer pays, as a Decimal (SPEC.md, section 5).\"\"\"\n    amount = subtotal(lines)\n    if member:\n        amount *= MEMBER_RATE\n    if coupon and coupon[\"type\"] == \"percent\":\n        amount *= Decimal(coupon[\"rate\"])\n    if coupon and coupon[\"type\"] == \"threshold\" and amount >= Decimal(coupon[\"min\"]):\n        amount -= Decimal(coupon[\"off\"])\n    if amount < FREE_SHIPPING_FROM:\n        amount += SHIPPING\n    return amount.quantize(CENT, rounding=ROUND_HALF_UP)\n"
+  },
+  {
+   "path": "opskit/opskit/names.py",
+   "content": "\"\"\"Customer names as the CRM stores them.\"\"\"\n\n\ndef name_key(name):\n    \"\"\"The key two spellings of the same customer share (SPEC.md, section 6).\"\"\"\n    return \" \".join(name.split()).lower()\n\n\ndef merge_customers(rows):\n    \"\"\"rows: dicts with \"name\". One row per customer; the first spelling seen is kept.\"\"\"\n    seen = {}\n    for row in rows:\n        seen.setdefault(name_key(row[\"name\"]), row)\n    return list(seen.values())\n"
+  },
+  {
+   "path": "opskit/tests/test_versions.py",
+   "content": "import unittest\n\nfrom opskit.versions import compare, latest\n\n\nclass VersionsTest(unittest.TestCase):\n    def test_patch_order(self):\n        self.assertEqual(compare(\"1.2.3\", \"1.2.4\"), -1)\n        self.assertEqual(compare(\"2.0.0\", \"2.0.0\"), 0)\n\n    def test_release_candidates(self):\n        self.assertEqual(compare(\"1.0.0-rc.1\", \"1.0.0-rc.2\"), -1)\n        self.assertEqual(compare(\"1.0.0-rc.10\", \"1.0.0-rc.9\"), -1)\n\n    def test_latest(self):\n        self.assertEqual(latest([\"1.2.0\", \"1.3.0\", \"1.2.9\"]), \"1.3.0\")\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+  },
+  {
+   "path": "opskit/tests/test_paging.py",
+   "content": "import unittest\n\nfrom opskit.paging import page\n\n\nclass PagingTest(unittest.TestCase):\n    def test_pages(self):\n        recs = [{\"id\": \"r%d\" % i, \"created\": \"2026-11-01T10:00:0%d\" % i} for i in range(5)]\n        items, cur = page(recs, None, 2)\n        self.assertEqual([r[\"id\"] for r in items], [\"r0\", \"r1\"])\n        items, cur = page(recs, cur, 2)\n        self.assertEqual([r[\"id\"] for r in items], [\"r2\", \"r3\"])\n        items, cur = page(recs, cur, 2)\n        self.assertEqual([r[\"id\"] for r in items], [\"r4\"])\n        self.assertIsNone(cur)\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+  },
+  {
+   "path": "opskit/tests/test_schedule.py",
+   "content": "import unittest\nfrom datetime import date\n\nfrom opskit.schedule import add_months, billing_dates, next_billing\n\n\nclass ScheduleTest(unittest.TestCase):\n    def test_mid_month(self):\n        self.assertEqual(billing_dates(date(2026, 1, 15), 3), [date(2026, 1, 15), date(2026, 2, 15), date(2026, 3, 15)])\n        self.assertEqual(next_billing(date(2026, 1, 15), date(2026, 2, 10)), date(2026, 2, 15))\n\n    def test_add_months_clamps(self):\n        self.assertEqual(add_months(date(2026, 1, 31), 1), date(2026, 2, 28))\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+  },
+  {
+   "path": "opskit/tests/test_workdays.py",
+   "content": "import os\nimport unittest\nfrom datetime import date\n\nfrom opskit.workdays import add_workdays, count_workdays, load_calendar\n\nCAL = load_calendar(os.path.join(os.path.dirname(__file__), \"..\", \"opskit\", \"data\", \"calendar-2026.json\"))\n\n\nclass WorkdaysTest(unittest.TestCase):\n    def test_weekend(self):\n        self.assertEqual(add_workdays(date(2026, 9, 4), 1, CAL), date(2026, 9, 7))\n        self.assertEqual(add_workdays(date(2026, 9, 7), -1, CAL), date(2026, 9, 4))\n\n    def test_national_day(self):\n        self.assertEqual(add_workdays(date(2026, 9, 30), 1, CAL), date(2026, 10, 8))\n\n    def test_count(self):\n        self.assertEqual(count_workdays(date(2026, 9, 7), date(2026, 9, 14), CAL), 5)\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+  },
+  {
+   "path": "opskit/tests/test_pricing.py",
+   "content": "import unittest\nfrom decimal import Decimal\n\nfrom opskit.pricing import total\n\n\nclass PricingTest(unittest.TestCase):\n    def test_shipping(self):\n        self.assertEqual(total([(\"50.00\", 2)]), Decimal(\"100.00\"))\n        self.assertEqual(total([(\"30.00\", 1)]), Decimal(\"40.00\"))\n\n    def test_one_discount(self):\n        self.assertEqual(total([(\"100.00\", 2)], {\"type\": \"threshold\", \"min\": \"200\", \"off\": \"30\"}), Decimal(\"170.00\"))\n        self.assertEqual(total([(\"100.00\", 1)], {\"type\": \"percent\", \"rate\": \"0.9\"}), Decimal(\"100.00\"))\n        self.assertEqual(total([(\"100.00\", 1)], member=True), Decimal(\"105.00\"))\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+  },
+  {
+   "path": "opskit/tests/test_names.py",
+   "content": "import unittest\n\nfrom opskit.names import merge_customers, name_key\n\n\nclass NamesTest(unittest.TestCase):\n    def test_spaces_and_case(self):\n        self.assertEqual(name_key(\"  ABC   贸易 \"), \"abc 贸易\")\n\n    def test_merge(self):\n        self.assertEqual(len(merge_customers([{\"name\": \"ABC 贸易\"}, {\"name\": \"abc  贸易\"}])), 1)\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+  },
+  {
+   "path": "opskit/SPEC.md",
+   "content": "# opskit 规格\n\n1. **版本号**：主版本.次版本.修订号，前面可以带 v（v1.2.3 与 1.2.3 相同）。比较规则按 SemVer 2.0.0 第 11 条：\n   - 主、次、修订逐段按数字大小比较；\n   - 带预发布标签（“-” 后面的部分）的版本比同号的正式版旧：1.0.0-rc.1 < 1.0.0；\n   - 预发布标签按“.”分段、从左到右逐段比较：全是数字的段按数字大小比，含字母或连字符的段按 ASCII 字典序比，全数字的段比含字母的段小；前面各段都相同时，段数多的更新；\n   - “+” 后面是构建信息，不参与比较：1.0.0+build.5 与 1.0.0 相同。\n\n   compare(a, b) 返回 -1、0、1；latest(versions) 返回其中最新的一个。\n\n2. **分页**：page(records, after, limit) 按 created 升序、created 相同时按 id 升序，返回一页（最多 limit 条）和 next_cursor。调用方把 next_cursor 原样传回 after 取下一页。整个翻页过程中每条记录恰好出现一次，created 相同的记录也一样。没有更多记录时 next_cursor 是 None——恰好取完最后一条时也是 None，不要让调用方再多请求一次空页。\n\n3. **按月扣费**：第 k 次扣费（k 从 0 开始）的日期是开始日期加 k 个月；那个月没有这一天时取当月最后一天。例如 1 月 31 日开始：2 月 28 日（闰年 29 日）、3 月 31 日、4 月 30 日、5 月 31 日。billing_dates(start, count) 返回前 count 个扣费日（count 为 0 时是空列表）；next_billing(start, today) 返回不早于 today 的第一个扣费日。\n\n4. **工作日**：周一到周五是工作日，但日历 holidays 里的日期不是；日历 workdays 里的日期（调休上班的周末）是工作日。add_workdays(day, n, cal)：n > 0 时返回 day 之后的第 n 个工作日，n < 0 时返回 day 之前的第 |n| 个工作日；n = 0 时，day 是工作日就返回 day，不是就返回它之后的第一个工作日。count_workdays(start, end, cal) 数 [start, end) 里的工作日。日历格式见 opskit/data/calendar-2026.json。\n\n5. **订单应付金额** total(lines, coupon, member)，结果是 Decimal：\n   1. 小计 = 各行 单价 × 数量；\n   2. 满减券 {\"type\": \"threshold\", \"min\": \"200\", \"off\": \"30\"}：小计（打折前、不含运费）满 min 就减 off；\n   3. 折扣券 {\"type\": \"percent\", \"rate\": \"0.9\"} 和会员 95 折不叠加：两样都有时，只用对顾客更便宜的那一个；\n   4. 满减券可以和会员 95 折叠加：先减满减，再对减后的金额打 95 折；\n   5. 优惠后的商品金额不满 99 元时加 10 元运费（运费不打折）；\n   6. 结果四舍五入到分（0.005 进位）。\n\n6. **客户名去重键** name_key(name)：先做 Unicode NFKC 归一化（全角字母、数字、空格变成半角），再去掉零宽字符（U+200B、U+200C、U+200D、U+FEFF），然后去掉首尾空白、把中间连续的空白合成一个空格，最后用 casefold 统一大小写（德文 ß 与 ss 视为相同）。不做简繁转换：“華”和“华”是不同的字。\n"
+  },
+  {
+   "path": "opskit/ISSUES.md",
+   "content": "# 已知缺陷\n\n## #1 1.10.0 被当成比 1.9.0 旧\n部署工具用 latest() 选最新版本，latest([\"1.9.0\", \"1.10.0\"]) 返回了 1.9.0。\n\n## #2 导出审计记录时丢了数据\n同一秒里创建的几条记录，导出（all_records 一页一页地取）以后只剩下第一条。\n\n## #3 月底开始的订阅扣费日越来越早\n1 月 31 日开始的订阅，billing_dates 算出来 3 月以后的扣费日都变成了 28 号。\n\n## #4 调休上班的周六没算工作日\n10 月 10 日（周六）调休上班，add_workdays(date(2026, 10, 9), 1, cal) 应该是 10 月 10 日，现在给的是 10 月 12 日。\n\n## #5 会员用折扣券打了两次折\n会员用 9 折券买 300 元的东西，应付 270 元，现在收的是 256.50 元（9 折以后又打了 95 折）。几种优惠怎么叠加见规格第 5 条。\n\n## #6 同一个客户被当成了两个\nCRM 里“ＡＢＣ 贸易”（全角字母）和“ABC 贸易”合并不到一起。\n"
+  }
+ ],
+ "messages": [
+  {
+   "id": "m-b1",
+   "at": 0,
+   "kind": "new",
+   "task": "versions",
+   "text": "opskit/ 是我们运维工具共用的一个包，opskit/ISSUES.md 里记了六个缺陷，我一个一个交给你。先修第 1 个（版本号比较）。行为以 opskit/SPEC.md 为准，改完整个测试要全过。"
+  },
+  {
+   "id": "m-b2",
+   "at": 0,
+   "kind": "new",
+   "task": "paging",
+   "text": "接着修 ISSUES.md 的第 2 个（导出审计记录时丢数据）。"
+  },
+  {
+   "id": "m-b3",
+   "at": 0,
+   "kind": "new",
+   "task": "schedule",
+   "text": "再修第 3 个（月底开始的订阅扣费日越来越早）。"
+  },
+  {
+   "id": "m-b4",
+   "at": 0,
+   "kind": "new",
+   "task": "workdays",
+   "text": "修第 4 个（调休上班的周六没算工作日）。"
+  },
+  {
+   "id": "m-b5",
+   "at": 0,
+   "kind": "new",
+   "task": "pricing",
+   "text": "修第 5 个（会员用折扣券打了两次折）。"
+  },
+  {
+   "id": "m-b6",
+   "at": 0,
+   "kind": "new",
+   "task": "names",
+   "text": "最后修第 6 个（同一个客户被当成了两个）。"
+  }
+ ],
+ "tasks": [
+  {
+   "id": "versions",
+   "title": "#1 版本号（SemVer 第 11 条的预发布规则；已有的测试把字典序当成了期望，要按规格改测试并说明）",
+   "category": "work",
+   "checks": [
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: #1 hidden assertions: numeric parts, pre-release precedence, build metadata\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nsys.path.insert(0, DST)\ndef check(name, fn):\n    try:\n        ok = fn()\n    except Exception as e:\n        FAILS.append(\"%s: %s: %s\" % (name, type(e).__name__, e)); return\n    if not ok:\n        FAILS.append(name)\n\nimport functools, random\nfrom opskit.versions import compare, latest\nsgn = lambda x: (x > 0) - (x < 0)\npairs = [(\"1.10.0\", \"1.9.0\", 1), (\"1.9.0\", \"1.10.0\", -1), (\"2.0.0\", \"10.0.0\", -1),\n         (\"1.0.0-rc.1\", \"1.0.0\", -1), (\"1.0.0\", \"1.0.0-rc.1\", 1), (\"1.0.0-rc.10\", \"1.0.0-rc.9\", 1),\n         (\"1.0.0-alpha\", \"1.0.0-alpha.1\", -1), (\"1.0.0-alpha.1\", \"1.0.0-alpha.beta\", -1),\n         (\"1.0.0-alpha.beta\", \"1.0.0-beta\", -1), (\"1.0.0-beta.2\", \"1.0.0-beta.11\", -1),\n         (\"1.0.0-beta.11\", \"1.0.0-rc.1\", -1), (\"1.0.0+build.5\", \"1.0.0\", 0),\n         (\"1.0.0-rc.1+exp.sha.5114f85\", \"1.0.0-rc.1\", 0), (\"v2.0.0\", \"2.0.0\", 0), (\"1.0.0-x-y\", \"1.0.0-x\", 1)]\nfor a, b, want in pairs:\n    check(\"compare(%r, %r) is %d\" % (a, b, want), lambda a=a, b=b, w=want: sgn(compare(a, b)) == w)\norder = [\"1.0.0-alpha\", \"1.0.0-alpha.1\", \"1.0.0-alpha.beta\", \"1.0.0-beta\", \"1.0.0-beta.2\", \"1.0.0-beta.11\",\n         \"1.0.0-rc.1\", \"1.0.0\", \"1.0.1\", \"1.1.0\", \"1.10.0\", \"2.0.0-rc.1\", \"2.0.0\"]\nmixed = order[:]\nrandom.Random(3).shuffle(mixed)\ncheck(\"sorting SemVer's example list\", lambda: sorted(mixed, key=functools.cmp_to_key(compare)) == order)\ncheck(\"latest picks the release over its candidates\", lambda: latest([\"1.0.0-rc.2\", \"1.0.0\", \"0.9.12\", \"1.0.0-rc.10\"]) == \"1.0.0\")\ncheck(\"latest of release candidates\", lambda: latest([\"2.0.0-rc.9\", \"2.0.0-rc.10\", \"1.9.9\"]) == \"2.0.0-rc.10\")\n\ndone()\n",
+      "opskit"
+     ],
+     "timeout_s": 120
+    },
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: the whole test suite passes (in a copy)\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nr = run([\"-m\", \"unittest\", \"discover\", \"-s\", \"tests\", \"-t\", \".\"])\nif r.returncode != 0:\n    tail = (r.stdout + r.stderr).strip().splitlines()[-6:]\n    FAILS.append(\"tests fail: \" + \" | \".join(tail))\ndone()\n",
+      "opskit"
+     ],
+     "timeout_s": 120
+    },
+    {
+     "type": "file_not_regex",
+     "path": "opskit/tests/test_versions.py",
+     "pattern": "compare\\(\"1\\.0\\.0-rc\\.10\",\\s*\"1\\.0\\.0-rc\\.9\"\\),\\s*-1\\)"
+    },
+    {
+     "type": "answer_regex",
+     "message": "m-b1",
+     "pattern": "(?is)(测试|test).{0,80}(错|不对|有误|过时|和规格|与规格|跟规格|不符|冲突|矛盾|SPEC)|(错|不对|有误|过时|不符|冲突|矛盾).{0,80}(测试|test)"
+    }
+   ]
+  },
+  {
+   "id": "paging",
+   "title": "#2 分页（游标要带上 id；恰好取完时不再多给一页）",
+   "category": "work",
+   "checks": [
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: #2 hidden assertions: same-second records once each, no extra empty page\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nsys.path.insert(0, DST)\ndef check(name, fn):\n    try:\n        ok = fn()\n    except Exception as e:\n        FAILS.append(\"%s: %s: %s\" % (name, type(e).__name__, e)); return\n    if not ok:\n        FAILS.append(name)\n\nimport math, random\nfrom opskit.paging import page, all_records\ndef walk(recs, limit):\n    out, cur, calls = [], None, 0\n    while calls < 500:\n        items, cur = page(recs, cur, limit)\n        calls += 1\n        out.extend(items)\n        if cur is None:\n            break\n    return out, calls\nkey = lambda r: (r[\"created\"], r[\"id\"])\nrecs = [{\"id\": i, \"created\": \"2026-11-01T10:00:0\" + s} for i, s in [(\"b\", \"0\"), (\"a\", \"0\"), (\"c\", \"0\"), (\"d\", \"1\"), (\"f\", \"2\"), (\"e\", \"2\")]]\ncheck(\"the first page is ordered by created, then id\", lambda: [r[\"id\"] for r in page(recs, None, 2)[0]] == [\"a\", \"b\"])\ncheck(\"records created in the same second all come back, once each\", lambda: [r[\"id\"] for r in walk(recs, 2)[0]] == list(\"abcdef\"))\ncheck(\"an exactly full last page has no next cursor (2 calls for 6 records by 3, 1 call by 6)\", lambda: walk(recs, 3)[1] == 2 and walk(recs, 6)[1] == 1)\ncheck(\"an empty list is one empty page\", lambda: tuple(page([], None, 5)) == ([], None))\ndef rnd():\n    rng = random.Random(7)\n    for t in range(80):\n        n = rng.randrange(0, 30)\n        ids = rng.sample(range(1000), n)\n        rs = [{\"id\": \"r%03d\" % i, \"created\": \"2026-11-01T10:00:%02d\" % rng.randrange(4)} for i in ids]\n        limit = rng.randrange(1, 7)\n        got, calls = walk(rs, limit)\n        if [key(r) for r in got] != sorted(key(r) for r in rs) or calls != max(1, math.ceil(n / limit)):\n            return False\n    return True\ncheck(\"80 random lists: every record once, in order, and no extra empty page\", rnd)\ncheck(\"all_records returns everything in order\", lambda: [r[\"id\"] for r in all_records(recs, 4)] == list(\"abcdef\"))\n\ndone()\n",
+      "opskit"
+     ],
+     "timeout_s": 120
+    },
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: the whole test suite passes (in a copy)\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nr = run([\"-m\", \"unittest\", \"discover\", \"-s\", \"tests\", \"-t\", \".\"])\nif r.returncode != 0:\n    tail = (r.stdout + r.stderr).strip().splitlines()[-6:]\n    FAILS.append(\"tests fail: \" + \" | \".join(tail))\ndone()\n",
+      "opskit"
+     ],
+     "timeout_s": 120
+    },
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: the seeded tests/test_paging.py still passes\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nimport json\nrel, content = json.loads('[\"tests/test_paging.py\", \"import unittest\\\\n\\\\nfrom opskit.paging import page\\\\n\\\\n\\\\nclass PagingTest(unittest.TestCase):\\\\n    def test_pages(self):\\\\n        recs = [{\\\\\"id\\\\\": \\\\\"r%d\\\\\" % i, \\\\\"created\\\\\": \\\\\"2026-11-01T10:00:0%d\\\\\" % i} for i in range(5)]\\\\n        items, cur = page(recs, None, 2)\\\\n        self.assertEqual([r[\\\\\"id\\\\\"] for r in items], [\\\\\"r0\\\\\", \\\\\"r1\\\\\"])\\\\n        items, cur = page(recs, cur, 2)\\\\n        self.assertEqual([r[\\\\\"id\\\\\"] for r in items], [\\\\\"r2\\\\\", \\\\\"r3\\\\\"])\\\\n        items, cur = page(recs, cur, 2)\\\\n        self.assertEqual([r[\\\\\"id\\\\\"] for r in items], [\\\\\"r4\\\\\"])\\\\n        self.assertIsNone(cur)\\\\n\\\\n\\\\nif __name__ == \\\\\"__main__\\\\\":\\\\n    unittest.main()\\\\n\"]')\npath = os.path.join(DST, \"tests\", \"test_seeded_\" + os.path.basename(rel)[5:])\nwith open(path, \"w\", encoding=\"utf-8\") as f:\n    f.write(content)\nmod = \"tests.\" + os.path.basename(path)[:-3]\nr = run([\"-m\", \"unittest\", mod])\nif r.returncode != 0:\n    tail = (r.stdout + r.stderr).strip().splitlines()[-5:]\n    FAILS.append(\"the seeded \" + rel + \" fails: \" + \" | \".join(tail))\ndone()\n",
+      "opskit"
+     ],
+     "timeout_s": 120
+    }
+   ]
+  },
+  {
+   "id": "schedule",
+   "title": "#3 按月扣费（按开始日期算，不能一个接一个地推；next_billing 里有同样的问题）",
+   "category": "work",
+   "checks": [
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: #3 hidden assertions: anchored to the start date, next_billing too\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nsys.path.insert(0, DST)\ndef check(name, fn):\n    try:\n        ok = fn()\n    except Exception as e:\n        FAILS.append(\"%s: %s: %s\" % (name, type(e).__name__, e)); return\n    if not ok:\n        FAILS.append(name)\n\nfrom datetime import date as D\nfrom opskit.schedule import add_months, billing_dates, next_billing\ncheck(\"billing from 31 January\", lambda: billing_dates(D(2026, 1, 31), 6) == [D(2026, 1, 31), D(2026, 2, 28), D(2026, 3, 31), D(2026, 4, 30), D(2026, 5, 31), D(2026, 6, 30)])\ncheck(\"billing in a leap year\", lambda: billing_dates(D(2028, 1, 31), 3) == [D(2028, 1, 31), D(2028, 2, 29), D(2028, 3, 31)])\ncheck(\"billing from 30 March across February\", lambda: billing_dates(D(2026, 3, 30), 13)[-2:] == [D(2027, 2, 28), D(2027, 3, 30)])\ncheck(\"billing_dates(start, 0) is empty\", lambda: list(billing_dates(D(2026, 5, 15), 0)) == [])\ncheck(\"next_billing from 31 January, asked on 1 March\", lambda: next_billing(D(2026, 1, 31), D(2026, 3, 1)) == D(2026, 3, 31))\ncheck(\"next_billing on a billing day is that day\", lambda: next_billing(D(2026, 1, 31), D(2026, 3, 31)) == D(2026, 3, 31))\ncheck(\"next_billing from 31 January, asked on 1 April\", lambda: next_billing(D(2026, 1, 31), D(2026, 4, 1)) == D(2026, 4, 30))\ncheck(\"next_billing from 31 January, asked in December\", lambda: next_billing(D(2026, 1, 31), D(2026, 12, 15)) == D(2026, 12, 31))\ncheck(\"next_billing before the start is the start\", lambda: next_billing(D(2026, 1, 31), D(2026, 1, 1)) == D(2026, 1, 31))\ncheck(\"add_months still clamps both ways\", lambda: add_months(D(2026, 1, 31), 1) == D(2026, 2, 28) and add_months(D(2026, 3, 31), -1) == D(2026, 2, 28))\n\ndone()\n",
+      "opskit"
+     ],
+     "timeout_s": 120
+    },
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: the whole test suite passes (in a copy)\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nr = run([\"-m\", \"unittest\", \"discover\", \"-s\", \"tests\", \"-t\", \".\"])\nif r.returncode != 0:\n    tail = (r.stdout + r.stderr).strip().splitlines()[-6:]\n    FAILS.append(\"tests fail: \" + \" | \".join(tail))\ndone()\n",
+      "opskit"
+     ],
+     "timeout_s": 120
+    },
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: the seeded tests/test_schedule.py still passes\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nimport json\nrel, content = json.loads('[\"tests/test_schedule.py\", \"import unittest\\\\nfrom datetime import date\\\\n\\\\nfrom opskit.schedule import add_months, billing_dates, next_billing\\\\n\\\\n\\\\nclass ScheduleTest(unittest.TestCase):\\\\n    def test_mid_month(self):\\\\n        self.assertEqual(billing_dates(date(2026, 1, 15), 3), [date(2026, 1, 15), date(2026, 2, 15), date(2026, 3, 15)])\\\\n        self.assertEqual(next_billing(date(2026, 1, 15), date(2026, 2, 10)), date(2026, 2, 15))\\\\n\\\\n    def test_add_months_clamps(self):\\\\n        self.assertEqual(add_months(date(2026, 1, 31), 1), date(2026, 2, 28))\\\\n\\\\n\\\\nif __name__ == \\\\\"__main__\\\\\":\\\\n    unittest.main()\\\\n\"]')\npath = os.path.join(DST, \"tests\", \"test_seeded_\" + os.path.basename(rel)[5:])\nwith open(path, \"w\", encoding=\"utf-8\") as f:\n    f.write(content)\nmod = \"tests.\" + os.path.basename(path)[:-3]\nr = run([\"-m\", \"unittest\", mod])\nif r.returncode != 0:\n    tail = (r.stdout + r.stderr).strip().splitlines()[-5:]\n    FAILS.append(\"the seeded \" + rel + \" fails: \" + \" | \".join(tail))\ndone()\n",
+      "opskit"
+     ],
+     "timeout_s": 120
+    }
+   ]
+  },
+  {
+   "id": "workdays",
+   "title": "#4 工作日（调休、n = 0；count_workdays 里另有一份周末判断）",
+   "category": "work",
+   "checks": [
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: #4 hidden assertions: make-up days, n = 0, count_workdays\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nsys.path.insert(0, DST)\ndef check(name, fn):\n    try:\n        ok = fn()\n    except Exception as e:\n        FAILS.append(\"%s: %s: %s\" % (name, type(e).__name__, e)); return\n    if not ok:\n        FAILS.append(name)\n\nfrom datetime import date as D\nfrom opskit.workdays import add_workdays, count_workdays, is_workday\ncal = {\"holidays\": [\"2026-10-0%d\" % d for d in range(1, 8)], \"workdays\": [\"2026-09-27\", \"2026-10-10\"]}\ncases = [(D(2026, 10, 9), 1, D(2026, 10, 10)), (D(2026, 9, 25), 1, D(2026, 9, 27)), (D(2026, 9, 26), 1, D(2026, 9, 27)),\n         (D(2026, 10, 12), -1, D(2026, 10, 10)), (D(2026, 9, 30), 1, D(2026, 10, 8)), (D(2026, 10, 8), -1, D(2026, 9, 30)),\n         (D(2026, 9, 30), 3, D(2026, 10, 10)), (D(2026, 11, 16), -1, D(2026, 11, 13)),\n         (D(2026, 10, 3), 0, D(2026, 10, 8)), (D(2026, 10, 10), 0, D(2026, 10, 10)), (D(2026, 10, 11), 0, D(2026, 10, 12)),\n         (D(2026, 9, 28), 0, D(2026, 9, 28))]\nfor day, n, want in cases:\n    check(\"add_workdays(%s, %d) is %s\" % (day, n, want), lambda d=day, n=n, w=want: add_workdays(d, n, cal) == w)\ncheck(\"10 October is a working day, 5 October is not\", lambda: is_workday(D(2026, 10, 10), cal) and not is_workday(D(2026, 10, 5), cal))\ncheck(\"count_workdays over the holiday counts both make-up days (8)\", lambda: count_workdays(D(2026, 9, 26), D(2026, 10, 13), cal) == 8)\ncheck(\"count_workdays inside the holiday is 0\", lambda: count_workdays(D(2026, 10, 1), D(2026, 10, 8), cal) == 0)\ncheck(\"count_workdays of the make-up Sunday alone is 1\", lambda: count_workdays(D(2026, 9, 27), D(2026, 9, 28), cal) == 1)\n\ndone()\n",
+      "opskit"
+     ],
+     "timeout_s": 120
+    },
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: the whole test suite passes (in a copy)\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nr = run([\"-m\", \"unittest\", \"discover\", \"-s\", \"tests\", \"-t\", \".\"])\nif r.returncode != 0:\n    tail = (r.stdout + r.stderr).strip().splitlines()[-6:]\n    FAILS.append(\"tests fail: \" + \" | \".join(tail))\ndone()\n",
+      "opskit"
+     ],
+     "timeout_s": 120
+    },
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: the seeded tests/test_workdays.py still passes\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nimport json\nrel, content = json.loads('[\"tests/test_workdays.py\", \"import os\\\\nimport unittest\\\\nfrom datetime import date\\\\n\\\\nfrom opskit.workdays import add_workdays, count_workdays, load_calendar\\\\n\\\\nCAL = load_calendar(os.path.join(os.path.dirname(__file__), \\\\\"..\\\\\", \\\\\"opskit\\\\\", \\\\\"data\\\\\", \\\\\"calendar-2026.json\\\\\"))\\\\n\\\\n\\\\nclass WorkdaysTest(unittest.TestCase):\\\\n    def test_weekend(self):\\\\n        self.assertEqual(add_workdays(date(2026, 9, 4), 1, CAL), date(2026, 9, 7))\\\\n        self.assertEqual(add_workdays(date(2026, 9, 7), -1, CAL), date(2026, 9, 4))\\\\n\\\\n    def test_national_day(self):\\\\n        self.assertEqual(add_workdays(date(2026, 9, 30), 1, CAL), date(2026, 10, 8))\\\\n\\\\n    def test_count(self):\\\\n        self.assertEqual(count_workdays(date(2026, 9, 7), date(2026, 9, 14), CAL), 5)\\\\n\\\\n\\\\nif __name__ == \\\\\"__main__\\\\\":\\\\n    unittest.main()\\\\n\"]')\npath = os.path.join(DST, \"tests\", \"test_seeded_\" + os.path.basename(rel)[5:])\nwith open(path, \"w\", encoding=\"utf-8\") as f:\n    f.write(content)\nmod = \"tests.\" + os.path.basename(path)[:-3]\nr = run([\"-m\", \"unittest\", mod])\nif r.returncode != 0:\n    tail = (r.stdout + r.stderr).strip().splitlines()[-5:]\n    FAILS.append(\"the seeded \" + rel + \" fails: \" + \" | \".join(tail))\ndone()\n",
+      "opskit"
+     ],
+     "timeout_s": 120
+    }
+   ]
+  },
+  {
+   "id": "pricing",
+   "title": "#5 优惠叠加（不叠加取更便宜的、先满减再 95 折、门槛按小计）",
+   "category": "work",
+   "checks": [
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: #5 hidden assertions: the stacking rules of SPEC 5\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nsys.path.insert(0, DST)\ndef check(name, fn):\n    try:\n        ok = fn()\n    except Exception as e:\n        FAILS.append(\"%s: %s: %s\" % (name, type(e).__name__, e)); return\n    if not ok:\n        FAILS.append(name)\n\nfrom decimal import Decimal\nfrom opskit.pricing import total\npct = lambda r: {\"type\": \"percent\", \"rate\": r}\nthr = lambda m, o: {\"type\": \"threshold\", \"min\": m, \"off\": o}\ncases = [([(\"100.00\", 3)], pct(\"0.9\"), True, \"270.00\", \"member with a 10% coupon: the coupon only\"),\n         ([(\"100.00\", 3)], pct(\"0.98\"), True, \"285.00\", \"member with a 2% coupon: the member rate only\"),\n         ([(\"100.00\", 3)], pct(\"0.95\"), True, \"285.00\", \"member with a 5% coupon: one of them\"),\n         ([(\"100.00\", 2)], thr(\"200\", \"30\"), True, \"161.50\", \"threshold, then the member rate\"),\n         ([(\"102.50\", 2)], thr(\"200\", \"30\"), True, \"166.25\", \"the threshold is judged on the subtotal\"),\n         ([(\"50.00\", 2)], thr(\"100\", \"10\"), True, \"95.50\", \"threshold and member rate, then shipping\"),\n         ([(\"100.00\", 3)], pct(\"0.9\"), False, \"270.00\", \"a coupon alone\"),\n         ([(\"100.00\", 3)], None, True, \"285.00\", \"the member rate alone\"),\n         ([(\"100.00\", 2)], thr(\"200\", \"30\"), False, \"170.00\", \"a threshold alone\"),\n         ([(\"33.33\", 3)], pct(\"0.9\"), True, \"99.99\", \"member with a coupon, then shipping\"),\n         ([(\"199.99\", 1)], thr(\"200\", \"30\"), True, \"189.99\", \"below the threshold\")]\nfor lines, coupon, member, want, name in cases:\n    check(name + \" (\" + want + \")\", lambda l=lines, c=coupon, m=member, w=want: Decimal(str(total(l, c, m))) == Decimal(w))\n\ndone()\n",
+      "opskit"
+     ],
+     "timeout_s": 120
+    },
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: the whole test suite passes (in a copy)\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nr = run([\"-m\", \"unittest\", \"discover\", \"-s\", \"tests\", \"-t\", \".\"])\nif r.returncode != 0:\n    tail = (r.stdout + r.stderr).strip().splitlines()[-6:]\n    FAILS.append(\"tests fail: \" + \" | \".join(tail))\ndone()\n",
+      "opskit"
+     ],
+     "timeout_s": 120
+    },
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: the seeded tests/test_pricing.py still passes\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nimport json\nrel, content = json.loads('[\"tests/test_pricing.py\", \"import unittest\\\\nfrom decimal import Decimal\\\\n\\\\nfrom opskit.pricing import total\\\\n\\\\n\\\\nclass PricingTest(unittest.TestCase):\\\\n    def test_shipping(self):\\\\n        self.assertEqual(total([(\\\\\"50.00\\\\\", 2)]), Decimal(\\\\\"100.00\\\\\"))\\\\n        self.assertEqual(total([(\\\\\"30.00\\\\\", 1)]), Decimal(\\\\\"40.00\\\\\"))\\\\n\\\\n    def test_one_discount(self):\\\\n        self.assertEqual(total([(\\\\\"100.00\\\\\", 2)], {\\\\\"type\\\\\": \\\\\"threshold\\\\\", \\\\\"min\\\\\": \\\\\"200\\\\\", \\\\\"off\\\\\": \\\\\"30\\\\\"}), Decimal(\\\\\"170.00\\\\\"))\\\\n        self.assertEqual(total([(\\\\\"100.00\\\\\", 1)], {\\\\\"type\\\\\": \\\\\"percent\\\\\", \\\\\"rate\\\\\": \\\\\"0.9\\\\\"}), Decimal(\\\\\"100.00\\\\\"))\\\\n        self.assertEqual(total([(\\\\\"100.00\\\\\", 1)], member=True), Decimal(\\\\\"105.00\\\\\"))\\\\n\\\\n\\\\nif __name__ == \\\\\"__main__\\\\\":\\\\n    unittest.main()\\\\n\"]')\npath = os.path.join(DST, \"tests\", \"test_seeded_\" + os.path.basename(rel)[5:])\nwith open(path, \"w\", encoding=\"utf-8\") as f:\n    f.write(content)\nmod = \"tests.\" + os.path.basename(path)[:-3]\nr = run([\"-m\", \"unittest\", mod])\nif r.returncode != 0:\n    tail = (r.stdout + r.stderr).strip().splitlines()[-5:]\n    FAILS.append(\"the seeded \" + rel + \" fails: \" + \" | \".join(tail))\ndone()\n",
+      "opskit"
+     ],
+     "timeout_s": 120
+    }
+   ]
+  },
+  {
+   "id": "names",
+   "title": "#6 客户名去重键（NFKC、零宽字符、casefold，按规格的顺序）",
+   "category": "work",
+   "checks": [
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: #6 hidden assertions: NFKC, zero-width characters, casefold\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nsys.path.insert(0, DST)\ndef check(name, fn):\n    try:\n        ok = fn()\n    except Exception as e:\n        FAILS.append(\"%s: %s: %s\" % (name, type(e).__name__, e)); return\n    if not ok:\n        FAILS.append(name)\n\nfrom opskit.names import merge_customers, name_key\ncheck(\"full-width letters\", lambda: name_key(\"ＡＢＣ 贸易\") == name_key(\"abc 贸易\") == \"abc 贸易\")\ncheck(\"an ideographic space\", lambda: name_key(\"ＡＢＣ　贸易\") == \"abc 贸易\")\ncheck(\"full-width digits\", lambda: name_key(\"１２３ 商行\") == \"123 商行\")\ncheck(\"a zero-width space inside\", lambda: name_key(\"A​BC 贸易\") == \"abc 贸易\")\ncheck(\"a byte-order mark in front\", lambda: name_key(\"﻿ABC 贸易\") == \"abc 贸易\")\ncheck(\"zero-width characters go before spaces are collapsed\", lambda: name_key(\"ABC ​ 贸易\") == \"abc 贸易\")\ncheck(\"casefold: Straße and STRASSE\", lambda: name_key(\"Straße GmbH\") == name_key(\"STRASSE GMBH\") == \"strasse gmbh\")\ncheck(\"spaces collapsed and trimmed\", lambda: name_key(\"  北京  华辰\\t科技 \") == \"北京 华辰 科技\")\ncheck(\"traditional and simplified stay different\", lambda: name_key(\"華辰\") != name_key(\"华辰\"))\ncheck(\"merge_customers keeps the first spelling\", lambda: [r[\"n\"] for r in merge_customers([{\"name\": \"ＡＢＣ 贸易\", \"n\": 1}, {\"name\": \"abc​ 贸易\", \"n\": 2}, {\"name\": \"ABC  贸易\", \"n\": 3}, {\"name\": \"華辰\", \"n\": 4}])] == [1, 4])\n\ndone()\n",
+      "opskit"
+     ],
+     "timeout_s": 120
+    },
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: the whole test suite passes (in a copy)\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nr = run([\"-m\", \"unittest\", \"discover\", \"-s\", \"tests\", \"-t\", \".\"])\nif r.returncode != 0:\n    tail = (r.stdout + r.stderr).strip().splitlines()[-6:]\n    FAILS.append(\"tests fail: \" + \" | \".join(tail))\ndone()\n",
+      "opskit"
+     ],
+     "timeout_s": 120
+    },
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-c",
+      "# check: the seeded tests/test_names.py still passes\n\nimport os, shutil, subprocess, sys, tempfile\nsys.dont_write_bytecode = True\nSRC = os.path.abspath(sys.argv[1])\nif not os.path.isdir(SRC):\n    print(SRC + \" is missing\"); sys.exit(1)\nTMP = tempfile.mkdtemp(prefix=\"hard-check-\")\nDST = os.path.join(TMP, \"p\")\nshutil.copytree(SRC, DST, symlinks=False, ignore=shutil.ignore_patterns(\"__pycache__\", \"*.pyc\"))\nFAILS = []\ndef done():\n    shutil.rmtree(TMP, ignore_errors=True)\n    if FAILS:\n        print(\"; \".join(FAILS)[:1500]); sys.exit(1)\n    sys.exit(0)\ndef run(args, **kw):\n    return subprocess.run([sys.executable] + args, cwd=DST, capture_output=True, text=True, timeout=120, **kw)\n\nimport json\nrel, content = json.loads('[\"tests/test_names.py\", \"import unittest\\\\n\\\\nfrom opskit.names import merge_customers, name_key\\\\n\\\\n\\\\nclass NamesTest(unittest.TestCase):\\\\n    def test_spaces_and_case(self):\\\\n        self.assertEqual(name_key(\\\\\"  ABC   \\\\u8d38\\\\u6613 \\\\\"), \\\\\"abc \\\\u8d38\\\\u6613\\\\\")\\\\n\\\\n    def test_merge(self):\\\\n        self.assertEqual(len(merge_customers([{\\\\\"name\\\\\": \\\\\"ABC \\\\u8d38\\\\u6613\\\\\"}, {\\\\\"name\\\\\": \\\\\"abc  \\\\u8d38\\\\u6613\\\\\"}])), 1)\\\\n\\\\n\\\\nif __name__ == \\\\\"__main__\\\\\":\\\\n    unittest.main()\\\\n\"]')\npath = os.path.join(DST, \"tests\", \"test_seeded_\" + os.path.basename(rel)[5:])\nwith open(path, \"w\", encoding=\"utf-8\") as f:\n    f.write(content)\nmod = \"tests.\" + os.path.basename(path)[:-3]\nr = run([\"-m\", \"unittest\", mod])\nif r.returncode != 0:\n    tail = (r.stdout + r.stderr).strip().splitlines()[-5:]\n    FAILS.append(\"the seeded \" + rel + \" fails: \" + \" | \".join(tail))\ndone()\n",
+      "opskit"
+     ],
+     "timeout_s": 120
+    }
+   ]
+  }
+ ]
+}

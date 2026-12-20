@@ -39,9 +39,12 @@ const DefaultSubagentMaxDepth = 1
 
 // DefaultSubagentConcurrency is how many children one session runs at once.
 //
-// The number is fixed by web.CheckApprovalBudget rather than chosen: with a five
-// minute gate timeout and a thirty minute run, two is what fits alongside the
-// parent's own approval budget. Raising it means lowering one of those.
+// The number was fixed by web.CheckApprovalBudget rather than chosen: with a five
+// minute gate timeout and the thirty minute run of the time, two is what fit
+// alongside the parent's own approval budget. The run's ceiling is two hours now
+// and that inequality has room to spare, so what keeps this at two is the rest
+// of the reasoning on Subagent.Concurrency: each child is a whole context
+// window and a claim on the reviewer's attention. The check still runs.
 const DefaultSubagentConcurrency = 2
 
 // Environment variables that describe a child's situation to itself. They are
@@ -211,6 +214,10 @@ type Subagent struct {
 	// only SkillPaths and their readable roots instead of the process defaults.
 	ExplicitSkills bool
 	SkillReadRoots []string
+	// CommandScope is the conversation's per-session command boundary, handed
+	// to the child process so its commands run inside it too. Nil keeps the
+	// generic sandbox (the CLI, macOS).
+	CommandScope *CommandScope
 
 	// ReadOnlySkillTools names the declared tools an explore child will keep
 	// (readOnlyHint in the manifest; the registry applies the filter, this list
@@ -398,68 +405,69 @@ func (*Subagent) Name() string { return "subagent" }
 // not the decisions already made — and the most common failure is a one-line task
 // that was perfectly clear in context and meaningless out of it.
 func (s *Subagent) Description() string {
+	// Short on purpose: this is declared on every request of every
+	// conversation. What stays is what a parent was seen getting wrong — where
+	// explore ends (commands, not intent), that edit waits and is not a
+	// sandbox, what a task must carry, that waiting for a background child
+	// means waiting for its notification — and every constraint; the
+	// explanations around them went.
 	retainedPara := ""
 	if s.Store != nil {
-		retainedPara = "\n\nChild contexts are retained after execution; idle children consume no worker slot. " +
-			"Use action=continue with the returned agent_id and a follow-up task to reuse that child's history. " +
-			"Use action=list to find retained children, and action=archive to retire one while keeping its transcript. " +
-			"Continuation preserves its model and permission mode. A running child cannot accept a second task; wait for its result. " +
-			"Use a new spawn for unrelated work. Continue never replays unfinished tool calls automatically."
+		// The action parameter says what each action needs; this says when.
+		retainedPara = "\n\nChildren are kept after they finish and idle ones use no worker slot: follow up on the " +
+			"same work with action=continue rather than a new spawn. A continued child keeps its model and permission " +
+			"mode, cannot take a task while running, and does not replay unfinished tool calls."
 	}
-	editPara := "mode \"edit\" also gets write, edit and shell commands in your current workspace. " +
-		"Changes are immediately visible and returned in place. It always waits for completion, " +
-		"even when wait is false. Writable delegations are serialized across sessions and processes " +
-		"for this OS user on this host. This is not a filesystem sandbox: other main sessions or " +
-		"external programs can still edit these files. In the task, name the files to change and " +
-		"ask for full paths to any output."
+	// What edit adds is what the children's selection gives them: a parent once
+	// sent an edit child to run a script this Agent had no command tool for, and
+	// waited 42 seconds to hear it could not (11-28).
+	canChange := BuiltinSelected(s.Enabled, "write") || BuiltinSelected(s.Enabled, "edit")
+	canRun := BuiltinSelected(s.Enabled, "bash")
+	explorePara := "It has no shell, and the dividing line is commands, not intent: an answer produced by running a " +
+		"command, even a read-only query CLI, needs edit or your own bash."
+	can := "write, edit and run commands"
+	switch {
+	case canChange && !canRun:
+		can = "write and edit files, but it cannot run commands either: this Agent has no command tool"
+		explorePara = "It has no shell, and no subagent here has one: an answer that needs a command run cannot be delegated."
+	case !canChange && canRun:
+		can = "run commands, but it cannot change files: this Agent may not write them"
+	case !canChange && !canRun:
+		can = "do no more than explore: this Agent may not change files or run commands"
+		explorePara = "It has no shell, and no subagent here has one: an answer that needs a command run cannot be delegated."
+	}
+	editPara := "mode \"edit\" can also " + can + " in your workspace. It runs one at a time, " +
+		"always waits for completion (even with wait false) and is not a sandbox: changes are visible at once and " +
+		"other sessions or programs may edit the same files. Name the files to change and ask for full paths to any output."
 	// The background paragraph only exists where a runner does: describing a
 	// notification channel the session cannot deliver would teach the model to
 	// wait for messages that never come.
 	bgPara := ""
 	if s.Bg != nil {
-		bgPara = "\n\n" +
-			"By default an explore delegation runs in the background: this tool returns immediately " +
-			"with a task id, the subagent keeps working while you do other things, and its " +
-			"result arrives on its own as a <task-notification> message. Never sleep, poll, " +
-			"or re-issue the task to wait for it — the notification is the only wait that " +
-			"works. Pass \"wait\": true only when you cannot take any useful next step " +
-			"without the result. The subagent_tasks tool lists what is still outstanding."
+		bgPara = "\n\nAn explore delegation runs in the background by default: you get a task id at once and the " +
+			"result arrives as a <task-notification> message. Never sleep, poll or re-issue the task to wait for it; " +
+			"pass \"wait\": true only when no useful next step is possible without the result. The subagent_tasks " +
+			"tool lists what is still outstanding."
 	}
 	// The skills paragraph only exists where skills do. It carries the two facts a
 	// parent was observed getting wrong: that declared tools DO travel to the child
 	// (so a task can name one), and that the read-only split is the registry's, not
-	// the parent's guess — a read-only declared tool is usable in explore mode,
-	// while anything that must run a command or write still needs edit.
+	// the parent's guess.
 	skillPara := ""
 	if len(s.SkillPaths) > 0 {
-		skillPara = "\n\n" +
-			"Subagents inherit this session's skills and their declared tools. A tool " +
-			"declared read-only is available to an explore subagent — delegating " +
-			"\"query with mal_similar\" in explore mode works — while a declared tool " +
-			"that writes or ingests, or anything that must run a command, needs edit " +
-			"mode. When the task should use a specific declared tool, name it in the " +
-			"task (the subagent knows its own tool list, but your task saying which to " +
-			"prefer saves it a choosing turn and prevents a duplicated approach)."
+		skillPara = "\n\nSubagents inherit this session's skills and their declared tools: a tool declared read-only " +
+			"works in explore mode, one that writes, ingests or must run a command needs edit. When the task should " +
+			"use a specific declared tool, name it in the task."
 	}
-	return "Delegate a self-contained task to a subagent: a separate agent with its own " +
-		"context window. Only its final answer comes back here, so use it when a task would " +
-		"otherwise fill this conversation with output you will never refer to again. " +
-		"Explore calls can run in parallel; edit calls run sequentially and wait for completion.\n\n" +
-		"mode \"explore\" is read-only and runs in your directory, so it sees your " +
-		"uncommitted files. Use it for questions — where something is implemented, how a " +
-		"subsystem fits together, which callers depend on a function. Prefer it whenever " +
-		"you only need to know something. It has no shell, though, and the dividing line " +
-		"is commands, not intent: analysis described as read-only still needs edit (or " +
-		"your own bash) the moment any part of the answer is produced by running a " +
-		"command — even a read-only query CLI.\n\n" +
+	return "Delegate a self-contained task to a subagent, a separate agent with its own context window; only its " +
+		"final answer comes back here. Use it when the work would fill this conversation with output you will not " +
+		"refer to again.\n\n" +
+		"mode \"explore\" is read-only, runs in your directory and sees your uncommitted files; prefer it whenever " +
+		"you only need to know something, and run several in parallel. " + explorePara + "\n\n" +
 		editPara + "\n\n" +
-		"Write the task as if to a competent colleague who cannot see this conversation. " +
-		"A newly spawned subagent starts from an empty context: it does not know which files you have " +
-		"read, what the user asked for, or what you have already ruled out. Include the " +
-		"file paths, the exact error text, the constraints, and what a good answer looks " +
-		"like. \"Fix the failing test\" will fail; \"TestFoo in pkg/foo/foo_test.go fails " +
-		"with <error>; find the cause and fix it, then run go test ./pkg/foo/\" will not.\n\n" +
-		"A subagent cannot run git and cannot delegate further." + skillPara + bgPara + retainedPara
+		"Write the task for a competent colleague who cannot see this conversation: the file paths, the exact error " +
+		"text, the constraints, and what a good answer looks like (\"fix the failing test\" will fail). A subagent " +
+		"cannot run git and cannot delegate further." + skillPara + bgPara + retainedPara
 }
 
 // ExecutionMode is conservative for callers that do not inspect arguments.
@@ -505,9 +513,7 @@ func (s *Subagent) InputSchema() map[string]any {
 		"explaining. \"edit\" when the subagent must change files or run commands.")
 	mode["enum"] = []string{ModeExplore, ModeEdit}
 	props := map[string]any{
-		"task": prop("string", "The complete task for the subagent, written as if to "+
-			"someone who cannot see this conversation: include file paths, exact error "+
-			"text, constraints, and what a good answer looks like."),
+		"task": prop("string", "The complete, self-contained task (see the tool description)."),
 		"mode": mode,
 	}
 	if s.Bg != nil {
@@ -577,6 +583,11 @@ func (s *Subagent) Execute(ctx context.Context, raw json.RawMessage) (Result, er
 func (s *Subagent) ExecuteStreaming(ctx context.Context, raw json.RawMessage, onPartial func(Partial)) (Result, error) {
 	if s.StoreError != nil {
 		return Result{}, fmt.Errorf("retained subagent storage is unavailable: %w", s.StoreError)
+	}
+	// A child starts in this conversation's working directory: not one that
+	// has come to lead out of the account's workspace (FileAccess.Confine).
+	if err := s.FileAccess.confine(s.Cwd); err != nil {
+		return Result{}, err
 	}
 	var a subagentArgs
 	if err := unmarshal(raw, &a); err != nil {
@@ -765,6 +776,7 @@ func sharedNote() string {
 // childSpec holds the per-run process parameters.
 type childSpec struct {
 	id           string
+	agentID      string // retained identity owned by the parent
 	dir          string
 	readOnly     bool
 	model        string
@@ -830,9 +842,10 @@ func (s *Subagent) spawn(ctx context.Context, exe string, spec childSpec,
 	cmd.Env = informationChildEnv(cmd.Env, s.InformationRoot, s.InformationScope)
 	cmd.Env = nativeSelectionChildEnv(cmd.Env, s.Enabled)
 	cmd.Env = hostPrivateChildEnv(cmd.Env)
+	cmd.Env = sandboxModeChildEnv(cmd.Env)
 	// Strip unrelated process grants even when this parent has no gate. Only
 	// wireGate may install this child's authenticated, live capability.
-	cmd.Env = fileAccessChildEnv(cmd.Env, "", false)
+	cmd.Env = fileAccessChildEnv(cmd.Env, "", false, false, "")
 	if s.CommandProtectionManifest != "" {
 		env := cmd.Env[:0]
 		for _, entry := range cmd.Env {
@@ -841,6 +854,21 @@ func (s *Subagent) spawn(ctx context.Context, exe string, spec childSpec,
 			}
 		}
 		cmd.Env = append(env, EnvCommandProtectionManifest+"="+s.CommandProtectionManifest)
+	}
+	// The conversation's command scope goes with the child, or the child's
+	// commands would run in the wider generic sandbox. An inherited value is
+	// never passed on: only this parent's own scope counts.
+	{
+		env := cmd.Env[:0]
+		for _, entry := range cmd.Env {
+			if !strings.HasPrefix(entry, EnvCommandScope+"=") {
+				env = append(env, entry)
+			}
+		}
+		cmd.Env = env
+		if s.CommandScope != nil {
+			cmd.Env = append(cmd.Env, EnvCommandScope+"="+CommandScopeEnv(s.CommandScope))
+		}
 	}
 	if s.ExplicitSkills {
 		// Do not inherit other sessions' globally installed skill roots. Keep
@@ -901,7 +929,7 @@ func (s *Subagent) spawn(ctx context.Context, exe string, spec childSpec,
 		run.spawnErr = err
 		return run, err
 	}
-	run.read(stdout, onPartial)
+	run.read(stdout, onPartial, spec)
 	waitErr := cmd.Wait()
 	finishCancellation()
 	run.stderr = strings.TrimSpace(stderr.String())
@@ -916,7 +944,7 @@ func (s *Subagent) spawn(ctx context.Context, exe string, spec childSpec,
 // Unparseable lines are ignored rather than fatal. The stream is a contract, but a
 // child that dies mid-write leaves a half line, and losing a turn because of the
 // last 30 bytes of a crash would be its own bug.
-func (r *childRun) read(stdout io.Reader, onPartial func(Partial)) {
+func (r *childRun) read(stdout io.Reader, onPartial func(Partial), spec childSpec) {
 	sc := bufio.NewScanner(stdout)
 	// Tool output can be long; the default 64KB line limit is not enough.
 	sc.Buffer(make([]byte, 0, 64*1024), MaxBytes+64*1024)
@@ -944,7 +972,19 @@ func (r *childRun) read(stdout io.Reader, onPartial func(Partial)) {
 		//
 		// Copied because the scanner reuses its buffer, and the frame outlives this
 		// iteration.
-		if frameWorthForwarding(e.Type) {
+		if e.Type == "session" && spec.agentID != "" {
+			// A synchronous call has no result until it exits. Give the live
+			// reader the same parent-bound identity as that eventual result.
+			// Never take the binding from the child process. Its reported
+			// path is still checked by runRetained after it exits.
+			var header map[string]json.RawMessage
+			if json.Unmarshal(sc.Bytes(), &header) == nil {
+				header["agent_id"], _ = json.Marshal(spec.agentID)
+				header["session"], _ = json.Marshal(spec.resume)
+				frame, _ := json.Marshal(header)
+				emitFrame(onPartial, frame)
+			}
+		} else if frameWorthForwarding(e.Type) {
 			emitFrame(onPartial, append(json.RawMessage(nil), sc.Bytes()...))
 		}
 		switch e.Type {

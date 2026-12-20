@@ -29,6 +29,11 @@ Users share the server runtime. Studio definitions select capabilities and pin a
 - **Memory.** Per user, under their own root (`<root>/.pogo/memory`). One
   user's notes are not injected into another user's system prompt or granted
   through its file-tool write roots. Memory remains shared across one user's Agents.
+  That holds through symbolic links too (since 2026-11-15): the directory is
+  a path in the user's own workspace, and one that leaves the user's root
+  once links are followed — the user's own, or an Agent's under
+  `agents/<id>` — is not listed, not granted to the file tools and not read
+  or written through, until it is a real directory again (`docs/security.md`).
 - **Checkpoints and the file journal.** Per-user instances, keyed by the
   owner's root: rewinding files or reviewing workspace changes touches only
   that user's tree.
@@ -92,6 +97,62 @@ each row is one account:
   grant; `POGO_WEB_TOKEN` is bound to it.
 - The gate page offers both shapes: the token field always, the
   username/password form one toggle away when accounts exist.
+- **From the settings panel**: an admin creates an account under 账号与安全 →
+  新建账号 (`POST /api/accounts`, admin only; body `{username, access_key,
+  password?}`). The account is an ordinary user whose `"token"` is the
+  access key typed in the form (or generated there, 32 characters like
+  `-gen-token`); that person picks 访问密钥 on the sign-in page and enters it.
+  Rules: the key is 16–128 URL-safe characters (letters, digits, `- _ . ~`)
+  and must differ from every other account's key and from `POGO_WEB_TOKEN`
+  (otherwise one identity would shadow the other); the password is optional
+  (none means a random one nobody knows, so the key is the only way in until
+  an admin sets a password in the same panel); `admin` is reserved.
+  Failures answer `{error, code}` — `username_taken`, `access_key_taken`,
+  `invalid_username`, `invalid_access_key`, `invalid_password`. Effective
+  at once, no restart; the response never echoes the key, and the list only
+  shows that one is set.
+- **Agents are per account** (2026-11-11): the Agents page
+  (`GET /api/manage/agents`) lists only the caller's own Agents, drafts and
+  instructions included; every account may create Agents and edit or delete
+  its own (`POST/PATCH/DELETE /api/manage/agents…`, someone else's answers
+  404); the capability catalog, template list and starter generation are open
+  to accounts, saving or deleting templates stays the operator's. Ownership is
+  kept in `agent-owners.json` beside `agent-studio.json` (the registry is
+  decoded strictly, so an older binary must not meet an unknown field after a
+  rollback). Agents from before ownership have no entry and stay the
+  operators' — every account with the admin grant lists and edits them. A
+  published Agent stays reachable by others through its link and in rooms
+  (`GET /api/apps/{id}`), with its instructions hidden and `can_edit` false;
+  the chat page's starter cards, and `POST /api/sessions/{sid}/starter-assets`
+  for an Agent conversation, follow the owner. Every route that takes an Agent
+  id asks the same question as that page (2026-11-15): another account's
+  draft, another account's own assistant and an id that is no Agent are
+  answered alike, as missing. That covers the Agent's flows
+  (`/api/apps/{id}/agent-workflows…`, 404 like the page), the tools list and
+  a scheduled task for an Agent, adding an Agent to a room, and what an
+  account keeps beside an Agent — its shortcuts, the skills written with it,
+  its bookmarks — which the Agent's own account also reaches while it is a
+  draft, where "published, or an operator" used to be asked. The list answers
+  `{agents, can_manage, admin}`: `can_manage` is "may manage its own Agents",
+  `admin` the operator grant. Ordinary accounts do not see the model, MCP,
+  account and settings modules in the Studio sidebar.
+- **Confirming Agent deletion**. Both deleting an Agent and manually resuming
+  a partial deletion use `DELETE /api/manage/agents/{id}` with a JSON body
+  `{"credential":"…"}`. In both modes, enter the dedicated Agent deletion key.
+  Login passwords and access keys cannot authorize this action. The session
+  still needs permission to manage the Agent. A preview only needs that session.
+  - `deploy.sh start` and `deploy.sh restart` create `agent-delete.key` in the
+    deployment directory if missing and reuse it on later starts. Keep the file
+    private. Only its SHA-256 digest goes to the application container.
+  - For a standalone `pogo -web`, set `POGO_AGENT_DELETE_KEY_FILE` to a private
+    file outside Agent workspaces (created if missing), or provide
+    `POGO_AGENT_DELETE_KEY_SHA256` with the digest of the key text without
+    its trailing newline. Without a configured key, deletion is unavailable.
+  - Operator scripts that delete Agents must explicitly set
+    `POGO_AGENT_DELETE_KEY_FILE` to the local file path. Never paste its
+    contents into chat, command arguments, or logs.
+  - Re-enter the key for each manual attempt. A server restart can finish an
+    already confirmed deletion without storing the key with the deletion job.
 - **Self-provisioning**: `POST /api/login` with an unknown username and an
   extra `admin_password` field (the admin account's password, or the
   deployment token — the same operator key in its two spellings) creates the
@@ -101,6 +162,14 @@ each row is one account:
   characters, not the reserved `admin`), the new account is an ordinary user,
   every failed attempt counts into the per-IP login lockout, and failures
   answer a uniform 401 that does not reveal which check failed.
+- **Login lockout behind a reverse proxy**: the lockout (5 failures, 15
+  minutes) counts per client address, which is the connection's address
+  unless `POGO_TRUSTED_PROXIES` names the proxy. Behind a reverse proxy
+  without that setting, everyone shares one count: five failures from anyone
+  lock everyone out. Set it to the proxy's addresses or ranges (commas or
+  spaces, e.g. `10.0.0.0/8, ::1`); then, for connections from those
+  addresses only, the client is the rightmost `X-Forwarded-For` entry that is
+  not one of them. A value that does not parse stops the server.
 
 ## Legacy sessions
 

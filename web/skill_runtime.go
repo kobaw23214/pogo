@@ -30,7 +30,7 @@ func (m *Manager) validateRuntimeSkillDefinition(in *studioInput) error {
 		return nil
 	}
 	if m.cfg.SkillRuntime == nil {
-		return errors.New("Skill 工具运行环境尚未启用")
+		return errors.New("技能工具运行环境尚未启用")
 	}
 	plan, err := m.cfg.SkillRuntime.PlanSelection(selection)
 	if err != nil {

@@ -82,7 +82,8 @@ describe("shared activity list", () => {
     const originalCall = find(root, node => node.props["data-call"] === "a");
     props.workFolded = true; await nextTick();
     expect(shown(turns[0])).toBe(false); expect(shown(turns[1])).toBe(false); expect(shown(turns[2])).toBe(true);
-    expect(shown(find(root, node => node.props["data-sources"] === "S1"))).toBe(false);
+    // Narration between steps has no sources chip at all; only the answer does.
+    expect(flat(root).some(node => node.props["data-sources"] === "S1")).toBe(false);
     // A tool-only turn has no text for a sources panel to annotate.
     expect(flat(root).some(node => node.props["data-sources"] === "S2")).toBe(false);
     expect(shown(find(root, node => node.props["data-sources"] === "S1 S2"))).toBe(true);
@@ -115,7 +116,7 @@ describe("shared activity list", () => {
     expect(shown(find(root, node => node.props["data-call"] === "run"))).toBe(true);
     expect(shown(find(root, node => node.props["data-call"] === "gate"))).toBe(true);
     expect(shown(find(root, node => node.text === "answer stays visible" && node.props.class === "answer"))).toBe(false);
-    expect(shown(find(root, node => node.props["data-sources"] === "old-source"))).toBe(false);
+    expect(flat(root).some(node => node.props["data-sources"] === "old-source")).toBe(false);
     expect(shown(find(root, node => node.props["data-thinking"] === "m2"))).toBe(true);
   });
 
@@ -155,8 +156,8 @@ describe("shared activity list", () => {
     for (const id of ["run", "gate", "error"]) expect(shown(find(root, node => node.props["data-call"] === id))).toBe(true);
     expect(shown(find(root, node => node.props["data-thinking"] === "m1"))).toBe(true);
     expect(shown(find(root, node => node.props.class === "answer"))).toBe(true);
-    expect(text(root)).toContain("查看资料 · 4 次调用");
-    expect(text(root)).toContain("1 项执行中"); expect(text(root)).toContain("1 项待审批"); expect(text(root)).toContain("1 项失败");
+    expect(text(root)).toContain("查看资料 · 4 步");
+    expect(text(root)).toContain("1 项执行中"); expect(text(root)).toContain("1 项等你确认"); expect(text(root)).toContain("1 项失败");
   });
 
   it("keeps a pending child response visible under an explicit outer fold", async () => {
@@ -176,7 +177,7 @@ describe("shared activity list", () => {
     const oldTurn = find(root, node => node.props["data-mid"] === "m1");
     expect(shown(oldTurn)).toBe(true); expect(shown(find(root, node => node.props["data-call"] === "delegate"))).toBe(true);
     expect(shown(find(root, node => node.props.class === "answer" && node.text === "answer stays visible"))).toBe(false);
-    expect(shown(find(root, node => node.props["data-sources"] === "old"))).toBe(false);
+    expect(flat(root).some(node => node.props["data-sources"] === "old")).toBe(false);
     props.exchange.turns[0].calls[0].taskNotice = { id: "bg1", brief: "review", failed: false, result: "final child response" };
     await nextTick(); expect(shown(oldTurn)).toBe(false);
     expect(shown(find(root, node => node.props.class === "answer" && node.text === "parent final answer"))).toBe(true);

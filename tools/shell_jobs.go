@@ -20,6 +20,7 @@ import (
 )
 
 const (
+	ShellTaskName       = "shell_task"
 	ShellTasksName      = "shell_tasks"
 	ShellOutputName     = "shell_output"
 	ShellStopName       = "shell_stop"
@@ -55,6 +56,9 @@ type ShellJobRecord struct {
 	PersistenceError string `json:"persistence_error,omitempty"`
 }
 
+// Active reports whether this command is still waiting for a slot or executing.
+func (r ShellJobRecord) Active() bool { return r.Status == "queued" || r.Status == "running" }
+
 type ShellJobOutput struct {
 	TaskID     string `json:"task_id"`
 	Output     string `json:"output"`
@@ -69,6 +73,7 @@ type ShellJobOutput struct {
 // Hooks are serialized per runner, occur only for background jobs, and run
 // outside its state lock. A completion is durable before OnComplete is called.
 type ShellJobHooks struct {
+	OnQueued   func(ShellJobRecord)
 	OnStart    func(ShellJobRecord)
 	OnOutput   func(ShellJobRecord)
 	OnComplete func(ShellJobRecord)
@@ -112,22 +117,23 @@ type shellJob struct {
 // ShellJobRunner owns processes, bounded logs and durable completion receipts.
 // Its context belongs to the session, never to the turn that dispatches a job.
 type ShellJobRunner struct {
-	ctx            context.Context
-	cancel         context.CancelFunc
-	root           *os.Root
-	lease          *os.File
-	hooks          ShellJobHooks
-	retention      ShellRetentionPolicy
-	scheduler      *ShellScheduler
-	owner          string
-	session        string
-	mu             sync.Mutex
-	jobs           map[string]*shellJob
-	closed         bool
-	wg             sync.WaitGroup
-	hookMu         sync.Mutex
-	closeDone      chan struct{}
-	closeStoreOnce sync.Once
+	ctx                  context.Context
+	cancel               context.CancelFunc
+	root                 *os.Root
+	lease                *os.File
+	hooks                ShellJobHooks
+	retention            ShellRetentionPolicy
+	backgroundMaxTimeout time.Duration
+	scheduler            *ShellScheduler
+	owner                string
+	session              string
+	mu                   sync.Mutex
+	jobs                 map[string]*shellJob
+	closed               bool
+	wg                   sync.WaitGroup
+	hookMu               sync.Mutex
+	closeDone            chan struct{}
+	closeStoreOnce       sync.Once
 }
 
 func NewShellJobRunner(ctx context.Context, storeDir string, hooks ShellJobHooks, options ...ShellJobOptions) (*ShellJobRunner, error) {
@@ -165,7 +171,7 @@ func NewShellJobRunner(ctx context.Context, storeDir string, hooks ShellJobHooks
 			retention.MaxAge = options[0].Retention.MaxAge
 		}
 	}
-	r := &ShellJobRunner{ctx: jobCtx, cancel: cancel, root: root, lease: lease, hooks: hooks, retention: retention, scheduler: scheduler, owner: owner, session: session, jobs: make(map[string]*shellJob), closeDone: make(chan struct{})}
+	r := &ShellJobRunner{ctx: jobCtx, cancel: cancel, root: root, lease: lease, hooks: hooks, retention: retention, backgroundMaxTimeout: configuredBackgroundBashMaxTimeout(), scheduler: scheduler, owner: owner, session: session, jobs: make(map[string]*shellJob), closeDone: make(chan struct{})}
 	if err := r.recover(); err != nil {
 		cancel()
 		lease.Close()
@@ -211,7 +217,7 @@ func (r *ShellJobRunner) recover() error {
 		if disk.OutputBytes < 0 || disk.OutputBytes > MaxCommandOutputBytes || disk.Revision < 1 || len(disk.OutputTail) > maxShellTailBytes*3 {
 			return errors.New("invalid shell task output metadata")
 		}
-		if disk.Status == "running" || disk.Status == "queued" {
+		if disk.Active() {
 			// Rebuild observations from the bounded regular log, including output
 			// produced since the last periodic metadata flush. No process is adopted.
 			if log, openErr := scopedOpen(r.root, id+".log", false); openErr == nil {
@@ -262,7 +268,7 @@ func (r *ShellJobRunner) pruneLocked(now time.Time) error {
 	items := []candidate{}
 	var total int64
 	for id, job := range r.jobs {
-		if job.disk.Status == "running" || job.disk.Status == "queued" || job.disk.NotificationPending || job.disk.EndedAt <= 0 {
+		if job.disk.Active() || job.disk.NotificationPending || job.disk.EndedAt <= 0 {
 			continue
 		}
 		items = append(items, candidate{id: id, ended: job.disk.EndedAt, bytes: job.disk.OutputBytes})
@@ -376,34 +382,54 @@ func shellOutputTail(raw []byte, terminal bool) string {
 
 func (j *shellJob) detachObserver() { j.observerMu.Lock(); j.observer = nil; j.observerMu.Unlock() }
 
+// Foreground commands waiting out yield_after are private to the invoking
+// tool until they hand off. Both the Agent and its task panel see this list.
 func (r *ShellJobRunner) List(activeOnly bool) []ShellJobRecord {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	out := make([]ShellJobRecord, 0, len(r.jobs))
 	for _, job := range r.jobs {
-		if !activeOnly || job.disk.Status == "running" || job.disk.Status == "queued" {
+		if job.disk.Background && (!activeOnly || job.disk.Active()) {
 			out = append(out, cloneShellRecord(job.disk.ShellJobRecord))
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].StartedAt < out[j].StartedAt })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].StartedAt == out[j].StartedAt {
+			return out[i].TaskID < out[j].TaskID
+		}
+		return out[i].StartedAt < out[j].StartedAt
+	})
 	return out
+}
+
+func (r *ShellJobRunner) backgroundJobLocked(id string) *shellJob {
+	job := r.jobs[id]
+	if !validShellJobID(id) || job == nil || !job.disk.Background {
+		return nil
+	}
+	return job
 }
 
 func (r *ShellJobRunner) Get(id string) (ShellJobRecord, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	job, ok := r.jobs[id]
-	if !validShellJobID(id) || !ok {
+	job := r.backgroundJobLocked(id)
+	if job == nil {
 		return ShellJobRecord{}, ErrShellJobNotFound
 	}
 	return cloneShellRecord(job.disk.ShellJobRecord), nil
 }
 
-func (r *ShellJobRunner) InFlight() int { r.mu.Lock(); defer r.mu.Unlock(); return r.inFlightLocked() }
-func (r *ShellJobRunner) inFlightLocked() int {
+func (r *ShellJobRunner) InFlight() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.countLocked("running") + r.countLocked("queued")
+}
+
+func (r *ShellJobRunner) countLocked(status string) int {
 	n := 0
 	for _, j := range r.jobs {
-		if j.disk.Status == "running" {
+		if j.disk.Status == status {
 			n++
 		}
 	}
@@ -413,8 +439,8 @@ func (r *ShellJobRunner) inFlightLocked() int {
 func (r *ShellJobRunner) Output(id string, offset int64, limit int) (ShellJobOutput, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	job, ok := r.jobs[id]
-	if !validShellJobID(id) || !ok {
+	job := r.backgroundJobLocked(id)
+	if job == nil {
 		return ShellJobOutput{}, ErrShellJobNotFound
 	}
 	if r.closed {
@@ -470,7 +496,7 @@ func (r *ShellJobRunner) Output(id string, offset int64, limit int) (ShellJobOut
 	end := min(limit, n)
 	for pos := 0; pos < end; {
 		if !utf8.FullRune(buf[pos:]) {
-			if job.disk.Status != "running" && offset+int64(n) == total {
+			if !job.disk.Active() && offset+int64(n) == total {
 				pos++
 				continue
 			}
@@ -489,7 +515,7 @@ func (r *ShellJobRunner) Output(id string, offset int64, limit int) (ShellJobOut
 		pos += size
 	}
 	buf = buf[:end]
-	return ShellJobOutput{TaskID: id, Output: strings.ToValidUTF8(string(buf), "\uFFFD"), Offset: offset, NextOffset: offset + int64(end), TotalBytes: total, Truncated: offset+int64(end) < total, Status: job.disk.Status, EOF: offset+int64(end) >= total && job.disk.Status != "running"}, nil
+	return ShellJobOutput{TaskID: id, Output: strings.ToValidUTF8(string(buf), "\uFFFD"), Offset: offset, NextOffset: offset + int64(end), TotalBytes: total, Truncated: offset+int64(end) < total, Status: job.disk.Status, EOF: offset+int64(end) >= total && !job.disk.Active()}, nil
 }
 
 func (r *ShellJobRunner) Stop(id, reason string) error {
@@ -501,17 +527,17 @@ func (r *ShellJobRunner) StopContext(ctx context.Context, id, reason string) err
 		ctx = context.Background()
 	}
 	r.mu.Lock()
-	job, ok := r.jobs[id]
-	if !validShellJobID(id) || !ok {
+	job := r.backgroundJobLocked(id)
+	if job == nil {
 		r.mu.Unlock()
 		return ErrShellJobNotFound
 	}
-	if job.disk.Status != "running" && job.disk.Status != "queued" {
+	if !job.disk.Active() {
 		r.mu.Unlock()
 		return nil
 	}
 	if reason == "" {
-		reason = "Stopped by shell_stop"
+		reason = "Stopped by shell_task"
 	}
 	job.stopReason = boundResultText(reason, 2048, 16)
 	job.cancel()
@@ -638,7 +664,7 @@ func (r *ShellJobRunner) dispatch(ctx context.Context, t *Bash, args bashArgs, o
 		r.mu.Unlock()
 		return Result{}, errors.New("shell task runner is closed")
 	}
-	if r.inFlightLocked() >= maxShellJobs {
+	if r.countLocked("running") >= maxShellJobs {
 		r.mu.Unlock()
 		return Result{}, fmt.Errorf("at most %d shell tasks may run concurrently; wait for an existing task", maxShellJobs)
 	}
@@ -669,6 +695,11 @@ func (r *ShellJobRunner) dispatch(ctx context.Context, t *Bash, args bashArgs, o
 	r.wg.Add(1)
 	record := job.disk.ShellJobRecord
 	r.mu.Unlock()
+	if args.RunInBackground {
+		r.hookMu.Lock()
+		r.hook(r.hooks.OnQueued, record)
+		r.hookMu.Unlock()
+	}
 	go r.start(jobCtx, t, args, job)
 	if args.RunInBackground {
 		return shellJobReceipt(record), nil
@@ -697,7 +728,7 @@ func (r *ShellJobRunner) dispatch(ctx context.Context, t *Bash, args bashArgs, o
 		job.detachObserver()
 		r.hookMu.Lock()
 		r.mu.Lock()
-		if job.disk.Status != "running" {
+		if !job.disk.Active() {
 			res, err := job.result, job.err
 			r.mu.Unlock()
 			r.hookMu.Unlock()
@@ -731,7 +762,11 @@ func (r *ShellJobRunner) dispatch(ctx context.Context, t *Bash, args bashArgs, o
 		job.disk = next
 		record := next.ShellJobRecord
 		r.mu.Unlock()
-		r.hook(r.hooks.OnStart, record)
+		if record.Status == "queued" {
+			r.hook(r.hooks.OnQueued, record)
+		} else {
+			r.hook(r.hooks.OnStart, record)
+		}
 		r.hookMu.Unlock()
 		return shellJobReceipt(record), nil
 	}
@@ -763,10 +798,10 @@ func (r *ShellJobRunner) start(ctx context.Context, t *Bash, args bashArgs, job 
 	job.disk = next
 	record := next.ShellJobRecord
 	r.mu.Unlock()
-	r.hookMu.Unlock()
 	if record.Background {
 		r.hook(r.hooks.OnStart, record)
 	}
+	r.hookMu.Unlock()
 	r.run(ctx, t, args, job)
 }
 
@@ -809,13 +844,20 @@ func (r *ShellJobRunner) startFailed(ctx context.Context, job *shellJob, cause e
 	}
 }
 
+// shellJobReceipt is what the model reads when a command starts in the
+// background. Its reply has nothing left to do but say so: on 11-19 a reply
+// that went on "waiting" invented a request in the user's voice and carried it
+// out (agent/backgroundturn.go, which also holds the rest of such a reply to a
+// budget). So the receipt says to end the reply now.
 func shellJobReceipt(record ShellJobRecord) Result {
 	data, _ := json.Marshal(record)
 	state := "running in the background"
 	if record.Status == "queued" {
 		state = "queued for execution"
 	}
-	text := fmt.Sprintf("Shell task %s is %s. This is an execution receipt, not a successful command result. Continue independent work; completion will be reported automatically. Use shell_output to inspect it or shell_stop to cancel it.", record.TaskID, state)
+	text := fmt.Sprintf("Shell task %s is %s. End your reply now: tell the user in a sentence or two that it started "+
+		"and what it will do, then stop. Its result will arrive in this conversation as a new message when the command "+
+		"exits. Do not wait for it, poll it, or write that you are waiting.", record.TaskID, state)
 	return Result{Text: text, Details: BashDetails{Command: record.Command, Workdir: record.Workdir, TaskID: record.TaskID, Background: true, Status: record.Status}, Payload: &ResultPayload{Text: text, Structured: data, Format: "json"}}
 }
 
@@ -830,6 +872,13 @@ func (r *ShellJobRunner) run(ctx context.Context, t *Bash, args bashArgs, job *s
 		}
 	}, &shellJobWriter{runner: r, job: job})
 	job.detachObserver()
+	r.settle(ctx, job, res, err)
+}
+
+// settle records how a job's command ended, durably, and then says so. It is
+// the one way a job that reached "running" ends, whoever started its process:
+// run above, or a foreground command taken over at its time limit (handoff.go).
+func (r *ShellJobRunner) settle(ctx context.Context, job *shellJob, res Result, err error) {
 	r.hookMu.Lock()
 	defer r.hookMu.Unlock()
 	r.mu.Lock()
@@ -942,5 +991,5 @@ func (w *shellJobWriter) Write(p []byte) (int, error) {
 }
 
 func hostShellJobName(name string) bool {
-	return name == ShellTasksName || name == ShellOutputName || name == ShellStopName
+	return name == ShellTaskName || name == ShellTasksName || name == ShellOutputName || name == ShellStopName
 }

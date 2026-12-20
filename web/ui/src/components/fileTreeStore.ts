@@ -27,6 +27,28 @@ export function invalidateTree() {
   treeEpoch.value++;
 }
 
+/** A folder the files panel was asked to show, as the tree names paths (from the
+ *  server's root). The panel switches to its tree and scrolls the folder's row
+ *  into view; `at` makes asking for the same folder twice a change it sees. */
+export const treeReveal = ref<{ path: string; at: number } | null>(null);
+
+/**
+ * revealTreeFolder opens the tree from `root` (the panel's root) down to `folder`
+ * and asks the panel to show it. False, and nothing opened, when the folder is not
+ * under the root, where the tree could not show it.
+ */
+export function revealTreeFolder(root: string, folder: string): boolean {
+  const base = root.replace(/^\/+|\/+$/g, ""), target = folder.replace(/^\/+|\/+$/g, "");
+  if (base && target !== base && !target.startsWith(`${base}/`)) return false;
+  let at = base;
+  for (const part of (base ? target.slice(base.length) : target).split("/").filter(Boolean)) {
+    at = at ? `${at}/${part}` : part;
+    treeExpanded.add(at);
+  }
+  treeReveal.value = { path: target, at: Date.now() };
+  return true;
+}
+
 // --- event-driven invalidation ----------------------------------------------
 
 // The quick-open index is the one expensive listing (a full workspace walk),

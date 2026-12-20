@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Exchange } from "./exchanges";
 import type { TimelineCall, TurnItem } from "./timeline";
-import { activityItemNeedsAttention, activityRunsDisclosureKeys, buildActivityRuns, type ActivityRun } from "./activityRuns";
+import { activityItemNeedsAttention, activityRunsDisclosureKeys, buildActivityRuns, isOpenQuestion, visibleNotices, type ActivityRun } from "./activityRuns";
 
 const call = (id: string, name = "read", args: unknown = { path: `${id}.txt` }): TimelineCall => ({ callId: id, name, args, running: false, orphaned: false });
 const turn = (id: string, calls: TimelineCall[] = [], extra: Partial<TurnItem> = {}): TurnItem => ({ kind: "turn", id, index: 1, thinking: "", text: "", calls, streaming: false, ...extra });
@@ -19,6 +19,15 @@ describe("cross-turn activity runs", () => {
     expect(next[0].calls).toEqual([a, ex.turns[1].calls[0]]);
     expect(next[0].turnIds).toEqual(["m1", "m2"]);
     expect(buildActivityRuns(ex, { crossTurns: false }).filter(node => node.kind === "run")).toHaveLength(2);
+  });
+
+  it("puts a review that ran before the answer it produced, and the note that an answer cites nothing after it", () => {
+    const reviewed = exchange([turn("m1", [call("a")]), turn("m2", [], { text: "改写后的回答", answerReview: { kind: "citation", state: "completed", turn: 2, started_at: 1 } })], { finished: true });
+    expect(buildActivityRuns(reviewed).map(node => node.kind)).toEqual(["run", "review", "prose"]);
+    const noted = exchange([turn("m1", [call("a")]), turn("m2", [], { thinking: "想一下", text: "原样的回答", answerReview: { kind: "citation", state: "missing", turn: 2, started_at: 1 } })], { finished: true });
+    const nodes = buildActivityRuns(noted);
+    expect(nodes.map(node => node.kind)).toEqual(["run", "prose", "review"]);
+    expect(nodes[2].id).toBe("m2:review");
   });
 
   it("never consumes short findings, punctuation or growing prose into a run", () => {
@@ -106,6 +115,18 @@ describe("cross-turn activity runs", () => {
     expect(buildActivityRuns(ex).map(node => node.id)).toEqual(["run:call:a", "steering:s1", "notice:check", "run:call:b"]);
   });
 
+  it("knows a question that is still open: being asked, or asked in passing and not answered yet", () => {
+    const item = (name: string, status?: string) => ({ kind: "call" as const, id: "call:q", turn: turn("m"),
+      call: { ...call("q", name, {}), running: !status, ...(status ? { result: { call_id: "q", text: "", details: { status, questions: [] } } } : {}) } as unknown as TimelineCall });
+    expect(isOpenQuestion(item("request_user_input"))).toBe(true);
+    expect(isOpenQuestion(item("request_user_input_async", "pending"))).toBe(true);
+    expect(isOpenQuestion(item("request_user_input", "answered"))).toBe(false);
+    expect(isOpenQuestion(item("request_user_input_async", "timeout"))).toBe(false);
+    // Any other call is not a question, running or not.
+    expect(isOpenQuestion(item("bash"))).toBe(false);
+    expect(isOpenQuestion({ kind: "thinking" as const, id: "t", turn: turn("m") })).toBe(false);
+  });
+
   it("exposes incoming, active tools and background waiting without treating finished work as live", () => {
     const incoming = { kind: "call" as const, id: "call:a", turn: turn("m"), incoming: { call_id: "a", name: "write", bytes: 4 } };
     expect(activityItemNeedsAttention(incoming, true)).toBe(true);
@@ -116,3 +137,17 @@ describe("cross-turn activity runs", () => {
     expect(activityRunsDisclosureKeys(exchange([turn("m", [active])]))).toEqual(["row:u1:run:call:a", "call:a:details"]);
   });
 });
+
+describe("the notices a transcript view draws", () => {
+  const turn = (id: string) => ({ kind: "turn", id, index: 1, thinking: "", text: "好了", calls: [], streaming: false }) as never;
+  const notice = (id: string, text: string) => ({ kind: "notice" as const, id, text, afterTurnId: "m1", timelineOrder: 1 });
+  it("leaves out the kernel's reminders to the model and keeps a review reminder in the reader's words", () => {
+    const shown = visibleNotices({ turns: [turn("m1")], notices: [
+      notice("n1", "[pogo] Turn checkpoint: this run has used 40 turn(s) (soft cap 40, no hard turn limit)."),
+      notice("n2", "[pogo] Your task list still has 2 pending item(s), and you are about to finish."),
+      notice("n3", "[pogo] citation check: your previous answer has unknown source labels"),
+    ] });
+    expect(shown.map(item => item.id)).toEqual(["n3"]);
+  });
+});
+

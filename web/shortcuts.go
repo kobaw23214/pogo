@@ -319,8 +319,10 @@ func (s *Server) shortcutOwner(w http.ResponseWriter, r *http.Request) (*identit
 	}
 	agentID := r.URL.Query().Get("agent_id")
 	if agentID != "" {
-		a, ok := s.mgr.studio.get(agentID)
-		if !validAgentDirName(agentID) || !ok || a.Status != "ready" && !s.adminRequest(r) {
+		// The answer carries the Agent's starter cards (projectStarterShortcuts):
+		// an Agent the caller reaches, or their own, and no other
+		// (reachableOrOwnAgent).
+		if _, ok := s.reachableOrOwnAgent(r, agentID); !validAgentDirName(agentID) || !ok {
 			writeErr(w, http.StatusNotFound, errors.New("Agent 不存在或不可访问"))
 			return nil, "", false
 		}

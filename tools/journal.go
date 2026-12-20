@@ -242,3 +242,52 @@ func (j *DirJournal) persistLocked() {
 	}
 	_ = j.writeFileLocked("index.json", data)
 }
+
+// ForgetSession takes a deleted conversation's id off the entries it touched
+// first. The entries stay: their pre-images are the workspace's, not the
+// conversation's, and the changes view still needs them.
+func (j *DirJournal) ForgetSession(sid string) {
+	if sid == "" {
+		return
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	changed := false
+	for path, e := range j.index {
+		if e.Sid == sid {
+			e.Sid = ""
+			j.index[path] = e
+			changed = true
+		}
+	}
+	if changed {
+		j.persistLocked()
+	}
+}
+
+// ForgetUnder drops every entry at or below a workspace-relative folder, with
+// its pre-image: what a deleted Agent's folder (agents/<id>) held is gone
+// with the folder.
+func (j *DirJournal) ForgetUnder(rel string) {
+	rel = strings.Trim(filepath.ToSlash(filepath.Clean(rel)), "/")
+	if rel == "" || rel == "." || strings.HasPrefix(rel, "..") {
+		return
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	changed := false
+	for path, e := range j.index {
+		if path != rel && !strings.HasPrefix(path, rel+"/") {
+			continue
+		}
+		if !e.NoBase {
+			_ = os.Remove(filepath.Join(j.dir, e.Base))
+			j.total -= e.Size
+		}
+		delete(j.index, path)
+		changed = true
+	}
+	if changed {
+		j.persistLocked()
+	}
+}

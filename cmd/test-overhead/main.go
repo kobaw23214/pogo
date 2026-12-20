@@ -59,6 +59,7 @@ func main() {
 		Registry:     registry,
 		SystemPrompt: systemPrompt,
 		MaxTurns:     1,
+		FinishChecks: agent.EvidenceFinishChecks(),
 	})
 
 	// Run a simple prompt

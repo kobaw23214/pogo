@@ -31,7 +31,7 @@ func TestEvidenceQuoteLoopRepairsOnlyVerbatimField(t *testing.T) {
 		evidenceReviewRead(id, "quote-read", map[string]any{"view": "search", "pattern": "record=1"}),
 		citationAnswer(wrong), citationAnswer(exact),
 	}}}
-	a := New(Config{Client: c, Registry: registry, Citations: true, SystemPrompt: CitationSection()})
+	a := newWithEvidence(Config{Client: c, Registry: registry, Citations: true, SystemPrompt: CitationSection()})
 	a.SetMessages(history)
 	events := citeRun(t, a, "Return the observation with its verbatim evidence.")
 	end := eventsOf(events, EventAgentEnd)[0]
@@ -63,7 +63,7 @@ func TestEvidenceQuoteLoopRejectsChangedFactsToolsAndFailedRepair(t *testing.T) 
 			if mode == "transport" {
 				c.failAt = 3
 			}
-			a := New(Config{Client: c, Registry: registry, Citations: true})
+			a := newWithEvidence(Config{Client: c, Registry: registry, Citations: true})
 			a.SetMessages(history)
 			events := citeRun(t, a, "Return evidence.")
 			end := eventsOf(events, EventAgentEnd)[0]
@@ -82,7 +82,7 @@ func TestEvidenceQuoteLoopDoesNotExceedTurnBudget(t *testing.T) {
 		evidenceReviewRead(id, "quote-read", map[string]any{"view": "search", "pattern": "record=1"}),
 		citationAnswer(quoteReviewAnswer("审核需要签字", 1)),
 	}}}
-	a := New(Config{Client: c, Registry: registry, Citations: true, MaxTurns: 2})
+	a := newWithEvidence(Config{Client: c, Registry: registry, Citations: true, MaxTurns: 2})
 	a.SetMessages(history)
 	events := citeRun(t, a, "Return evidence.")
 	end := eventsOf(events, EventAgentEnd)[0]
@@ -111,7 +111,7 @@ func TestEvidenceCoverageLoopCanReadNextPageOrLimitConclusion(t *testing.T) {
 				responses = append(responses, citationAnswer(`{"coverage":"Only the first 20 matching rows were observed; the remaining row is unverified.","sources":["[1](#cite:S2)"]}`))
 			}
 			c := &citationClient{fakeClient: fakeClient{responses: responses}}
-			a := New(Config{Client: c, Registry: registry, Citations: true})
+			a := newWithEvidence(Config{Client: c, Registry: registry, Citations: true})
 			a.SetMessages(history)
 			events := citeRun(t, a, "Summarize the observation.")
 			if c.callCount() != len(responses) || len(eventsOf(events, EventSteer)) != 1 || len(c.schemas[2]) == 0 {
@@ -135,7 +135,7 @@ func TestEvidenceCoverageLoopExhaustedBudgetKeepsCompletedAnswer(t *testing.T) {
 	c := &citationClient{fakeClient: fakeClient{responses: []llm.Response{
 		evidenceReviewRead(id, "page-one", map[string]any{"view": "search", "pattern": "row", "limit": 20}), answer,
 	}}}
-	a := New(Config{Client: c, Registry: registry, Citations: true, TokenBudget: 10})
+	a := newWithEvidence(Config{Client: c, Registry: registry, Citations: true, TokenBudget: 10})
 	a.SetMessages(history)
 	events := citeRun(t, a, "Report the observed subset.")
 	end := eventsOf(events, EventAgentEnd)[0]
@@ -163,7 +163,7 @@ func TestEvidenceCoverageCheckpointRetainsFullJSONAfterAcknowledgement(t *testin
 					emit(llm.Delta{Kind: llm.DeltaText, Text: "unaccepted checkpoint prose"})
 				}
 			}
-			a := New(Config{Client: c, Registry: registry, Citations: true})
+			a := newWithEvidence(Config{Client: c, Registry: registry, Citations: true})
 			a.SetMessages(history)
 			events := citeRun(t, a, "Return the complete requested JSON.")
 			end := eventsOf(events, EventAgentEnd)[0]
@@ -208,7 +208,7 @@ func TestEvidenceCoverageCheckpointTruncationKeepsJSONAndFailure(t *testing.T) {
 		evidenceReviewRead(id, "page-one", map[string]any{"view": "search", "pattern": "row", "limit": 20}),
 		citationAnswer(original), truncated,
 	}}}
-	a := New(Config{Client: c, Registry: registry, Citations: true})
+	a := newWithEvidence(Config{Client: c, Registry: registry, Citations: true})
 	a.SetMessages(history)
 	events := citeRun(t, a, "Return complete JSON.")
 	end := eventsOf(events, EventAgentEnd)[0]

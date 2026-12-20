@@ -1,107 +1,125 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
-import { ArrowRight, Check, CircleCheck, Lock, WarningFilled } from "@element-plus/icons-vue";
+import { computed, h, ref, watch, type FunctionalComponent } from "vue";
+import { ChevronDown, Lock, PlanFirst, Shield, Warning } from "@/components/icons/lineIcons";
 import { useI18n } from "vue-i18n";
-import type { PolicyMode } from "@/api/types";
-import type { Component } from "vue";
+import type { ConversationPolicyMode } from "@/api/types";
+import { PgMenu, vTip, type PgMenuEntry, type PgMenuItem } from "@/components/base";
+import { allowRulesMounted, openAllowRules } from "@/agent/allowRules";
 
-// The approval-gate mode switch, living in the composer bar. Menu layout after
-// ChatGPT's approval popover: icon + name + one-line rationale per option, the
-// dangerous one in orange. Switching into auto disarms the bash gate — there is
-// no confirmation dialog, so the orange is the whole warning.
-const props = defineProps<{
-  mode: PolicyMode;
+const RULES = "rules";
+
+// "什么时候问我": how much of the Agent's work stops for a confirmation, in the
+// composer bar. Three choices — every step, commands only, never — each with a
+// line saying when it asks (boards 05 and 22).
+//
+// It is the base menu (PgMenu), so it behaves like every other menu: opening
+// it puts focus on the current choice, the arrow keys move, Enter or Space
+// chooses, Esc closes and gives focus back to the button. The rows used to be
+// plain divs that no key could reach.
+//
+// Switching to "never" turns the command confirmation off with no dialog in
+// between, so the warning colour on that row — its icon, and the button once
+// it is chosen — is the whole warning. It sits behind a rule of its own.
+const props = withDefaults(defineProps<{
+  mode: ConversationPolicyMode;
   /** remaining turns of a turn-limited auto run, when there is one. */
   remaining?: number;
-}>();
+  disabled?: boolean;
+  /** The full conversation owns the Agent-wide saved rules dialog. */
+  rules?: boolean;
+}>(), { rules: true });
 
-const emit = defineEmits<{ change: [PolicyMode] }>();
+const emit = defineEmits<{ change: [ConversationPolicyMode] }>();
 
 const { t } = useI18n();
 
 const open = ref(false);
+watch(() => props.disabled, disabled => { if (disabled) open.value = false; });
 
-const MODES = computed<{ key: PolicyMode; label: string; desc: string; icon: Component }[]>(() => [
-  { key: "strict", label: t("policyPicker.modes.strict.label"), desc: t("policyPicker.modes.strict.desc"), icon: Lock },
-  { key: "standard", label: t("policyPicker.modes.standard.label"), desc: t("policyPicker.modes.standard.desc"), icon: CircleCheck },
-  { key: "auto", label: t("policyPicker.modes.auto.label"), desc: t("policyPicker.modes.auto.desc"), icon: WarningFilled },
+/** The warning sign in the warning colour whether or not its row is current. */
+const NeverAsk: FunctionalComponent = (_, { attrs }) => h(Warning, { ...attrs, style: { color: "var(--pg-warning-text)" } });
+// As boards 05 and 22 draw them: a lock, a shield, the warning sign.
+const ICONS = { plan: PlanFirst, strict: Lock, standard: Shield, auto: NeverAsk } as const;
+
+const label = (mode: ConversationPolicyMode) => t(`policyPicker.modes.${mode}.label`);
+const row = (mode: ConversationPolicyMode): PgMenuItem => ({
+  key: mode,
+  label: label(mode),
+  description: t(`policyPicker.modes.${mode}.desc`),
+  icon: ICONS[mode],
+  checked: mode === props.mode,
+});
+const items = computed<PgMenuEntry[]>(() => [
+  { heading: t("policyPicker.menuTitle") },
+  // Plan first and apart: it is not an answer to when to ask but a way of
+  // working — look, propose, change nothing until the plan is approved.
+  row("plan"),
+  { separator: true },
+  row("strict"),
+  row("standard"),
+  { separator: true },
+  row("auto"),
+  // The saved rules — always allow, ask, deny — where the conversation has
+  // an Agent's list to open (core-permissions).
+  ...(props.rules && allowRulesMounted.value > 0 ? [{ separator: true } as const, { key: RULES, label: t("allowRules.manage") }] : []),
 ]);
+const tip = computed(() => t("policyPicker.tip", { mode: label(props.mode) }));
 
-function pick(m: PolicyMode) {
-  open.value = false;
-  if (m !== props.mode) emit("change", m);
-}
-
-function meta(m: PolicyMode) {
-  return MODES.value.find((x) => x.key === m)!;
+function pick(key: string) {
+  if (props.disabled) return;
+  if (key === RULES) openAllowRules();
+  else if (key !== props.mode) emit("change", key as ConversationPolicyMode);
 }
 </script>
 
 <template>
-  <el-popover
-    v-model:visible="open"
-    placement="top-start"
-    trigger="click"
-    :width="300"
-    teleported
-    :popper-options="{ modifiers: [{ name: 'preventOverflow', options: { altAxis: true, tether: false, padding: 12 } }] }"
-    popper-class="policy-pop"
-  >
-    <template #reference>
-      <button
-        class="policy-btn tip"
-        :class="mode"
-        :data-tip="open ? undefined : t('policyPicker.tip')"
-      >
-        <el-icon><component :is="meta(mode).icon" /></el-icon>
-        <span class="name">{{ meta(mode).label }}{{ remaining ? ` ·${remaining}` : "" }}</span>
-        <el-icon class="caret" :class="{ open }"><ArrowRight /></el-icon>
+  <PgMenu v-model:open="open" :items="items" placement="top-start" :width="320" @select="pick">
+    <template #trigger="{ props: menu }">
+      <!-- The tip keeps quiet while the menu it would describe is open. -->
+      <button v-bind="menu" v-tip="open ? null : tip" type="button" class="policy-btn" :class="mode" :aria-label="tip" :disabled="disabled" data-testid="policy-picker">
+        <!-- The button in "never ask" is in the warning colour whole, so its sign takes the text's. -->
+        <component :is="mode === 'auto' ? Warning : ICONS[mode]" class="lead" />
+        <span class="name">{{ label(mode) }}{{ remaining ? ` ·${remaining}` : "" }}</span>
+        <ChevronDown class="caret" :class="{ open }" />
       </button>
     </template>
-    <div class="policy-pop-content">
-      <div class="menu-title">{{ t("policyPicker.menuTitle") }}</div>
-      <div class="list">
-        <div
-          v-for="m in MODES"
-          :key="m.key"
-          class="item"
-          :class="{ active: m.key === mode, [m.key]: true }"
-          @click="pick(m.key)"
-        >
-          <el-icon class="item-icon"><component :is="m.icon" /></el-icon>
-          <div class="item-text">
-            <div class="item-title">{{ m.label }}</div>
-            <div class="item-desc">{{ m.desc }}</div>
-          </div>
-          <el-icon v-if="m.key === mode" class="item-check"><Check /></el-icon>
-        </div>
-      </div>
-    </div>
-  </el-popover>
+  </PgMenu>
 </template>
 
 <style scoped lang="scss">
+/* Board 05, the same button as the model's beside it: 28 high, eight in, a
+   14px icon six from the name, 13/20 regular, a 12px caret. */
 .policy-btn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  height: 30px;
-  padding: 0 11px;
+  gap: 6px;
+  height: 28px;
+  padding: 0 8px;
   border: 0;
-  border-radius: 8px;
+  border-radius: var(--pg-radius-control);
   background: transparent;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--el-text-color-primary);
+  font: inherit;
+  font-size: 0.8125rem;
+  line-height: 1.25rem;
+  font-weight: 400;
+  color: var(--el-text-color-regular);
   cursor: pointer;
-  transition: background 0.15s;
+  white-space: nowrap;
+  transition: background var(--pg-dur-fast) var(--pg-ease);
 
-  .el-icon {
-    font-size: 16px;
+  .lead {
+    flex: none;
+    width: 14px;
+    height: 14px;
   }
 
-  &:hover {
+  &:hover:not(:disabled) {
     background: var(--el-fill-color-light);
+  }
+
+  &:disabled {
+    opacity: 0.6;
+    cursor: default;
   }
 
   &:focus-visible {
@@ -109,98 +127,21 @@ function meta(m: PolicyMode) {
     outline-offset: 1px;
   }
 
-  /* Only the gate-off mode shouts, same as ChatGPT's orange "完全访问". */
+  /* Only "never ask" shouts. */
   &.auto {
-    color: var(--el-color-warning);
+    color: var(--pg-warning-text);
   }
 }
 
 .caret {
-  color: var(--el-text-color-secondary);
-  transition: transform 0.2s;
+  flex: none;
+  width: 12px;
+  height: 12px;
+  /* It turns with the menu it opens, on the menu's own step. */
+  transition: transform var(--pg-dur-fast) var(--pg-ease);
 
   &.open {
-    transform: rotate(90deg);
+    transform: rotate(180deg);
   }
-}
-
-/* The menu lives outside the composer's clipped scrolling container. */
-:global(.policy-pop) {
-  padding: 6px !important;
-  border-radius: 12px !important;
-  max-width: calc(100vw - 24px);
-  box-sizing: border-box;
-}
-
-.policy-pop-content {
-  max-height: calc(100dvh - 48px);
-  overflow-y: auto;
-}
-
-.menu-title {
-  padding: 8px 12px 6px;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--el-text-color-primary);
-}
-
-.list {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.item {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 9px 12px;
-  border-radius: 8px;
-  cursor: pointer;
-  transition: background 0.15s;
-
-  &:hover {
-    background: var(--el-fill-color-light);
-  }
-
-  /* auto stays orange whether or not it is the active one: the warning is
-     about what the mode means, not about selection state. */
-  &.auto {
-    .item-icon,
-    .item-title,
-    .item-check {
-      color: var(--el-color-warning);
-    }
-  }
-}
-
-.item-icon {
-  flex: none;
-  font-size: 17px;
-  color: var(--el-text-color-regular);
-}
-
-.item-text {
-  flex: 1;
-  min-width: 0;
-}
-
-.item-title {
-  font-size: 13px;
-  font-weight: 600;
-  line-height: 1.3;
-  color: var(--el-text-color-primary);
-}
-
-.item-desc {
-  margin-top: 2px;
-  font-size: 12px;
-  line-height: 1.35;
-  color: var(--el-text-color-secondary);
-}
-
-.item-check {
-  flex: none;
-  color: var(--el-color-primary);
 }
 </style>

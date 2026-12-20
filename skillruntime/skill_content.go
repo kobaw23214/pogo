@@ -32,7 +32,7 @@ func (s *Service) SkillDocument(id, relative string) ([]byte, bool, error) {
 		}
 		return pkg.ReadMetadataLimit("./"+relative, skills.DocumentPreviewLimit)
 	}
-	return nil, false, errors.New("Skill 不存在")
+	return nil, false, errors.New("技能不存在")
 }
 
 // SkillTools returns metadata only for one exact, installed Skill identity.

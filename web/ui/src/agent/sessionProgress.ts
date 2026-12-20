@@ -16,7 +16,7 @@ function endedKind(event: AgentEvent): SessionProgressKind {
   // response still says end_turn. Its explicit reason is authoritative.
   const reason = event.end_reason || event.stop_reason;
   if (["turn_limit", "token_budget", "cost_budget", "time_budget", "context_overflow", "max_tokens"].includes(reason ?? "")) return "limited";
-  if (["transport_error", "tool_protocol", "stagnation", "error"].includes(reason ?? "") || event.error) return "failed";
+  if (["transport_error", "computer_decision", "computer_control", "tool_protocol", "stagnation", "error"].includes(reason ?? "") || event.error) return "failed";
   if (reason === "aborted") return "stopped";
   // Even a completed run is described neutrally: a finished model run does
   // not independently prove that every requested business action succeeded.

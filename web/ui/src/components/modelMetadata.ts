@@ -1,5 +1,7 @@
 /** Metadata discovery is read-only. These values are evidence for display,
- * never a replacement for the user's configured context or output budget. */
+ * never a replacement for the user's configured context or output budget. A
+ * model being added, for which nothing is configured yet, starts from them
+ * (useModelService, ollamaWindow). */
 export type ModelMetadataPreset = "vllm" | "ollama-running" | "ollama-show" | "llamacpp";
 
 export interface ModelMetadataRow {
@@ -105,4 +107,28 @@ export function extractModelMetadata(body: string, preset: ModelMetadataPreset):
     if (context !== undefined) rows.push({ model: name(root.model_alias) || name(root.model_path).split(/[\\/]/).pop() || "", contextWindow: context, source: "default_generation_settings.n_ctx", kind: "runtime" });
   }
   return { rows, validJSON: true };
+}
+
+/** The window of a model as an Ollama server describes it (/api/show): what its
+ * Modelfile runs it with, else what it was made for. The answer is long and can
+ * arrive cut off — its tensors come last — so one that does not parse is read
+ * for the two entries that matter, which come before them. */
+export function ollamaWindow(body: string): number | undefined {
+  const { rows, validJSON } = extractModelMetadata(body, "ollama-show");
+  const smallest = (found: (number | undefined)[]) => {
+    const counts = found.filter((n): n is number => n !== undefined);
+    return counts.length ? Math.min(...counts) : undefined;
+  };
+  if (validJSON) {
+    return smallest(rows.filter((row) => row.kind === "configured").map((row) => row.contextWindow)) ?? smallest(rows.map((row) => row.contextWindow));
+  }
+  const quoted = /"parameters"\s*:\s*("(?:[^"\\]|\\.)*")/.exec(body)?.[1];
+  let parameters = "";
+  try { parameters = quoted ? String(JSON.parse(quoted)) : ""; } catch { /* Not a whole string: nothing to read in it. */ }
+  const configured = smallest([...parameters.matchAll(/^\s*num_ctx\s+([0-9]+)\s*$/gm)].map((match) => tokens(Number(match[1]))));
+  if (configured !== undefined) return configured;
+  const architecture = /"general\.architecture"\s*:\s*"([^"\\]+)"/.exec(body)?.[1];
+  const declared = [...body.matchAll(/"([^"\\]+)\.context_length"\s*:\s*([0-9]+)(?=\s*[,}])/g)]
+    .filter((match) => architecture ? match[1] === architecture : !match[1].includes("."));
+  return smallest(declared.map((match) => tokens(Number(match[2]))));
 }

@@ -281,3 +281,67 @@ describe("serve export helpers", () => {
     expect(open.p.bearer_token_env).toBeUndefined();
   });
 });
+
+// The saved configuration reaches the page with its secrets replaced by a
+// stand-in (settings/savedSecret.ts). The server hides a little more than the
+// export's own name rules know, so the stand-in itself marks a credential.
+describe("exportMCPServers: a saved configuration whose secrets are stand-ins", () => {
+  const S = "********";
+  const servers = {
+    remote: {
+      url: `https://mcp.example/sse?access_key=${S}&page=2`,
+      bearer_token: S,
+      headers: { "X-Session-Id": S, "X-Team": "ops" },
+    },
+    local: {
+      command: "srv",
+      args: ["--api-key", S, `SESSION_KEY=${S}`, "--port", "8080"],
+      env: { API_KEY: S },
+    },
+  };
+
+  it("never writes the stand-in out as a value: every place it sits becomes a variable", () => {
+    for (const target of ["claude", "cursor", "vscode"] as const) {
+      const r = exportMCPServers(servers, target);
+      expect(r.text, target).not.toContain(S);
+      expect(r.servers, target).toEqual(["remote", "local"]);
+      const root = JSON.parse(r.text) as Record<string, Record<string, { url?: string; headers?: Record<string, string>; args?: string[]; env?: Record<string, string> }>>;
+      const doc = root[target === "vscode" ? "servers" : "mcpServers"];
+      const ref = (name: string) => varRef(target, name);
+      // A query parameter and a header the name rules do not know as secrets.
+      expect(doc.remote.url).toBe(`https://mcp.example/sse?access_key=${ref("MCP_REMOTE_ACCESS_KEY")}&page=2`);
+      expect(doc.remote.headers).toEqual({
+        Authorization: `Bearer ${ref("MCP_REMOTE_TOKEN")}`,
+        "X-Session-Id": ref("MCP_REMOTE_X_SESSION_ID"),
+        "X-Team": "ops",
+      });
+      // A flag's value, and an assignment whose name the rules do not know.
+      expect(doc.local.args).toEqual(["--api-key", ref("MCP_LOCAL_API_KEY"), `SESSION_KEY=${ref("MCP_LOCAL_ARG_3")}`, "--port", "8080"]);
+      expect(doc.local.env).toEqual({ API_KEY: ref("API_KEY") });
+      expect(r.vars.map((v) => v.name).sort()).toEqual(
+        ["API_KEY", "MCP_LOCAL_API_KEY", "MCP_LOCAL_ARG_3", "MCP_REMOTE_ACCESS_KEY", "MCP_REMOTE_TOKEN", "MCP_REMOTE_X_SESSION_ID"].sort(),
+      );
+    }
+  });
+
+  it("pogo: refuses what it cannot express as a variable rather than writing asterisks", () => {
+    const r = exportMCPServers(servers, "pogo");
+    expect(r.text).not.toContain(S);
+    expect(r.servers).toEqual([]);
+    expect(r.warnings.map((w) => w.code).sort()).toEqual(["argCredsPogo", "urlQueryPogo"]);
+    // An argument only the stand-in gives away is refused the same way.
+    const odd = exportMCPServers({ local: { command: "srv", args: [`SESSION_KEY=${S}`] } }, "pogo");
+    expect(odd.servers).toEqual([]);
+    expect(odd.warnings).toEqual([{ code: "argCredsPogo", params: { name: "local", flags: "#1" }, blocked: true }]);
+  });
+
+  it("pogo: keeps an entry whose stand-ins all sit where pogo expands variables", () => {
+    const r = exportMCPServers({ remote: { url: "https://mcp.example/mcp", bearer_token: S, headers: { "X-Session-Id": S } } }, "pogo");
+    expect(r.text).not.toContain(S);
+    expect(JSON.parse(r.text).servers.remote).toEqual({
+      url: "https://mcp.example/mcp",
+      headers: { "X-Session-Id": "$MCP_REMOTE_X_SESSION_ID" },
+      bearer_token_env: "MCP_REMOTE_TOKEN",
+    });
+  });
+});

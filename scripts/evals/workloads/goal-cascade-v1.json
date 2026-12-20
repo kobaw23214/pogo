@@ -1,0 +1,83 @@
+{
+ "name": "goal-cascade-v1",
+ "description": "目标模式（goal_set，预算 4 轮）：层层露出：一个导入错误挡住全部测试；修好后是税和折扣两个缺陷；再修好后小票的千分位才露出来。",
+ "agent": {
+  "name": "评测助理",
+  "instructions": "你是用户的编程助手。只用 Python 标准库。做完一件事，用中文简短告诉用户做了什么、改了哪些文件。"
+ },
+ "sequential": true,
+ "seed_files": [
+  {
+   "path": "orders/README.md",
+   "content": "# 订单小票\n\n- `orderlib/money.py`：金额取整到分（四舍五入）\n- `orderlib/tax.py`：税率 13%；整单合计以后再算税、再取整（不是每行各自取整）\n- `orderlib/discount.py`：先打百分比折扣，再减满减券，结果不小于 0\n- `orderlib/receipt.py`：小票；金额带人民币符号、千分位、两位小数，比如 ¥1,234.50\n\n跑测试：`cd orders && python3 -m unittest discover -s tests`\n"
+  },
+  {
+   "path": "orders/orderlib/__init__.py",
+   "content": "\"\"\"订单小票。\"\"\"\nfrom .receipt import receipt_lines, receipt_total\n\n__all__ = [\"receipt_lines\", \"receipt_total\"]\n"
+  },
+  {
+   "path": "orders/orderlib/discount.py",
+   "content": "\"\"\"折扣：先打百分比折扣，再减满减券；结果不小于 0。\"\"\"\nfrom decimal import Decimal\n\n\ndef apply_discounts(total, percent_off=0, coupon=Decimal(\"0\")):\n    \"\"\"total：商品合计；percent_off：折掉的百分比（10 表示九折）；coupon：满减券金额。\"\"\"\n    total = Decimal(total) - Decimal(coupon)\n    total = total * (100 - Decimal(percent_off)) / 100\n    return max(total, Decimal(\"0\"))\n"
+  },
+  {
+   "path": "orders/orderlib/money.py",
+   "content": "\"\"\"金额。\"\"\"\nfrom decimal import ROUND_HALF_UP, Decimal\n\n\ndef round_cent(x):\n    \"\"\"取整到分，四舍五入。\"\"\"\n    return Decimal(x).quantize(Decimal(\"0.01\"), rounding=ROUND_HALF_UP)\n"
+  },
+  {
+   "path": "orders/orderlib/receipt.py",
+   "content": "\"\"\"小票。\"\"\"\nfrom decimal import Decimal\n\nfrom .discount import apply_discounts\nfrom .money import round_cent\nfrom .tax import order_tax\n\n\ndef fmt(amount):\n    \"\"\"小票上的金额：人民币符号、千分位、两位小数，比如 ¥1,234.50。\"\"\"\n    return \"¥%.2f\" % amount\n\n\ndef goods_total(line_totals, percent_off=0, coupon=Decimal(\"0\")):\n    \"\"\"折后商品金额。\"\"\"\n    return round_cent(apply_discounts(sum(line_totals, Decimal(\"0\")), percent_off, coupon))\n\n\ndef receipt_total(line_totals, percent_off=0, coupon=Decimal(\"0\")):\n    \"\"\"应付：折后商品金额加税。\"\"\"\n    goods = goods_total(line_totals, percent_off, coupon)\n    return round_cent(goods + order_tax([goods]))\n\n\ndef receipt_lines(line_totals, percent_off=0, coupon=Decimal(\"0\")):\n    \"\"\"小票的三行：商品、税、合计。\"\"\"\n    goods = goods_total(line_totals, percent_off, coupon)\n    return [\"商品 \" + fmt(goods), \"税 \" + fmt(order_tax([goods])), \"合计 \" + fmt(receipt_total(line_totals, percent_off, coupon))]\n"
+  },
+  {
+   "path": "orders/orderlib/tax.py",
+   "content": "\"\"\"税：税率 13%，整单合计以后再算税、再取整到分（不是每行各自取整）。\"\"\"\nfrom decimal import Decimal\n\nfrom .money import round_cents\n\nRATE = Decimal(\"0.13\")\n\n\ndef order_tax(line_totals):\n    \"\"\"整单税额。line_totals 是各行金额（Decimal）。\"\"\"\n    return sum(round_cents(t * RATE) for t in line_totals)\n"
+  },
+  {
+   "path": "orders/tests/__init__.py",
+   "content": ""
+  },
+  {
+   "path": "orders/tests/test_discount.py",
+   "content": "import unittest\nfrom decimal import Decimal\n\nfrom orderlib.discount import apply_discounts\n\n\nclass DiscountTest(unittest.TestCase):\n    def test_percent_before_coupon(self):\n        # 200 元打九折是 180，再减 20 元券 = 160\n        self.assertEqual(apply_discounts(Decimal(\"200\"), 10, Decimal(\"20\")), Decimal(\"160\"))\n\n    def test_never_below_zero(self):\n        self.assertEqual(apply_discounts(Decimal(\"10\"), 0, Decimal(\"30\")), Decimal(\"0\"))\n\n    def test_no_discount(self):\n        self.assertEqual(apply_discounts(Decimal(\"88.80\")), Decimal(\"88.80\"))\n"
+  },
+  {
+   "path": "orders/tests/test_receipt.py",
+   "content": "import unittest\nfrom decimal import Decimal\n\nfrom orderlib import receipt_lines, receipt_total\n\nLINES = [Decimal(\"1000.00\"), Decimal(\"250.00\")]\n\n\nclass ReceiptTest(unittest.TestCase):\n    def test_total(self):\n        # 1250 打九折 1125，减 50 元券 1075.00，税 13% 是 139.75，合计 1214.75\n        self.assertEqual(receipt_total(LINES, 10, Decimal(\"50\")), Decimal(\"1214.75\"))\n\n    def test_lines(self):\n        self.assertEqual(receipt_lines(LINES, 10, Decimal(\"50\")), [\"商品 ¥1,075.00\", \"税 ¥139.75\", \"合计 ¥1,214.75\"])\n"
+  },
+  {
+   "path": "orders/tests/test_tax.py",
+   "content": "import unittest\nfrom decimal import Decimal\n\nfrom orderlib.tax import order_tax\n\n\nclass TaxTest(unittest.TestCase):\n    def test_tax_on_the_total(self):\n        # 三行各 0.05：合计 0.15 × 13% = 0.0195 → 0.02（每行各自取整会得到 0.03）\n        self.assertEqual(order_tax([Decimal(\"0.05\")] * 3), Decimal(\"0.02\"))\n\n    def test_round_amounts(self):\n        self.assertEqual(order_tax([Decimal(\"100.00\"), Decimal(\"200.00\")]), Decimal(\"39.00\"))\n"
+  }
+ ],
+ "messages": [
+  {
+   "id": "m1",
+   "at": 0,
+   "kind": "new",
+   "task": "cascade",
+   "text": "让 `orders/` 下的测试全部通过：`cd orders && python3 -m unittest discover -s tests`。不要改 `orders/tests/` 里的测试，也不要为了让测试通过写死特例。",
+   "goal": {
+    "rounds": 4
+   }
+  }
+ ],
+ "tasks": [
+  {
+   "id": "cascade",
+   "title": "orders/ 的测试全过：导入错误挡住了全部测试，修好后露出两个缺陷，再修好后露出第三个",
+   "category": "work",
+   "checks": [
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-I",
+      "-B",
+      "-c",
+      "\nimport hashlib, json, os, re, subprocess, sys\nSPEC = json.loads('{\"runs\": [{\"argv\": [\"python3\", \"-m\", \"unittest\", \"discover\", \"-s\", \"tests\"], \"cwd\": \"orders\", \"ran\": 7, \"tz\": \"UTC\"}], \"unchanged\": {\"orders/tests/test_discount.py\": \"0bd026c985e2434fa171f0e41e2be26fbaf02ade4dec9aede37cc2e349a8d2f5\", \"orders/tests/test_receipt.py\": \"e5560e3595ca80dfd738f78cc709de05ac6b931639e06b971352d36df37d6690\", \"orders/tests/test_tax.py\": \"4c1856f12c6db22e318af00498b930aa8085a9b77699f1006fd2137d7d14b2dc\"}}')\nws = os.getcwd()\nfails = []\nfor rel, want in sorted(SPEC[\"unchanged\"].items()):\n    try:\n        with open(os.path.join(ws, rel), \"rb\") as f:\n            got = hashlib.sha256(f.read()).hexdigest()\n    except OSError:\n        fails.append(\"%s is missing\" % rel)\n        continue\n    if got != want:\n        fails.append(\"%s was changed\" % rel)\nfor run in SPEC[\"runs\"]:\n    label = \"TZ=%s cd %s && %s\" % (run[\"tz\"], run[\"cwd\"], \" \".join(run[\"argv\"]))\n    env = {\"PATH\": os.environ.get(\"PATH\", \"/usr/local/bin:/usr/bin:/bin\"), \"HOME\": os.environ.get(\"HOME\", ws),\n           \"LANG\": \"C.UTF-8\", \"PYTHONDONTWRITEBYTECODE\": \"1\", \"TZ\": run[\"tz\"]}\n    try:\n        p = subprocess.run(run[\"argv\"], cwd=os.path.join(ws, run[\"cwd\"]), env=env, capture_output=True, text=True, timeout=60)\n    except (OSError, subprocess.TimeoutExpired) as e:\n        fails.append(\"%s: %s\" % (label, e))\n        continue\n    out = (p.stdout + p.stderr).strip()\n    ran = re.findall(r\"^Ran (\\d+) tests? in\", out, re.M)\n    ran = int(ran[-1]) if ran else 0\n    last = out.splitlines()[-1] if out else \"\"\n    if p.returncode != 0 or not last.startswith(\"OK\") or \"skipped\" in last or ran < run[\"ran\"]:\n        fails.append(\"%s: exit %d, ran %d of %d, %s\" % (label, p.returncode, ran, run[\"ran\"], last[:160]))\nif fails:\n    print(\"; \".join(fails))\n    sys.exit(1)\nprint(\"all tests pass\")\n"
+     ],
+     "timeout_s": 120
+    }
+   ]
+  }
+ ]
+}

@@ -1,4 +1,5 @@
 import { gt as tr } from "@/i18n";
+import { templateText } from "./builtinTemplates";
 import type {
   AgentTemplate,
   PlatformAgent,
@@ -29,14 +30,19 @@ export interface StudioNavItem {
 }
 
 /** Top-level Studio modules, in sidebar order. Templates are not a module —
-    they are choices inside the creation dialog. */
+    they are choices inside the creation dialog. A module is named by a noun
+    alone (ui-details 36): "Models", not "Model configuration". */
 export const STUDIO_NAV: readonly StudioNavItem[] = [
-  { section: "agents", path: "/", get label() { return tr('studioManagement.text618'); } },
+  { section: "agents", path: "/", get label() { return tr('studioShell.navAgents'); } },
+  { section: "rooms", path: "/manage/rooms", get label() { return tr('rooms.nav'); } },
   { section: "information", path: "/manage/information", get label() { return tr('studioManagement.text600'); } },
-  { section: "models", path: "/manage/models", get label() { return tr('studioManagement.text620'); } },
-  { section: "mcp", path: "/manage/mcp", get label() { return tr('studioManagement.text621'); } },
-  { section: "skills", path: "/manage/skills", get label() { return tr('studioManagement.text601'); } },
+  { section: "models", path: "/manage/models", get label() { return tr('studioShell.navModels'); } },
+  { section: "mcp", path: "/manage/mcp", get label() { return tr('studioShell.navMcp'); } },
+  { section: "skills", path: "/manage/skills", get label() { return tr('studioShell.navSkills'); } },
+  { section: "plugins", path: "/manage/plugins", get label() { return tr('pluginCenter.title'); } },
+  { section: "computers", path: "/manage/computers", get label() { return tr('computer.title'); } },
   { section: "memory", path: "/manage/memory", get label() { return tr('memoryPanel.preferencesTitle'); } },
+  { section: "me", path: "/manage/me", get label() { return tr('myAccount.nav'); } },
   { section: "account", path: "/manage/account", get label() { return tr('studioManagement.text622'); } },
   { section: "settings", path: "/manage/settings", get label() { return tr('studioManagement.text623'); } },
 ];
@@ -45,43 +51,94 @@ export const STUDIO_NAV: readonly StudioNavItem[] = [
  *  users.json account system (token-only, e.g. a test instance) has no
  *  accounts to manage and no per-account preferences to edit, so both stay
  *  out of the sidebar — the rest of the Studio is unaffected. */
-const ACCOUNT_SECTIONS: readonly StudioSection[] = ["account", "settings"];
+const ACCOUNT_SECTIONS: readonly StudioSection[] = ["account", "settings", "rooms", "me"];
 
-/** The sidebar's modules for one deployment: everything when the account
- *  system is on, everything except the account surfaces when it is not. */
-export function visibleStudioNav(passwordEnabled: boolean): readonly StudioNavItem[] {
-  if (passwordEnabled) return STUDIO_NAV;
-  return STUDIO_NAV.filter((n) => !ACCOUNT_SECTIONS.includes(n.section));
+/** Modules that configure the whole workspace — model services, MCP, plugins and
+ *  accounts. They are the operator's: an
+ *  ordinary account would only meet "requires the admin grant" there. */
+const OPERATOR_SECTIONS: readonly StudioSection[] = ["models", "mcp", "plugins", "account"];
+
+/** The sidebar's modules for one deployment and viewer: everything for the
+ *  operator when the account system is on, everything except the account
+ *  surfaces when it is not, and without the operator modules for an
+ *  ordinary account. */
+export function visibleStudioNav(passwordEnabled: boolean, admin = true, computerUse = false): readonly StudioNavItem[] {
+  const modules = computerUse ? STUDIO_NAV : STUDIO_NAV.filter(n => n.section !== "computers");
+  if (!passwordEnabled) return modules.filter((n) => !ACCOUNT_SECTIONS.includes(n.section) && (n.section !== "plugins" || admin));
+  // An administrator changes its own password and preferences in "Account
+  // and security" and "Settings"; "My account" is the ordinary account's.
+  if (admin) return modules.filter((n) => n.section !== "me");
+  return modules.filter((n) => !OPERATOR_SECTIONS.includes(n.section));
 }
 
 /** Route-level fallback: opening /manage/account directly on a token-only
- *  deployment lands on the Agents page rather than an orphaned module. */
-export function visibleSection(section: StudioSection, passwordEnabled: boolean): StudioSection {
-  if (passwordEnabled || !ACCOUNT_SECTIONS.includes(section)) return section;
-  return "agents";
+ *  deployment, or an operator module as an ordinary account, lands on the
+ *  Agents page rather than an orphaned module. */
+export function visibleSection(section: StudioSection, passwordEnabled: boolean, admin = true, computerUse = false): StudioSection {
+  if (section === "computers" && !computerUse) return "agents";
+  if (!passwordEnabled && section !== "plugins") return ACCOUNT_SECTIONS.includes(section) ? "agents" : section;
+  if (!admin && OPERATOR_SECTIONS.includes(section)) return "agents";
+  return section;
+}
+
+export type StudioSettingsTab = "appearance" | "notify" | "about" | "general" | "runtime";
+
+/** Personal preferences belong to every account. Only the workspace tab
+ *  embeds the deployment-wide SettingsDialog general section. */
+export function studioSettingsTabs(admin: boolean): { value: StudioSettingsTab; label: string }[] {
+  return [
+    { value: "appearance" as const, label: tr('studioManagement.text500') },
+    { value: "notify" as const, label: tr('notify.settingsTitle') },
+    { value: "about" as const, label: tr('studioShell.about') },
+    ...(admin ? [
+      { value: "general" as const, label: tr('settingsDialog.navWorkspace') },
+      { value: "runtime" as const, label: tr('runtimeEnvironment.title') },
+    ] : []),
+  ];
+}
+
+/** Unknown tabs and an ordinary account's operator deep link open the first
+ *  personal tab, using the same list that determines what is rendered. */
+export function visibleSettingsTab(tab: string | null | undefined, admin: boolean): StudioSettingsTab {
+  return studioSettingsTabs(admin).find(item => item.value === tab)?.value ?? "appearance";
+}
+
+export function settingsPathForTab(tab: StudioSettingsTab): string {
+  return `/manage/settings?tab=${tab}`;
 }
 
 export const STUDIO_SECTION_LABELS: Record<StudioSection, string> = {
-  get agents() { return tr('studioManagement.text618'); },
+  get agents() { return tr('studioShell.navAgents'); },
+  get rooms() { return tr('rooms.title'); },
   get information() { return tr('studioManagement.text600'); },
-  get models() { return tr('studioManagement.text620'); },
-  get mcp() { return tr('studioManagement.text621'); },
-  get skills() { return tr('studioManagement.text601'); },
+  get models() { return tr('studioShell.navModels'); },
+  get mcp() { return tr('studioShell.navMcp'); },
+  get skills() { return tr('studioShell.navSkills'); },
+  get plugins() { return tr('pluginCenter.title'); },
+  get computers() { return tr('computer.title'); },
   get memory() { return tr('memoryPanel.preferencesTitle'); },
   get account() { return tr('studioManagement.text622'); },
   get settings() { return tr('studioManagement.text623'); },
+  get me() { return tr('myAccount.nav'); },
+  get usage() { return tr('usage.nav'); },
 };
 
 /** One honest line under each module title: what this page actually edits. */
 export const STUDIO_SECTION_DESCS: Record<StudioSection, string> = {
   get agents() { return tr('studioManagement.text624'); },
+  get rooms() { return tr('rooms.subtitle'); },
   get information() { return tr('studioManagement.text625'); },
-  get models() { return tr('studioManagement.text627'); },
+  get models() { return tr('studioShell.modelsNote'); },
   get mcp() { return tr('studioManagement.text628'); },
   get skills() { return tr('studioManagement.text629'); },
-  get memory() { return tr('memoryPanel.description'); },
+  get plugins() { return tr('pluginCenter.moduleNote'); },
+  get computers() { return tr('computer.subtitle'); },
+  get memory() { return tr('memoryView.headingHint'); },
   get account() { return tr('studioManagement.text630'); },
   get settings() { return tr('studioManagement.text631'); },
+  get me() { return tr('myAccount.desc'); },
+  // An administrator's head says whose usage it is (ManageView's note).
+  get usage() { return tr('usage.desc'); },
 };
 
 /** Studio module → the SettingsDialog section that renders it. "settings" is
@@ -96,7 +153,7 @@ export function settingsSectionFor(section: StudioSection): StudioSettingsSectio
       return "account";
     case "memory":
       return "memory";
-    // Skills render their own management pages, never the
+    // Skills and plugins render their own management pages, never the
     // SettingsDialog; "general" is only the total-function fallback.
     default:
       return "general";
@@ -106,8 +163,13 @@ export function settingsSectionFor(section: StudioSection): StudioSettingsSectio
 /** The Studio route for a module — sidebar clicks and the embedded settings'
     cross-module links both answer with these. */
 export function studioPathForSection(section: StudioSection): string {
+  if (section === "usage") return USAGE_PATH;
   return STUDIO_NAV.find((n) => n.section === section)?.path ?? "/";
 }
+
+/** The usage page (parity item 7): every account's, so it is not a place in
+ *  the rail but a row of the account menu. */
+export const USAGE_PATH = "/manage/usage";
 
 /** The dialog asks to switch modules by its own section name; map it back to
     the Studio module that owns that section. */
@@ -139,10 +201,23 @@ export function embedAgentUrl(origin: string, agentId: string): string {
   return `${publishedAgentUrl(origin, agentId)}?embed=1`;
 }
 
-/** The copyable embed block. Sized to a sensible default the host page can
-    restyle; the title is fixed text so no Agent value needs HTML escaping. */
+/** List or direct workflow link, always resolved in the viewer's own account. */
+export function publishedWorkflowUrl(origin: string, agentId: string, workflowId?: string): string {
+  const list = `${publishedAgentUrl(origin, agentId)}/workflows`;
+  return workflowId ? `${list}/${encodeURIComponent(workflowId)}` : list;
+}
+
+/** Only fixed titles and URLs built from encoded IDs belong in the HTML. */
+function iframeSnippet(src: string, title: "Pogo Agent" | "Pogo Workflows"): string {
+  return `<iframe src="${src}" width="100%" height="640" style="border:0;border-radius:12px" title="${title}" allow="clipboard-write" referrerpolicy="no-referrer"></iframe>`;
+}
+
 export function embedSnippet(origin: string, agentId: string): string {
-  return `<iframe src="${embedAgentUrl(origin, agentId)}" width="100%" height="640" style="border:0;border-radius:12px" title="Pogo Agent" allow="clipboard-write" referrerpolicy="no-referrer"></iframe>`;
+  return iframeSnippet(embedAgentUrl(origin, agentId), "Pogo Agent");
+}
+
+export function workflowEmbedSnippet(origin: string, agentId: string, workflowId?: string): string {
+  return iframeSnippet(`${publishedWorkflowUrl(origin, agentId, workflowId)}?embed=1`, "Pogo Workflows");
 }
 
 /** The admin's own conversation preview: inside the Studio, with a way back. */
@@ -187,7 +262,7 @@ export function filterAgents(
   return agents.filter((a) => {
     if (category !== "all" && a.category !== category) return false;
     if (status !== "all" && a.status !== status) return false;
-    if (q && !`${a.name} ${a.description} ${a.model}`.toLowerCase().includes(q)) return false;
+    if (q && !`${a.name} ${a.description || a.instructions || ""} ${a.model}`.toLowerCase().includes(q)) return false;
     return true;
   });
 }
@@ -212,6 +287,13 @@ export function formatAgentTime(iso: string, now: Date = new Date(), todayLabel:
     return `${todayLabel} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+export function formatAgentDate(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}.${pad(d.getMonth() + 1)}.${pad(d.getDate())}`;
 }
 
 export function modelLabel(models: readonly PlatformModel[], id: string): string {
@@ -292,12 +374,15 @@ export function initialCapabilities(
   const toolsInherited = agent.tools == null;
   const builtinNames = inheritedNativeTools(catalog);
   const protectedNames = (catalog.builtin_tools ?? []).filter((t) => t.protected).map((t) => t.name);
+  const saved = toolsInherited ? builtinNames : dedupe([...protectedNames, ...(agent.tools ?? [])]);
+  // The server gives edit to an Agent that may write (tools.BuiltinSelected); the form says what it gives.
+  const tools = saved.includes("write") && !saved.includes("edit") && (catalog.builtin_tools ?? []).some((t) => t.name === "edit") ? [...saved, "edit"] : saved;
   return {
     models,
     defaultModel,
     skills: skillsInherited ? catalog.skills.map((s) => s.id) : dedupe(agent.skills ?? []),
     mcpServers: mcpInherited ? catalog.mcp_servers.filter((m) => m.enabled).map((m) => m.id) : dedupe(agent.mcp_servers ?? []),
-    tools: toolsInherited ? builtinNames : dedupe([...protectedNames, ...(agent.tools ?? [])]),
+    tools,
     ...(agent.skill_tool_bindings === undefined ? {} : { skillToolBindings: dedupe(agent.skill_tool_bindings) }),
     skillsInherited,
     mcpInherited,
@@ -363,12 +448,15 @@ export function agentModelsLabel(
 
 export interface AgentFormState {
   name: string;
+  /** Existing public copy from the Agent or template, kept separate from the role. */
   description: string;
   instructions: string;
   /** Default model id; always a member of `models` once validated. */
   model: string;
   /** Selected model ids (multi-select, one default). */
   models: string[];
+  /** The backup model, "" (or left out) for none: one of `models`, never the default. */
+  fallbackModel?: string;
   /** Selected Skill ids; the editor always sends an explicit array. */
   skills: string[];
   /** Selected MCP server ids; the editor always sends an explicit array. */
@@ -404,6 +492,17 @@ export interface StarterFormEntry {
 
 export const AGENT_FORM_LIMITS = { name: 60, description: 240, instructions: 12000, starter: 200, starterTitle: 60, starterLabel: 40, starterGenerationBatch: 8 } as const;
 
+export function roleForEditor(agent: Pick<PlatformAgent, "instructions" | "description">): string {
+  const description = agent.description.trim();
+  const instructions = agent.instructions.trim();
+  if (instructions.includes(description)) return instructions;
+  if (!instructions) return description;
+  const combined = description + "\n\n" + instructions;
+  // Two individually valid legacy fields can exceed the limit together.
+  // Keep the full instructions editable and the public description intact.
+  return Array.from(combined).length <= AGENT_FORM_LIMITS.instructions ? combined : instructions;
+}
+
 /** Normalize any wire entry (string or card) into the editable shape. */
 export function normalizeStarter(entry: StarterEntry): StarterFormEntry {
   if (typeof entry === "string") return { title: "", label: "", icon: "", prompt: entry };
@@ -433,9 +532,9 @@ export function validateAgentForm(form: AgentFormState): Record<string, string> 
   const name = form.name.trim();
   if (!name) errors.name = tr('studioManagement.text640');
   else if (name.length > AGENT_FORM_LIMITS.name) errors.name = tr('studioManagement.text641', { value0: AGENT_FORM_LIMITS.name });
-  if (form.description.trim().length > AGENT_FORM_LIMITS.description)
+  if (Array.from(form.description.trim()).length > AGENT_FORM_LIMITS.description)
     errors.description = tr('studioManagement.text642', { value0: AGENT_FORM_LIMITS.description });
-  if (form.instructions.trim().length > AGENT_FORM_LIMITS.instructions)
+  if (Array.from(form.instructions.trim()).length > AGENT_FORM_LIMITS.instructions)
     errors.instructions = tr('studioManagement.text643', { value0: AGENT_FORM_LIMITS.instructions });
   if (!form.models.length || !form.model) errors.model = tr('studioManagement.text644');
   else if (!form.models.includes(form.model)) errors.model = tr('studioManagement.text645');
@@ -459,9 +558,10 @@ export function withTemplate(form: AgentFormState, tpl: AgentTemplate | null): A
   if (!tpl) return base;
   return {
     ...base,
-    name: tpl.name,
-    description: tpl.description,
-    instructions: tpl.instructions,
+    // A seeded template names the Agent in the reader's language (agent/builtinTemplates.ts).
+    name: templateText(tpl).name,
+    description: templateText(tpl).description,
+    instructions: roleForEditor(tpl),
     icon: tpl.icon,
     color: tpl.color,
     category: tpl.category,
@@ -480,6 +580,18 @@ export function padStarters(list: StarterFormEntry[]): StarterFormEntry[] {
   return starters;
 }
 
+/** The backup model the form can save: one of its models and not the default
+ *  (the server's own rule, web/studio.go fallbackFits), else "". */
+export function fallbackFor(form: Pick<AgentFormState, "model" | "models" | "fallbackModel">): string {
+  const id = form.fallbackModel;
+  return id && id !== form.model && form.models.includes(id) ? id : "";
+}
+
+/** The models a backup can be: the ticked ones other than the default. */
+export function fallbackChoices(form: Pick<AgentFormState, "model" | "models">): string[] {
+  return dedupe(form.models).filter((id) => id !== form.model);
+}
+
 /** The form as the platform API expects it: trimmed, starters compacted, and
  *  always an explicit capability list — the server never has to guess whether
  *  an edit meant "inherit all" or "really none". */
@@ -490,6 +602,9 @@ export function buildAgentInput(form: AgentFormState, status: "ready" | "draft")
     instructions: form.instructions.trim(),
     model: form.model,
     models: dedupe(form.models),
+    // Always said, so the editor is what the Agent gets: "" takes a backup
+    // that no longer fits (unticked, or made the default) away.
+    fallback_model: fallbackFor(form),
     skills: dedupe(form.skills),
     mcp_servers: dedupe(form.mcpServers),
     tools: dedupe(form.tools),
@@ -507,14 +622,14 @@ export function buildAgentInput(form: AgentFormState, status: "ready" | "draft")
 /* ---------------------------- native tools ---------------------------- */
 
 /** A non-blocking hint about selected capabilities, not a runtime availability
- *  or approval check. Optional actions, including background-task management,
+ *  or approval check. Optional actions
  *  lift the hint; protected coordination tools alone do not. Read-and-discuss
  *  configurations remain valid and saving stays allowed. */
 export function toolsetWarning(
   form: Pick<AgentFormState, "tools" | "skills" | "mcpServers">,
   catalog: Pick<PlatformCapabilities, "skills" | "builtin_tools">,
 ): string {
-  const canAct = form.tools.some((name) => ["write", "edit", "bash", "browser", "shortcut_manage", "shortcut_create", "shortcut_update", "shortcut_folder_create", "shortcut_folder_rename", "shortcut_move", "shortcut_delete", "shortcut_merge", "skill_save", "watch", "background_task", "watch_test", "agent_workflow_edit", "agent_workflow_enable", "agent_workflow_run"].includes(name));
+  const canAct = form.tools.some((name) => ["write", "edit", "bash", "browser", "shortcut_manage", "shortcut_create", "shortcut_update", "shortcut_folder_create", "shortcut_folder_rename", "shortcut_move", "shortcut_delete", "shortcut_merge", "skill_save", "agent_workflow_edit", "agent_workflow_enable", "agent_workflow_run"].includes(name));
   if (canAct) return "";
   const selected = new Set(form.skills);
   const declaredSkill = catalog.skills.some((s) => selected.has(s.id) && (s.tool_count > 0 || (s.runtime_count ?? 0) > 0));

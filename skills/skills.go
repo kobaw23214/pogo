@@ -361,13 +361,6 @@ func (l *loader) loadFile(path, source string) {
 		s.Aliases = []string{"docs"}
 		l.byName[name] = s
 	}
-	// Localized entry names resolve to the same trusted instruction Skill.
-	// They never create another catalog entry or grant its host-owned tools.
-	if source == "embedded" && name == "background-tasks" && filepath.Base(dir) == "background-tasks" {
-		s := l.byName[name]
-		s.Aliases = []string{"后台任务", "哨兵"}
-		l.byName[name] = s
-	}
 	if source == "embedded" && name == "agent-workflows" && filepath.Base(dir) == "agent-workflows" {
 		s := l.byName[name]
 		s.Aliases = []string{"内部工作流", "我的工作流"}

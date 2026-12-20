@@ -229,7 +229,7 @@ func TestMCPClientAPI(t *testing.T) {
 	if _, auto := sess.policy.Decide(agent.GateRequest{ToolName: "mcp_remote_not_a_tool"}); auto {
 		t.Error("a name the pool never projected must not be auto-approved")
 	}
-	if _, auto := sess.policy.Decide(agent.GateRequest{ToolName: "bash", Args: json.RawMessage(`{"command":"ls"}`)}); auto {
+	if _, auto := sess.policy.Decide(agent.GateRequest{ToolName: "bash", Args: json.RawMessage(`{"command":"touch x"}`)}); auto {
 		// The trust grant must not widen anything beyond its own wire names.
 		t.Error("bash auto-approved — the trust grant leaked")
 	}
@@ -287,6 +287,60 @@ func TestMCPClientAPI(t *testing.T) {
 	}
 	if code, _ := probe(`{"url":"http://127.0.0.1:1/mcp","bogus":1}`); code != http.StatusBadRequest {
 		t.Fatalf("unknown-field probe = %d, want 400", code)
+	}
+}
+
+// TestMCPClientReconnect: POST /api/mcp/reconnect redials one configured
+// server and answers with the status list; a name with no connection behind
+// it is a 404, and a body that is not {"name": …} a 400.
+func TestMCPClientReconnect(t *testing.T) {
+	loopback := newMCPServer(t, func(int) (llm.Response, error) { return textTurn("ok"), nil }, "")
+	t.Setenv(mcpLoopTokenEnv, "test-token")
+	a := newMCPClientAPI(t)
+
+	cfg := `{"servers":{"remote":{"url":"` + loopback.URL + `/mcp","bearer_token_env":"` + mcpLoopTokenEnv + `"},` +
+		`"parked":{"enabled":false,"url":"` + loopback.URL + `/mcp"}}}`
+	resp := a.do(http.MethodPut, "/api/mcp", cfg)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /api/mcp: %d", resp.StatusCode)
+	}
+	before := a.waitMCPConnected(t, "remote")
+
+	resp = a.do(http.MethodPost, "/api/mcp/reconnect", `{"name":" remote "}`)
+	var out struct {
+		Status []mcpclient.Status `json:"status"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/mcp/reconnect: %d", resp.StatusCode)
+	}
+	if len(out.Status) != 1 || out.Status[0].Name != "remote" {
+		t.Fatalf("reconnect answered with status %#v", out.Status)
+	}
+	after := a.waitMCPConnected(t, "remote")
+	if !after.Since.After(before.Since) {
+		t.Errorf("the connection was not redialed: connected since %v before and %v after", before.Since, after.Since)
+	}
+
+	for _, tc := range []struct {
+		body string
+		want int
+	}{
+		{`{"name":"parked"}`, http.StatusNotFound},
+		{`{"name":"nobody"}`, http.StatusNotFound},
+		{`{"name":"  "}`, http.StatusBadRequest},
+		{`{"server":"remote"}`, http.StatusBadRequest},
+		{`not json`, http.StatusBadRequest},
+	} {
+		resp := a.do(http.MethodPost, "/api/mcp/reconnect", tc.body)
+		resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Errorf("reconnect %s: %d, want %d", tc.body, resp.StatusCode, tc.want)
+		}
 	}
 }
 

@@ -12,8 +12,8 @@
     "key": "e5ef0a6604862"
   },
   {
-    "source": "%s 将关联启用 %s；请刷新 Agent 配置页面并确认该 Skill 的关联工具后保存",
-    "key": "e7796c16290fa"
+    "source": "%s 将关联启用 %s；请刷新 Agent 配置页面并确认该技能的关联工具后保存",
+    "key": "ebbce66f95533"
   },
   {
     "source": "%s 已变化，请重试",
@@ -28,8 +28,8 @@
     "key": "e4724b27e2173"
   },
   {
-    "source": "%s 的关联工具需通过对应 Skill 启用或停用，不能单独修改",
-    "key": "ea3d09726824c"
+    "source": "%s 的关联工具需通过对应技能启用或停用，不能单独修改",
+    "key": "e199b98520676"
   },
   {
     "source": "%s 过大（%d MB），超出预览上限",
@@ -68,14 +68,6 @@
     "key": "eaccb0e6abd08"
   },
   {
-    "source": "%w: 同一运行请求不能更换业务审批人",
-    "key": "e3dbd0281bd80"
-  },
-  {
-    "source": "%w: 审批节点 %s 没有可用的非自批审批人，请调整审批配置或业务审批分配",
-    "key": "ee753c6e8256a"
-  },
-  {
     "source": "%w: 工作流与定时执行归属不一致",
     "key": "e198d22ca07a6"
   },
@@ -106,6 +98,162 @@
   {
     "source": "%w: 流程已删除，只能查看历史",
     "key": "e84266729eeaf"
+  },
+  {
+    "source": "%w，无法继续或重试本次运行。请重新试跑或运行已启用的版本",
+    "key": "e2003495c9db4"
+  },
+  {
+    "source": "Agent 指令已变化",
+    "key": "e6001a1cf3ae8"
+  },
+  {
+    "source": "Agent 模型配置已变化",
+    "key": "ea77a6ff3a4cd"
+  },
+  {
+    "source": "Agent 能力配置已变化",
+    "key": "e48f757867fc0"
+  },
+  {
+    "source": "MCP 服务 %s 已变化",
+    "key": "eff7293583614"
+  },
+  {
+    "source": "MCP 服务 %s 的工具 %s 已变化",
+    "key": "e1a1dee663b6a"
+  },
+  {
+    "source": "技能 %s 已变化",
+    "key": "e425d0270e855"
+  },
+  {
+    "source": "运行留下的会话或文件没有删完，工作流还在「已移除」里，可以稍后再试",
+    "key": "ecee539a14691"
+  },
+  {
+    "source": "%w: 只能彻底删除「已移除」里的工作流",
+    "key": "e7dcc6ea2b011"
+  },
+  {
+    "source": "%w: 工作流在删除过程中变了，请刷新后重试",
+    "key": "edf05ee124f23"
+  },
+  {
+    "source": "%w: 工作流的运行记录在删除过程中变了，请刷新后重试",
+    "key": "ebcfa1cac331e"
+  },
+  {
+    "source": "%w: 有不属于这个账号的事件绑定指向这个工作流",
+    "key": "eaebed3afe13d"
+  },
+  {
+    "source": "彻底删除工作流失败，没有删除任何记录：%w",
+    "key": "e7355710c7f0d"
+  },
+  {
+    "source": "删除停在「停止定时任务、哨兵和事件触发」：%w",
+    "key": "e2beb8ceeb32d"
+  },
+  {
+    "source": "删除停在「停止正在进行的回答和运行」：%w",
+    "key": "e8921ece00e8c"
+  },
+  {
+    "source": "删除停在「删除工作流」：%w",
+    "key": "e092384d9c88f"
+  },
+  {
+    "source": "删除停在「删除常驻 Web 服务」：%w",
+    "key": "ed15d020b43da"
+  },
+  {
+    "source": "删除停在「解散或退出群聊」：%w",
+    "key": "eab9fc9def383"
+  },
+  {
+    "source": "删除停在「删除会话」：%w",
+    "key": "e54f760b55173"
+  },
+  {
+    "source": "删除停在「删除定时任务」：%w",
+    "key": "e4f1931e2473f"
+  },
+  {
+    "source": "删除停在「删除哨兵」：%w",
+    "key": "e50377e95756b"
+  },
+  {
+    "source": "删除停在「删除 Agent 的文件夹和助理记录」：%w",
+    "key": "e7f790c5f4c5a"
+  },
+  {
+    "source": "删除停在「清理快捷区、书签和 Agent 写的技能」：%w",
+    "key": "edaa9480da035"
+  },
+  {
+    "source": "删除停在「删除任务账本里的记录」：%w",
+    "key": "eff868da17c21"
+  },
+  {
+    "source": "删除停在「收尾」：%w",
+    "key": "e19d3cfa1e787"
+  },
+  {
+    "source": "有会话还在回答，请稍后再点一次接着删除",
+    "key": "eb8b60bc6938c"
+  },
+  {
+    "source": "有工作流还在运行，请稍后再点一次接着删除",
+    "key": "e61291d2cc4e6"
+  },
+  {
+    "source": "任务中心里还有它的任务没结束，请稍后再点一次接着删除",
+    "key": "ee3943244e68b"
+  },
+  {
+    "source": "有定时任务还在执行，请稍后再点一次接着删除",
+    "key": "e31080639955b"
+  },
+  {
+    "source": "哨兵还有一批事件在处理，请稍后再点一次接着删除",
+    "key": "e35af47fba0af"
+  },
+  {
+    "source": "Web 服务还在删除，请稍后再点一次接着删除",
+    "key": "eef8855b83a48"
+  },
+  {
+    "source": "Web 服务的记录读不到，需要管理员处理好后再点一次接着删除",
+    "key": "e5dddacd552e4"
+  },
+  {
+    "source": "Web 服务「%s」正在构建、启用、启动或停止，请稍后再点一次接着删除",
+    "key": "eb337b5152b23"
+  },
+  {
+    "source": "群聊「%s」里还有 Agent 在工作，请等它做完再点一次接着删除",
+    "key": "e621457e1a1be"
+  },
+  {
+    "source": "会话 %s 还在，请稍后再点一次接着删除",
+    "key": "e7b0b17604a26"
+  },
+  {
+    "source": "Web 服务「%s」正在构建、启用、启动或停止，请稍后再删除这个 Agent",
+    "key": "e8fb2eeb9518b"
+  },
+  {
+    "source": "Web 服务的记录读不到，需要管理员处理好后才能删除这个 Agent",
+    "key": "ec9574c6a3bf8"
+  },
+  {
+    "source": "会话附带的数据清理失败，会话记录尚未删除，可重试: %w",
+    "key": "ee14a5bd21c38"
+  },
+  {
+    "source": "有些内容没删掉，原因记在服务器日志里，请稍后再点一次接着删除",
+    "key": "e1f6161bb72ab"
   },
   {
     "source": "%w: 流程草稿已变化，请重新载入后保存布局",
@@ -204,12 +352,12 @@
     "key": "e632c5d5224d9"
   },
   {
-    "source": "Agent 配置已变化，请重试同步 Skill",
-    "key": "e925911853acc"
-  },
-  {
     "source": "Agent 配置已变化，请重试同步工具",
     "key": "e45cae41abc7e"
+  },
+  {
+    "source": "Agent 配置已变化，请重试同步技能",
+    "key": "eccb2fc29aded"
   },
   {
     "source": "Agent能力配置已变化，未继续处理下一项",
@@ -226,6 +374,38 @@
   {
     "source": "Agent配置已改变，请重新试跑",
     "key": "e583d06e0eb71"
+  },
+  {
+    "source": "Agent 配置已改变，这次运行不能接着运行，也不能从头重新运行；请重新试跑或运行已启用的版本",
+    "key": "ede17aef76aab"
+  },
+  {
+    "source": "%w: 工作流已归档或删除",
+    "key": "e010e2349733b"
+  },
+  {
+    "source": "%w: 节点试跑只能重新运行",
+    "key": "e361d7d60e5d1"
+  },
+  {
+    "source": "%w: 只有失败、中断或已停止的运行可以接着运行",
+    "key": "e963a9ea0026a"
+  },
+  {
+    "source": "%w: 原来的会话已经不可用，只能从头重新运行",
+    "key": "e2f015278757c"
+  },
+  {
+    "source": "%w: 上一次执行还没有退出，请稍后再接着运行",
+    "key": "ef66a04ea276f"
+  },
+  {
+    "source": "%w: 这次运行已经从头重新运行，那次还没有结束；等它结束后再接着运行",
+    "key": "ea872b7d95a96"
+  },
+  {
+    "source": "%w: 这次运行没有可以接着执行的节点",
+    "key": "eab4509e7d01b"
   },
   {
     "source": "CONTAINER_MEMORY_BUDGET: 提高 POGO_MEMORY_LIMIT 后重启",
@@ -290,118 +470,6 @@
   {
     "source": "SKILL.md 需要包含完整 YAML frontmatter（name 和 description）",
     "key": "e64813d459ec5"
-  },
-  {
-    "source": "Skill %s 只能选择一个版本",
-    "key": "ef6e6f9db80d3"
-  },
-  {
-    "source": "Skill ZIP 必须在根目录包含 SKILL.md，或只包含一个同名 Skill 文件夹；请重新打包为标准 Skill ZIP",
-    "key": "ea1734b289d4b"
-  },
-  {
-    "source": "Skill 不存在",
-    "key": "ebe2e8887ef2d"
-  },
-  {
-    "source": "Skill 创建能力已停用，请在 Agent 配置中启用 skill-creator",
-    "key": "eaf80868f85e0"
-  },
-  {
-    "source": "Skill 名称重复：%s，请只选择一个版本",
-    "key": "e2f741c588180"
-  },
-  {
-    "source": "Skill 声明需要 %d MiB 内存，当前容器为分析预留的预算为 %d MiB；请提高 POGO_MEMORY_LIMIT 后重启",
-    "key": "ec1cd5ff90d84"
-  },
-  {
-    "source": "Skill 存储不可用",
-    "key": "ef832e57630b9"
-  },
-  {
-    "source": "Skill 存储暂不可用；原内容保持不变，请稍后重试",
-    "key": "ea2ed771aa487"
-  },
-  {
-    "source": "Skill 导出失败",
-    "key": "e89c5a5fd2a54"
-  },
-  {
-    "source": "Skill 工具运行环境尚未启用",
-    "key": "e281b7167a9d2"
-  },
-  {
-    "source": "Skill 工具运行环境尚未启用，请先配置服务的运行目录",
-    "key": "eb80f1903ce04"
-  },
-  {
-    "source": "Skill 已停用或不可用：%s",
-    "key": "e1839fb15cb61"
-  },
-  {
-    "source": "Skill 已被其他窗口或 Agent 修改，请重新加载后再保存；当前编辑内容仍可保留",
-    "key": "eca67febed342"
-  },
-  {
-    "source": "Skill 搜索参数无效",
-    "key": "e0ff276373a20"
-  },
-  {
-    "source": "Skill 文档不存在或不可读取",
-    "key": "e977131f45e76"
-  },
-  {
-    "source": "Skill 文档保存失败，请检查写入权限后重试",
-    "key": "ea3357ad5c630"
-  },
-  {
-    "source": "Skill 文档超过读取上限",
-    "key": "e1e58d90af398"
-  },
-  {
-    "source": "Skill 文档路径无效，只能读取当前 Skill 包内的相对路径",
-    "key": "e91705b17bc01"
-  },
-  {
-    "source": "Skill 版本标识无效",
-    "key": "e081fb349e65a"
-  },
-  {
-    "source": "Skill 目录不能是符号链接",
-    "key": "e7b775344d907"
-  },
-  {
-    "source": "Skill 目录已改变，请重新加载",
-    "key": "ea8b6c461a93f"
-  },
-  {
-    "source": "Skill 绑定暂不可用，请检查运行环境后重试",
-    "key": "edf1bead74a51"
-  },
-  {
-    "source": "Skill 配置尚未同步：%w",
-    "key": "ee6e2ae83bffe"
-  },
-  {
-    "source": "Skill 附件 %s 必须是最多 32 MiB 的普通文件",
-    "key": "e57c97275ff1d"
-  },
-  {
-    "source": "Skill 附件 %s: %w",
-    "key": "e27db423cbd4d"
-  },
-  {
-    "source": "Skill主文档不存在、不可读或超过256KiB",
-    "key": "eac57e284dd5b"
-  },
-  {
-    "source": "Skill仍有调用正在结束，请稍后重试",
-    "key": "eae4d1536824f"
-  },
-  {
-    "source": "Skill版本不存在，请刷新列表",
-    "key": "e20fd3d50ebe5"
   },
   {
     "source": "Spill 清理失败，会话记录尚未删除，可重试: %w",
@@ -520,8 +588,8 @@
     "key": "e419c808d13ad"
   },
   {
-    "source": "一个 ZIP 只能包含一个 Skill；其他说明请放入 references/*.md",
-    "key": "ef51e5c3a6149"
+    "source": "一个 ZIP 只能包含一个技能；其他说明请放入 references/*.md",
+    "key": "e63a4bb69abc6"
   },
   {
     "source": "一个或多个私有条目不存在；未删除任何条目",
@@ -576,16 +644,16 @@
     "key": "ed2e447a41d04"
   },
   {
-    "source": "不能修改 Skill 的 name；更名请重新导入，以免破坏已有 Agent 绑定",
-    "key": "eaf45bdbec4a3"
+    "source": "不能修改技能的 name；更名请重新导入，以免破坏已有 Agent 绑定",
+    "key": "ed53e33a1bc23"
   },
   {
     "source": "不能同时移动祖先目录及其内部条目，请只选择祖先目录",
     "key": "e16a547254a38"
   },
   {
-    "source": "不能在文档编辑中修改 browser-task 或 disable-model-invocation 能力标记；请重新导入 Skill",
-    "key": "e015e5cd3c4fb"
+    "source": "不能在文档编辑中修改 browser-task 或 disable-model-invocation 能力标记；请重新导入技能",
+    "key": "e5afdd398e1cf"
   },
   {
     "source": "不能把目录移动到自身或其后代目录",
@@ -594,22 +662,6 @@
   {
     "source": "业务入口已变化，请重试准备",
     "key": "e969e7d81b3c1"
-  },
-  {
-    "source": "业务审批人尚未映射到有效的普通平台账号",
-    "key": "ea231b91773d8"
-  },
-  {
-    "source": "业务审批人标识无效",
-    "key": "ece26ad540609"
-  },
-  {
-    "source": "业务审批人账号不可用",
-    "key": "ef30f137abf02"
-  },
-  {
-    "source": "业务审批分配节点过多",
-    "key": "ed403b7b07e40"
   },
   {
     "source": "业务标识无效",
@@ -632,8 +684,8 @@
     "key": "eec8189d44b20"
   },
   {
-    "source": "仅支持保存当前 Skill 的 SKILL.md",
-    "key": "eee8b006d2e25"
+    "source": "仅支持保存当前技能的 SKILL.md",
+    "key": "e78857ed25b2c"
   },
   {
     "source": "仅支持启用或停用",
@@ -848,12 +900,12 @@
     "key": "e2538a55d2d53"
   },
   {
-    "source": "内部流程执行会话仅允许处理工具审批，请在工作流面板控制运行",
-    "key": "e53b2d999be19"
+    "source": "内部流程执行会话仅允许处理工具确认，请在工作流面板控制运行",
+    "key": "ea77ac98a2994"
   },
   {
-    "source": "内部流程执行会话由流程控制，请在工作流面板处理确认与工具审批",
-    "key": "e425232fbfb59"
+    "source": "内部流程执行会话由流程控制，请在工作流面板处理确认，包括工具的确认",
+    "key": "e8426b03d9f72"
   },
   {
     "source": "内部流程执行存储不可用",
@@ -980,10 +1032,6 @@
     "key": "e5a6635ea4a79"
   },
   {
-    "source": "发起人不能被授权审批自己的运行",
-    "key": "eec51d1f66f25"
-  },
-  {
     "source": "只允许一个JSON值",
     "key": "edf4aa3a660ec"
   },
@@ -1006,10 +1054,6 @@
   {
     "source": "只有空间管理员可以管理跨系统发布入口",
     "key": "e611a22aa9ce2"
-  },
-  {
-    "source": "只能为声明业务分配的审批节点提供审批人",
-    "key": "e7195c8fc2cd4"
   },
   {
     "source": "只能修改私有快捷方式",
@@ -1036,8 +1080,8 @@
     "key": "e846376d73792"
   },
   {
-    "source": "同一个 Skill 选择了多个版本，请只保留一个版本",
-    "key": "e946e971bdb6c"
+    "source": "同一个技能选择了多个版本，请只保留一个版本",
+    "key": "e39064fedfbfc"
   },
   {
     "source": "同一唤醒编号的内容不一致",
@@ -1104,8 +1148,8 @@
     "key": "ee2a7e3873bba"
   },
   {
-    "source": "哨兵会话是后台运行记录，请在主会话发送消息；审批仍可在此处理",
-    "key": "e2ac71ce6c0d6"
+    "source": "哨兵会话是后台运行记录，请在主会话发送消息；确认仍可在此处理",
+    "key": "ef959052e5b4b"
   },
   {
     "source": "哨兵会话绑定已失效",
@@ -1332,28 +1376,8 @@
     "key": "ea28ef78c56d4"
   },
   {
-    "source": "定时任务会话是后台运行记录，请在普通会话发送消息；结果、审批与取消仍可在后台任务中处理",
-    "key": "eb47ad802997b"
-  },
-  {
-    "source": "审批分配不可用",
-    "key": "e26323a0ab078"
-  },
-  {
-    "source": "审批分配尚未就绪，未发起运行",
-    "key": "e76e4b619233c"
-  },
-  {
-    "source": "审批分配引用的发布版本不可读",
-    "key": "e96efef25afe6"
-  },
-  {
-    "source": "审批授权尚未就绪",
-    "key": "e2afc966d308a"
-  },
-  {
-    "source": "审批身份无效",
-    "key": "e706391ba30be"
+    "source": "定时任务会话是后台运行记录，请在普通会话发送消息；结果、确认与取消仍可在后台任务中处理",
+    "key": "e145c09657d9c"
   },
   {
     "source": "对象字段名无效: %s",
@@ -1508,12 +1532,12 @@
     "key": "ea5c09259611c"
   },
   {
-    "source": "当前 Agent 已有同名 Skill，请读取后更新，或使用其他名称",
-    "key": "eaa6824f9f1d3"
+    "source": "当前 Agent 已有同名技能，请读取后更新，或使用其他名称",
+    "key": "eeff3d4703884"
   },
   {
-    "source": "当前 Agent 的 Skill 存储不可用",
-    "key": "e0362e69b257a"
+    "source": "当前 Agent 的技能存储不可用",
+    "key": "e493ae930da32"
   },
   {
     "source": "当前会话没有可用的记忆目录",
@@ -1576,16 +1600,16 @@
     "key": "eae9794c6468e"
   },
   {
-    "source": "快捷方式含暂不支持的引用类型 %s，请改为文本、Skill或已保存文件",
-    "key": "e0f5073a0d904"
+    "source": "快捷方式含暂不支持的引用类型 %s，请改为文本、技能或已保存文件",
+    "key": "eeff83e75aab7"
   },
   {
     "source": "快捷方式嵌套超过16层",
     "key": "efd9729f0b3d2"
   },
   {
-    "source": "快捷方式引用的Skill %s 未由所属Agent授权",
-    "key": "ead287995d009"
+    "source": "快捷方式引用的技能 %s 未由所属Agent授权",
+    "key": "ec29ed94faf74"
   },
   {
     "source": "快捷方式整理保存失败；原版本已保留",
@@ -1648,14 +1672,6 @@
     "key": "e15c0311852ce"
   },
   {
-    "source": "所选 Skill 已不可用，请刷新能力列表后重试",
-    "key": "ee4a54faa041f"
-  },
-  {
-    "source": "所选 Skill 重复提供能力 %s，请只保留一个提供该能力的 Skill",
-    "key": "ed50073f1d294"
-  },
-  {
     "source": "所选内置工具不存在，请刷新能力列表后重试",
     "key": "eb4582c0f6610"
   },
@@ -1668,12 +1684,132 @@
     "key": "e117ac9572f4f"
   },
   {
+    "source": "所选技能已不可用，请刷新能力列表后重试",
+    "key": "eb3d1cb0edaba"
+  },
+  {
+    "source": "所选技能重复提供能力 %s，请只保留一个提供该能力的技能",
+    "key": "e32a26440281c"
+  },
+  {
     "source": "所选模型不存在或尚未配置，请检查模型设置",
     "key": "e11a80ff2df11"
   },
   {
     "source": "执行间隔超出可支持的范围",
     "key": "ec2cfc8dd0f79"
+  },
+  {
+    "source": "技能 %s 只能选择一个版本",
+    "key": "ef159196cac26"
+  },
+  {
+    "source": "技能 ZIP 必须在根目录包含 SKILL.md，或只包含一个同名技能文件夹；请重新打包为标准技能 ZIP",
+    "key": "ebcc8cb17f3a6"
+  },
+  {
+    "source": "技能不存在",
+    "key": "ea13f8139ec65"
+  },
+  {
+    "source": "技能主文档不存在、不可读或超过256KiB",
+    "key": "e9d1d5046f699"
+  },
+  {
+    "source": "技能仍有调用正在结束，请稍后重试",
+    "key": "ea770d07940a3"
+  },
+  {
+    "source": "技能创建能力已停用，请在 Agent 配置中启用 skill-creator",
+    "key": "e2ecafad40255"
+  },
+  {
+    "source": "技能名称重复：%s，请只选择一个版本",
+    "key": "ee17f43578049"
+  },
+  {
+    "source": "技能声明需要 %d MiB 内存，当前容器为分析预留的预算为 %d MiB；请提高 POGO_MEMORY_LIMIT 后重启",
+    "key": "ebea2bb203ad9"
+  },
+  {
+    "source": "技能存储不可用",
+    "key": "e32073843d388"
+  },
+  {
+    "source": "技能存储暂不可用；原内容保持不变，请稍后重试",
+    "key": "e57a7c65d46f8"
+  },
+  {
+    "source": "技能导出失败",
+    "key": "e9f0ed827494f"
+  },
+  {
+    "source": "技能工具运行环境尚未启用",
+    "key": "ee8be475b5c38"
+  },
+  {
+    "source": "技能工具运行环境尚未启用，请先配置服务的运行目录",
+    "key": "e98288edd8a3c"
+  },
+  {
+    "source": "技能已停用或不可用：%s",
+    "key": "ee6fe6b42e3fb"
+  },
+  {
+    "source": "技能已被其他窗口或 Agent 修改，请重新加载后再保存；当前编辑内容仍可保留",
+    "key": "eedf24fa6ecc6"
+  },
+  {
+    "source": "技能搜索参数无效",
+    "key": "ecbc8844e0964"
+  },
+  {
+    "source": "技能文档不存在或不可读取",
+    "key": "e5cb3b7604107"
+  },
+  {
+    "source": "技能文档保存失败，请检查写入权限后重试",
+    "key": "eb0d533f0039d"
+  },
+  {
+    "source": "技能文档超过读取上限",
+    "key": "e2a08423aa559"
+  },
+  {
+    "source": "技能文档路径无效，只能读取当前技能包内的相对路径",
+    "key": "e28bbd54ef59d"
+  },
+  {
+    "source": "技能版本不存在，请刷新列表",
+    "key": "ee48cbb8c0cab"
+  },
+  {
+    "source": "技能版本标识无效",
+    "key": "e01f1f74c05d3"
+  },
+  {
+    "source": "技能目录不能是符号链接",
+    "key": "e2722bb037ec8"
+  },
+  {
+    "source": "技能目录已改变，请重新加载",
+    "key": "ed3763c7d8b39"
+  },
+  {
+    "source": "技能绑定暂不可用，请检查运行环境后重试",
+    "key": "eec424eaea91d"
+  },
+  {
+    "source": "技能配置尚未同步：%w",
+    "key": "e1c4e3fe27c7c"
+  },
+  {
+    "source": "技能附件 %s 必须是最多 32 MiB 的普通文件",
+    "key": "e7defa2556057"
+  },
+  {
+    "source": "技能附件 %s: %w",
+    "key": "e8649372e8397"
   },
   {
     "source": "按业务单隔离的入口必须提供有效的业务单标识",
@@ -1704,8 +1840,8 @@
     "key": "e60332de854d2"
   },
   {
-    "source": "数据必须随 Skill 打包；不支持外部数据资源槽",
-    "key": "eea4b3a42840e"
+    "source": "数据必须随技能打包；不支持外部数据资源槽",
+    "key": "ef75e9766e085"
   },
   {
     "source": "数据来源需要且只能填写source或value",
@@ -1792,10 +1928,6 @@
     "key": "e30f9c5f631da"
   },
   {
-    "source": "无效的 Skill ID",
-    "key": "e6853cfb8c32e"
-  },
-  {
     "source": "无效的工作流定义：%w",
     "key": "ee30b3e830840"
   },
@@ -1814,6 +1946,10 @@
   {
     "source": "无效的快捷附件",
     "key": "e25b8fada74d9"
+  },
+  {
+    "source": "无效的技能 ID",
+    "key": "e0d5fa2fe8525"
   },
   {
     "source": "无效的操作：%s",
@@ -1856,8 +1992,8 @@
     "key": "ec92aeb83cdd7"
   },
   {
-    "source": "无法核验已有Skill 绑定，请先修复配置",
-    "key": "e1fbc07430446"
+    "source": "无法核验已有技能绑定，请先修复配置",
+    "key": "edf8e1e8e5b6a"
   },
   {
     "source": "无法登记会话附件",
@@ -1928,10 +2064,6 @@
     "key": "e9d2d570daba3"
   },
   {
-    "source": "最多选择 200 个 Skill",
-    "key": "e5e030e0869c7"
-  },
-  {
     "source": "有界循环需要loop配置",
     "key": "e67efea2139d3"
   },
@@ -1960,28 +2092,28 @@
     "key": "e0e4f155a286a"
   },
   {
-    "source": "未知的 Skill：%s",
-    "key": "ec9084f4f8be7"
-  },
-  {
-    "source": "未知的内置 Skill 工具关联：%s",
-    "key": "e887c62dc6963"
-  },
-  {
     "source": "未知的内置工具：%s",
     "key": "e808a474321ec"
+  },
+  {
+    "source": "未知的内置技能工具关联：%s",
+    "key": "e4b6cfe95da25"
   },
   {
     "source": "未知的字段：%s",
     "key": "eff384057cec5"
   },
   {
+    "source": "未知的技能：%s",
+    "key": "e24ecffdc2188"
+  },
+  {
     "source": "未知读取操作",
     "key": "eaee476ee984c"
   },
   {
-    "source": "本地Skill 沙箱不支持当前平台",
-    "key": "e9ce027c734e2"
+    "source": "本地技能沙箱不支持当前平台",
+    "key": "eae1b68cc1a90"
   },
   {
     "source": "本次运行已停止，未继续执行代码尝试",
@@ -2064,32 +2196,32 @@
     "key": "e0d842a3110bf"
   },
   {
-    "source": "此 Skill 仍被引用：%s。可强制删除：引用它的 Agent/会话会保留，但不再能使用此 Skill。",
-    "key": "edc241a199924"
-  },
-  {
-    "source": "此 Skill 文档只读",
-    "key": "e6aa419049ae9"
-  },
-  {
-    "source": "此 Skill 文档只读；仅支持编辑上传的普通 Skill 的 SKILL.md",
-    "key": "e43e4ce27d821"
-  },
-  {
-    "source": "此 Skill 版本仍被引用：%s。可强制删除：引用它的 Agent/会话会保留，但不再能使用此 Skill。",
-    "key": "e315d2a901be2"
-  },
-  {
     "source": "此上传的确认已过期或已被处理，请重新上传",
     "key": "e465684f8385f"
   },
   {
-    "source": "此名称已由已安装的 Skill 使用，请为新 Skill 选择其他名称",
-    "key": "ea12ffd8e5a35"
+    "source": "此名称已由已安装的技能使用，请为新技能选择其他名称",
+    "key": "eedb35751b89e"
   },
   {
-    "source": "此名称已由运行时 Skill 使用",
-    "key": "e26649fa0b1e6"
+    "source": "此名称已由运行时技能使用",
+    "key": "e8751967fb9c8"
+  },
+  {
+    "source": "此技能仍被引用：%s。可强制删除：引用它的 Agent/会话会保留，但不再能使用此技能。",
+    "key": "e1fd23fac1a0c"
+  },
+  {
+    "source": "此技能文档只读",
+    "key": "e4a7f2bb6d7f0"
+  },
+  {
+    "source": "此技能文档只读；仅支持编辑上传的普通技能的 SKILL.md",
+    "key": "e90a2575e0d88"
+  },
+  {
+    "source": "此技能版本仍被引用：%s。可强制删除：引用它的 Agent/会话会保留，但不再能使用此技能。",
+    "key": "eaee001d97854"
   },
   {
     "source": "此数据来源需要%s类型",
@@ -2112,16 +2244,12 @@
     "key": "ee8860b8eafec"
   },
   {
-    "source": "每节点Skill与快捷方式内联正文合计不能超过256KiB",
-    "key": "eff67eeaf6e3c"
+    "source": "每节点技能与快捷方式内联正文合计不能超过256KiB",
+    "key": "ee41ae94d462b"
   },
   {
     "source": "汇聚结构化输出超过256KiB，请在分支中精简结果",
     "key": "e108b0f77718d"
-  },
-  {
-    "source": "没有处理该节点审批的权限，发起人不得自批",
-    "key": "e981d1e479e82"
   },
   {
     "source": "没有执行此工作流操作的权限",
@@ -2148,8 +2276,8 @@
     "key": "ed4b3d8c346af"
   },
   {
-    "source": "流程工具审批仅对本次调用有效",
-    "key": "ed939097dea48"
+    "source": "流程工具确认仅对本次调用有效",
+    "key": "edb153cd77821"
   },
   {
     "source": "流程已归档",
@@ -2240,8 +2368,8 @@
     "key": "e0b601043219c"
   },
   {
-    "source": "系统内置或目录挂载的 Skill 不能从此处删除",
-    "key": "e673e1c2b2c8d"
+    "source": "系统内置或目录挂载的技能不能从此处删除",
+    "key": "ee57c97a50aee"
   },
   {
     "source": "结构化output来源需要代码或汇聚节点: %s",
@@ -2316,10 +2444,6 @@
     "key": "e5fab7385b206"
   },
   {
-    "source": "节点 %s 的Skill不在所属Agent授权集合内",
-    "key": "e28391bd2309c"
-  },
-  {
     "source": "节点 %s 的候选 %w",
     "key": "ef5c00297d6f8"
   },
@@ -2328,32 +2452,20 @@
     "key": "e2251d07de01f"
   },
   {
-    "source": "节点 %s 的轮次上限不能超过 100",
-    "key": "efbed108a269a"
+    "source": "节点 %s 的技能不在所属Agent授权集合内",
+    "key": "eb46e0fb48025"
   },
   {
-    "source": "节点 %s 绑定的Skill已撤销或不存在",
-    "key": "e533528f76def"
+    "source": "节点 %s 的轮次上限不能超过 100",
+    "key": "efbed108a269a"
   },
   {
     "source": "节点 %s 绑定的快捷方式已撤销或不存在",
     "key": "e9c4d82196286"
   },
   {
-    "source": "节点Skill %s 的主文档已不可用，请重新试跑",
-    "key": "e3303cabaf0c9"
-  },
-  {
-    "source": "节点Skill %s 的主文档已变化，请重新试跑；不会将新版指南混入本次运行",
-    "key": "e683b1c1c2e61"
-  },
-  {
-    "source": "节点Skill %s 的授权已撤销",
-    "key": "edee76d1e4718"
-  },
-  {
-    "source": "节点Skill不在所属Agent授权集合内",
-    "key": "e44ac962026a9"
+    "source": "节点 %s 绑定的技能已撤销或不存在",
+    "key": "e837337192887"
   },
   {
     "source": "节点不在等待人工状态",
@@ -2376,16 +2488,28 @@
     "key": "ee83fa50b79f7"
   },
   {
+    "source": "节点技能 %s 的主文档已不可用，请重新试跑",
+    "key": "ee96593881f31"
+  },
+  {
+    "source": "节点技能 %s 的主文档已变化，请重新试跑；不会将新版指南混入本次运行",
+    "key": "ea5e398c5565e"
+  },
+  {
+    "source": "节点技能 %s 的授权已撤销",
+    "key": "ecbdb9f970b75"
+  },
+  {
+    "source": "节点技能不在所属Agent授权集合内",
+    "key": "e4f70bc187794"
+  },
+  {
     "source": "节点资源文件超过128份",
     "key": "eeeb08f4e795d"
   },
   {
     "source": "草稿与所选能力信息过多，请减少选择后重试",
     "key": "e316e08368619"
-  },
-  {
-    "source": "试跑节点包含尚未接入沙箱与逐工具审批的 Skill 声明工具，请重新校验",
-    "key": "e9d193a2b23f0"
   },
   {
     "source": "试跑节点当前没有注册所选工具，请重新校验：",
@@ -2396,32 +2520,16 @@
     "key": "e650c52693df4"
   },
   {
-    "source": "试跑节点的 Agent 已改为需要尚未接入工作流的命令审批链",
-    "key": "effcf82b42c1f"
-  },
-  {
-    "source": "试跑节点的 Agent 已改为需要尚未接入工作流的运行型 Skill",
-    "key": "e754db96b4c14"
-  },
-  {
-    "source": "试跑节点的外部工具已改变且尚未接入逐工具审批，请重新校验：",
-    "key": "ec883285181e1"
-  },
-  {
     "source": "试跑请求与当前工作流不一致",
     "key": "ef4ca7215a4fd"
-  },
-  {
-    "source": "该 Skill 由系统或目录配置管理，无法在此停用",
-    "key": "ea1bde78a19da"
   },
   {
     "source": "该外部用户尚未授权或发布入口已停用",
     "key": "ea091a16dfb6e"
   },
   {
-    "source": "请为业务审批节点提供有效的审批人名单",
-    "key": "eef578f6556b6"
+    "source": "该技能由系统或目录配置管理，无法在此停用",
+    "key": "eb07f1a40667a"
   },
   {
     "source": "请先勾选模型并选择默认模型",
@@ -2644,12 +2752,12 @@
     "key": "e662a55ef77c9"
   },
   {
-    "source": "运行时Skill已删除或执行环境不可用",
-    "key": "efe717fbb368e"
+    "source": "运行时技能已删除或执行环境不可用",
+    "key": "e892dd912ed12"
   },
   {
-    "source": "运行时Skill授权或绑定已不可用",
-    "key": "e9738abcaaae8"
+    "source": "运行时技能授权或绑定已不可用",
+    "key": "ea6a7e5262c0a"
   },
   {
     "source": "运行标识无效",
@@ -2858,5 +2966,201 @@
   {
     "source": "默认模型必须是已经勾选的模型",
     "key": "e389b06d0a1f9"
+  },
+  {
+    "source": "服务器没有可用的用户技能目录",
+    "key": "e5bf10f1a088a"
+  },
+  {
+    "source": "无法读取技能上传：%w",
+    "key": "e8daa74e0c978"
+  },
+  {
+    "source": "请在 file 字段中上传技能文件",
+    "key": "e4f510656fc1d"
+  },
+  {
+    "source": "只能上传 .zip 格式的技能文件",
+    "key": "e6a82453432b5"
+  },
+  {
+    "source": "技能压缩包超过 %d MB",
+    "key": "e1c549770d7f9"
+  },
+  {
+    "source": "服务器暂存技能上传时磁盘空间不足：%w",
+    "key": "ec58812cbfe81"
+  },
+  {
+    "source": "技能包没有通过校验：%w",
+    "key": "ed79809a600cd"
+  },
+  {
+    "source": "无法解压技能文件：%w",
+    "key": "e23227ce790cc"
+  },
+  {
+    "source": "技能包需要一个包含 description 的 SKILL.md，且每个压缩包只能包含一个技能",
+    "key": "ea9f47f7d794d"
+  },
+  {
+    "source": "技能名称 %q 不能用作安装目录，请使用小写字母、数字、点、下划线或连字符",
+    "key": "ec9c873135c6e"
+  },
+  {
+    "source": "服务器已通过 -no-skills 关闭技能，无法添加技能",
+    "key": "e272c36073479"
+  },
+  {
+    "source": "服务器未配置浏览器，无法使用需要浏览器的技能",
+    "key": "e647e5e564d2c"
+  },
+  {
+    "source": "技能名称 %q 已被其他技能占用，上传的技能无法加载",
+    "key": "e0f66158557d7"
+  },
+  {
+    "source": "服务器的技能执行环境不可用：%w",
+    "key": "ed1a95b5cfeea"
+  },
+  {
+    "source": "未知的技能上传操作 %q，请选择替换或保留旧版本",
+    "key": "e5f8b3eed8475"
+  },
+  {
+    "source": "技能文件不是可读取的 ZIP 压缩包：%w",
+    "key": "e56cec69030fa"
+  },
+  {
+    "source": "技能压缩包包含超过 %d 个条目",
+    "key": "e4f0a881efcd5"
+  },
+  {
+    "source": "技能压缩包中的路径 %q 不安全",
+    "key": "ef12169885476"
+  },
+  {
+    "source": "技能压缩包中的路径 %q 超过 %d 层目录",
+    "key": "e1173b5cdef11"
+  },
+  {
+    "source": "技能压缩包解压后超过压缩大小的 %d 倍",
+    "key": "e208fcb5897d2"
+  },
+  {
+    "source": "技能压缩包的根目录或唯一的第一层目录中必须包含 SKILL.md",
+    "key": "e4591e1710a97"
+  },
+  {
+    "source": "此技能版本已停用，请上传新的版本。",
+    "key": "eb7a80ee6b5b8"
+  },
+  {
+    "source": "%s：技能需要 %s，当前执行平台为 %s；请安装 %s 版本的技能包，或在匹配的部署中运行",
+    "key": "ed6abfc77bf30"
+  },
+  {
+    "source": "%s：技能声明 %s、%s %s；当前支持 Linux/amd64 或 Linux/arm64 的 glibc 2.36 运行配置",
+    "key": "ef7dd8c779a08"
+  },
+  {
+    "source": "技能执行环境尚未配置，请先配置服务器的执行环境",
+    "key": "ea0f8bcb9470f"
+  },
+  {
+    "source": "本地技能沙箱缺少 bubblewrap，请使用包含运行器的 Pogo 镜像",
+    "key": "e368abfb1c06c"
+  },
+  {
+    "source": "本地技能运行器缺失，请重新构建 %s 的 Pogo 镜像",
+    "key": "e0b8921bf5bf9"
+  },
+  {
+    "source": "%s 运行依赖不可用：%s (%v)",
+    "key": "e6262fe5232c1"
+  },
+  {
+    "source": "本地技能沙箱不可用（用户/PID/网络命名空间或挂载权限）：%s",
+    "key": "e59afacc475bd"
+  },
+  {
+    "source": "本地技能运行器握手失败，未启用非隔离执行",
+    "key": "ed809461de21c"
+  },
+  {
+    "source": "技能执行已由 POGO_SKILL_RUNTIME_EXECUTOR=disabled 停用",
+    "key": "e0e81ec0b199c"
+  },
+  {
+    "source": "%s=%q 无效；请使用 linux/amd64、linux/arm64，或留空自动检测",
+    "key": "e043dedf68bb3"
+  },
+  {
+    "source": "%s 声明 %s，但当前 Pogo 运行于 %s；请使用匹配的镜像或修正平台声明，不能用环境变量转换架构",
+    "key": "ef31e2aa625ea"
+  },
+  {
+    "source": "当前 Pogo 运行于 %s；上传式技能执行需要 Linux/amd64 或 Linux/arm64 与 bubblewrap，请使用匹配的 Pogo 容器",
+    "key": "eec060aa1ff6b"
+  },
+  {
+    "source": "服务器无法保存技能：%w",
+    "key": "e22baa7799801"
+  },
+  {
+    "source": "SKILL.md 必须为 UTF-8 文本，且不能超过 256 KiB",
+    "key": "ea02cafc87155"
+  },
+  {
+    "source": "SKILL.md 需要包含 name 和 description 的 YAML 前置信息",
+    "key": "ea0fa712f4ced"
+  },
+  {
+    "source": "技能名称必须为 1–64 个小写字母、数字或连字符，且不能以连字符开头、结尾或包含连续连字符",
+    "key": "e97f74101e690"
+  },
+  {
+    "source": "技能目录 %q 必须与 SKILL.md 中的名称 %q 一致",
+    "key": "e87694ea4a43e"
+  },
+  {
+    "source": "技能的 description 必须包含 1–1024 个字符",
+    "key": "e08c37dbfdffb"
+  },
+  {
+    "source": "技能的 compatibility 如有填写，必须包含 1–500 个字符",
+    "key": "e91ee34089ba9"
+  },
+  {
+    "source": "技能压缩包包含过多条目",
+    "key": "ef493cc576b64"
+  },
+  {
+    "source": "技能压缩包包含不安全的路径",
+    "key": "ea254c3d1f763"
+  },
+  {
+    "source": "技能压缩包只能包含普通文件和目录",
+    "key": "e7a306455084b"
+  },
+  {
+    "source": "技能压缩包包含重复的路径",
+    "key": "e888e3727a751"
+  },
+  {
+    "source": "pogo-skill.json 必须是普通文件",
+    "key": "e39c7d2382ff2"
+  },
+  {
+    "source": "技能上传文件必须是普通文件",
+    "key": "e635858d3dcd9"
+  },
+  {
+    "source": "技能预检目录不可用",
+    "key": "e716df41fdc51"
+  },
+  {
+    "source": "技能内容校验失败，请重新安装",
+    "key": "ea4ed56efec2c"
   }
 ]

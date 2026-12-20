@@ -1,0 +1,49 @@
+/* The one tooltip bubble (tip.ts). A dark chip, 12/18, radius 6; it fades in
+   and out over the fast duration and never moves, so there is nothing for
+   reduced motion to remove. */
+.pg-tip {
+  position: fixed;
+  left: 0;
+  top: 0;
+  z-index: var(--pg-z-tip);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: max-content;
+  max-width: min(280px, calc(100vw - 16px));
+  padding: 4px 8px;
+  border-radius: var(--pg-radius-tag);
+  background: var(--pg-tooltip-bg);
+  color: var(--pg-tooltip-fg);
+  font-size: var(--pg-font-note);
+  font-weight: 400;
+  line-height: var(--pg-line-note);
+  text-align: left;
+  overflow-wrap: anywhere;
+  /* A tip of several facts puts each on its own line ("\n"); single-line
+     tips carry no newline and read as before. */
+  white-space: pre-line;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    opacity var(--pg-dur-fast) var(--pg-ease),
+    visibility 0s linear var(--pg-dur-fast);
+}
+
+.pg-tip.is-open {
+  opacity: 1;
+  visibility: visible;
+  transition:
+    opacity var(--pg-dur-fast) var(--pg-ease),
+    visibility 0s;
+}
+
+/* A shortcut, as a key cap after the name. */
+.pg-tip__key {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--pg-tooltip-fg) 16%, transparent);
+  font: inherit;
+}

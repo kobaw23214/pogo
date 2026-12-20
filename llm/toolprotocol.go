@@ -476,6 +476,15 @@ func (c *OpenAIClient) protocolRequest(system string, history []Message, schemas
 // default estimator used by sessions and clients that do not replay reasoning.
 func EstimateTokensFor(client Client, history []Message) int64 {
 	total := EstimateTokens(history)
+	// A client wrapped by its host (a meter, say) is estimated as the client
+	// underneath it.
+	for {
+		w, ok := client.(interface{ Unwrap() Client })
+		if !ok {
+			break
+		}
+		client = w.Unwrap()
+	}
 	if c, ok := client.(*OpenAIClient); ok {
 		var extra int64
 		for _, m := range history {

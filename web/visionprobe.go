@@ -168,6 +168,7 @@ func (s *Server) handleVisionProbe(w http.ResponseWriter, r *http.Request) {
 		Model     string            `json:"model"`
 		Headers   map[string]string `json:"headers"`
 		ExtraBody map[string]any    `json:"extra_body"`
+		SavedAs   string            `json:"saved_as"`
 	}
 	rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
 	if err != nil {
@@ -176,6 +177,10 @@ func (s *Server) handleVisionProbe(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := decodeLenientJSON(rawBody, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid JSON body: %w", err))
+		return
+	}
+	if err := restoreProbeSecrets(body.Name, body.SavedAs, &body.Headers, &body.BaseURL, &body.ExtraBody); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
 	u, err := url.Parse(strings.TrimSuffix(strings.TrimSpace(body.BaseURL), "/") + "/chat/completions")
@@ -328,5 +333,9 @@ func (s *Server) handleVisionProbe(w http.ResponseWriter, r *http.Request) {
 		}
 		res.ElapsedMs = time.Since(start).Milliseconds()
 	}
+	// What these requests carried as credentials is taken out of whatever
+	// came back about them (secretmask.go).
+	secrets := probeSecrets(key, body.Headers, body.BaseURL, body.ExtraBody)
+	res.Error, res.Note = secrets.Apply(res.Error), secrets.Apply(res.Note)
 	writeJSON(w, http.StatusOK, res)
 }

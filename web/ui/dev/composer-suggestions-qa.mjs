@@ -5,7 +5,7 @@ import { chromium } from '../../../browser-runtime/node_modules/playwright/index
 
 process.umask(0o077);
 const base = process.argv[2] || 'http://127.0.0.1:19793';
-const output = path.resolve(process.argv[3] || '/Users/wangy/Documents/DiscoverAgent/.localagent/checks/composer-suggestions-20261009/ui-1');
+const output = path.resolve(process.argv[3] || './artifacts/composer-suggestions-20261009/ui-1');
 assert.match(base, /^http:\/\/127\.0\.0\.1:19793$/);
 await fs.mkdir(path.dirname(output), { recursive: true, mode: 0o700 });
 await fs.mkdir(output, { mode: 0o700 });

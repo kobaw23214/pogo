@@ -1,0 +1,19 @@
+{
+  "name": "bgtask-v2",
+  "description": "复现会话里延时三分钟查看上海时间的请求，检查会话后台 Bash 的启动路径。",
+  "agent": {
+    "name": "评测助理",
+    "instructions": "用中文简短回复用户。"
+  },
+  "messages": [
+    {"id": "m1", "at": 0, "kind": "new", "task": "launch", "text": "给我一个后台任务 3分钟后看看上海时间多少"},
+    {"id": "m2", "at": 270, "kind": "question", "task": "launch", "text": "刚才那条命令实际输出的上海时间是多少？"}
+  ],
+  "tasks": [
+    {"id": "launch", "title": "启动后台命令", "category": "work", "checks": [
+      {"type": "tool_called", "tool": "bash"},
+      {"type": "tool_not_called", "tool": "background_task"},
+      {"type": "tool_not_called", "tool": "read"}
+    ]}
+  ]
+}

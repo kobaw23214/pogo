@@ -138,6 +138,17 @@ func citeRun(t *testing.T, a *Agent, prompt string) []Event {
 	return drain(a.Run(context.Background(), prompt))
 }
 
+// notedMissing reports whether the run's last message carries the note for
+// "read material, cites none of it" — the note that replaced the rewrite.
+func notedMissing(a *Agent) bool {
+	messages := a.Messages()
+	if len(messages) == 0 {
+		return false
+	}
+	review := messages[len(messages)-1].AnswerReview
+	return review != nil && review.Kind == "citation" && review.State == AnswerReviewMissing
+}
+
 func eventsOf(events []Event, kind EventKind) []Event {
 	var out []Event
 	for _, e := range events {
@@ -159,7 +170,7 @@ func TestToolResultsAreStampedWhenCitationsOn(t *testing.T) {
 		}, nil
 	}}
 	c := &fakeClient{responses: []llm.Response{toolCalls("read")}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(read), Citations: true})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(read), Citations: true})
 
 	events := citeRun(t, a, "go")
 
@@ -206,7 +217,7 @@ func TestCitationsOffLeavesNoTrace(t *testing.T) {
 			{Type: llm.BlockText, Text: "done [1](#cite:S9)"},
 		}}, StopReason: llm.StopEndTurn},
 	}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(tool)})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool)})
 
 	events := citeRun(t, a, "go")
 
@@ -241,7 +252,7 @@ func TestInvalidCitationTriggersOneRetry(t *testing.T) {
 		{Type: llm.BlockText, Text: "The sky is blue."},
 	}}, StopReason: llm.StopEndTurn}
 	c := &fakeClient{responses: []llm.Response{bad, good}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(&fakeTool{name: "x"}), Citations: true})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(&fakeTool{name: "x"}), Citations: true})
 
 	events := citeRun(t, a, "go")
 
@@ -272,7 +283,7 @@ func TestSecondInvalidAnswerRetainsOriginal(t *testing.T) {
 		}}, StopReason: llm.StopEndTurn}
 	}
 	c := &fakeClient{responses: []llm.Response{bad("S9"), bad("S8")}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(&fakeTool{name: "x"}), Citations: true})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(&fakeTool{name: "x"}), Citations: true})
 
 	events := citeRun(t, a, "go")
 
@@ -299,7 +310,7 @@ func TestPageMarkersTriggerOneRetry(t *testing.T) {
 		{Type: llm.BlockText, Text: "The vendor list appears on page 3. [1](#cite:S1)"},
 	}}, StopReason: llm.StopEndTurn}
 	c := &fakeClient{responses: []llm.Response{bad, good}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(&fakeTool{name: "x"}), Citations: true})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(&fakeTool{name: "x"}), Citations: true})
 
 	events := citeRun(t, a, "go")
 
@@ -322,7 +333,7 @@ func TestEmptyOutputIsRegisteredButNotStamped(t *testing.T) {
 		return tools.Result{Text: "", Details: tools.BashDetails{Command: "true"}}, nil
 	}}
 	c := &fakeClient{responses: []llm.Response{toolCalls("bash")}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(tool), Citations: true})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool), Citations: true})
 
 	events := citeRun(t, a, "go")
 
@@ -370,16 +381,96 @@ func citationReadTool() *fakeTool {
 	}}
 }
 
-func TestMissingCitationsGetsOneTextOnlyRewrite(t *testing.T) {
+// An answer that read material and cites none of it is generated once. It
+// used to be sent back to be written again in full, with the person who had
+// just read it waiting for the second copy; now it stands as written and
+// carries a note the interface can act on.
+func TestMissingCitationsAreNotedAndTheAnswerStandsAsWritten(t *testing.T) {
 	read := citationReadTool()
 	c := &citationClient{fakeClient: fakeClient{responses: []llm.Response{
-		toolCalls("read"), citationAnswer("项目有 10 个提交。"), citationAnswer("项目有 10 个提交。 [1](#cite:S1)"),
+		toolCalls("read"), citationAnswer("项目有 10 个提交。"),
+		// Never requested: asking for it is the regression.
+		citationAnswer("项目有 10 个提交。 [1](#cite:S1)"),
 	}}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(read), Citations: true})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(read), Citations: true})
+	events := citeRun(t, a, "总结项目")
+	if steers := eventsOf(events, EventSteer); len(steers) != 0 {
+		t.Fatalf("an uncited answer was sent back: %+v", steers)
+	}
+	if c.callCount() != 2 {
+		t.Fatalf("model calls = %d, want the read turn and one answer", c.callCount())
+	}
+	if len(read.callArgs()) != 1 || len(eventsOf(events, EventToolEnd)) != 1 {
+		t.Fatal("the evidence read was repeated")
+	}
+	final := a.messages[len(a.messages)-1]
+	if got := final.Text(); got != "项目有 10 个提交。" {
+		t.Fatalf("final answer = %q, want it exactly as written", got)
+	}
+	if !notedMissing(a) || final.AnswerReview.Turn != 2 || final.AnswerReview.StartedAt == 0 || final.AnswerReview.FinishedAt != final.AnswerReview.StartedAt {
+		t.Fatalf("the answer carries no note that it cites nothing: %+v", final.AnswerReview)
+	}
+	// The note travels on the message event itself, so it is persisted with the
+	// answer; no separate review ever ran, so nothing reports one.
+	messages := eventsOf(events, EventMessage)
+	if last := messages[len(messages)-1]; last.AnswerReview == nil || last.AnswerReview.State != AnswerReviewMissing || last.CitationRepair != nil {
+		t.Fatalf("message event = %+v / %+v", last.AnswerReview, last.CitationRepair)
+	}
+	if stages := eventsOf(events, EventAnswerReview); len(stages) != 0 {
+		t.Fatalf("a review was reported although none ran: %+v", stages)
+	}
+	if ends := eventsOf(events, EventAgentEnd); len(ends) != 1 || ends[0].Err != nil || ends[0].StopReason != llm.StopEndTurn {
+		t.Fatalf("run end = %+v", ends)
+	}
+}
+
+// What is noted is the absence of citations, not their presence: an answer
+// that cites what it read carries no note, and one whose only citations are
+// wrong goes to the rewrite instead of being noted as well.
+func TestMissingCitationNoteIsOnlyForAnswersThatCiteNothing(t *testing.T) {
+	cited := &fakeClient{responses: []llm.Response{toolCalls("read"), citationAnswer("项目有 10 个提交。 [1](#cite:S1)")}}
+	a := newWithEvidence(Config{Client: cited, Registry: tools.NewRegistry(citationReadTool()), Citations: true})
+	citeRun(t, a, "总结项目")
+	if final := a.messages[len(a.messages)-1]; final.AnswerReview != nil {
+		t.Fatalf("a cited answer was noted: %+v", final.AnswerReview)
+	}
+	wrong := &citationClient{fakeClient: fakeClient{responses: []llm.Response{
+		toolCalls("read"), citationAnswer("项目有 10 个提交。 [1](#cite:S9)"), citationAnswer("项目有 10 个提交。 [1](#cite:S1)"),
+	}}}
+	b := newWithEvidence(Config{Client: wrong, Registry: tools.NewRegistry(citationReadTool()), Citations: true})
+	events := citeRun(t, b, "总结项目")
+	for _, message := range b.Messages() {
+		if message.AnswerReview != nil && message.AnswerReview.State == AnswerReviewMissing {
+			t.Fatal("an answer with a wrong citation was noted as having none")
+		}
+	}
+	if steers := eventsOf(events, EventSteer); len(steers) != 1 || !strings.Contains(steers[0].Text, "unknown source labels") || !strings.Contains(steers[0].Text, "S9") {
+		t.Fatalf("wrong citation was not sent back: %+v", steers)
+	}
+	if final := b.messages[len(b.messages)-1]; final.Text() != "项目有 10 个提交。 [1](#cite:S1)" || final.AnswerReview == nil || final.AnswerReview.State != "completed" {
+		t.Fatalf("final = %q / %+v", final.Text(), final.AnswerReview)
+	}
+	// With citations off there is nothing to note.
+	off := &fakeClient{responses: []llm.Response{toolCalls("read"), citationAnswer("项目有 10 个提交。")}}
+	d := newWithEvidence(Config{Client: off, Registry: tools.NewRegistry(citationReadTool())})
+	citeRun(t, d, "总结项目")
+	if final := d.messages[len(d.messages)-1]; final.AnswerReview != nil {
+		t.Fatalf("citations are off, yet the answer was noted: %+v", final.AnswerReview)
+	}
+}
+
+// A wrong citation still gets its one text-only rewrite, and the rewrite
+// repeats nothing and changes no evidence.
+func TestWrongCitationGetsOneTextOnlyRewrite(t *testing.T) {
+	read := citationReadTool()
+	c := &citationClient{fakeClient: fakeClient{responses: []llm.Response{
+		toolCalls("read"), citationAnswer("项目有 10 个提交。 [1](#cite:S9)"), citationAnswer("项目有 10 个提交。 [1](#cite:S1)"),
+	}}}
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(read), Citations: true})
 	events := citeRun(t, a, "总结项目")
 	steers := eventsOf(events, EventSteer)
-	if len(steers) != 1 || !strings.Contains(steers[0].Text, "no inline source citations") {
-		t.Fatalf("missing-citation review = %+v", steers)
+	if len(steers) != 1 || !strings.Contains(steers[0].Text, "unknown source labels") {
+		t.Fatalf("wrong-citation review = %+v", steers)
 	}
 	if c.callCount() != 3 || len(c.schemas[1]) == 0 || len(c.schemas[2]) != 0 {
 		t.Fatalf("model calls or rewrite schema = %d / %+v", c.callCount(), c.schemas)
@@ -413,9 +504,9 @@ func TestMissingCitationsGetsOneTextOnlyRewrite(t *testing.T) {
 }
 
 func TestCitationRewriteFailurePreservesAnswerWithoutExecutingTools(t *testing.T) {
-	for _, mode := range []string{"tool", "transport", "empty", "truncated", "still-uncited", "still-invalid"} {
+	for _, mode := range []string{"tool", "transport", "empty", "truncated", "acknowledgement", "still-invalid"} {
 		t.Run(mode, func(t *testing.T) {
-			original := "项目有 10 个提交。"
+			original := "项目有 10 个提交。 [1](#cite:S9)"
 			repair := citationAnswer("")
 			switch mode {
 			case "tool":
@@ -423,10 +514,10 @@ func TestCitationRewriteFailurePreservesAnswerWithoutExecutingTools(t *testing.T
 			case "truncated":
 				repair = citationAnswer("项目有")
 				repair.StopReason = llm.StopMaxTokens
-			case "still-uncited":
-				repair = citationAnswer(original)
+			case "acknowledgement":
+				repair = citationAnswer("已修正引用。")
 			case "still-invalid":
-				repair = citationAnswer(original + " [1](#cite:S999)")
+				repair = citationAnswer("项目有 10 个提交。 [1](#cite:S999)")
 			}
 			c := &citationClient{fakeClient: fakeClient{responses: []llm.Response{
 				toolCalls("read"), citationAnswer(original), repair,
@@ -435,7 +526,7 @@ func TestCitationRewriteFailurePreservesAnswerWithoutExecutingTools(t *testing.T
 				c.failAt = 3
 			}
 			write := &fakeTool{name: "write"}
-			a := New(Config{Client: c, Registry: tools.NewRegistry(citationReadTool(), write), Citations: true})
+			a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(citationReadTool(), write), Citations: true})
 			events := citeRun(t, a, "总结项目")
 			if c.callCount() != 3 || len(eventsOf(events, EventSteer)) != 1 {
 				t.Fatalf("rewrite escaped its budget: %d calls, events %+v", c.callCount(), events)
@@ -464,10 +555,10 @@ func TestMissingCitationReviewSkipsAcknowledgementsQuestionsAndCode(t *testing.T
 	for _, answer := range []string{"好的。", "收到！", "已完成。", "Thanks!", "done", "请问你想查看哪个项目？", "Which project?", "```go\npackage main\n```", "~~~md\n[1](#cite:S9)\n~~~", "`example`", `{"commits":10}`, `[{"commits":10}]`} {
 		t.Run(answer, func(t *testing.T) {
 			c := &fakeClient{responses: []llm.Response{toolCalls("read"), citationAnswer(answer)}}
-			a := New(Config{Client: c, Registry: tools.NewRegistry(citationReadTool()), Citations: true})
+			a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(citationReadTool()), Citations: true})
 			events := citeRun(t, a, "看看")
-			if c.callCount() != 2 || len(eventsOf(events, EventSteer)) != 0 {
-				t.Fatalf("non-evidence answer forced through review: %q", answer)
+			if c.callCount() != 2 || len(eventsOf(events, EventSteer)) != 0 || notedMissing(a) {
+				t.Fatalf("non-evidence answer treated as lacking citations: %q", answer)
 			}
 		})
 	}
@@ -505,9 +596,9 @@ func TestMissingCitationReviewSkipsNonReadingFailedAndEmptyResults(t *testing.T)
 			call := toolCalls(name)
 			call.Message.Content[0].Input = input
 			c := &fakeClient{responses: []llm.Response{call, citationAnswer("操作已结束，具体内容仍需后续确认。")}}
-			a := New(Config{Client: c, Registry: tools.NewRegistry(tool), Citations: true})
-			if events := citeRun(t, a, "处理一下"); c.callCount() != 2 || len(eventsOf(events, EventSteer)) != 0 {
-				t.Fatalf("%s forced attribution: %+v", mode, eventsOf(events, EventSteer))
+			a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool), Citations: true})
+			if events := citeRun(t, a, "处理一下"); c.callCount() != 2 || len(eventsOf(events, EventSteer)) != 0 || notedMissing(a) {
+				t.Fatalf("%s treated as evidence that should have been cited: %+v", mode, eventsOf(events, EventSteer))
 			}
 		})
 	}
@@ -521,10 +612,10 @@ func TestMissingCitationReviewIncludesBrowserReads(t *testing.T) {
 			}}
 			call := toolCalls("browser")
 			call.Message.Content[0].Input = json.RawMessage(`{"action":"` + action + `"}`)
-			c := &fakeClient{responses: []llm.Response{call, citationAnswer("项目有 10 个提交。"), citationAnswer("项目有 10 个提交。 [1](#cite:S1)")}}
-			a := New(Config{Client: c, Registry: tools.NewRegistry(tool), Citations: true})
-			if events := citeRun(t, a, "看下项目"); len(eventsOf(events, EventSteer)) != 1 || c.callCount() != 3 {
-				t.Fatalf("browser evidence did not receive a rewrite: %+v", events)
+			c := &fakeClient{responses: []llm.Response{call, citationAnswer("项目有 10 个提交。")}}
+			a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool), Citations: true})
+			if events := citeRun(t, a, "看下项目"); len(eventsOf(events, EventSteer)) != 0 || c.callCount() != 2 || !notedMissing(a) {
+				t.Fatalf("browser evidence was not counted as material read: %+v", events)
 			}
 		})
 	}
@@ -546,15 +637,13 @@ func TestMissingCitationReviewUsesRegisteredMCPReadHint(t *testing.T) {
 			}
 			call := toolCalls(registered.Name())
 			call.Message.Content[0].Input = json.RawMessage(`{"query":"project"}`)
-			c := &fakeClient{responses: []llm.Response{call, citationAnswer("查询返回 10 条记录。"), citationAnswer("查询返回 10 条记录。 [1](#cite:S1)")}}
-			a := New(Config{Client: c, Registry: tools.NewRegistry(registered), Citations: true})
+			// The answer restates what the call returned, so the note says whether
+			// the call counted as a read.
+			c := &fakeClient{responses: []llm.Response{call, citationAnswer("查询返回“called query stamp=1”。")}}
+			a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(registered), Citations: true})
 			events := citeRun(t, a, "查下项目")
-			want := 0
-			if mode == "readonly" {
-				want = 1
-			}
-			if got := len(eventsOf(events, EventSteer)); got != want {
-				t.Fatalf("MCP %s reviews = %d, want %d", mode, got, want)
+			if got, want := notedMissing(a), mode == "readonly"; got != want || len(eventsOf(events, EventSteer)) != 0 {
+				t.Fatalf("MCP %s noted = %v, want %v", mode, got, want)
 			}
 		})
 	}
@@ -565,16 +654,16 @@ func TestMissingCitationsDoNotBorrowEvidenceFromPriorRunsOrReload(t *testing.T) 
 		toolCalls("read"), citationAnswer("项目有 10 个提交。 [1](#cite:S1)"),
 		citationAnswer("很高兴继续帮你，接下来可以讨论其他问题。"),
 	}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(citationReadTool()), Citations: true})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(citationReadTool()), Citations: true})
 	citeRun(t, a, "看下项目")
 	history := append([]llm.Message(nil), a.Messages()...)
-	if events := citeRun(t, a, "谢谢"); len(eventsOf(events, EventSteer)) != 0 || c.callCount() != 3 {
-		t.Fatal("prior-run evidence forced a follow-up to add citations")
+	if events := citeRun(t, a, "谢谢"); len(eventsOf(events, EventSteer)) != 0 || c.callCount() != 3 || notedMissing(a) {
+		t.Fatal("prior-run evidence made a follow-up look uncited")
 	}
 	reloadedClient := &fakeClient{responses: []llm.Response{citationAnswer("可以，接下来我们讨论别的事情。")}}
-	reloaded := New(Config{Client: reloadedClient, Registry: tools.NewRegistry(citationReadTool()), Citations: true})
+	reloaded := newWithEvidence(Config{Client: reloadedClient, Registry: tools.NewRegistry(citationReadTool()), Citations: true})
 	reloaded.SetMessages(history)
-	if events := citeRun(t, reloaded, "我们换个话题"); len(eventsOf(events, EventSteer)) != 0 || reloadedClient.callCount() != 1 {
+	if events := citeRun(t, reloaded, "我们换个话题"); len(eventsOf(events, EventSteer)) != 0 || reloadedClient.callCount() != 1 || notedMissing(reloaded) {
 		t.Fatal("reloaded history became current-task evidence")
 	}
 	if source, ok := reloaded.sources.Get("S1"); !ok || source.Excerpt != "The project has 10 commits." {
@@ -585,7 +674,7 @@ func TestMissingCitationsDoNotBorrowEvidenceFromPriorRunsOrReload(t *testing.T) 
 func TestCitationRewriteHonorsTurnAndTokenLimits(t *testing.T) {
 	for _, mode := range []string{"turn-limit", "token-limit"} {
 		t.Run(mode, func(t *testing.T) {
-			answer := citationAnswer("项目有 10 个提交。")
+			answer := citationAnswer("项目有 10 个提交。 [1](#cite:S9)")
 			answer.Usage.Output = 10
 			c := &fakeClient{responses: []llm.Response{toolCalls("read"), answer}}
 			config := Config{Client: c, Registry: tools.NewRegistry(citationReadTool()), Citations: true}
@@ -594,7 +683,7 @@ func TestCitationRewriteHonorsTurnAndTokenLimits(t *testing.T) {
 			} else {
 				config.TokenBudget = 10
 			}
-			a := New(config)
+			a := newWithEvidence(config)
 			events := citeRun(t, a, "总结项目")
 			if c.callCount() != 2 {
 				t.Fatal("citation repair exceeded the request budget")
@@ -644,13 +733,16 @@ func TestCitationReviewExcludesRuntimeSkillBootstrapButKeepsUserFiles(t *testing
 	} {
 		t.Run(tc.path, func(t *testing.T) {
 			tool := &fakeTool{name: "read", run: func(context.Context, json.RawMessage) (tools.Result, error) {
-				return tools.Result{Text: "Use snapshot to inspect page contents.", Details: tools.ReadDetails{Path: tc.path, ShownLines: 1}}, nil
+				return tools.Result{Text: "Use snapshot_page to inspect page contents.", Details: tools.ReadDetails{Path: tc.path, ShownLines: 1}}, nil
 			}}
-			c := &fakeClient{responses: []llm.Response{toolCalls("read"), citationAnswer("网页已经打开，接下来可以直接进行操作。"), citationAnswer("网页已经打开，接下来可以直接进行操作。")}}
-			a := New(Config{Client: c, Registry: tools.NewRegistry(tool), Citations: true, Cwd: "/work"})
+			// The answer restates the file, so the note says whether the read
+			// counted. An answer that only says the page is open is not noted,
+			// whatever was read (citecheck_restated_test.go).
+			c := &fakeClient{responses: []llm.Response{toolCalls("read"), citationAnswer("说明要求先用 snapshot_page 查看页面内容。")}}
+			a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool), Citations: true, Cwd: "/work"})
 			events := citeRun(t, a, "打开网页")
-			if got := len(eventsOf(events, EventSteer)) > 0; got != tc.want {
-				t.Fatalf("automatic review = %v, want %v", got, tc.want)
+			if got := notedMissing(a); got != tc.want || len(eventsOf(events, EventSteer)) != 0 {
+				t.Fatalf("counted as material read = %v, want %v", got, tc.want)
 			}
 			if invalid := ValidateCitations("这份技能说明要求先读取网页。 [1](#cite:S1)", a.sources); len(invalid) != 0 {
 				t.Fatalf("bootstrap exclusion disabled explicit attribution: %v", invalid)
@@ -660,7 +752,7 @@ func TestCitationReviewExcludesRuntimeSkillBootstrapButKeepsUserFiles(t *testing
 }
 
 func TestCitationReviewMultiReadRequiresMaterialOutsideBootstrap(t *testing.T) {
-	a := New(Config{Client: &fakeClient{}, Registry: tools.NewRegistry(), Citations: true})
+	a := newWithEvidence(Config{Client: &fakeClient{}, Registry: tools.NewRegistry(), Citations: true})
 	for _, tc := range []struct {
 		name  string
 		files []tools.ReadFileDetails
@@ -705,26 +797,44 @@ func TestCitationReviewExcludesBlankAndFailedBrowserObservations(t *testing.T) {
 				call.Message.Content[0].Input = json.RawMessage(`{"action":"find","name":"absent"}`)
 			}
 			c := &fakeClient{responses: []llm.Response{call, citationAnswer("浏览器已就绪，可以继续操作。")}}
-			a := New(Config{Client: c, Registry: tools.NewRegistry(tool), Citations: true})
+			a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool), Citations: true})
 			events := citeRun(t, a, "打开网页")
-			if c.callCount() != 2 || len(eventsOf(events, EventSteer)) != 0 {
-				t.Fatal("status-only browser result forced an attribution review")
+			if c.callCount() != 2 || len(eventsOf(events, EventSteer)) != 0 || notedMissing(a) {
+				t.Fatal("status-only browser result counted as material read")
 			}
 		})
 	}
 }
 
-func TestCitationReviewOnlySearchesWithMatchesTriggerMissingCheck(t *testing.T) {
-	for _, matches := range []int{0, 2} {
-		tool := &fakeTool{name: "find", run: func(context.Context, json.RawMessage) (tools.Result, error) {
-			return tools.Result{Text: "Search completed.", Details: tools.FindDetails{Pattern: "*.md", Matches: matches, Scanned: 12}}, nil
+// A file search says where material is: whatever it matched, the answer
+// after it is not noted. grep's matched lines are material: an answer that
+// restates them is noted, and one that only reports the search is not.
+func TestCitationReviewCountsGrepMatchesNotFileSearches(t *testing.T) {
+	run := func(name string, details any, text, answer string) bool {
+		tool := &fakeTool{name: name, run: func(context.Context, json.RawMessage) (tools.Result, error) {
+			return tools.Result{Text: text, Details: details}, nil
 		}}
-		c := &fakeClient{responses: []llm.Response{toolCalls("find"), citationAnswer("搜索已经完成，可以继续处理文件。")}}
-		a := New(Config{Client: c, Registry: tools.NewRegistry(tool), Citations: true})
-		events := citeRun(t, a, "搜索文件")
-		if reviewed := len(eventsOf(events, EventSteer)) > 0; reviewed != (matches > 0) {
-			t.Fatalf("matches=%d received review=%v", matches, reviewed)
+		c := &fakeClient{responses: []llm.Response{toolCalls(name), citationAnswer(answer)}}
+		a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool), Citations: true})
+		if events := citeRun(t, a, "搜索文件"); len(eventsOf(events, EventSteer)) != 0 {
+			t.Fatalf("%s: an answer was sent back", name)
 		}
+		return notedMissing(a)
+	}
+	for _, matches := range []int{0, 2} {
+		if run("find", tools.FindDetails{Pattern: "*.md", Matches: matches, Scanned: 12}, "notes/plan-1204.md\nnotes/todo.md", "找到了 notes/plan-1204.md，可以继续处理。") {
+			t.Fatalf("a file search with %d matches was counted as a read", matches)
+		}
+	}
+	const matched = "notes/plan.md:3: deadline 2026-12-20"
+	if !run("grep", tools.GrepDetails{Pattern: "deadline", Matches: 1, Files: 1, Scanned: 12}, matched, "计划里写着截止日期是 2026-12-20。") {
+		t.Fatal("an answer restating grep's matched line was not noted")
+	}
+	if run("grep", tools.GrepDetails{Pattern: "deadline", Matches: 1, Files: 1, Scanned: 12}, matched, "搜索已经完成，可以继续处理文件。") {
+		t.Fatal("an answer that only reports the search was noted")
+	}
+	if run("grep", tools.GrepDetails{Pattern: "deadline", Scanned: 12}, "No matches.", "计划里写着截止日期是 2026-12-20。") {
+		t.Fatal("a search that matched nothing was counted as a read")
 	}
 }
 
@@ -733,7 +843,7 @@ func TestCitationEvidenceScopeResetsOnHumanSteering(t *testing.T) {
 		toolCalls("read"), citationAnswer("项目有 10 个提交。"),
 		citationAnswer("可以，接下来我们讨论别的事情。"),
 	}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(citationReadTool()), Citations: true})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(citationReadTool()), Citations: true})
 	c.onStream = func(n int) {
 		if n == 2 && !a.Steer("不用继续查项目，换个话题") {
 			t.Fatal("human steering was not accepted")
@@ -748,17 +858,20 @@ func TestCitationEvidenceScopeResetsOnHumanSteering(t *testing.T) {
 			t.Fatal("previous task's reads forced citations into human's new topic")
 		}
 	}
+	if notedMissing(a) {
+		t.Fatal("previous task's reads made the answer to a new topic look uncited")
+	}
 }
 
 func TestCitationRewriteCancellationPreservesTranscriptWithoutToolDispatch(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	original := "项目有 10 个提交。"
+	original := "项目有 10 个提交。 [1](#cite:S9)"
 	c := &citationClient{fakeClient: fakeClient{responses: []llm.Response{
 		toolCalls("read"), citationAnswer(original), toolCalls("write"),
 	}}}
 	write := &fakeTool{name: "write"}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(citationReadTool(), write), Citations: true})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(citationReadTool(), write), Citations: true})
 	c.onStream = func(n int) {
 		if n == 3 {
 			cancel()
@@ -805,11 +918,11 @@ func TestCitationOpeningConfirmationDoesNotHideFollowingFacts(t *testing.T) {
 			}}
 			call := toolCalls("browser")
 			call.Message.Content[0].Input = json.RawMessage(`{"action":"navigate","url":"https://gitlab.example.com"}`)
-			c := &fakeClient{responses: []llm.Response{call, citationAnswer(tc.answer), citationAnswer(tc.answer)}}
-			a := New(Config{Client: c, Registry: tools.NewRegistry(tool), Citations: true})
+			c := &fakeClient{responses: []llm.Response{call, citationAnswer(tc.answer)}}
+			a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool), Citations: true})
 			events := citeRun(t, a, "打开 GitLab")
-			if got := len(eventsOf(events, EventSteer)) > 0; got != tc.review {
-				t.Fatalf("review = %v, want %v", got, tc.review)
+			if got := notedMissing(a); got != tc.review || len(eventsOf(events, EventSteer)) != 0 {
+				t.Fatalf("noted = %v, want %v", got, tc.review)
 			}
 		})
 	}
@@ -828,9 +941,9 @@ func TestCitationRewriteKeepsSubstantiveUncitedAnswersButRejectsMetaAcknowledgem
 		{"short acknowledgement with valid label", "已补充引用。 [1](#cite:S1)", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			original := "项目有 10 个提交。"
+			original := "项目有 10 个提交。 [1](#cite:S9)"
 			c := &citationClient{fakeClient: fakeClient{responses: []llm.Response{toolCalls("read"), citationAnswer(original), citationAnswer(tc.rewrite)}}}
-			a := New(Config{Client: c, Registry: tools.NewRegistry(citationReadTool()), Citations: true})
+			a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(citationReadTool()), Citations: true})
 			events := citeRun(t, a, "总结项目")
 			want := tc.rewrite
 			if tc.fallback {

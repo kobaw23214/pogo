@@ -42,8 +42,10 @@ export function uploadFile<T>(
       let data: unknown;
       try { data = JSON.parse(text); } catch { /* HTTP errors may be plain text. */ }
       if (xhr.status < 200 || xhr.status >= 300) {
-        const error = typeof data === "object" && data !== null && "error" in data ? String(data.error) : text;
-        finish(() => reject(Object.assign(hostAPIError(error || `HTTP ${xhr.status}`), { status: xhr.status })));
+        const payload = data && typeof data === "object" ? data as { error?: string | { message?: string; code?: string }; code?: string; message?: string } : undefined;
+        const nested = payload?.error && typeof payload.error === "object" ? payload.error : undefined;
+        const error = typeof payload?.error === "string" ? payload.error : nested?.message || payload?.message || text;
+        finish(() => reject(Object.assign(hostAPIError(error || `HTTP ${xhr.status}`), { status: xhr.status, code: nested?.code || payload?.code, details: data })));
       } else if (typeof data !== "object" || data === null || Array.isArray(data)) {
         finish(() => reject(Object.assign(new Error(gt("uiCoverage.connection.uploadInvalidResult")), { status: xhr.status, uncertain: true })));
       } else {

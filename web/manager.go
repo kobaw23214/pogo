@@ -3,7 +3,6 @@ package web
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -20,6 +19,7 @@ import (
 
 	"github.com/yosukeno/pogo/agent"
 	"github.com/yosukeno/pogo/catalog"
+	"github.com/yosukeno/pogo/computeruse"
 	"github.com/yosukeno/pogo/config"
 	"github.com/yosukeno/pogo/identity"
 	"github.com/yosukeno/pogo/llm"
@@ -30,6 +30,7 @@ import (
 	"github.com/yosukeno/pogo/skillruntime"
 	"github.com/yosukeno/pogo/skills"
 	"github.com/yosukeno/pogo/tools"
+	"github.com/yosukeno/pogo/webdeps"
 	"github.com/yosukeno/pogo/webservice"
 )
 
@@ -47,8 +48,21 @@ func subPaneIf(enabled bool, g *BrowserGate) tools.BrowserLink {
 // The CLI can rely on a person being present; a server cannot. Since a run
 // deliberately survives its originating connection, these are the only things
 // standing between a stuck loop and a process that never lets go of it.
+//
+// DefaultRunTimeout is the ceiling on one run, in wall clock: two hours. It is
+// no longer what ends a stuck run — DefaultRunIdleTimeout is, in run_watch.go —
+// so it only has to be high enough not to end a working one. The work is
+// bounded by the turn limit, 300 by default, and a turn (a model call and the
+// tools it asked for) takes ten to twenty seconds at the measured medians, so a
+// run that uses its whole allowance takes somewhere between fifty and a hundred
+// minutes; two hours lets it finish at twenty-four seconds a turn. The thirty
+// minutes this replaced allowed six. (Codex gives a turn one hour.) It is not
+// unlimited because some waits never look idle: see run_watch.go.
+//
+// DefaultIdleTimeout is unrelated to either: it is how long a session nobody
+// is using stays loaded in memory.
 const (
-	DefaultRunTimeout  = 30 * time.Minute
+	DefaultRunTimeout  = 2 * time.Hour
 	DefaultIdleTimeout = 15 * time.Minute
 )
 
@@ -56,12 +70,26 @@ var (
 	// ErrRunActive is the 409 case: one run at a time per session.
 	ErrRunActive = errors.New("a run is already in progress for this session")
 	ErrNotFound  = errors.New("session not found")
+	// ErrModelPlaceholder is a run asked of the installation's stand-in model
+	// (config.Provider.Placeholder): nothing is behind it, so the run is
+	// refused at once instead of waiting on an address that never answers.
+	ErrModelPlaceholder = errors.New("no model is connected yet: this conversation's model is the installation's placeholder; an administrator connects a model service under Models")
 )
 
 type Config struct {
+	Computers *computeruse.Service
 	// WebServices is optional, configured only with a real runtime and gateway.
 	WebServices           *webservice.Manager
 	WebServicePrivateDirs []string
+	// WakeServiceAgents has the Agent on a standing service asked to look into
+	// what went wrong with it, as its owner set (web_units_wake.go). A server
+	// sets it; a test that does not is not answered by a model it did not ask.
+	WakeServiceAgents bool
+	// WebDependencies manages the dependency proxy of Web services; nil without one.
+	WebDependencies *webdeps.Client
+	// WebSearch is the search source (search.json, read at start-up); nil
+	// declares web_search to no conversation.
+	WebSearch *tools.WebSearchConfig
 	// Catalog is the authoritative session-ownership registry (catalog/). Nil
 	// keeps the classic single-user mode: no owner anywhere, every session
 	// visible to the shared token. Non-nil switches the server to per-user
@@ -79,14 +107,21 @@ type Config struct {
 	Model      string
 	Retries    int
 	MaxTurns   int
+	// ToolFailureLimit is the agent's stop-loss for one tool failing call after
+	// call (agent/toolfailure.go): at this many failures in a row the model is
+	// told to stop retrying, at twice as many the run ends. Zero disables it;
+	// serve.go passes -tool-failure-limit.
+	ToolFailureLimit int
+	// StagnationThreshold is the agent's stop-loss for a run repeating itself
+	// (agent/stagnation.go): at this many identical rounds in a row, the same
+	// calls with the same arguments and results, the model is told so, at twice
+	// as many the run ends. Zero disables it; serve.go passes
+	// -stagnation-threshold.
+	StagnationThreshold int
 	// Native browser worker. Empty URL leaves browser operations unavailable.
 	BrowserURL   string
 	BrowserToken string
 	browser      *nativeBrowserConfig
-	// BrowserDesktopOwner binds a desktop worker to exactly one local account.
-	// Empty preserves the shared headless-worker deployment contract.
-	BrowserDesktopOwner string
-	browserDesktopOwner *identity.Scope
 
 	// Skills are already discovered by the caller. Loading them here would mean
 	// re-scanning per session for no benefit: Cwd is fixed for the whole server,
@@ -116,8 +151,23 @@ type Config struct {
 	MemoryAuto bool
 
 	GateTimeout time.Duration
-	RunTimeout  time.Duration
-	IdleTimeout time.Duration
+	// Unattended makes every conversation one nobody is in: confirmation
+	// cards expire after GateTimeout and are refused, as in a scheduled task.
+	// For evaluations and tests that drive the server with nobody at the page.
+	// Off, a conversation a person is in waits for them (WebGate.Attend).
+	Unattended bool
+	// ResumeGrace is how long after startup a conversation whose time to go
+	// on (resume_later.go) came while the server was down, or comes within
+	// it, waits: the server finishes coming up first. Zero is 10 seconds.
+	ResumeGrace time.Duration
+	// RunTimeout is the ceiling on one run in wall clock; zero uses
+	// DefaultRunTimeout. RunIdleTimeout ends a run that has shown no activity
+	// for that long while nobody was being waited on; zero uses
+	// DefaultRunIdleTimeout and a negative value turns the rule off, leaving the
+	// ceiling alone. See run_watch.go.
+	RunTimeout     time.Duration
+	RunIdleTimeout time.Duration
+	IdleTimeout    time.Duration
 
 	// ContextEdit is the raw -context-edit spec, resolved per session against that
 	// session's model. Kept as the spec rather than a resolved config because "auto"
@@ -131,11 +181,36 @@ type Config struct {
 	// button unless the flag armed it.
 	Compact string
 
+	// CompactIdle lets an automatic compaction run in the gap after a run, for
+	// a conversation someone is watching, instead of making the next message
+	// wait for it (idle_compact.go). It only moves the moment: Compact decides
+	// whether there is automatic compaction at all, and the check before a run
+	// stays as the fallback. Off by zero value, so a test's Manager compacts
+	// where it always did; the browser server turns it on.
+	CompactIdle bool
+
+	// Experiments are the trial behaviours switched on for every session's
+	// agent (agent.Experiments, -experiment). The zero value changes nothing.
+	Experiments agent.Experiments
+
 	// Citations stamps every tool result with a source label and asks the model
 	// to cite them (agent.CitationSection). Same zero-value convention as
 	// other optional features — off unless requested, so a test's Manager
 	// produces answers with no [cite:...] headers nobody scripted.
 	Citations bool
+
+	// VerifyFinish turns on the agent's completion audit (agent/verifyfinish.go)
+	// for every conversation: a run that changed files with write or edit and
+	// ran nothing since gets one reminder when the model tries to finish. Off
+	// unless -verify-finish asks for it. An Agent whose definition sets
+	// verify_finish has it in its own conversations whatever this says.
+	//
+	// It was on by default for a day. Measured on six tasks with a trap in each
+	// (cmd/assistant-eval, finish-v1; DeepSeek, three runs each way) it changed
+	// no outcome and cost 28% more model calls, and the extra round held up
+	// whatever the user had queued behind it. A cost that was measured against
+	// a benefit that was not is off until a model shows the benefit.
+	VerifyFinish bool
 
 	// Followups turns on generated follow-up suggestion chips: after a run ends,
 	// a model call predicts what the user asks next and publishes it as chips.
@@ -165,7 +240,8 @@ type Config struct {
 	// drive a whole run without a network, which is the only way to verify the
 	// things that matter here: that a run outlives its connection and that an
 	// unanswered approval turns into a tool result instead of a dead loop.
-	NewClient func(config.Resolved, func(llm.RetryInfo)) llm.Client
+	NewClient             func(config.Resolved, func(llm.RetryInfo)) llm.Client
+	workflowRateLimitWait func(context.Context, time.Duration) error
 
 	// MCPClientStore is the mcp.json path — the external MCP servers this
 	// agent connects *to* (mcpclient/), the mirror image of ServerOptions.MCP's
@@ -185,8 +261,13 @@ type Config struct {
 // one run. Concurrency across sessions is unrestricted; within a session it is
 // one.
 type Manager struct {
+	computerProfiles         computerProfiles
 	webServicesReady         bool
 	webServicePrivateRelease func()
+	// lastBuild is when the latest build run that this process saw began, in
+	// Unix nanoseconds: what builds missed and is there by now is listed until
+	// the next build.
+	lastBuild                atomic.Int64
 	cfg                      Config
 	sentinelMarkers          sync.Map // immutable first-record navigation roles
 	backgroundTaskMarkers    sync.Map // immutable first-record schedule execution roles
@@ -195,9 +276,28 @@ type Manager struct {
 	sentinelParents          sync.Map // legacy native receipt projection, keyed by source file fingerprint
 	browserDownloadPrefsPath string
 	studio                   *studioStore
+	plugins                  *pluginStore
+	// usage is the server's ledger of model calls (usage_ledger.go); nil
+	// when it could not be opened, which leaves calls unmetered.
+	usage *usageBook
+	// assistant guards assistant-mode ledgers (assistant.go); zero value ready.
+	assistant assistantStore
+	// reviewed: which memory notes the host vouches for (memory_reviewed.go);
+	// consolidation: memory consolidation runs (memory_consolidate.go).
+	reviewed      reviewedState
+	consolidation consolidationState
 	// Bound by the authenticated Web host; model arguments never supply a
 	// principal, credential, or arbitrary workflow owner.
 	agentWorkflowHost *Server
+	eventRuntime      *mcpEventRuntime
+	// The authenticated host checks the current operator grant for a personal assistant's owner.
+	personalAssistantOperator func(*identity.Scope) bool
+	workspaceActor            func(*identity.Scope) (name, instance string)
+	// Set by the authenticated Web host (web_workspace_preview_agent.go):
+	// whether previews can be viewed at all (that takes sign-in), and the
+	// path that lets an Agent's native browser into one start of one.
+	agentPreviewsViewable func() bool
+	agentPreviewEntry     func(preview string, epoch int, agent string) string
 	// Installed once by a configured Web Office host before requests start.
 	// The factory binds the live editor tool to trusted conversation identity;
 	// unconfigured and non-docs conversations have no Office tool.
@@ -205,6 +305,10 @@ type Manager struct {
 	officeBeforeDelete  func(id string) error
 	officeRevokeSession func(id string)
 	officeSessionActive func(id string) bool
+	// Installed once by the server before requests start: what goes with a
+	// conversation once it is deleted, whichever path deletes it (its shares,
+	// share.go). Called after ownership has ended, never under m.mu.
+	afterSessionDelete func(id string)
 	// Internal failure-injection seam for deletion. Production always uses the
 	// tools package's scoped remover; no request or configuration can override it.
 	spillScopeCleanup func(base, scope string) error
@@ -253,7 +357,8 @@ type Manager struct {
 	// root, shared by every session in that root so the workspace-changes view
 	// sees all of them. Single-user mode has exactly one (the server root);
 	// multi-user mode lazily creates one per owner root — see workspaceFor.
-	journal *tools.DirJournal
+	journal        *tools.DirJournal
+	reviewReserved func(*Session, string, string) bool
 
 	// shadow is the per-workspace checkpoint store for rewinding files. Nil
 	// when git (or the dir) is unavailable: rewind then degrades to
@@ -278,6 +383,37 @@ type Manager struct {
 	mcpBase       mcpclient.Config
 	mcpTokenFor   func() map[identity.Scope]map[string]string
 	mcpOwnerPools map[string]*mcpclient.Pool
+	// mcpAccountCount says how many people can own a conversation here
+	// (Server.mcpPeople), read live; nil keeps single-account behaviour for
+	// managers without a server. Guarded by mcpOwnerMu.
+	mcpAccountCount func() int
+
+	// roomNudge tells a room's members that something happened in the room
+	// holding a session (web/activity_stream.go); set once by NewServer.
+	roomNudge func(sid, what string)
+	// sessionNudge tells the account that owns a conversation that it started
+	// or stopped running or waiting (web/activity_stream.go); set once by
+	// NewServer.
+	sessionNudge func(owner *identity.Scope, sid, what string)
+	// sessionWebhook hands what happened in an account's conversation to the
+	// account's notification webhook (notify_webhook.go); set once by NewServer.
+	sessionWebhook func(key string, ev webhookEvent)
+	// roomPrimary names the first conversation of the room a session is in,
+	// beside whose transcript the room's log and ledger live; set once by
+	// NewServer. roomShares holds the loaded rooms' logs and ledgers, one
+	// copy per room however many of its conversations are open (room_log.go).
+	roomPrimary func(sid string) (string, bool)
+	// roomAgentLabel names a member's own Agent in its room ("<name>的Agent",
+	// room_member_agents.go); "" for any other conversation. Set once by
+	// NewServer.
+	roomAgentLabel func(sid string) string
+	// roomTool is the room tool's backend for a group conversation
+	// (room_tool.go). Set once by NewServer.
+	roomTool        func(sid string) tools.RoomBackend
+	projectGitTool  func(*Session) tools.ProjectGitBackend
+	dshSettingsTool func(*Session) tools.Tool
+	roomSharesMu    sync.Mutex
+	roomShares      map[string]*roomShare
 
 	// mcpRecorder is the MCP call observability sink (mcpobserve), installed by
 	// NewServer once the store behind it exists. Nil until then, and nil again
@@ -286,6 +422,9 @@ type Manager struct {
 	// late install still arms sessions created earlier.
 	mcpRecorder   atomic.Pointer[mcpRecorderHolder]
 	skillRecorder atomic.Pointer[skillRecorderHolder]
+	// spanRecorder takes a run's own spans (run_trace.go): installed by
+	// NewServer when a collector is configured, nil otherwise.
+	spanRecorder atomic.Pointer[spanRecorderHolder]
 
 	// Subagent settings, resolved once from the environment in NewManager so that a
 	// bad value is a startup error and every session of this server agrees. Reading
@@ -305,6 +444,13 @@ type Manager struct {
 	// moment a distillation would start, so a toggle applies to the next run
 	// of an already-open conversation without a reload.
 	memoryAuto atomic.Bool
+
+	// workflowLimit is the live limit on one workflow execution, as a
+	// time.Duration: the settings' prefs.json workflow_time_limit_minutes, set
+	// by SetWorkflowTimeLimit; 0 means awExecutionLimit. Read when an
+	// execution starts (workflowTimeLimit), so a change applies to the next
+	// one without a restart. Tests set it here too, in seconds.
+	workflowLimit atomic.Int64
 
 	mu       sync.Mutex
 	sessions map[string]*Session
@@ -352,6 +498,13 @@ type Manager struct {
 	sentinels      *sentinelRuntime
 	taskRuns       *taskRunRuntime
 	shellScheduler *tools.ShellScheduler
+	// commandScheduler is where every conversation's foreground commands
+	// take their slots: so many at once for an account and for the server
+	// (tools/command_slots.go). Background commands have shellScheduler.
+	commandScheduler *tools.ShellScheduler
+	// resumes are the conversations to go on at a time, after a provider's
+	// usage limit (resume_later.go).
+	resumes *resumeLater
 }
 
 type sessionLoad struct {
@@ -369,6 +522,9 @@ type ownerWorkspace struct {
 	journal *tools.DirJournal
 	shadow  *ShadowRepo
 	memory  *memory.Store
+	// memoryOutsideSaid: the server's console was told, once, that this
+	// owner's memory directory leads outside the workspace (workspaceFor).
+	memoryOutsideSaid bool
 }
 
 func NewManager(cfg Config) (*Manager, error) {
@@ -376,9 +532,6 @@ func NewManager(cfg Config) (*Manager, error) {
 	cfg.browser, browserErr = parseNativeBrowserConfig(cfg.BrowserURL, cfg.BrowserToken)
 	if browserErr != nil {
 		return nil, browserErr
-	}
-	if err := cfg.bindBrowserDesktopOwner(); err != nil {
-		return nil, err
 	}
 	if cfg.Cwd == "" {
 		wd, err := os.Getwd()
@@ -403,6 +556,9 @@ func NewManager(cfg Config) (*Manager, error) {
 	}
 	if cfg.RunTimeout <= 0 {
 		cfg.RunTimeout = DefaultRunTimeout
+	}
+	if cfg.RunIdleTimeout == 0 {
+		cfg.RunIdleTimeout = DefaultRunIdleTimeout
 	}
 	if cfg.IdleTimeout <= 0 {
 		cfg.IdleTimeout = DefaultIdleTimeout
@@ -433,6 +589,7 @@ func NewManager(cfg Config) (*Manager, error) {
 	}
 	studio, err := openStudioStore(cfg.SessionDir)
 	if err != nil {
+		memoryLog("", "memory sweep skipped: studio did not load: "+err.Error())
 		return nil, fmt.Errorf("agent studio: %w", err)
 	}
 
@@ -445,9 +602,18 @@ func NewManager(cfg Config) (*Manager, error) {
 		schedRunning:        make(map[string]time.Time),
 		workspaces:          make(map[string]*ownerWorkspace),
 		shellScheduler:      tools.NewShellScheduler(tools.ShellSchedulerConfig{}),
+		commandScheduler:    tools.NewCommandScheduler(os.Getenv),
 		stop:                make(chan struct{}),
 	}
 	m.SetMemoryAuto(cfg.MemoryAuto)
+	m.setAssistantMaxRunning(0)
+	// The usage ledger is a record, not a gate: one that cannot be opened is
+	// a log line and calls go unmetered rather than the server not starting.
+	if book, err := openUsageBook(filepath.Join(cfg.SessionDir, ".usage"), nil); err != nil {
+		fmt.Fprintf(os.Stderr, "usage ledger unavailable: %v\n", err)
+	} else {
+		m.usage = book
+	}
 	// Skill/MCP references on a definition validate against this manager's
 	// live catalogs: a selection can only name what exists right now.
 	studio.refs = m.validateStudioRefs
@@ -464,6 +630,11 @@ func NewManager(cfg Config) (*Manager, error) {
 		_ = m.taskRuns.lease.Close()
 		return nil, fmt.Errorf("studio format reset: %w", err)
 	}
+	m.sweepOrphanMemory()
+	// Every account's assistant on the default and the connected models of
+	// the providers.json this server starts with, which may have been changed
+	// while it was down; the Models page's saves keep them there from now on.
+	m.followServerModels()
 
 	// The shadow repo sits next to the journal. Failure (no git, an
 	// unwritable dir) turns checkpointing off, not the server: rewind still
@@ -480,7 +651,7 @@ func NewManager(cfg Config) (*Manager, error) {
 	// not a startup failure — prefs' LoadError call: a broken config is
 	// exactly when the user needs the editor (/api/mcp) that fixes it.
 	if cfg.MCPClientStore != "" {
-		m.mcpPool = mcpclient.NewPool(nil)
+		m.mcpPool = m.newMCPPool(true)
 		mcpCfg, err := mcpclient.Load(cfg.MCPClientStore)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "mcp client config: %v\n", err)
@@ -494,6 +665,7 @@ func NewManager(cfg Config) (*Manager, error) {
 		_ = m.taskRuns.lease.Close()
 		return nil, err
 	}
+	m.plugins = openPluginStore(cfg.SessionDir, os.Getenv("POGO_PLUGIN_SOCKET"))
 	m.sentinels = newSentinelRuntime(m)
 	m.wg.Add(1)
 	go m.taskRuns.loop()
@@ -502,6 +674,8 @@ func NewManager(cfg Config) (*Manager, error) {
 	m.scheduleCtx, m.scheduleCancel = context.WithCancel(context.Background())
 	m.wg.Add(1)
 	go m.reap()
+	m.wg.Add(1)
+	go m.consolidationLoop()
 	if cfg.SpillSweepInterval > 0 {
 		m.wg.Add(1)
 		go m.sweepSpill()
@@ -510,6 +684,15 @@ func NewManager(cfg Config) (*Manager, error) {
 		m.wg.Add(1)
 		go m.runSchedule()
 	}
+	// On Linux, say now when conversations' commands will not be kept apart
+	// (room_shell.go), rather than at the first conversation.
+	m.reportIsolation()
+	// Memory notes are opened beneath the account workspace that holds them
+	// where the host works from directory handles (memory_dirs.go).
+	registerMemoryRoot(m.cfg.Cwd, m.Isolation())
+	// Last: a plan kept from before a restart may go on once the Manager is
+	// ready to load its conversation.
+	m.resumes = newResumeLater(m, cfg.SessionDir, cfg.ResumeGrace)
 	return m, nil
 }
 
@@ -628,13 +811,6 @@ func (m *Manager) SetSkills(list []skills.Skill) {
 	if hook != nil {
 		hook()
 	}
-}
-
-// journalDirKey keeps one journal per workspace under the session dir. The
-// hash is of the path only because "same cwd" is the identity that matters.
-func journalDirKey(cwd string) string {
-	sum := sha256.Sum256([]byte(cwd))
-	return hex.EncodeToString(sum[:])[:16]
 }
 
 func (m *Manager) Cwd() string { return m.cfg.Cwd }
@@ -824,6 +1000,32 @@ func (m *Manager) SetMCPUserTokens(all func() map[identity.Scope]map[string]stri
 	m.reconcileOwnerPoolsLocked(context.Background())
 }
 
+// SetMCPAccountCount lets the shared pool check the users table when a server
+// asks for input, since accounts can be added after startup.
+func (m *Manager) SetMCPAccountCount(count func() int) {
+	m.mcpOwnerMu.Lock()
+	defer m.mcpOwnerMu.Unlock()
+	m.mcpAccountCount = count
+}
+
+// ReconnectMCP redials one MCP server now, in the shared pool and in every
+// account's own pool that holds it, and reports whether any did. See
+// mcpclient.Pool.Reconnect.
+func (m *Manager) ReconnectMCP(ctx context.Context, name string) bool {
+	found := false
+	if m.mcpPool != nil && m.mcpPool.Reconnect(ctx, name) {
+		found = true
+	}
+	m.mcpOwnerMu.Lock()
+	defer m.mcpOwnerMu.Unlock()
+	for _, pool := range m.mcpOwnerPools {
+		if pool.Reconnect(ctx, name) {
+			found = true
+		}
+	}
+	return found
+}
+
 // ReconcileMCP applies a new base mcp.json to the shared pool and to every
 // owner pool, so a saved edit reaches accounts with their own credentials in
 // the same breath as everyone else.
@@ -863,7 +1065,7 @@ func (m *Manager) poolFor(owner *identity.Scope) *mcpclient.Pool {
 	if pool, ok := m.mcpOwnerPools[owner.SubjectID]; ok {
 		return pool
 	}
-	pool := mcpclient.NewPool(nil)
+	pool := m.newMCPPool(false)
 	if m.mcpOwnerPools == nil {
 		m.mcpOwnerPools = map[string]*mcpclient.Pool{}
 	}
@@ -888,7 +1090,7 @@ func (m *Manager) reconcileOwnerPoolsLocked(ctx context.Context) {
 		live[scope.SubjectID] = true
 		pool, ok := m.mcpOwnerPools[scope.SubjectID]
 		if !ok {
-			pool = mcpclient.NewPool(nil)
+			pool = m.newMCPPool(false)
 			m.mcpOwnerPools[scope.SubjectID] = pool
 		}
 		pool.Reconcile(ctx, ownerMCPConfig(m.mcpBase, tokens))
@@ -899,6 +1101,18 @@ func (m *Manager) reconcileOwnerPoolsLocked(ctx context.Context) {
 			delete(m.mcpOwnerPools, id)
 		}
 	}
+}
+
+// newMCPPool is a pool whose servers can ask the person for input in the
+// middle of a call, on the conversation's question card (mcp_elicit.go).
+func (m *Manager) newMCPPool(shared bool) *mcpclient.Pool {
+	pool := mcpclient.NewPool(nil)
+	if shared {
+		pool.SetElicitor(m.elicitSharedMCP)
+	} else {
+		pool.SetElicitor(m.elicitMCP)
+	}
+	return pool
 }
 
 // ownerMCPConfig clones the base mcp.json for one account: servers the account
@@ -1007,6 +1221,7 @@ func (m *Manager) Close() {
 		return
 	}
 	m.closed = true
+	events := m.eventRuntime
 	m.closeDone = make(chan struct{})
 	defer close(m.closeDone)
 	list := make([]*Session, 0, len(m.sessions))
@@ -1020,7 +1235,11 @@ func (m *Manager) Close() {
 	}
 	m.mu.Unlock()
 
+	events.close()
 	close(m.stop)
+	if m.resumes != nil {
+		m.resumes.close()
+	}
 	if m.sentinels != nil {
 		m.sentinels.cancel()
 	}
@@ -1031,7 +1250,7 @@ func (m *Manager) Close() {
 		m.scheduleCancel()
 	}
 	for _, s := range list {
-		s.Close()
+		s.closeStopping()
 	}
 	// A constructor that observes closed disposes its unpublished resources.
 	// Drain it before shared pools disappear underneath that cleanup.
@@ -1050,6 +1269,7 @@ func (m *Manager) Close() {
 	if m.webServicePrivateRelease != nil {
 		m.webServicePrivateRelease()
 	}
+	m.plugins.close()
 	// The pool goes last: the sessions above have drained their runs, so no
 	// MCP tool call can still be in flight to have its transport vanish
 	// underneath it.
@@ -1068,6 +1288,8 @@ func (m *Manager) Close() {
 	for _, pool := range ownerPools {
 		pool.Close()
 	}
+	// After every session has drained, so no call is still writing to it.
+	m.usage.close()
 }
 
 // List summarises the sessions on disk.
@@ -1075,6 +1297,28 @@ func (m *Manager) List() ([]session.Info, error) {
 	infos, err := session.List(m.cfg.SessionDir)
 	if err != nil {
 		return nil, err
+	}
+	return m.ordinarySessionInfos(infos)
+}
+
+// ListWithin is List over ids alone, a caller's own conversations; a nil ids
+// is every conversation (a server without accounts). The restriction comes
+// before anything is ordered or cut by the caller, and before background runs
+// are told apart, which reads a record of each: that is asked of the caller's
+// conversations, never of every account's.
+func (m *Manager) ListWithin(ids map[string]bool) ([]session.Info, error) {
+	infos, err := session.List(m.cfg.SessionDir)
+	if err != nil {
+		return nil, err
+	}
+	if ids != nil {
+		kept := infos[:0]
+		for _, info := range infos {
+			if ids[info.ID] {
+				kept = append(kept, info)
+			}
+		}
+		infos = kept
 	}
 	return m.ordinarySessionInfos(infos)
 }
@@ -1110,6 +1354,41 @@ func (m *Manager) Search(q string, limit int) ([]session.Hit, error) {
 	return out, nil
 }
 
+// SearchWithin is Search over ids alone: a caller's own conversations. The
+// restriction is part of the query (session.SearchWithin), so it is applied
+// before the ranking and the limit. Searching everything and dropping what
+// the caller does not own afterwards let other accounts' conversations take
+// places in the ranking, which told the caller whether anyone else had
+// written the words searched for.
+//
+// Background runs (scheduled tasks, Sentinel wakes, workflow runs) are left
+// out, as the session list leaves them out. Telling one apart reads its first
+// record, so it is asked of ids alone, never of every session on disk: the
+// search box asks as the person types.
+func (m *Manager) SearchWithin(q string, ids map[string]bool, limit int) ([]session.Hit, error) {
+	infos := make([]session.Info, 0, len(ids))
+	for id, ok := range ids {
+		if ok {
+			infos = append(infos, session.Info{ID: id})
+		}
+	}
+	workers, err := m.backgroundWorkerSet(infos)
+	if err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	scope := make([]string, 0, len(infos))
+	for _, info := range infos {
+		if workers[info.ID] == "" {
+			scope = append(scope, info.ID)
+		}
+	}
+	sort.Strings(scope)
+	return session.SearchWithin(m.cfg.SessionDir, q, scope, limit)
+}
+
 // BusyIDs reports which sessions have a run in flight right now. Only a loaded
 // session can be running — eviction requires idleness (see evictIdle) — so the
 // in-memory map is the whole answer, and the sidebar's working indicators
@@ -1119,7 +1398,7 @@ func (m *Manager) BusyIDs() map[string]bool {
 	defer m.mu.Unlock()
 	out := make(map[string]bool, len(m.sessions))
 	for id, s := range m.sessions {
-		if s.Active() {
+		if s.busyForList.Load() {
 			out[id] = true
 		}
 	}
@@ -1137,8 +1416,8 @@ func (m *Manager) LiveTitles() map[string]string {
 	defer m.mu.Unlock()
 	out := make(map[string]string, len(m.sessions))
 	for id, s := range m.sessions {
-		if text := s.hub.FirstUserTitle(); text != "" {
-			out[id] = session.Title(text)
+		if title := s.hub.firstTitle.Load(); title != nil {
+			out[id] = title.sidebar
 		}
 	}
 	return out
@@ -1163,6 +1442,16 @@ func (m *Manager) UpdateInfo(id string, title *string, pinned *bool) error {
 		}
 	}
 	return nil
+}
+
+// SetArchived puts a conversation away in the sidebar's archive or takes it
+// out, the same kind of edit as a pin (UpdateInfo).
+func (m *Manager) SetArchived(id string, archived bool) error {
+	sess, err := m.Get(id)
+	if err != nil {
+		return err
+	}
+	return sess.SetArchived(archived)
 }
 
 // Create starts a new session in the classic single-user arrangement: the
@@ -1196,7 +1485,7 @@ func (m *Manager) CreateAs(model, workspace string, owner *identity.Scope) (*Ses
 		base = m.UserRoot(*owner)
 		createStore = session.CreateMultiOwner
 	}
-	cwd, err := m.resolveWorkspaceUnder(base, workspace)
+	cwd, err := m.resolveWorkspaceFor(owner, base, workspace)
 	if err != nil {
 		return nil, err
 	}
@@ -1204,7 +1493,7 @@ func (m *Manager) CreateAs(model, workspace string, owner *identity.Scope) (*Ses
 	if err != nil {
 		return nil, err
 	}
-	s := m.newSession(store, cfg, nil, cwd, llm.Usage{}, llm.Usage{}, owner)
+	s := m.newSession(store, cfg, nil, cwd, llm.Usage{}, llm.Usage{}, owner, m.cfg.Followups)
 
 	m.mu.Lock()
 	if m.closed {
@@ -1268,7 +1557,7 @@ func (m *Manager) UserRoot(scope identity.Scope) string {
 	if len(key) > 16 {
 		key = key[:16]
 	}
-	root := filepath.Join(m.cfg.Cwd, "users", key)
+	root := filepath.Join(m.cfg.Cwd, ownerRootDir(scope), key)
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		// Unwritable: report through the path itself. CreateAs will fail on
 		// the workspace resolution that follows, with the real error.
@@ -1288,12 +1577,24 @@ func (m *Manager) UserRootRel(scope identity.Scope) (string, bool) {
 	if key == "" {
 		return "", false
 	}
-	return "users/" + key, true
+	return ownerRootDir(scope) + "/" + key, true
+}
+
+// ownerRootDir is the top-level directory an owner's root sits in: accounts
+// under users/, group conversations under rooms/, so an operator can tell the
+// two apart on disk and no room key can ever land inside an account's tree.
+func ownerRootDir(scope identity.Scope) string {
+	if scope.IsRoom() {
+		return "rooms"
+	}
+	return "users"
 }
 
 // OwnedIDs lists the session ids a scope owns, straight from the authoritative
-// catalog. The sidebar filters the directory listing against this set; it is
-// the ownership answer, not a performance cache.
+// catalog: the newest 200 of them, which is where the unpaged account-wide
+// list stops (GET /api/sessions without a limit). It is the ownership
+// answer, not a performance cache; a list that must not stop there asks
+// EveryOwnedID.
 func (m *Manager) OwnedIDs(scope identity.Scope) map[string]bool {
 	out := map[string]bool{}
 	if m.cfg.Catalog == nil {
@@ -1305,6 +1606,24 @@ func (m *Manager) OwnedIDs(scope identity.Scope) map[string]bool {
 	}
 	for _, rec := range recs {
 		out[rec.ID] = true
+	}
+	return out
+}
+
+// EveryOwnedID is OwnedIDs without the cap of the catalog's list (the newest
+// 200), for a search: that is how an older conversation is found again. Nil
+// without a catalog, empty when the catalog cannot answer, as OwnedIDs.
+func (m *Manager) EveryOwnedID(scope identity.Scope) map[string]bool {
+	if m.cfg.Catalog == nil {
+		return nil
+	}
+	out := map[string]bool{}
+	ids, err := m.cfg.Catalog.ActiveIDs(context.Background(), scope)
+	if err != nil {
+		return out
+	}
+	for _, id := range ids {
+		out[id] = true
 	}
 	return out
 }
@@ -1323,24 +1642,40 @@ func (m *Manager) workspaceFor(root string) *ownerWorkspace {
 	}
 	m.wsMu.Lock()
 	defer m.wsMu.Unlock()
-	if ws, ok := m.workspaces[root]; ok {
-		return ws
-	}
-	ws := &ownerWorkspace{root: root}
-	ws.journal = tools.NewDirJournal(filepath.Join(m.cfg.SessionDir, "journal", journalDirKey(root)), root)
-	if shadow, err := NewShadowRepo(filepath.Join(m.cfg.SessionDir, "checkpoints", journalDirKey(root)), root); err == nil {
-		ws.shadow = shadow
-	} else {
-		fmt.Fprintf(os.Stderr, "checkpointing unavailable under %s: %v\n", root, err)
+	ws, ok := m.workspaces[root]
+	if !ok {
+		ws = &ownerWorkspace{root: root}
+		ws.journal = tools.NewDirJournal(filepath.Join(m.cfg.SessionDir, "journal", journalDirKey(root)), root)
+		if shadow, err := NewShadowRepo(filepath.Join(m.cfg.SessionDir, "checkpoints", journalDirKey(root)), root); err == nil {
+			ws.shadow = shadow
+		} else {
+			fmt.Fprintf(os.Stderr, "checkpointing unavailable under %s: %v\n", root, err)
+		}
+		m.workspaces[root] = ws
 	}
 	// Per-owner memory is project-shaped memory rooted at the owner's
 	// workspace: the same feature, the same directory convention, one owner
 	// per directory instead of one per host. Load's diagnostics are dropped
 	// here rather than printed per session — a directory that cannot be
 	// created reports itself through the workspace failure above.
-	ws.memory, _ = memory.Load(memory.Options{Project: true, Cwd: root})
-	m.workspaces[root] = ws
-	return ws
+	//
+	// Not through a link out of the owner's workspace: Load makes the
+	// directory when it is missing and lists what is in it, and both would
+	// happen wherever the link led (memory_held.go). While it is such a link
+	// the owner has no account-wide memory; it is looked at again on each
+	// call, so the memory is back once the directory is a real one again.
+	if ws.memory == nil {
+		if dir := memory.ProjectDir(root); tools.Confined(root, dir) {
+			ws.memory, _ = memory.Load(memory.Options{Project: true, Cwd: root})
+		} else if !ws.memoryOutsideSaid {
+			ws.memoryOutsideSaid = true
+			fmt.Fprintf(os.Stderr, "memory under %s is not used: %s leads outside it through a symbolic link\n", root, dir)
+		}
+	}
+	// A copy, taken under the lock: the memory above can be filled in by a
+	// later call, and callers read the fields without the lock.
+	out := *ws
+	return &out
 }
 
 // JournalFor returns the file journal that owns a root's pre-images: the
@@ -1381,6 +1716,23 @@ func (m *Manager) resolveWorkspaceUnder(base, rel string) (string, error) {
 	return abs, nil
 }
 
+// resolveWorkspaceFor is resolveWorkspaceUnder for a conversation of owner's.
+// With accounts the directory must also lie inside base once its symbolic
+// links are followed: the path guard follows them, so a workspace that is a
+// link, or lies under one, would put the conversation's files wherever the
+// link leads (file_access.go). Without accounts a linked directory is the
+// operator's own and stays allowed.
+func (m *Manager) resolveWorkspaceFor(owner *identity.Scope, base, rel string) (string, error) {
+	abs, err := m.resolveWorkspaceUnder(base, rel)
+	if err != nil || owner == nil {
+		return abs, err
+	}
+	if !tools.Confined(base, abs) {
+		return "", fmt.Errorf("workspace %q is, or lies under, a symbolic link that leads outside the workspace root", rel)
+	}
+	return abs, nil
+}
+
 // sessionCwd validates the working directory a transcript was created with. A
 // hand-edited session file could point anywhere on disk, and honouring it
 // would move the path guard outside the server root — so anything suspicious
@@ -1409,7 +1761,16 @@ func (m *Manager) citeSection() string {
 	if !m.cfg.Citations {
 		return ""
 	}
-	return agent.CitationSection()
+	return agent.CitationSectionCore()
+}
+
+// citeToolPrompts are the citation rules that follow a tool (agent.CitationToolPrompts):
+// sent while the session declares it, and only when citations are on.
+func (m *Manager) citeToolPrompts() []agent.ToolPrompt {
+	if !m.cfg.Citations {
+		return nil
+	}
+	return agent.CitationToolPrompts()
 }
 
 // Get returns a live session, loading it from disk when it is not in memory.
@@ -1423,23 +1784,33 @@ func (m *Manager) Get(id string) (*Session, error) {
 			m.mu.Unlock()
 			return nil, ErrNotFound
 		}
-		if s, ok := m.sessions[id]; ok {
+		load := m.sessionLoads[id]
+		if s, ok := m.sessions[id]; ok && (load == nil || !load.retiring) {
 			s.touch()
 			m.mu.Unlock()
+			// A loaded conversation's directory may have been swapped for a
+			// link since it was loaded: nothing is done with it while it
+			// leads outside its account's workspace (file_access.go).
+			if s.workspaceOutside() {
+				return nil, ErrWorkspaceOutside
+			}
 			return s, nil
 		}
-		if load := m.sessionLoads[id]; load != nil {
+		if load != nil {
 			m.mu.Unlock()
 			<-load.done
 			if load.retiring {
 				continue
+			}
+			if load.err == nil && load.session.workspaceOutside() {
+				return nil, ErrWorkspaceOutside
 			}
 			return load.session, load.err
 		}
 		if m.sessionLoads == nil {
 			m.sessionLoads = make(map[string]*sessionLoad)
 		}
-		load := &sessionLoad{done: make(chan struct{})}
+		load = &sessionLoad{done: make(chan struct{})}
 		m.sessionLoads[id] = load
 		m.mu.Unlock()
 		return m.loadReservedSession(id, load)
@@ -1543,24 +1914,51 @@ func (m *Manager) loadSession(id string) (*Session, error) {
 		// A conversation's last in-allowlist switch outlives restarts: it is
 		// part of the binding, not of the immutable definition snapshot.
 		model = studioBinding.currentModel()
+		// A conversation of an account's assistant opens on the models the
+		// assistant has now: on the default when it changed while the
+		// conversation was out of memory, or when the model it was switched
+		// to was taken away (that one would not open at all).
+		if a, ok := m.studio.get(studioBinding.Agent.ID); ok && m.studio.isSuper(a.ID) {
+			model = superConversationModel(studioBinding, a, model)
+		}
 	}
 	cfg, err := config.Resolve(model)
 	if err != nil {
 		return nil, err
 	}
 	usage, delegated := store.UsageTotals()
+	// What its drawn blocks' repairs spent is the conversation's too, kept
+	// beside the transcript rather than in it (diagram_repair.go).
+	usage = withDiagramRepairSpend(usage, store.Path())
 	cwd := m.sessionCwd(store.Meta())
 	if owner != nil {
 		// An owned session's working directory stays inside its owner's root
 		// even when the transcript claims otherwise (a hand-edited or imported
 		// file): the path guard must never leave the owner's tree, which is
 		// the one thing the single-user clamp above cannot promise.
+		// Nor may it lead out through a symbolic link: the guard follows
+		// links, and the directory may have become one, or come to lie under
+		// one, since the conversation was created (file_access.go).
 		userRoot := m.UserRoot(*owner)
-		if !insideRoot(userRoot, cwd) {
+		if !insideRoot(userRoot, cwd) || !tools.Confined(userRoot, cwd) {
 			cwd = userRoot
 		}
+	} else if studioBound && studioBinding.MCPExport {
+		// The same for an MCP-exported Agent's conversation and the Agent's
+		// own directory (file_access.go, exportedAgentRoot).
+		if own := m.exportedAgentRoot(studioBinding.Agent.ID); own != "" && (!insideRoot(own, cwd) || !tools.Confined(own, cwd)) {
+			cwd = own
+		}
 	}
-	return m.newSession(store, cfg, store.TimedMessages(""), cwd, usage, delegated, owner), nil
+	followups := m.cfg.Followups
+	if followups && studioBound && studioBinding.runtime() == studioWebRuntime {
+		meta := store.Meta() // the runtime binding was verified above
+		followups = meta.BackgroundTask == nil && meta.Sentinel == nil && meta.AgentWorkflow == nil
+		if followups && !studioBinding.ScheduleContinuation && studioBinding.Assistant == nil {
+			followups = !m.legacyFollowupWorker(id, studioBinding)
+		}
+	}
+	return m.newSession(store, cfg, store.TimedMessages(""), cwd, usage, delegated, owner, followups), nil
 }
 
 // transcriptPath locates a session file: user sessions sit at the top of the
@@ -1577,7 +1975,15 @@ func (m *Manager) transcriptPath(id string) string {
 
 // Delete removes a session file. An in-progress run blocks it: deleting the
 // transcript of something still writing to it loses data for no reason.
-func (m *Manager) Delete(id string) error {
+func (m *Manager) Delete(id string) error { return m.deleteSession(id, true) }
+
+// DeleteRetainingFiles is Delete without collecting the uploads the
+// conversation referenced: a room's further Agent goes, and what its
+// conversation was given stays for the room, whose chat may point at it
+// (room_agents.go).
+func (m *Manager) DeleteRetainingFiles(id string) error { return m.deleteSession(id, false) }
+
+func (m *Manager) deleteSession(id string, collectUploads bool) error {
 	if !validID(id) {
 		return ErrNotFound
 	}
@@ -1604,53 +2010,55 @@ func (m *Manager) Delete(id string) error {
 		}
 	}
 	s, live := m.sessions[id]
-	if live {
-		s.mu.Lock()
-		if s.active != nil || s.compacting {
-			s.mu.Unlock()
-			delete(m.deleting, id)
-			m.mu.Unlock()
-			return ErrRunActive
-		}
-		s.closing = true
-		s.mu.Unlock()
-	}
-	resultOwner, err := m.sessionResultOwnerForDelete(id, s)
-	if err != nil {
-		if live {
-			s.mu.Lock()
-			s.closing = false
-			s.mu.Unlock()
-		}
-		delete(m.deleting, id)
-		m.mu.Unlock()
-		return err
-	}
-	// The transcript cannot be deleted while its live Office canvas still has
-	// unsaved or unknown work. Hold the manager reservation during the host
-	// preflight so another request cannot reload the conversation between it
-	// and the deletion marker. The Office hook never calls back into Manager.
-	if m.officeBeforeDelete != nil {
-		if err := m.officeBeforeDelete(id); err != nil {
-			if live {
-				s.mu.Lock()
-				s.closing = false
-				s.mu.Unlock()
-			}
-			delete(m.deleting, id)
-			m.mu.Unlock()
-			return err
-		}
-	}
+	afterDelete := m.afterSessionDelete
+	m.wg.Add(1)
 	m.mu.Unlock()
+	defer m.wg.Done()
+	// The per-id reservation excludes new loads while preflight examines the
+	// session, Office documents and disk. Other sessions can be read throughout.
+	markedClosing, retire := false, false
 	defer func() {
+		if markedClosing && !retire {
+			s.mu.Lock()
+			if s.closeDone == nil {
+				s.closing = false
+			}
+			s.mu.Unlock()
+		}
 		m.mu.Lock()
 		delete(m.deleting, id)
-		if m.sessions[id] == s {
+		if retire && m.sessions[id] == s {
 			delete(m.sessions, id)
 		}
 		m.mu.Unlock()
 	}()
+	if live {
+		s.mu.Lock()
+		if s.busyLocked() {
+			s.mu.Unlock()
+			return ErrRunActive
+		}
+		markedClosing = !s.closing
+		s.closing = true
+		s.mu.Unlock()
+	}
+	// Asked while the binding is still there: an MCP-exported Agent's
+	// conversation is held to the Agent's own directory (file_access.go), and
+	// the clean-up below has to know.
+	exportedRoot := ""
+	if b, ok := m.studio.binding(id); ok && b.Owner == nil && b.MCPExport {
+		exportedRoot = m.exportedAgentRoot(b.Agent.ID)
+	}
+	resultOwner, err := m.sessionResultOwnerForDelete(id, s)
+	if err != nil {
+		return err
+	}
+	if m.officeBeforeDelete != nil {
+		if err := m.officeBeforeDelete(id); err != nil {
+			return err
+		}
+	}
+	retire = true
 
 	if live {
 		s.Close()
@@ -1675,6 +2083,13 @@ func (m *Manager) Delete(id string) error {
 	if err := os.RemoveAll(m.shellJobStoreDir(id, resultOwner)); err != nil {
 		return fmt.Errorf("后台命令记录清理失败，会话记录尚未删除，可重试: %w", err)
 	}
+	// Its subagents, Skill package data, restore points and sentinel receipts
+	// (session_delete_leftovers.go), read from the transcript while it is
+	// there.
+	tp := m.transcriptPath(id)
+	if err := m.removeSessionData(id, resultOwner, m.readSessionLeftovers(tp)); err != nil {
+		return fmt.Errorf("会话附带的数据清理失败，会话记录尚未删除，可重试: %w", err)
+	}
 	// Ownership ends before the file does: a tombstoned id stays taken even
 	// if the file removal below fails, and a crash between the two leaves an
 	// unreachable file rather than an ownerless visible one.
@@ -1683,7 +2098,11 @@ func (m *Manager) Delete(id string) error {
 			return terr
 		}
 	}
-	tp := m.transcriptPath(id)
+	// What goes with the conversation goes now that it is no one's: a share
+	// of it must not outlive it even if the file removal below fails.
+	if afterDelete != nil {
+		afterDelete(id)
+	}
 	// Read what the cleanup needs before the transcript goes: the session's
 	// workspace and the uploads its messages reference.
 	refs, cwd := sessionUploadRefs(tp)
@@ -1695,7 +2114,37 @@ func (m *Manager) Delete(id string) error {
 	}
 	_ = os.Remove(browserIconArchivePath(tp))
 	_ = os.Remove(inboxPath(tp))
-	m.gcSessionUploads(id, cwd, refs)
+	_ = os.Remove(roomLogPath(tp))
+	_ = os.Remove(roomAuditPath(tp))
+	session.RemoveRunState(tp)
+	_ = os.Remove(goalPath(tp))
+	// Under the reviews' lock, the session being closed by now: a review
+	// finishing as its conversation goes writes only while the conversation
+	// is open (runCodeReview), so it cannot put the file back after this.
+	codeReviewMu.Lock()
+	_ = os.Remove(codeReviewPath(tp))
+	codeReviewMu.Unlock()
+	// The same for its drawn blocks' repairs (runDiagramRepair). The sweep of
+	// the transcript's side files below takes the file too, but not under the
+	// lock a repair finishing now would write it under.
+	removeDiagramRepairs(tp)
+	if m.resumes != nil {
+		m.resumes.drop(id)
+	}
+	m.afterSessionRemoved(id, tp, resultOwner)
+	// The working directory is what the transcript says it was, and by now it
+	// may be a link out of the account's workspace (the conversation can be
+	// deleted in that state; it cannot be opened). The clean-up removes files
+	// by the names this conversation used, and through such a link they would
+	// be another account's uploads of the same names: nothing is collected
+	// then.
+	held := resultOwner == nil || tools.Confined(m.UserRoot(*resultOwner), cwd)
+	if resultOwner == nil && exportedRoot != "" {
+		held = tools.RealAt(m.cfg.Cwd, exportedRoot) && tools.Confined(exportedRoot, cwd)
+	}
+	if collectUploads && held {
+		m.gcSessionUploads(id, cwd, refs)
+	}
 	return nil
 }
 
@@ -1767,21 +2216,29 @@ func (m *Manager) applyMaxTurns(a *agent.Agent) {
 // records (zero for a fresh session). They seed three places that must agree:
 // the agent's counters, the hub's snapshot, and the recorded baseline that
 // keeps the next finish() from re-recording history as a delta.
-func (m *Manager) newSession(store *session.Store, cfg config.Resolved, history []session.Timed, cwd string, usage, delegated llm.Usage, owner *identity.Scope) *Session {
+func (m *Manager) newSession(store *session.Store, cfg config.Resolved, history []session.Timed, cwd string, usage, delegated llm.Usage, owner *identity.Scope, followups bool) *Session {
 	id := strings.TrimSuffix(filepath.Base(store.Path()), ".jsonl")
 	binding, studioBound := m.studio.binding(id)
 	if studioBound {
 		binding = binding.effectiveSkillBinding()
 	}
 	if studioBound && binding.runtime() == studioRuntime {
-		return m.newStudioSession(store, cfg, history, usage, delegated, owner, binding.Agent)
+		s := m.newStudioSession(store, cfg, history, usage, delegated, owner, binding.Agent)
+		s.gate.OnDecision(m.approvalRecorder(s))
+		return s
 	}
 	if studioBound {
-		cfg = applyStudioEffort(cfg)
+		cfg = applyStudioEffortFor(cfg, binding.Assistant)
 	}
 	root := m.cfg.Cwd
 	if owner != nil {
 		root = m.UserRoot(*owner)
+	}
+	// A conversation of an Agent reached over its own MCP endpoint has no
+	// account and is held to the Agent's own directory (file_access.go).
+	held := ""
+	if owner == nil && studioBound && binding.MCPExport {
+		held = m.exportedAgentRoot(binding.Agent.ID)
 	}
 	ws := m.workspaceFor(root)
 	// One consistent view of the skill-derived projections: an upload can swap
@@ -1802,11 +2259,18 @@ func (m *Manager) newSession(store *session.Store, cfg config.Resolved, history 
 	// as its Skills: nil is the legacy full set. browserTool is the arming
 	// path's half of the decision — the registry's half is Enabled below.
 	toolSelection := m.studioNativeSelection(binding.effectiveNativeAgent())
-	browserTool := m.browserAllowed(owner)
+	browserTool := !studioBound || toolSelected(toolSelection, "browser")
 	if studioBound {
 		effective := binding.Agent
 		effective.MCPServers = binding.effectiveMCPServers()
 		subset, only := m.studioSelection(effective)
+		// The account's own assistant writes its reports' web pages from the
+		// work-report Skill (super_report_page.go): offered to it, and only
+		// to it, as one it may pick up itself. Elsewhere the Skill is asked
+		// for by name only, so selecting it costs no prompt.
+		if subset != nil && binding.Assistant != nil && binding.Assistant.Role == assistantRoleSuper && (owner == nil || !owner.IsRoom()) {
+			subset = withReportSkill(subset, m.Skills())
+		}
 		if subset != nil {
 			v = m.filterSkillViews(v, subset)
 			invocationSkills = subset
@@ -1816,31 +2280,160 @@ func (m *Manager) newSession(store *session.Store, cfg config.Resolved, history 
 		if !explicitSkills {
 			v = m.unregisterSynthTools(v)
 		}
-		if toolSelection != nil && !slices.Contains(*toolSelection, "browser") {
-			browserTool = false
-		}
 		if authored, err := m.authoredSkills(owner, binding.Agent.ID); err == nil && len(authored) > 0 {
 			invocationSkills = appendAuthoredSkills(invocationSkills, authored)
 			v = m.filterSkillViews(v, invocationSkills)
 		}
 	}
-	if !m.browserAllowed(owner) {
-		deviceSkills := slices.DeleteFunc(slices.Clone(invocationSkills), func(sk skills.Skill) bool { return sk.BrowserTask })
-		v = m.filterSkillViews(v, deviceSkills)
+	// Assistants use a role-specific selection alongside their coordination
+	// tools. Work-item conversations use the selected Agent's normal tools.
+	var assistantRole *studioAssistantRole
+	if studioBound && binding.Assistant != nil && (binding.Assistant.Role == assistantRoleRouter || binding.Assistant.Role == assistantRoleSuper) {
+		role := *binding.Assistant
+		assistantRole = &role
+	}
+	assistantRouter := assistantRole != nil
+	personalCommands := superRole(assistantRole) && !roomSuper(assistantRole, owner) &&
+		m.personalAssistantOperator != nil && m.personalAssistantOperator(owner)
+	if assistantRouter {
+		roleTools := []string{}
+		if personalCommands {
+			roleTools = []string{"bash"}
+		}
+		// A member's own Agent in a room works in the room's workspace like
+		// any room Agent: it may change files there, every change reviewed by
+		// whoever asked (room_member_agents.go). It still runs nothing.
+		if assistantRole.Role == assistantRoleSuper && owner != nil && owner.IsRoom() {
+			roleTools = []string{"write", "edit"}
+		}
+		toolSelection = &roleTools
+		browserTool = false
+	}
+	// A group conversation's commands run inside the strict per-session
+	// boundary or not at all, and its subagents run none (room_shell.go).
+	var roomShell *tools.CommandScope
+	roomNoShell := false
+	childTools := cloneToolSelection(toolSelection)
+	if owner != nil && owner.IsRoom() {
+		if scope, err := roomShellScopeFunc(cwd, v.readRoots); err == nil {
+			roomShell = scope
+		} else {
+			roomNoShell = true
+			toolSelection = withoutShell(toolSelection)
+		}
+		childTools = withoutShell(toolSelection)
+	}
+	// An ordinary conversation's commands get the same kind of boundary on
+	// Linux, with its account's own home and /tmp (room_shell.go,
+	// sessionShellScope); nil keeps the generic sandbox.
+	shellScope := roomShell
+	if owner == nil || !owner.IsRoom() {
+		var noShell bool
+		// What full access and an approved escalation widen to: the account's
+		// workspace, or what the conversation is held to instead.
+		wide := root
+		if held != "" {
+			wide = held
+		}
+		shellScope, noShell = sessionShellScopeFunc(m, cwd, wide, v.readRoots, owner)
+		if noShell {
+			// A multi-account host that cannot apply the boundary: no
+			// commands rather than commands that reach other accounts.
+			roomNoShell = true
+			toolSelection = withoutShell(toolSelection)
+			childTools = withoutShell(toolSelection)
+		}
+	}
+	// What the tools are built with. Where the conversation has no commands
+	// that is not "no boundary" (which would send a skill's declared commands
+	// to the generic sandbox, where every account's files are visible) but
+	// the scope that refuses every command: bash is already out of the
+	// selection, the commands a manifest declares are not registered, and
+	// the subagent processes get the same.
+	toolScope := shellScope
+	if roomNoShell {
+		toolScope = tools.NoCommandScope()
 	}
 	hub := NewHub()
 	hub.Seed(history)
+	m.restoreDiveHistory(hub, id)
 	hub.SetCompactions(store.Compactions(""))
+	seedTurnFiles(hub, store)
 	modelHistory := store.PromptTimedMessages("")
-	hub.SetRunInfo(cfg.Model, cfg.Provider, cfg.ContextWindow)
+	hub.SetRunInfo(cfg.Model, cfg.Provider, cfg.ContextWindow, cfg.WorkingWindow)
 	hub.SetUsage(usage)
+	if owner != nil && owner.IsRoom() {
+		// A group conversation shows who is watching it.
+		hub.EnablePresence()
+	}
 
 	policy := NewPolicy()
+	if owner != nil && owner.IsRoom() {
+		// A room reviews every mutation from the moment it loads, including
+		// after a restart or an idle eviction: approval mode is memory only,
+		// and the ordinary default (bash-only review) is not a room's rule.
+		state := policy.Set(ModeStrict, 0)
+		hub.Publish(Event{Type: EvPolicyChanged, Policy: &state, By: "room"})
+	} else {
+		// The mode chosen for this conversation, or synced to it, or the
+		// Agent's default for one that never chose (approval.go).
+		agentID, meta := "", store.Meta()
+		if studioBound {
+			agentID = binding.Agent.ID
+		}
+		background := meta != nil && (meta.BackgroundTask != nil || meta.Sentinel != nil || meta.AgentWorkflow != nil)
+		mode, ok := m.restoredApprovalMode(store, owner, agentID, background)
+		if personalCommands {
+			mode, ok = ModeAuto, true
+		}
+		if ok && mode != ModeStandard {
+			// The snapshot's mode follows the events, like a room's above.
+			state := policy.Set(mode, 0)
+			hub.Publish(Event{Type: EvPolicyChanged, Policy: &state, By: "restore"})
+		}
+		// Its runs, cards and questions change the status of work the
+		// assistant hands it: the assistant's viewers hear (assistant_push.go).
+		// The account's other pages hear too, so their lists show it running
+		// or waiting at once rather than at their next poll.
+		if studioBound && assistantRole == nil && !background {
+			worker, nudge := m.assistantWorkerObserver(owner, binding.Agent.ID), m.sessionNudgeObserver(owner, id)
+			// And the account's webhook, when no page of theirs would say it (notify_webhook.go).
+			webhook := m.sessionWebhookObserver(owner, id, binding.Agent.ID, binding.Agent.Name)
+			hub.Observe(func(e Event) {
+				worker(e)
+				nudge(e)
+				webhook(e)
+			})
+		}
+		// A background execution — a scheduled run, a sentinel's, a
+		// workflow's — has nobody in it: a step that waits for confirmation
+		// is told to the account at once, and refused at the gate's deadline
+		// if nobody answers it (gate.go). On 11-18 one sat waiting for a
+		// confirmation, and nobody was told.
+		if studioBound && assistantRole == nil && background {
+			webhook := m.sessionWebhookObserver(owner, id, binding.Agent.ID, binding.Agent.Name)
+			hub.Observe(func(e Event) {
+				if e.Type == EvGateRequest || e.Type == EvUserInputRequest {
+					webhook(e)
+				}
+			})
+		}
+	}
 	// Declared read-only tools skip review like the read-only built-ins do.
 	// Marked per session on a policy computed from the snapshot above, because
 	// the annotation travels with the manifest and the manifest is fixed for
 	// the session's life once captured here.
 	policy.MarkReadOnly(v.synthRO...)
+	// A member's own Agent in a room hands work on without asking the room:
+	// the tool itself refuses anyone but the member, and the work asks its
+	// approvals in the member's own conversation (room_member_agents.go).
+	if assistantRole != nil && assistantRole.Role == assistantRoleSuper && owner != nil && owner.IsRoom() {
+		policy.AllowTool(tools.WorkItemName)
+	}
+	// Reading the group one is in changes nothing (room_tool.go).
+	if owner != nil && owner.IsRoom() {
+		policy.AllowTool(tools.RoomToolName)
+	}
 	boundRuntimeSkill, runtimeSkillTools, runtimeSkillPrompt := m.runtimeSkillTools(binding, id)
 	if boundRuntimeSkill != nil {
 		invocationSkills = append(append([]skills.Skill(nil), invocationSkills...), boundRuntimeSkill.Skills()...)
@@ -1852,7 +2445,10 @@ func (m *Manager) newSession(store *session.Store, cfg config.Resolved, history 
 	}
 	// Copy the shared view's slice before composing this session's tools.
 	sessionTools := append(append([]tools.Tool(nil), v.synthTools...), runtimeSkillTools...)
-	if m.officeForSession != nil && (!studioBound || explicitSkills) {
+	if assistantRouter {
+		sessionTools = nil // declared Skill tools execute; a Router does not
+	}
+	if m.officeForSession != nil && (!studioBound || explicitSkills) && !assistantRouter {
 		for _, sk := range invocationSkills {
 			if sk.Name == "office" || sk.Name == "docs" {
 				if link := m.officeForSession(id, cwd, owner, hub); link != nil {
@@ -1866,15 +2462,29 @@ func (m *Manager) newSession(store *session.Store, cfg config.Resolved, history 
 	// pool and replace only MCP entries. Explicit server trust is separate from
 	// remembered session approvals so removal or redefinition can revoke those.
 	mcpTools, mcpTrusted := m.mcpProjectionFor(sessionTools, owner, mcpOnly)
-	policy.ReplaceMCP(mcpTools, mcpTrusted)
+	if assistantRouter {
+		mcpTools, mcpTrusted = nil, nil
+	}
 	gate := NewWebGate(hub, policy, m.cfg.GateTimeout)
 	interactive := false
 	if meta := store.Meta(); meta != nil && meta.BackgroundTask == nil && meta.Sentinel == nil && meta.AgentWorkflow == nil {
 		interactive = true
 	}
+	// A conversation a person is in waits for them at a card; a background
+	// execution, or every conversation of an unattended server, does not.
+	gate.Attend(interactive && !m.cfg.Unattended)
+	keepRunState(gate, hub, store)
+	m.restoreResume(store, hub)
+	goal := loadGoal(store.Path())
+	hub.restoreGoal(goal)
 	s := &Session{
+		goal:         goal,
+		retryNow:     llm.NewRetryNow(),
+		roomNoShell:  roomNoShell,
+		shellScope:   shellScope,
 		ID:           strings.TrimSuffix(filepath.Base(store.Path()), ".jsonl"),
 		mgr:          m,
+		assistant:    assistantRole,
 		hub:          hub,
 		policy:       policy,
 		gate:         gate,
@@ -1883,11 +2493,11 @@ func (m *Manager) newSession(store *session.Store, cfg config.Resolved, history 
 		cfg:          cfg,
 		cwd:          cwd,
 		root:         root,
+		held:         held,
 		owner:        owner,
 		shadow:       ws.shadow,
 		persisted:    len(modelHistory),
 		recorded:     session.Recorded{Usage: usage, Delegated: delegated},
-		lastUsed:     time.Now(),
 		mcpReserved:  sessionTools,
 		runtimeSkill: boundRuntimeSkill,
 		// The session's skill snapshot for observation: captured with the
@@ -1896,12 +2506,68 @@ func (m *Manager) newSession(store *session.Store, cfg config.Resolved, history 
 		skillSnapshot: append([]skillSnapshotEntry(nil), v.snapshot...),
 		browserTool:   browserTool,
 	}
+	// The public MCP entry has no account, even on a single-user server.
+	s.personalWebUnits = !binding.MCPExport && ((owner == nil && !m.Isolation()) || (owner != nil && owner.Valid() && !owner.IsRoom()))
+	s.touch()
+	gate.OnDecision(m.approvalRecorder(s))
+	// No tool call of a run goes ahead while the working directory leads
+	// outside the account's workspace (file_access.go).
+	gate.Before(RuleWorkspaceOutside, func() string {
+		if reason := s.workspaceRefusal(); reason != "" {
+			return reason
+		}
+		if personalCommands && !m.personalAssistantOperator(owner) {
+			return "Operator access changed. Reopen the personal assistant before using its tools."
+		}
+		return ""
+	})
+	// A submitted plan is shown on a card of its own: it needs no second one,
+	// in any mode (plan.go).
+	policy.MarkSelfConfirming(tools.SubmitPlanName)
+	// In full access the file tools reach the whole account workspace; its
+	// commands do too, for as long as the mode lasts. A room never widens.
+	if shellScope != nil && shellScope != roomShell {
+		shellScope.Wide = s.fullFileAccess
+	}
+	// Other conversations' memory stays out of the boundary as the owner's
+	// switch stands at each command; in a room, the other members' Agents'
+	// memory of the room always does (memory_fence.go).
+	if shellScope != nil {
+		shellScope.Fence = s.memoryFence
+	}
+	// Commands that only read, where read may already look, run without a
+	// card in the default mode (policy.go, SetReadScope); the account's saved
+	// rules for the Agent cover the commands it said to always allow
+	// (policy_rules.go). A group conversation keeps none.
+	policy.SetReadScope(s.readScope)
+	// Inside its own boundary, one without the network, an ordinary
+	// conversation's commands run without a card in the default mode; with
+	// the network they ask as they do without a boundary. Auto mode uses the
+	// account's configured confirmation checks (policy.go).
+	inside := shellScope != nil && shellScope != roomShell
+	policy.SetBoundary(inside, inside && shellScope.Network)
+	if owner == nil || !owner.IsRoom() {
+		policy.SetRules(s.sessionRules)
+		policy.setAutoSettings(s.sessionAutoSettings)
+		gate.OnSaveRule(s.saveRuleFromCard)
+	}
+	// A conversation that has read content from outside it is asked about
+	// more afterwards, for as long as it lasts (external_input.go). The mark
+	// is in the transcript; one from before the mark was kept is read for
+	// what it fetched.
+	s.externalKept = store.ExternalInput()
+	if s.externalKept || readOutside(store.Messages("")) {
+		policy.MarkExternal()
+		state := policy.State()
+		hub.Publish(Event{Type: EvPolicyChanged, Policy: &state, By: "restore"})
+	}
+	policy.SetGivenAddresses(s.addressGiven)
+	gate.OnAllowed(s.callAllowed)
 	if interactive {
 		s.userInput = NewWebUserInputWithStore(hub, DefaultUserInputTimeout, store.Path(), s.deliverUserInputAnswer)
 	}
-	if m.cfg.browser != nil && m.browserAllowed(owner) {
+	if m.cfg.browser != nil {
 		s.nativeBrowser = newNativeBrowser(m.cfg.browser)
-		s.nativeBrowser.bindSessionProfile(s.ID, store.Path(), owner)
 		s.nativeBrowser.bindDownloads(s, m.browserDownloadPolicy)
 		s.nativeBrowser.uploadRoot = s.cwd
 		icons := newBrowserIconArchive(store.Path(), owner)
@@ -1937,11 +2603,11 @@ func (m *Manager) newSession(store *session.Store, cfg config.Resolved, history 
 		// not distill into it — their transcripts are task output, not
 		// conclusions a person steered.
 		if validAgentDirName(binding.Agent.ID) {
-			s.memoryDir = memory.ProjectDir(filepath.Join(root, "agents", binding.Agent.ID))
+			s.agentMemoryPath = memory.ProjectDir(filepath.Join(root, "agents", binding.Agent.ID))
 		}
 		// Eligibility for distillation is fixed here (identity), while the
 		// on/off switch is the Manager's live setting read at each run's end.
-		s.memoryDistill = s.memoryDir != "" &&
+		s.memoryDistill = s.agentMemoryPath != "" &&
 			s.store.Meta().BackgroundTask == nil && s.store.Meta().Sentinel == nil && s.store.Meta().AgentWorkflow == nil
 		// The capability contract of the pinned definition revision: the
 		// model allowlist SetModel checks against, the skills /skill:name may
@@ -1951,7 +2617,12 @@ func (m *Manager) newSession(store *session.Store, cfg config.Resolved, history 
 		s.studioModels = binding.allowedModels()
 		s.invocationSkills = invocationSkills
 		s.mcpOnly = mcpOnly
+		if meta := store.Meta(); s.personalWebUnits && !assistantRouter && (interactive || meta != nil && meta.AgentWorkflow != nil) {
+			s.plugins = &sessionPlugins{agentID: s.studioID}
+			mcpTools = s.plugins.project(m.plugins, mcpTools, sessionTools, mcpTrusted)
+		}
 	}
+	policy.ReplaceMCP(mcpTools, mcpTrusted)
 	// A managed transform uses this session's existing command permission. The
 	// Office tool alone cannot grant a definition that withheld bash a shell.
 	commandProtectionManifest := ""
@@ -1986,40 +2657,72 @@ func (m *Manager) newSession(store *session.Store, cfg config.Resolved, history 
 	// The same lifetime parents follow-up generation: a run's context dies with
 	// the run, and this work only starts as the run ends.
 	s.sessCtx = bgCtx
-	s.followupsOn = m.cfg.Followups
+	s.followupsOn = followups
+	// A recap is written for a person's own conversation (recap.go), and one
+	// left standing by an earlier life of this session is put back.
+	s.recap.on = m.cfg.Followups && interactive && !(owner != nil && owner.IsRoom())
+	s.restoreRecap()
+	s.restoreCodeReview()
 	s.bg = tools.NewBgRunner(bgCtx, tools.BgHooks{
 		OnStart:    s.onBgStart,
 		OnFrame:    s.onBgFrame,
 		OnComplete: s.onBgComplete,
 	})
 	s.initShellJobs(bgCtx)
-	editCfg, _ := agent.ParseContextEdit(m.cfg.ContextEdit, cfg.ContextWindow)
-	// Same read of the spec for the same reason: a bad one was already rejected
-	// at startup, so an error here can only mean an unknown window, which
-	// ParseCompactSpec answers with "off" — compaction stays manual.
-	compactCfg, _ := agent.ParseCompactSpec(m.cfg.Compact, cfg.ContextWindow)
-	// The Agent layer lists ahead of the owner-wide one: the nearer scope is the
-	// more relevant record. Loaded fresh at each build — LoadAgent is a small
-	// directory walk, and a cached listing would hide notes a sibling session
-	// wrote after this Manager first saw the Agent.
+	// A bad spec was already rejected at startup, so neither call can fail here.
+	// A model that declares no window is not a failure either: both thresholds
+	// then come from the working window alone (agent.WorkingWindow).
+	editCfg, _ := agent.ParseContextEdit(m.cfg.ContextEdit, cfg.ContextWindow, cfg.WorkingWindow)
+	compactCfg, _ := agent.ParseCompactSpec(m.cfg.Compact, cfg.ContextWindow, cfg.WorkingWindow)
+	// A conversation has one memory scope. Agent notes are loaded fresh so
+	// another conversation of this Agent's recent writes are listed too.
 	memStore := ws.memory
-	if s.memoryDir != "" {
-		if agentStore, _ := memory.LoadAgent(filepath.Join(root, "agents", s.studioID)); agentStore != nil {
-			memStore = agentStore.Combine(ws.memory)
+	// Asked before the directory is made or listed, so that nothing is done
+	// through a link out of the account's workspace (memory_held.go).
+	if studioBound {
+		memStore = nil
+		if s.memoryDir() != "" {
+			unlock := memory.LockNoteRoot(s.agentMemoryPath)
+			if _, exists := m.studio.get(s.studioID); exists && s.memoryDir() != "" {
+				memStore, _ = memory.LoadAgent(filepath.Join(root, "agents", s.studioID))
+			}
+			unlock()
 		}
 	}
-	memorySection, citationSection := memStore.PromptSection(), m.citeSection()
+	// The account directory may have been replaced by a link since loading.
+	memStore = s.heldStore(memStore)
+	// The provider retains the configured roots, rather than a listing frozen
+	// at Session construction. Notes and the owner's pause switch can change
+	// while this Session remains live (memory_prompt.go).
+	s.buildMemoryPrompt = func() string { return s.liveMemoryPrompt(ws.memory, studioBound) }
+	reportPages := m.rolePage(s, assistantRole, owner, cwd)
+	citationSection := m.citeSection()
 	// Labeled as it is assembled, so the context meter can itemize the fixed
 	// cost (agent.OverheadBreakdown). The joined parts are the prompt itself.
 	s.buildSkillPrompt = func(view skillViews, runtimePrompt string) (string, []agent.PromptPart) {
 		parts := agent.SystemPromptParts(cwd,
 			agent.PromptPart{Key: agent.PromptPartUI, Text: view.uiSection},
 			agent.PromptPart{Key: agent.PromptPartSkills, Text: view.section},
-			agent.PromptPart{Key: agent.PromptPartMemory, Text: memorySection},
+			agent.PromptPart{Key: agent.PromptPartMemory, Text: s.buildMemoryPrompt()},
 			agent.PromptPart{Key: agent.PromptPartCitations, Text: citationSection})
 		if studioBound {
-			parts = append(parts, agent.PromptPart{Key: agent.PromptPartAgent,
-				Text: "\n\n# Agent configuration\nYou are " + binding.Agent.Name + ".\n" + binding.Agent.Instructions})
+			agentName := binding.Agent.Name
+			if m.roomAgentLabel != nil && assistantRole != nil && owner != nil && owner.IsRoom() {
+				if label := m.roomAgentLabel(id); label != "" {
+					agentName = label
+				}
+			}
+			text := "\n\n# Agent configuration\nYou are " + agentName + ".\n" + binding.Agent.Instructions
+			if assistantRole != nil {
+				text += assistantRolePrompt(assistantRole.Role) + superRolePromptFor(assistantRole.Role, owner, agentName)
+			}
+			if reportPages != nil {
+				text += assistantReportDelivery
+			}
+			if owner != nil && owner.IsRoom() {
+				text += roomPrompt
+			}
+			parts = append(parts, agent.PromptPart{Key: agent.PromptPartAgent, Text: text})
 		}
 		if runtimePrompt != "" {
 			parts = append(parts, agent.PromptPart{Key: agent.PromptPartRuntime, Text: runtimePrompt})
@@ -2028,6 +2731,17 @@ func (m *Manager) newSession(store *session.Store, cfg config.Resolved, history 
 	}
 	s.skillProtectionManifest = commandProtectionManifest
 	systemPrompt, systemPromptParts := s.buildSkillPrompt(v, runtimeSkillPrompt)
+	var gitBackend tools.ProjectGitBackend
+	var dshSettings tools.Tool
+	if m.dshSettingsTool != nil && interactive && held == "" && s.plugins != nil {
+		dshSettings = m.dshSettingsTool(s)
+		if dshSettings != nil {
+			policy.MarkSelfConfirming(tools.DSHPluginsName)
+		}
+	}
+	if m.projectGitTool != nil && interactive && held == "" && !assistantRouter && !binding.MCPExport {
+		gitBackend = m.projectGitTool(s)
+	}
 	childOwnerKey := sessionResultOwnerKey(owner)
 	childStore, childStoreErr := tools.NewSubagentStore(m.cfg.SessionDir, s.ID, childOwnerKey)
 	s.retainedSubagents = childStore
@@ -2058,118 +2772,149 @@ func (m *Manager) newSession(store *session.Store, cfg config.Resolved, history 
 		// transcript path into a cross-owner read capability.
 		legacyResultPaths = tools.LegacyResultPaths(msgs)
 	}
+	meta := store.Meta()
+	s.workspaceContext = s.newWorkspaceContext(meta != nil && meta.AgentWorkflow != nil, memStore.Roots())
+	s.computerEligible = m.cfg.Computers != nil && interactive && studioBound && s.personalWebUnits && !m.cfg.Unattended && binding.Assistant == nil && binding.DelegatedBy == "" && !binding.ScheduleContinuation && !binding.MCPExport && (owner == nil || !owner.IsRoom())
+	registry := tools.New(tools.Options{
+		Computer:                  s.computerEligible,
+		Cwd:                       cwd,
+		FileAccess:                s.fileAccess(),
+		Attachments:               s,
+		UserInput:                 s.userInput,
+		AsyncUserInput:            s.userInput,
+		Plan:                      s.planBroker(),
+		ShellJobs:                 s.shellJobs,
+		CommandSlots:              &tools.CommandSlots{Scheduler: m.commandScheduler, Owner: sessionResultOwnerKey(owner), Session: s.ID},
+		ResultScope:               sessionResultScope(s.ID, owner),
+		LegacyResultPaths:         legacyResultPaths,
+		Information:               informationTool,
+		Shortcuts:                 shortcutBackend,
+		SkillAuthor:               authorBackend,
+		Watches:                   m.watchBackendForConversation(s),
+		AgentWorkflows:            m.agentWorkflowToolBackend(s),
+		WebServices:               assistantWebServices(assistantRouter, m.webServiceBackend(s)),
+		WebSearch:                 m.cfg.WebSearch,
+		WorkItems:                 m.roleWorkItems(s, assistantRole, owner),
+		Recall:                    m.roleRecall(s, assistantRole, owner),
+		Sessions:                  m.roleSessions(s, assistantRole, owner),
+		Preferences:               m.rolePreferences(s, assistantRole, owner),
+		MemoryNotes:               m.roleMemoryNotes(s, assistantRole, owner),
+		MemorySearch:              s.memorySearchTool(memStore.Roots()),
+		ActivityReport:            m.roleReport(s, assistantRole, owner),
+		ReportPage:                reportPages,
+		Room:                      m.roomToolFor(s, owner),
+		ProjectGit:                gitBackend,
+		DSHPlugins:                dshSettings,
+		CommandProtectionManifest: commandProtectionManifest,
+		// The per-session boundary: a room's, or on Linux an ordinary
+		// conversation's (room_shell.go). Nil keeps the generic sandbox;
+		// a conversation with no commands gets the scope that refuses
+		// them all, so that what its skills declare is not registered.
+		Scope: toolScope,
+		// The pinned definition's native-tool selection; nil for legacy and
+		// ordinary sessions, which keeps every built-in exactly as before.
+		// The protected core survives any selection — see Options.Enabled.
+		Enabled: toolSelection,
+		// The browser pane is this session's other executor: the browser
+		// tool's operations travel through the gate below to whatever pane
+		// the UI has open. Whether an operation may run at all is the
+		// gate's armed-task decision, not a registry one — see
+		// BrowserGate.Arm.
+		Browser:          s.browser,
+		BrowserImageMode: browserModelImageMode(cfg),
+		// The image bridge: analyze_image reaches the vision helper through
+		// the manager, and resolves names against this session's
+		// attachments. Nil-safe by construction — the tool is only
+		// registered when a vision_model exists, so a deployment without
+		// one spends no schema tokens on a tool that cannot answer.
+		Images: m.imageTool(s),
+		// Skill bundles for the prompt-rewrite protection described on
+		// Options.ReadRoots, plus the deployment's extra readable roots, one
+		// union computed in NewManager.
+		ReadRoots: v.readRoots,
+		// A browser session is always top level, so it always gets memory, for the
+		// same reason it always gets the task list. Children are separate processes
+		// and decide in toolOptions, where the depth is known. The roots are the
+		// Agent's own directory, or the account/host store for an unbound
+		// conversation. The write grant follows the memory listing.
+		WriteRoots: memStore.Roots(),
+		// A browser session is always top level, so it always gets the task list.
+		// Children are spawned as separate processes and decide for themselves in
+		// toolOptions, where the depth is known.
+		Todo: true,
+		// Declared tools, after the built-ins and before the coordination
+		// tools — see tools.Options.Synth.
+		Synth: sessionTools,
+		// The read tool's skill-load attribution, from the same snapshot —
+		// see tools.Options.SkillReads.
+		SkillReads: skillReadTargets(v.snapshot),
+		// The external MCP servers' tools, after the declared ones — see
+		// tools.Options.MCP. Later runs replace just this part of the set.
+		MCP: mcpTools,
+		// The journal is workspace-wide; ForSession stamps who touched first.
+		Journal: ws.journal.ForSession(s.ID),
+		Subagent: assistantSubagent(assistantRouter, m.subagentForAgentWorkflow(s, &tools.Subagent{
+			Enabled:                   childTools,
+			InformationRoot:           informationRoot,
+			InformationScope:          informationScope,
+			CommandProtectionManifest: commandProtectionManifest,
+			Store:                     childStore, StoreError: childStoreErr,
+			// MaxTurns is deliberately not inherited: see Subagent.MaxTurns. This
+			// session's turn limit bounds this session's run.
+			Cwd: cwd, Model: cfg.Model,
+			// Both were validated when the server started — NewManager refuses a
+			// bad value — so these cannot fail in a way a session could report.
+			Concurrency: m.subagentConcurrency,
+			// An explore child may be configured onto a different model than this
+			// session's. Resolved from cfg rather than the manager's default, so
+			// that switching models mid-session moves the subagent with it.
+			ExploreModel: config.SubagentModel(cfg.Model),
+			ExplorePool:  explorePool(),
+			// The session's skills travel to every child; the read-only
+			// declared tools are named for its explore note. See the fields.
+			SkillPaths:     v.pathFlags,
+			ExplicitSkills: studioBound && binding.Agent.Skills != nil,
+			SkillReadRoots: append([]string(nil), v.readRoots...),
+			// The child's commands run inside this conversation's boundary,
+			// or, like the conversation's, not at all.
+			CommandScope:       toolScope,
+			ReadOnlySkillTools: tools.ReadOnlySynthNames(v.synthTools),
+			// The child's calls come back through the same gate the user is
+			// already watching, marked with the subagent they came from. Passing
+			// the gate rather than a copy of the policy is what makes "a
+			// subagent never exceeds its parent" structural.
+			Review: subagentReview(s.gate, s.hub, commandProtectionManifest),
+			// The same arrangement for the pane: a foreground child drives this
+			// session's browser over a pipe instead of having one of its own. It
+			// is the same gate object behind the subPane loan, so the armed-task
+			// check applies to children transitively — a child spawned outside
+			// a browser task gets the same refusal its parent would, and only
+			// the main conversation can raise the arm card. A definition that
+			// withheld the browser tool loans nothing: the child's registry
+			// follows the parent's.
+			Browser: subPaneIf(browserTool, s.browser),
+			// The browser is where a run can end while delegated work continues,
+			// which is exactly what the background runner is for. The terminal
+			// gets none: a one-shot process has no "later" to deliver a result
+			// in, so its calls stay synchronous.
+			Bg: s.bg,
+		})),
+	})
+	s.initialWorkspaceTools = strings.Join(tools.WorkspaceToolNames(registry.Get), ", ")
 	s.agent = agent.New(agent.Config{
+		MemoryRoots:   memStore.Roots(),
 		Client:        s.client(cfg),
-		RuntimePrompt: s.fileAccessPrompt,
+		RuntimePrompt: m.roleRuntimePrompt(s, assistantRole, owner),
 		// The subagent tool is registered here too, not only in the terminal: the
 		// browser is where an approval gate exists, so it is the mode where
 		// delegating work is most useful and most in need of supervision.
-		Registry: tools.New(tools.Options{
-			Cwd:                       cwd,
-			FileAccess:                s.fileAccess(),
-			UserInput:                 s.userInput,
-			AsyncUserInput:            s.userInput,
-			ShellJobs:                 s.shellJobs,
-			ResultScope:               sessionResultScope(s.ID, owner),
-			LegacyResultPaths:         legacyResultPaths,
-			Information:               informationTool,
-			Shortcuts:                 shortcutBackend,
-			SkillAuthor:               authorBackend,
-			Watches:                   m.watchBackendForConversation(s),
-			BackgroundTasks:           m.backgroundBackendForConversation(s),
-			AgentWorkflows:            m.agentWorkflowToolBackend(s),
-			WebServices:               m.webServiceBackend(s),
-			CommandProtectionManifest: commandProtectionManifest,
-			// The pinned definition's native-tool selection; nil for legacy and
-			// ordinary sessions, which keeps every built-in exactly as before.
-			// The protected core survives any selection — see Options.Enabled.
-			Enabled: toolSelection,
-			// The browser pane is this session's other executor: the browser
-			// tool's operations travel through the gate below to whatever pane
-			// the UI has open. Whether an operation may run at all is the
-			// gate's armed-task decision, not a registry one — see
-			// BrowserGate.Arm.
-			Browser:          browserLinkIf(m.browserAllowed(owner), s.browser),
-			BrowserImageMode: browserModelImageMode(cfg),
-			// The image bridge: analyze_image reaches the vision helper through
-			// the manager, and resolves names against this session's
-			// attachments. Nil-safe by construction — the tool is only
-			// registered when a vision_model exists, so a deployment without
-			// one spends no schema tokens on a tool that cannot answer.
-			Images: m.imageTool(s),
-			// Skill bundles for the prompt-rewrite protection described on
-			// Options.ReadRoots, plus the deployment's extra readable roots, one
-			// union computed in NewManager.
-			ReadRoots: v.readRoots,
-			// A browser session is always top level, so it always gets memory, for the
-			// same reason it always gets the task list. Children are separate processes
-			// and decide in toolOptions, where the depth is known. The roots are the
-			// owner's memory plus the Agent's own layer in multi-user mode and the
-			// server's single shared one otherwise — the write grant follows the
-			// prompt injection, never spans two owners.
-			WriteRoots: memStore.Roots(),
-			// A browser session is always top level, so it always gets the task list.
-			// Children are spawned as separate processes and decide for themselves in
-			// toolOptions, where the depth is known.
-			Todo: true,
-			// Declared tools, after the built-ins and before the coordination
-			// tools — see tools.Options.Synth.
-			Synth: sessionTools,
-			// The read tool's skill-load attribution, from the same snapshot —
-			// see tools.Options.SkillReads.
-			SkillReads: skillReadTargets(v.snapshot),
-			// The external MCP servers' tools, after the declared ones — see
-			// tools.Options.MCP. Later runs replace just this part of the set.
-			MCP: mcpTools,
-			// The journal is workspace-wide; ForSession stamps who touched first.
-			Journal: ws.journal.ForSession(s.ID),
-			Subagent: m.subagentForAgentWorkflow(s, &tools.Subagent{
-				Enabled:                   cloneToolSelection(toolSelection),
-				InformationRoot:           informationRoot,
-				InformationScope:          informationScope,
-				CommandProtectionManifest: commandProtectionManifest,
-				Store:                     childStore, StoreError: childStoreErr,
-				// MaxTurns is deliberately not inherited: see Subagent.MaxTurns. This
-				// session's turn limit bounds this session's run.
-				Cwd: cwd, Model: cfg.Model,
-				// Both were validated when the server started — NewManager refuses a
-				// bad value — so these cannot fail in a way a session could report.
-				Concurrency: m.subagentConcurrency,
-				// An explore child may be configured onto a different model than this
-				// session's. Resolved from cfg rather than the manager's default, so
-				// that switching models mid-session moves the subagent with it.
-				ExploreModel: config.SubagentModel(cfg.Model),
-				ExplorePool:  explorePool(),
-				// The session's skills travel to every child; the read-only
-				// declared tools are named for its explore note. See the fields.
-				SkillPaths:         v.pathFlags,
-				ExplicitSkills:     studioBound && binding.Agent.Skills != nil,
-				SkillReadRoots:     append([]string(nil), v.readRoots...),
-				ReadOnlySkillTools: tools.ReadOnlySynthNames(v.synthTools),
-				// The child's calls come back through the same gate the user is
-				// already watching, marked with the subagent they came from. Passing
-				// the gate rather than a copy of the policy is what makes "a
-				// subagent never exceeds its parent" structural.
-				Review: subagentReview(s.gate, s.hub, commandProtectionManifest),
-				// The same arrangement for the pane: a foreground child drives this
-				// session's browser over a pipe instead of having one of its own. It
-				// is the same gate object behind the subPane loan, so the armed-task
-				// check applies to children transitively — a child spawned outside
-				// a browser task gets the same refusal its parent would, and only
-				// the main conversation can raise the arm card. A definition that
-				// withheld the browser tool loans nothing: the child's registry
-				// follows the parent's.
-				Browser: subPaneIf(browserTool, s.browser),
-				// The browser is where a run can end while delegated work continues,
-				// which is exactly what the background runner is for. The terminal
-				// gets none: a one-shot process has no "later" to deliver a result
-				// in, so its calls stay synchronous.
-				Bg: s.bg,
-			}),
-		}),
+		Registry:          registry,
 		SystemPrompt:      systemPrompt,
 		SystemPromptParts: systemPromptParts,
-		MaxTurns:          m.effectiveMaxTurns(),
+		// Sent only while this conversation declares the tool.
+		ToolPrompts: append([]agent.ToolPrompt{{Tool: tools.WebServiceName,
+			Part: agent.PromptPart{Key: agent.PromptPartWebService, Text: m.webServicePrompt(s)}}}, m.citeToolPrompts()...),
+		MaxTurns: m.effectiveMaxTurns(),
 		// One output-limit continuation stays inside this run's existing
 		// allowance. It never increases the operator's model output cap.
 		Continuation:     agent.ContinuationConfig{MaxAttempts: 1},
@@ -2179,15 +2924,31 @@ func (m *Manager) newSession(store *session.Store, cfg config.Resolved, history 
 		// pixels to one, description text to the other — without a rewrite.
 		ImageResolver: s.imageResolver,
 		Gate:          s.gate,
-		// Half the run may go to waiting for approvals; the other half is for the
-		// work. Without a cap, a batch of unanswered calls at GateTimeout apiece
-		// outlasts RunTimeout and the run's own deadline kills the whole turn.
-		ReviewBudget: m.cfg.RunTimeout / 2,
-		// C1 RFC: stop detection - default disabled for web UI
-		StagnationThreshold: 0,
+		// One batch may wait this long for approvals before the rest of it is
+		// refused unreviewed. Without a cap, a batch of unanswered calls at
+		// GateTimeout apiece outlasts RunTimeout and the run's ceiling kills the
+		// whole turn; see reviewBudget for the number. A conversation a person is
+		// in has no budget: its cards wait for the person (WebGate.Attend).
+		ReviewBudget: s.reviewBudget(),
+		// Identical rounds in a row: a notice first, the end at twice as many
+		// (agent/stagnation.go). It was pinned off here while it had one stage and
+		// ended a run on the third repeat. VerifyFinish is the completion audit
+		// at the finish (agent/verifyfinish.go).
+		StagnationThreshold: m.cfg.StagnationThreshold,
+		VerifyFinish:        m.cfg.VerifyFinish || (studioBound && binding.Agent.VerifyFinish),
+		InputWaiting:        s.inputWaitingBehindRun,
+		FinishReview:        m.finishReviewer(s, studioBound && binding.Agent.Review, cwd, agent.ToolOutputBudgetConfig{ContextWindow: cfg.ContextWindow, MaxOutputTokens: cfg.MaxTokens}),
+		FinishChecks:        sessionFinishChecks(),
+		ToolsStarting:       s.toolsStarting,
 		TokenBudget:         0,
 		CostBudget:          0,
 		TimeBudget:          0,
+		// Narrower than the identical-rounds check above: it counts one tool
+		// failing call after call, whatever its arguments and whatever the error
+		// says, and it too tells the model to stop before it ends anything.
+		// Without it a run that kept retrying a broken tool went on until
+		// RunTimeout with no reply (toolfailure.go).
+		ToolFailureLimit: m.cfg.ToolFailureLimit,
 		// The CLI's checkpoint interval (agent.DefaultSoftTurns) is a flag
 		// default, not a Config one: pinned to 0 here like the budgets.
 		SoftTurns: 0,
@@ -2198,7 +2959,8 @@ func (m *Manager) newSession(store *session.Store, cfg config.Resolved, history 
 		ContextEdit: editCfg,
 		// Same resolution, same fallback: an unknown window means compaction
 		// stays on the /compact button.
-		Compact: compactCfg,
+		Compact:     compactCfg,
+		Experiments: m.cfg.Experiments,
 		// Citations and Cwd: the stamp registry is per session, and the session's
 		// directory is what shortens source paths to relative ones.
 		Citations: m.cfg.Citations,
@@ -2208,6 +2970,22 @@ func (m *Manager) newSession(store *session.Store, cfg config.Resolved, history 
 	s.agent.SetMessages(msgs)
 	s.agent.SetUsage(usage, delegated)
 	hub.SetOverhead(s.agent.OverheadBreakdown())
+	// An incoming write that replaces a file shows as the change to it: the
+	// file is read through this conversation's own write tool, whatever it is
+	// when the write comes (its selection can change), so the preview reads no
+	// file the write itself could not replace.
+	sessionAgent := s.agent
+	hub.SetPreimage(func(path string) (string, bool) {
+		tool, ok := sessionAgent.Tool("write")
+		if !ok {
+			return "", false
+		}
+		reader, ok := tool.(tools.Preimager)
+		if !ok {
+			return "", false
+		}
+		return reader.Preimage(path, maxIncomingStatsBytes)
+	})
 	legacyCompaction := false
 	if len(msgs) > 0 {
 		_, legacyCompaction = agent.CompactionContinuationSummary(msgs[0])
@@ -2218,6 +2996,11 @@ func (m *Manager) newSession(store *session.Store, cfg config.Resolved, history 
 	hub.SetClearTrigger(s.agent.ContextEditTrigger())
 	if err := s.loadInboxLocked(); err != nil {
 		hub.Publish(Event{Type: EvError, Error: "无法读取待处理消息：" + err.Error()})
+	}
+	if owner != nil && owner.IsRoom() {
+		if err := s.openRoomLog(history); err != nil {
+			hub.Publish(Event{Type: EvError, Error: "无法读取群消息：" + err.Error()})
+		}
 	}
 	if s.userInput != nil {
 		go s.userInput.recoverAnswers()
@@ -2239,12 +3022,18 @@ func explorePool() []tools.ExploreTarget {
 // client builds an LLM client whose retry notices reach the browser. A
 // rate-limited turn should look like waiting, not like a hang.
 func (s *Session) client(cfg config.Resolved) llm.Client {
-	onRetry := func(r llm.RetryInfo) {
-		s.hub.Publish(Event{
-			Type: EvRetry, Attempt: r.Attempt, Max: r.Max,
-			DelayMS: r.Delay.Milliseconds(), Reason: r.Reason,
-		})
-	}
+	return s.mgr.metered(s.rawClient(cfg), cfg, func(context.Context) usageWho { return s.usageWho() })
+}
+
+// rawClient is client without the usage ledger's meter.
+func (s *Session) rawClient(cfg config.Resolved) llm.Client {
+	return s.newClient(cfg, func(r llm.RetryInfo) { s.hub.Publish(retryEvent(r)) }, s.hub.alive)
+}
+
+// newClient is client with its two hooks left to the caller: a run's client
+// tells the stream about its retries and the run watchdog that bytes are
+// arriving; a call beside a run does neither (aside.go).
+func (s *Session) newClient(cfg config.Resolved, onRetry func(llm.RetryInfo), onAlive func()) llm.Client {
 	if s.mgr.cfg.NewClient != nil {
 		return s.mgr.cfg.NewClient(cfg, onRetry)
 	}
@@ -2256,10 +3045,29 @@ func (s *Session) client(cfg config.Resolved) llm.Client {
 		Timeout:       cfg.Timeout,
 		Headers:       cfg.Headers,
 		ExtraBody:     cfg.ExtraBody,
+		Optional:      cfg.OptionalBody,
 		Compatibility: cfg.Compatibility,
 		MaxRetries:    s.mgr.cfg.Retries,
 		OnRetry:       onRetry,
+		// Bytes arriving from the provider are a sign of life for the run
+		// watchdog even when they carry nothing to show (run_watch.go).
+		OnAlive: onAlive,
+
+		StreamIdleTimeout:     cfg.StreamIdleTimeout,
+		ResponseHeaderTimeout: cfg.ResponseHeaderTimeout,
 	})
+}
+
+// retryEvent is the one translation of a retry notice into a frame, shared by
+// the two places a retry is decided: the model client, for a request that had
+// shown nothing yet, and the loop, for a reply it discarded after a cut-off.
+func retryEvent(r llm.RetryInfo) Event {
+	return Event{
+		Type: EvRetry, Attempt: r.Attempt, Max: r.Max,
+		DelayMS: r.Delay.Milliseconds(), Reason: r.Reason,
+		RetryKind: string(r.Kind), HTTPStatus: r.Status, ServerDelay: r.ServerDelay,
+		SkippedBy: r.SkippedBy,
+	}
 }
 
 // reap evicts idle sessions and gives up on runs that will never finish.
@@ -2283,58 +3091,59 @@ func (m *Manager) reap() {
 func (m *Manager) evictAll() { m.evictIdle(0) }
 
 func (m *Manager) evictIdle(maxIdle time.Duration) {
-	var evicted []*Session
+	// Reserve one generation at a time. Office, session locks, disk writes and
+	// Close may all wait; only a Get/Delete of this same generation must wait
+	// with them. A failed eligibility or persistence check keeps it usable.
 	m.mu.Lock()
-	for id, s := range m.sessions {
-		if m.deleting[id] || m.sessionLoads[id] != nil {
+	sessions := maps.Clone(m.sessions)
+	m.mu.Unlock()
+	for id, s := range sessions {
+		m.mu.Lock()
+		if m.closed || m.sessions[id] != s || m.deleting[id] || m.sessionLoads[id] != nil ||
+			s.busyForList.Load() || time.Since(s.idleSince()) < maxIdle {
+			m.mu.Unlock()
 			continue
 		}
-		// A human can still be editing after the Agent run has ended. Keep the
-		// owning conversation until its Office documents close, including during
-		// a skill-view refresh; dropping it would revoke unsaved editor work.
-		if m.officeSessionActive != nil && m.officeSessionActive(id) {
-			continue
-		}
-		// Only a session with nothing running and nobody watching is a candidate.
-		// Its state is on disk, so the next request rebuilds it transparently. A
-		// background subagent still in flight counts as running: its result has
-		// nowhere to go once the hub is gone.
-		s.mu.Lock()
-		if s.active != nil || s.compacting || s.closing || s.hub.Subscribers() > 0 || s.BgActive() {
-			s.mu.Unlock()
-			continue
-		}
-		if time.Since(s.lastUsed) < maxIdle {
-			s.mu.Unlock()
-			continue
-		}
-		if err := s.persistMessagesLocked(s.agent.Messages()); err != nil {
-			s.mu.Unlock()
-			continue
-		}
-		if err := s.recordCostLocked(s.agent.Messages()); err != nil {
-			s.mu.Unlock()
-			continue
-		}
-		s.closing = true
-		s.mu.Unlock()
 		if m.sessionLoads == nil {
 			m.sessionLoads = make(map[string]*sessionLoad)
 		}
-		m.sessionLoads[id] = &sessionLoad{done: make(chan struct{}), retiring: true}
-		delete(m.sessions, id)
-		evicted = append(evicted, s)
-	}
-	m.mu.Unlock()
+		load := &sessionLoad{done: make(chan struct{}), retiring: true}
+		m.sessionLoads[id] = load
+		m.mu.Unlock()
 
-	for _, s := range evicted {
-		s.Close()
+		if (m.officeSessionActive == nil || !m.officeSessionActive(id)) && s.retireIfIdle(maxIdle) {
+			m.mu.Lock()
+			delete(m.sessions, id)
+			m.mu.Unlock()
+			s.Close()
+		}
 		m.mu.Lock()
-		load := m.sessionLoads[s.ID]
-		delete(m.sessionLoads, s.ID)
+		delete(m.sessionLoads, id)
 		close(load.done)
 		m.mu.Unlock()
 	}
+}
+
+func (s *Session) retireIfIdle(maxIdle time.Duration) bool {
+	if maxIdle == 0 {
+		// A forced sweep drains idle sessions even during brief maintenance.
+		s.mu.Lock()
+	} else if !s.mu.TryLock() {
+		return false
+	}
+	defer s.mu.Unlock()
+	if s.closing || s.busyLocked() || time.Since(s.idleSince()) < maxIdle ||
+		s.hub.Subscribers() > 0 || s.BgActive() {
+		return false
+	}
+	if err := s.persistMessagesLocked(s.agent.Messages()); err != nil {
+		return false
+	}
+	if err := s.recordCostLocked(s.agent.Messages()); err != nil {
+		return false
+	}
+	s.closing = true
+	return true
 }
 
 var idPattern = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)

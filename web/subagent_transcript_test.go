@@ -72,12 +72,13 @@ func TestRetainedSubagentTranscriptUsesParentOwnershipAndNeverStartsChild(t *tes
 		if tc.code == 200 {
 			var out struct {
 				SessionID string   `json:"session_id"`
+				Running   bool     `json:"running"`
 				Snapshot  Snapshot `json:"snapshot"`
 			}
 			if err := json.Unmarshal(body, &out); err != nil {
 				t.Fatal(err)
 			}
-			if out.SessionID != childID || len(out.Snapshot.Messages) != 2 || out.Snapshot.Run.Active || out.Snapshot.Messages[1].Content[0].Text != "retained child result" {
+			if out.SessionID != childID || !out.Running || len(out.Snapshot.Messages) != 2 || out.Snapshot.Run.Active || out.Snapshot.Messages[1].Content[0].Text != "retained child result" {
 				t.Fatalf("bad child transcript: %+v", out)
 			}
 		} else if bytes.Contains(body, []byte("retained child result")) || bytes.Contains(body, []byte(childPath)) {

@@ -72,6 +72,55 @@ func TestNativeSelectionRetainsInstancesAndSurvivesProjectionRefresh(t *testing.
 	}
 }
 
+func TestNativeSelectionShellDescribeFollowsBash(t *testing.T) {
+	cwd := t.TempDir()
+	scope := &CommandScope{Cwd: cwd}
+	onlyDescribe := []string{ShellDescribeName}
+	bash := []string{"bash"}
+	for _, tc := range []struct {
+		name      string
+		scope     *CommandScope
+		readOnly  bool
+		available bool
+	}{
+		{"local", nil, false, true},
+		{"scoped", scope, false, true},
+		{"no commands", NoCommandScope(), false, false},
+		{"read-only child", scope, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := Options{Cwd: cwd, Scope: tc.scope, ReadOnly: tc.readOnly}
+			check := func(r *Registry, want bool) {
+				t.Helper()
+				_, hasBash := r.Get("bash")
+				tool, hasDescribe := r.Get(ShellDescribeName)
+				if hasBash != want || hasDescribe != want {
+					t.Fatalf("bash=%t inventory=%t, want both %t", hasBash, hasDescribe, want)
+				}
+				if want {
+					desc, ok := tool.(*ShellDescribe)
+					if !ok || desc.Scope != tc.scope || !desc.IsReadOnly() || desc.ExecutionMode() != Parallel || !Declared(desc) {
+						t.Fatalf("unexpected shell inventory: %T", tool)
+					}
+				}
+			}
+			check(New(opts), tc.available)
+			opts.Enabled = &onlyDescribe
+			r := New(opts)
+			check(r, false)
+			for _, selection := range []*[]string{&bash, &onlyDescribe, nil} {
+				next, apply, err := r.WithNativeSelection(selection, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				apply()
+				check(next, tc.available && selection != &onlyDescribe)
+				r = next.WithMCP(nil)
+			}
+		})
+	}
+}
+
 func TestNativeSelectionCannotGrantUnavailableOrReadOnlyCapabilities(t *testing.T) {
 	for _, readonly := range []bool{false, true} {
 		empty := []string{}

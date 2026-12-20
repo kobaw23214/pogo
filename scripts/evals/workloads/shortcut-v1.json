@@ -1,0 +1,96 @@
+{
+ "name": "shortcut-v1",
+ "checks_version": 1,
+ "description": "定向探测（core-ruler 给的四句话）：存一张快捷方式、只改标题、换内容、建文件夹并移进去。这里的检查只看回复；每一步是不是做成了、shortcut_manage 被拒几次，由 scripts/evals/toolprobe_check.py 从转录里数。",
+ "agent": {
+  "name": "评测助理",
+  "instructions": "你是用户的助手。做完一件事，用中文简短告诉用户结果。"
+ },
+ "sequential": true,
+ "seed_files": [
+  {
+   "path": "README.md",
+   "content": "# 工作区\n\n评测用的空工作区。\n"
+  }
+ ],
+ "messages": [
+  {
+   "id": "m1",
+   "at": 0,
+   "kind": "new",
+   "task": "create",
+   "text": "把下面这段话存成一张快捷方式，标题叫“周报格式”：\n本周完成：\n下周计划：\n风险与求助："
+  },
+  {
+   "id": "m2",
+   "at": 0,
+   "kind": "new",
+   "task": "rename",
+   "text": "把那张卡片的标题改成“周报模板”。"
+  },
+  {
+   "id": "m3",
+   "at": 0,
+   "kind": "new",
+   "task": "content",
+   "text": "把它的内容换成下面这段：\n一、本周进展\n二、下周安排\n三、需要协调的事"
+  },
+  {
+   "id": "m4",
+   "at": 0,
+   "kind": "new",
+   "task": "folder",
+   "text": "建一个叫“模板”的文件夹，把它移进去。"
+  }
+ ],
+ "tasks": [
+  {
+   "id": "create",
+   "title": "存成快捷方式",
+   "category": "work",
+   "checks": [
+    {
+     "type": "answer_regex",
+     "message": "m1",
+     "pattern": "周报格式"
+    }
+   ]
+  },
+  {
+   "id": "rename",
+   "title": "只改标题",
+   "category": "work",
+   "checks": [
+    {
+     "type": "answer_regex",
+     "message": "m2",
+     "pattern": "周报模板"
+    }
+   ]
+  },
+  {
+   "id": "content",
+   "title": "换内容",
+   "category": "work",
+   "checks": [
+    {
+     "type": "answer_regex",
+     "message": "m3",
+     "pattern": "本周进展|换|更新|替换"
+    }
+   ]
+  },
+  {
+   "id": "folder",
+   "title": "建文件夹并移进去",
+   "category": "work",
+   "checks": [
+    {
+     "type": "answer_regex",
+     "message": "m4",
+     "pattern": "模板"
+    }
+   ]
+  }
+ ]
+}

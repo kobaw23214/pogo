@@ -61,8 +61,11 @@ func graph(g Graph) (map[string]Node, []string, error) {
 		}
 		n.Title = strings.TrimSpace(n.Title)
 		probe := inputref.Part{Type: "shortcut", ShortcutID: "sc_probe", Title: n.Title, Text: "valid", Icon: n.Icon, Language: n.Language}
-		if len(n.Parts) == 0 || !skills.ValidInputShortcut(probe) {
-			return nil, nil, invalid("INVALID_NODE", "invalid title, icon, language or empty parts for %q", n.LocalID)
+		if !skills.ValidInputShortcut(probe) {
+			return nil, nil, invalid("INVALID_NODE", "node %q: %s", n.LocalID, skills.ShortcutFieldProblem(n.Title, n.Icon, n.Language))
+		}
+		if len(n.Parts) == 0 {
+			return nil, nil, invalid("INVALID_NODE", "node %q: parts is empty", n.LocalID)
 		}
 		for _, p := range n.Parts {
 			count++
@@ -150,7 +153,7 @@ func SnapshotSHA256(parts []inputref.Part) string {
 }
 
 func partBytes(p inputref.Part) int {
-	size := len(p.Type) + len(p.Text) + len(p.Path) + len(p.Name) + len(p.Server) + len(p.Favicon) + len(p.ShortcutID) + len(p.Title) + len(p.Icon) + len(p.Language)
+	size := len(p.Type) + len(p.Text) + len(p.Path) + len(p.Name) + len(p.Server) + len(p.PluginID) + len(p.Favicon) + len(p.ShortcutID) + len(p.Title) + len(p.Icon) + len(p.Language)
 	if o := p.Office; o != nil {
 		size += len(o.Path) + len(o.Title) + len(o.Editor) + len(o.Text) + len(o.Sheet) + len(o.Range) + len(o.CanvasVersion) + len(o.CapturedAt) + len(o.SourceSession)
 		if l := o.Locator; l != nil {
@@ -196,7 +199,11 @@ func Fallback(parts []inputref.Part) string {
 		case "skill":
 			fmt.Fprintf(&b, "〔技能：%s〕", p.Name)
 		case "mcp":
-			fmt.Fprintf(&b, "〔MCP：%s/%s〕", p.Server, p.Name)
+			if p.WholePlugin() {
+				fmt.Fprintf(&b, "〔DSH 插件：%s〕", p.PluginID)
+			} else {
+				fmt.Fprintf(&b, "〔MCP：%s/%s〕", p.Server, p.Name)
+			}
 		case "office":
 			if p.Office != nil {
 				fmt.Fprintf(&b, "〔Office：%s〕", p.Office.Title)

@@ -92,7 +92,7 @@ export default {
       },
       "connection": {
         "uploadInvalidResult": "服务器返回了无效的安装结果，请刷新列表确认状态。",
-        "uploadDisconnected": "上传连接中断，请检查连接。",
+        "uploadDisconnected": "上传连接断开，请检查网络。",
         "uploadTimedOut": "上传连接超时，请检查连接。",
         "bookmarksNotAvailable": "当前接入模式未开放账号收藏同步。",
         "bookmarksAgentRequired": "Agent 收藏需要明确的 Agent。",
@@ -123,7 +123,7 @@ export default {
         "messageTooLong": "消息内容过长",
         "conversationTitleTooLong": "会话标题过长",
         "clientIdTooLong": "客户端标识过长",
-        "rateLimited": "请求过多，请稍后再试",
+        "rateLimited": "请求过多，请稍后重试",
         "requestTimedOut": "请求超时，请稍后重试",
         "parentSendFailed": "无法向父页面发送请求",
         "invalidEventBatch": "父站点返回的事件批次无效",
@@ -183,7 +183,7 @@ export default {
         "agentUnavailable": "This Agent is not available for chat.",
         "backToStudio": "Back to Agent Studio",
         "openingAgent": "Opening the Agent…",
-        "searchConversations": "Search conversation titles",
+        "searchConversations": "Search titles",
         "retryModels": "Retry models",
         "parentSignInExpired": "Sign-in expired or access denied. Return to the parent application.",
         "approximateValue": "~{value}"
@@ -235,7 +235,7 @@ export default {
       },
       "citation": {
         "outputPage": "Page {page} (output marker)",
-        "information": "Information library",
+        "information": "Library",
         "file": "File",
         "toolOutput": "Tool output"
       },

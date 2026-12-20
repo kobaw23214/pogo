@@ -16,7 +16,8 @@ The caller supplies these environment variables without printing credentials:
 | Variable | Meaning |
 | --- | --- |
 | `POGO_ACCEPT_APP_URL` | Plain loopback app origin, for example `http://127.0.0.1:19777` |
-| `POGO_ACCEPT_APP_TOKEN` or `POGO_ACCEPT_APP_COOKIE` | Existing authorized administrator credential |
+| `POGO_ACCEPT_APP_TOKEN` or `POGO_ACCEPT_APP_COOKIE` | The test account’s access key or login cookie. |
+| `POGO_AGENT_DELETE_KEY_FILE` | Private path to the deployment’s `agent-delete.key`. All deployed checks that create a temporary Agent require this for cleanup. Keep the key out of the model configuration and report directory. |
 | `POGO_ACCEPT_MODEL` | Configured model ID for the temporary Agent; no prompt is sent |
 | `POGO_ACCEPT_APP_CONTAINER` | Exact target app container name |
 | `POGO_ACCEPT_WORKER_CONTAINER` | Exact target worker container name |
@@ -62,8 +63,8 @@ for non-Docker-Desktop deployments. The fixture closes in cleanup.
   read or migrate the user's existing browser profile/localStorage.
 
 One uniquely named temporary ready Agent and two test sessions are created.
-Sessions are deleted and checked for 404 in `finally`; the Agent is retired
-through the normal soft-delete API. Cleanup failure makes the report fail and
+The `finally` block deletes the sessions, checks for 404, and uses the dedicated
+deployment key to confirm Agent deletion. Cleanup failure makes the report fail and
 retains the exact test IDs for operator reconciliation. No existing Agent or
 session is edited. Browser UI requests that could submit prompts, register
 panels, navigate, or access another conversation are aborted and fail the check.

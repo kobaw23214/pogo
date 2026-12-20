@@ -33,8 +33,14 @@ func (a *Agent) modelSystemPrompt() string {
 // parts so the overhead breakdown and the request cannot disagree.
 func (a *Agent) systemPromptHints() []PromptPart {
 	var hints []PromptPart
-	if a.hasSchema(tools.WatchName) || a.hasSchema(tools.BackgroundTaskName) {
-		hints = append(hints, PromptPart{Key: PromptPartBackground, Text: "\n\n" + backgroundHandoffInstruction})
+	// What a fix owes besides the line that was wrong, while the model can
+	// change files (codefix.go). Part of the base guidance for code, so it is
+	// counted with it.
+	if hint := a.codeFixHint(); hint != "" {
+		hints = append(hints, PromptPart{Key: PromptPartBase, Text: "\n\n" + hint})
+	}
+	if a.canCommitInShell() {
+		hints = append(hints, PromptPart{Key: PromptPartBase, Text: "\n\n" + commitInstruction})
 	}
 	if a.mcpDeferred {
 		hints = append(hints, PromptPart{Key: PromptPartMCPDeferred, Text: "\n\n" + mcpDeferredInstruction})
@@ -42,8 +48,27 @@ func (a *Agent) systemPromptHints() []PromptPart {
 	if hint := a.skillToolsInstruction(); hint != "" {
 		hints = append(hints, PromptPart{Key: PromptPartSkillTools, Text: "\n\n" + hint})
 	}
-	if a.runtimePromptSnapshot != "" {
-		hints = append(hints, PromptPart{Key: PromptPartRuntime, Text: "\n\n" + a.runtimePromptSnapshot})
+	// A host's rules for one tool follow that tool's declaration: present
+	// while the model can call it, absent otherwise. Checked against the view
+	// the request carries, so granting or withholding the tool later needs no
+	// prompt rebuild.
+	for _, tp := range a.toolPrompts {
+		declared := a.hasSchema(tp.Tool)
+		for _, also := range tp.Also {
+			declared = declared || a.hasSchema(also)
+		}
+		if text := strings.TrimSpace(tp.Part.Text); text != "" && declared {
+			hints = append(hints, PromptPart{Key: tp.Part.Key, Text: "\n\n" + text})
+		}
+	}
+	// A sentence on trial (experiment_hints.go).
+	if hint := a.tidyHint(); hint != "" {
+		hints = append(hints, PromptPart{Key: PromptPartOther, Text: "\n\n" + hint})
+	}
+	// The session state as it was when the agent was built. Frozen: a later
+	// change is a state note in the request, not an edit here (runtime_prompt.go).
+	if a.stateBaseline != "" {
+		hints = append(hints, PromptPart{Key: PromptPartRuntime, Text: "\n\n" + a.stateBaseline})
 	}
 	return hints
 }
@@ -130,4 +155,18 @@ func (r *mcpReadRepeats) notice(a *Agent, calls, results []llm.Block) string {
 			"Respect the user's total evidence limits. This reminder has not retried, blocked or approved any call.", call.Name)
 	}
 	return ""
+}
+
+// mcpReportCheck sends a report built on repeated reads of an MCP server back
+// once for review against what was read.
+func mcpReportCheck(a *Agent, f *finishAttempt) (string, finishStep) {
+	if a.sources == nil || f.run.mcpReportReviewed || f.repairing || !f.affordable(a) {
+		return "", finishPass
+	}
+	notice := f.run.repeatedMCPReads.reviewNotice(f.answer.Text())
+	if notice == "" {
+		return "", finishPass
+	}
+	f.run.mcpReportReviewed = true
+	return notice, finishAgain
 }

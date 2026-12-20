@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Deployed image-pair smoke. All writes belong to newly created test objects.
 // Does not run models, change deployment configuration, or register panels.
+import { readAgentDeleteKey } from '../../scripts/agent-delete-key.cjs';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { randomUUID, createHash } from 'node:crypto';
@@ -53,7 +54,7 @@ export async function verifyImagePair(config, invoke = command) {
 
 export function httpTransport(base, headers = {}) {
   return async (path, method = 'GET', data) => {
-    const res = await fetch(base + path, { method, headers: { ...headers, 'Content-Type': 'application/json', Origin: base },
+    const res = await fetch(base + path, { method, redirect: data?.credential ? 'error' : 'follow', headers: { ...headers, 'Content-Type': 'application/json', Origin: base },
       body: data === undefined ? undefined : JSON.stringify(data), signal: AbortSignal.timeout(45000) });
     const text = await res.text();
     let body; try { body = text ? JSON.parse(text) : null; } catch { body = null; }
@@ -239,7 +240,8 @@ async function uiMigration({ config, agentID, sessionID, migration, fixture, che
 
 export async function runAcceptance(config) {
   config.app = loopbackOrigin(config.app);
-  assert.ok(config.token || config.cookie, 'app token or login cookie is required');
+  assert.ok(config.token || config.cookie, 'An app token or a login cookie is required');
+  const deleteKey = readAgentDeleteKey();
   assert.ok(config.model, 'configured model ID required for the temporary Agent; no model is called');
   assert.ok(!config.workerURL || config.workerToken, 'direct worker transport requires its token');
   await mkdir(config.output, { mode: 0o700 }); // Refuse to overwrite an earlier report.
@@ -307,7 +309,7 @@ export async function runAcceptance(config) {
       } catch { report.cleanup[sid] = 'cleanup failed; operator must inspect test ID'; report.passed = false; }
     }
     if (agentID) {
-      try { successful(await app(`/api/manage/agents/${agentID}`, 'DELETE'), 'temporary Agent retirement'); report.cleanup.agent = 'retired (normal soft-delete)'; }
+      try { successful(await app(`/api/manage/agents/${agentID}`, 'DELETE', { credential: deleteKey }), 'temporary Agent retirement'); report.cleanup.agent = 'retired'; }
       catch { report.cleanup.agent = 'cleanup failed; operator must inspect test ID'; report.passed = false; }
     }
     await fixture?.close();

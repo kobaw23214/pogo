@@ -30,7 +30,7 @@ func extends(prev, next string) bool {
 func TestMCPSelectionsExtendTheToolsArrayAndKeepTheirPlace(t *testing.T) {
 	catalog := synthCatalog(t, &viewCaller{}, 60)
 	client := &viewClient{responses: []llm.Response{describeResponse(33), describeResponse(7), describeResponse(33)}}
-	a := New(Config{Client: client, Registry: viewRegistry(t, catalog)})
+	a := newWithEvidence(Config{Client: client, Registry: viewRegistry(t, catalog)})
 	runAndDrain(t, a, "choose tools")
 	w0, w1, w2, w3 := wireOf(t, client.requestSchemas(0)), wireOf(t, client.requestSchemas(1)), wireOf(t, client.requestSchemas(2)), wireOf(t, client.requestSchemas(3))
 	if !extends(w0, w1) || !extends(w1, w2) {
@@ -49,10 +49,10 @@ func TestMCPSelectionsExtendTheToolsArrayAndKeepTheirPlace(t *testing.T) {
 func TestMCPSelectionsFollowAReloadedHistory(t *testing.T) {
 	catalog := synthCatalog(t, &viewCaller{}, 60)
 	client := &viewClient{responses: []llm.Response{describeResponse(33), describeResponse(7)}}
-	a := New(Config{Client: client, Registry: viewRegistry(t, catalog)})
+	a := newWithEvidence(Config{Client: client, Registry: viewRegistry(t, catalog)})
 	runAndDrain(t, a, "choose tools")
 
-	reopened := New(Config{Client: &viewClient{}, Registry: viewRegistry(t, catalog)})
+	reopened := newWithEvidence(Config{Client: &viewClient{}, Registry: viewRegistry(t, catalog)})
 	initial := reopened.OverheadTokens()
 	reopened.SetMessages(append([]llm.Message(nil), a.Messages()...))
 	// The view, and so the fixed cost an interface shows before the next run,
@@ -68,7 +68,7 @@ func TestMCPSelectionsFollowAReloadedHistory(t *testing.T) {
 
 func TestLoadingASkillAppendsItsToolsAndKeepsThePrompt(t *testing.T) {
 	reg, sk, _ := embeddedSkillRegistry(t)
-	a := New(Config{Client: &viewClient{}, Registry: reg, SystemPrompt: "s"})
+	a := newWithEvidence(Config{Client: &viewClient{}, Registry: reg, SystemPrompt: "s"})
 	before, prompt := wireOf(t, a.schemas), a.modelSystemPrompt()
 	if !strings.Contains(prompt, "\n- agent-workflows: "+tools.AgentWorkflowReadName) {
 		t.Fatalf("loading guidance missing:\n%s", prompt)

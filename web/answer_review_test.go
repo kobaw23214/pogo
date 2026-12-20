@@ -2,6 +2,7 @@ package web
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/yosukeno/pogo/agent"
@@ -86,5 +87,48 @@ func TestAnswerReviewAgentEventUsesSharedWireContract(t *testing.T) {
 	encoded, err := json.Marshal(event)
 	if err != nil || !json.Valid(encoded) {
 		t.Fatalf("review event cannot serialize: %v", err)
+	}
+}
+
+// "Read material, cites none of it" is a note on the answer, not a review that
+// ran: it reaches the page with the message that carries it, live and after a
+// reload, and it never looks like work in progress.
+func TestAnswerReviewMissingNoteRidesTheAnswerLiveAndReloaded(t *testing.T) {
+	// It says in how many places the answer restates what was read.
+	note := &agent.AnswerReviewStatus{Kind: "citation", State: agent.AnswerReviewMissing, Places: 1, Turn: 2, StartedAt: 1000, FinishedAt: 1000}
+
+	live := NewHub()
+	live.Publish(Event{Type: EvRunStart, RunID: "run"})
+	live.Publish(Event{Type: EvTurnStart, Turn: 2})
+	message, ok := fromAgentEvent(agent.Event{Kind: agent.EventMessage, AnswerReview: note.Clone(), Message: llm.Message{
+		Role: llm.RoleAssistant, Content: []llm.Block{{Type: llm.BlockText, Text: "项目有 10 个提交。"}}, AnswerReview: note.Clone(),
+	}})
+	if !ok || message.AnswerReview == nil || message.AnswerReview.State != agent.AnswerReviewMissing {
+		t.Fatalf("the note was dropped before reaching the stream: %+v ok=%t", message, ok)
+	}
+	live.Publish(message)
+	live.Publish(Event{Type: EvRunEnd, StopReason: "end_turn"})
+	snapshot := live.Snapshot()
+	if len(snapshot.Messages) != 1 || snapshot.Messages[0].AnswerReview == nil || snapshot.Messages[0].AnswerReview.State != agent.AnswerReviewMissing ||
+		snapshot.Messages[0].AnswerReview.MessageID != snapshot.Messages[0].ID || snapshot.Messages[0].AnswerReview.Places != 1 {
+		t.Fatalf("the settled answer lost its note: %+v", snapshot.Messages)
+	}
+	// Ending the run rewrites a review that was still running; a note is not one.
+	if snapshot.AnswerReview == nil || snapshot.AnswerReview.State != agent.AnswerReviewMissing || snapshot.AnswerReview.Reason != "" {
+		t.Fatalf("run end changed the note: %+v", snapshot.AnswerReview)
+	}
+
+	reloaded := NewHub()
+	reloaded.Seed([]session.Timed{{Message: llm.Message{Role: llm.RoleAssistant, Content: []llm.Block{
+		{Type: llm.BlockText, Text: "项目有 10 个提交。"},
+	}, AnswerReview: note.Clone()}, Time: 1000}})
+	again := reloaded.Snapshot()
+	if len(again.Messages) != 1 || again.Messages[0].AnswerReview == nil || again.Messages[0].AnswerReview.State != agent.AnswerReviewMissing ||
+		again.Messages[0].AnswerReview.Places != 1 {
+		t.Fatalf("the note did not survive a reload: %+v", again.Messages)
+	}
+	encoded, err := json.Marshal(again)
+	if err != nil || !json.Valid(encoded) || !strings.Contains(string(encoded), `"places":1`) {
+		t.Fatalf("snapshot with a note cannot serialize, or lost its places: %v", err)
 	}
 }

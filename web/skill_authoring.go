@@ -23,7 +23,7 @@ import (
 
 func (m *Manager) authoredSkillStore(owner *identity.Scope, aid string) (*skillauthor.Store, error) {
 	if aid == "" || !validAgentDirName(aid) || m.cfg.SessionDir == "" || m.Isolation() && owner == nil {
-		return nil, errors.New("当前 Agent 的 Skill 存储不可用")
+		return nil, errors.New("当前 Agent 的技能存储不可用")
 	}
 	scope, err := shortcutScopeID(owner, aid)
 	if err != nil {
@@ -192,7 +192,7 @@ func (b *skillAuthorBackend) Search(ctx context.Context, in tools.SkillSearchReq
 		in.Limit = 30
 	}
 	if in.Offset < 0 || in.Offset > 10000 || in.Limit < 1 || in.Limit > 100 || len(in.Query) > 1024 {
-		return tools.SkillSearchResult{}, errors.New("Skill 搜索参数无效")
+		return tools.SkillSearchResult{}, errors.New("技能搜索参数无效")
 	}
 	start := min(in.Offset, len(rows))
 	end := min(start+in.Limit, len(rows))
@@ -253,7 +253,7 @@ func (b *skillAuthorBackend) Read(ctx context.Context, in tools.SkillReadRequest
 				return tools.SkillReadResult{}, err
 			}
 			if truncated {
-				return tools.SkillReadResult{}, errors.New("Skill 文档超过读取上限")
+				return tools.SkillReadResult{}, errors.New("技能文档超过读取上限")
 			}
 			return tools.SkillReadResult{Skill: tools.SkillSummary{ID: skillIDOf(sk), Name: sk.Name, Description: sk.Description, Enabled: true, Source: sk.Source}, Content: string(data), Path: clean, Files: []tools.SkillFileInfo{}}, nil
 		}
@@ -279,13 +279,13 @@ func (b *skillAuthorBackend) Read(ctx context.Context, in tools.SkillReadRequest
 func (m *Manager) checkAuthoredSkillName(name string) error {
 	for _, sk := range m.Skills() {
 		if sk.Name == name || slices.Contains(sk.Aliases, name) {
-			return errors.New("此名称已由已安装的 Skill 使用，请为新 Skill 选择其他名称")
+			return errors.New("此名称已由已安装的技能使用，请为新技能选择其他名称")
 		}
 	}
 	if m.cfg.SkillRuntime != nil {
 		for _, entry := range m.cfg.SkillRuntime.Catalog() {
 			if entry.Skill == name {
-				return errors.New("此名称已由运行时 Skill 使用")
+				return errors.New("此名称已由运行时技能使用")
 			}
 		}
 	}
@@ -309,7 +309,7 @@ func (m *Manager) syncAuthoredSkillSessions(owner *identity.Scope, aid string) {
 func (b *skillAuthorBackend) Save(ctx context.Context, in skillauthor.SaveRequest) (tools.SkillSaveResult, error) {
 	a, ok := b.m.studio.get(b.agentID)
 	if !ok || !b.m.studioNativeSelected(a, tools.SkillSaveName) {
-		return tools.SkillSaveResult{}, errors.New("Skill 创建能力已停用，请在 Agent 配置中启用 skill-creator")
+		return tools.SkillSaveResult{}, errors.New("技能创建能力已停用，请在 Agent 配置中启用 skill-creator")
 	}
 	store, err := b.access(ctx)
 	if err != nil {
@@ -409,9 +409,9 @@ func authoredSkillError(err error) (int, error) {
 	case errors.Is(err, skillauthor.ErrNotFound):
 		return 404, err
 	case errors.Is(err, skillauthor.ErrConflict):
-		return 409, errors.New("Skill 已被其他窗口或 Agent 修改，请重新加载后再保存；当前编辑内容仍可保留")
+		return 409, errors.New("技能已被其他窗口或 Agent 修改，请重新加载后再保存；当前编辑内容仍可保留")
 	case errors.Is(err, skillauthor.ErrNameConflict):
-		return 409, errors.New("当前 Agent 已有同名 Skill，请读取后更新，或使用其他名称")
+		return 409, errors.New("当前 Agent 已有同名技能，请读取后更新，或使用其他名称")
 	case errors.Is(err, skillauthor.ErrRequestConflict):
 		return 409, errors.New("此请求编号已用于其他内容，请保留当前内容并使用新的请求编号")
 	case errors.Is(err, skillauthor.ErrLimit):
@@ -419,7 +419,7 @@ func authoredSkillError(err error) (int, error) {
 	case errors.Is(err, skillauthor.ErrInvalid):
 		return 400, err
 	default:
-		return 500, errors.New("Skill 存储暂不可用；原内容保持不变，请稍后重试")
+		return 500, errors.New("技能存储暂不可用；原内容保持不变，请稍后重试")
 	}
 }
 

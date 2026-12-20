@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { EditorState, TextSelection } from "prosemirror-state";
 import { composerDocument, composerDocumentParts, inlineComposerSchema } from "./inlineComposerModel";
-import { completeInlineComposerSlash, inlineComposerSlashQuery } from "./inlineComposerSuggestions";
+import { completeInlineComposerMention, completeInlineComposerSlash, inlineComposerMentionQuery, inlineComposerSlashQuery } from "./inlineComposerSuggestions";
 import { fileComposerPart, skillComposerPart, type ComposerPart } from "./composerParts";
 import { composerInputParts } from "./orderedInput";
 
@@ -54,5 +54,18 @@ describe("ordered composer slash transactions", () => {
     const selected = editor.apply(editor.tr.setSelection(TextSelection.create(editor.doc, 1, 4)));
     expect(inlineComposerSlashQuery(selected)).toBeNull();
     expect(completeInlineComposerSlash(selected, "/skill:office ", "office")).toBeNull();
+  });
+});
+
+describe("ordered composer @ mentions", () => {
+  it("completes a member name after a file card and keeps the card", () => {
+    const file = fileComposerPart({ key: "file", path: "uploads/a.csv", label: "a.csv" });
+    let editor = state([file, { type: "text", text: " 给 @bo" }]);
+    expect(inlineComposerMentionQuery(editor)?.text).toBe("@bo");
+    editor = editor.apply(completeInlineComposerMention(editor, "@bob ")!);
+    const parts = composerDocumentParts(editor.doc);
+    expect(parts[0]).toEqual(file);
+    expect(parts[1]).toEqual({ type: "text", text: " 给 @bob " });
+    expect(inlineComposerMentionQuery(editor)).toBeNull();
   });
 });

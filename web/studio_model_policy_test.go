@@ -360,7 +360,7 @@ func TestStudioModelPolicyOnlyChangePublishesOneRefreshEvent(t *testing.T) {
 	for _, e := range events {
 		if e.Type == EvModelChanged {
 			changed++
-			if e.Model != "k3" || e.Provider != "kimi" || e.ContextWindow != 200000 {
+			if e.Model != "k3" || e.Provider != "kimi" || e.ContextWindow != 200000 || e.WorkingWindow != 200000 {
 				t.Fatalf("policy refresh event incomplete: %+v", e)
 			}
 		}

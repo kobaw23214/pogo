@@ -34,7 +34,7 @@ func (r *Registry) WithSkillContext(u SkillContextUpdate) (*Registry, func(), er
 	}
 	old := map[string]bool{}
 	for _, t := range u.Previous {
-		if hostShellJobName(t.Name()) || hostShortcutName(t.Name()) || hostWatchName(t.Name()) {
+		if hostShellJobName(t.Name()) || t.Name() == ShellDescribeName || hostShortcutName(t.Name()) || hostWatchName(t.Name()) {
 			continue
 		}
 		if t.Name() == SkillSearchName || t.Name() == SkillSaveName {
@@ -92,7 +92,13 @@ func (r *Registry) WithSkillContext(u SkillContextUpdate) (*Registry, func(), er
 	}
 	insert := make([]Tool, 0, len(u.Tools))
 	for _, tool := range u.Tools {
-		if hostShellJobName(tool.Name()) || hostShortcutName(tool.Name()) || hostWatchName(tool.Name()) || hostUserInputName(tool.Name()) {
+		if _, command := tool.(*SynthTool); command && r.commandScope.Refuses() {
+			continue // no commands in this conversation: see New
+		}
+		if hostReservedName(tool.Name()) {
+			continue
+		}
+		if hostPolicyName(tool.Name()) && !hostOwnTool(tool) {
 			continue
 		}
 		if hostSkillAuthorName(tool.Name()) {
@@ -109,6 +115,7 @@ func (r *Registry) WithSkillContext(u SkillContextUpdate) (*Registry, func(), er
 		if st, ok := tool.(*SynthTool); ok {
 			c := st.WithWorkspace(u.Cwd, r.spillDir)
 			c.ProtectionManifest = u.ProtectionManifest
+			c.Scope = r.commandScope
 			tool = c
 		}
 		insert = append(insert, tool)
@@ -117,7 +124,7 @@ func (r *Registry) WithSkillContext(u SkillContextUpdate) (*Registry, func(), er
 	all := append(append(append([]Tool(nil), ts[:start]...), insert...), ts[start:]...)
 	next := NewRegistry(all...)
 	next.mcpStart, next.readOnly, next.spillDir = start+len(insert), r.readOnly, r.spillDir
-	next.results, next.scopedOutputRoot, next.nativeTools = r.results, r.scopedOutputRoot, r.nativeTools
+	next.results, next.scopedOutputRoot, next.nativeTools, next.commandScope = r.results, r.scopedOutputRoot, r.nativeTools, r.commandScope
 	next.sentinelEvent = r.sentinelEvent
 	next.resultDelivery = CloneResultDeliveryPolicy(r.resultDelivery)
 	if u.MCP != nil {

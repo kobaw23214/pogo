@@ -1,0 +1,8 @@
+/* The one rule of Element Plus's full stylesheet that the per-component files
+   in elementPlus.ts leave out although it applies to what the app renders.
+   The library ships it with the menu component — `.el-popper, .el-menu, …
+   { outline: none }` — and the app does not use menus, but it does use
+   poppers: every dropdown, select list, popover and tooltip is one, and they
+   take focus when they open. Without this they would show a focus ring they
+   never had. */
+.el-popper { outline: none; }

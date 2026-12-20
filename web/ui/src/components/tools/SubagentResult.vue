@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import { vTip } from "@/components/base/tip";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { TopRight } from "@element-plus/icons-vue";
+import { ArrowUpRight } from "@/components/icons/lineIcons";
 import CodeBlock from "../CodeBlock.vue";
 import Chevron from "../Chevron.vue";
 import WorkLogGlyph from "../WorkLogGlyph.vue";
@@ -43,8 +44,8 @@ onMounted(() => { mounted = true; updateTimer(); });
 onBeforeUnmount(() => { mounted = false; if (timer !== undefined) clearInterval(timer); });
 const elapsed = computed(() => {
   const value = summary.value;
-  if (value.durationMs !== undefined) return formatDuration(value.durationMs);
-  return value.live && value.startedAt !== undefined ? formatDuration(Math.max(0, now.value + (props.serverOffset ?? 0) - value.startedAt)) : undefined;
+  if (value.durationMs !== undefined) return formatDuration(value.durationMs) || undefined;
+  return (value.live && value.startedAt !== undefined && formatDuration(Math.max(0, now.value + (props.serverOffset ?? 0) - value.startedAt))) || undefined;
 });
 
 function openSheet() {
@@ -109,7 +110,7 @@ watch(() => steps.value.length, async () => {
 <template>
   <section class="subagent-summary" :class="summary.state" :data-subagent-state="summary.state">
     <div class="summary-head">
-      <button type="button" class="summary-title" :aria-expanded="expanded" :title="summary.task" @click="expanded = !expanded">
+      <button type="button" class="summary-title" :aria-expanded="expanded" v-tip="summary.task" @click="expanded = !expanded">
         <WorkLogGlyph class="agent-glyph" kind="subagent" />
         <span class="task">{{ summary.task }}</span>
         <Chevron class="caret" :open="expanded" />
@@ -137,7 +138,7 @@ watch(() => steps.value.length, async () => {
       <button type="button" class="text-action" :aria-expanded="expanded" @click="expanded = !expanded">{{ t(expanded ? 'subagentResult.hideActivity' : 'subagentResult.recentActivity') }}</button>
       <span v-if="summary.recordedCalls > 0">{{ t('subagentResult.recordedCalls', { n: summary.recordedCalls }) }}</span>
       <span v-if="summary.recordedFailures > 0" class="has-failures">{{ t('subagentResult.recordedFailures', { n: summary.recordedFailures }) }}</span>
-      <button v-if="summary.childSession" type="button" class="text-action open-transcript" @click="openSheet">{{ t('subagentResult.openSheet') }} <el-icon><TopRight /></el-icon></button>
+      <button v-if="summary.childSession" type="button" class="text-action open-transcript" @click="openSheet">{{ t('subagentResult.openSheet') }} <el-icon><ArrowUpRight /></el-icon></button>
     </div>
 
     <div v-if="expanded" class="summary-details">
@@ -168,37 +169,36 @@ watch(() => steps.value.length, async () => {
 </template>
 
 <style scoped lang="scss">
-.subagent-summary { border: 1px solid var(--el-border-color-lighter); border-radius: 10px; padding: 10px 12px; background: var(--el-bg-color); margin: 4px 0; min-width: 0; }
+.subagent-summary { border: 1px solid var(--el-border-color-lighter); border-radius: var(--pg-radius-card); padding: 10px 12px; background: var(--el-bg-color); margin: 4px 0; min-width: 0; }
 .summary-head { display: flex; align-items: flex-start; gap: 8px; flex-wrap: wrap; }
 .summary-title { display: flex; align-items: flex-start; flex: 1; min-width: 150px; gap: 8px; padding: 0; border: 0; background: transparent; color: var(--el-text-color-primary); font: inherit; text-align: left; cursor: pointer; }
 .agent-glyph { width: 16px; height: 16px; flex: 0 0 16px; margin-top: 2px; color: var(--el-text-color-secondary); }
-.task { font-size: 12px; font-weight: 600; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.task { font-size: 0.75rem; font-weight: 600; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .caret { flex: 0 0 auto; margin-top: 4px; }
-.summary-state { font-size: 10px; padding: 2px 7px; border-radius: 999px; color: var(--el-text-color-secondary); background: var(--el-fill-color-light); white-space: nowrap; }
-.running .summary-state { color: var(--el-color-primary); background: var(--el-color-primary-light-9); }
-.running .summary-state::before { content: ''; display: inline-block; width: 5px; height: 5px; margin-right: 5px; border-radius: 50%; background: currentColor; animation: pulse 1.2s ease-in-out infinite; }
+.summary-state { font-size: var(--pg-font-note); padding: 2px 7px; border-radius: var(--pg-radius-full); color: var(--el-text-color-secondary); background: var(--el-fill-color-light); white-space: nowrap; }
+.running .summary-state { color: var(--pg-accent-text); background: var(--el-color-primary-light-9); }
+.running .summary-state::before { content: ''; display: inline-block; width: 5px; height: 5px; margin-right: 5px; border-radius: 50%; background: currentColor; animation: var(--pg-breathe); }
 .awaitingApproval .summary-state { color: var(--el-color-warning-dark-2); background: var(--el-color-warning-light-9); }
-.failed .summary-state { color: var(--el-color-danger); background: var(--el-color-danger-light-9); }
-.elapsed { font-size: 11px; color: var(--el-text-color-secondary); font-variant-numeric: tabular-nums; white-space: nowrap; padding-top: 2px; }
-.current-action { margin-top: 7px; font-size: 11px; color: var(--el-text-color-secondary); overflow-wrap: anywhere; }
-.recent-stream { margin-top: 5px; max-height: 3.4em; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; font-size: 12px; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--el-text-color-secondary); }
-.summary-error { margin: 8px 0; padding: 8px 10px; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.6 var(--pg-mono); color: var(--el-color-danger); background: var(--el-color-danger-light-9); border-radius: 6px; max-height: 260px; overflow: auto; }
-.result-note, .result-excerpt { margin-top: 7px; font-size: 12px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--el-text-color-secondary); }
+.failed .summary-state { color: var(--pg-danger-text); background: var(--el-color-danger-light-9); }
+.elapsed { font-size: var(--pg-font-note); color: var(--el-text-color-secondary); font-variant-numeric: tabular-nums; white-space: nowrap; padding-top: 2px; }
+.current-action { margin-top: 7px; font-size: var(--pg-font-note); color: var(--el-text-color-secondary); overflow-wrap: anywhere; }
+.recent-stream { margin-top: 5px; max-height: 3.4em; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; font-size: 0.75rem; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--el-text-color-secondary); }
+.summary-error { margin: 8px 0; padding: 8px 10px; white-space: pre-wrap; overflow-wrap: anywhere; font: 0.75rem/1.6 var(--pg-mono); color: var(--pg-danger-text); background: var(--el-color-danger-light-9); border-radius: var(--pg-radius-tag); max-height: 260px; overflow: auto; }
+.result-note, .result-excerpt { margin-top: 7px; font-size: 0.75rem; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--el-text-color-secondary); }
 .result-excerpt { max-height: 4.8em; overflow: hidden; }
-.summary-foot { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; margin-top: 7px; font-size: 11px; color: var(--el-text-color-placeholder); }
-.text-action { border: 0; background: transparent; color: var(--el-color-primary); padding: 2px 0; font: inherit; font-size: 11px; cursor: pointer; }
+.summary-foot { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; margin-top: 7px; font-size: var(--pg-font-note); color: var(--el-text-color-placeholder); }
+.text-action { border: 0; background: transparent; color: var(--pg-accent-text); padding: 2px 0; font: inherit; font-size: var(--pg-font-note); cursor: pointer; }
 button:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: 2px; }
 .open-transcript { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; }
-.has-failures, .bad { color: var(--el-color-danger); }
+.has-failures, .bad { color: var(--pg-danger-text); }
 .summary-details { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--el-border-color-lighter); }
-.secondary-meta { display: flex; flex-wrap: wrap; gap: 5px 12px; color: var(--el-text-color-secondary); font-size: 11px; }
-.task-details { font: inherit; font-size: 12px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+.secondary-meta { display: flex; flex-wrap: wrap; gap: 5px 12px; color: var(--el-text-color-secondary); font-size: var(--pg-font-note); }
+.task-details { font: inherit; font-size: 0.75rem; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
 .activity-list { max-height: min(45vh, 420px); overflow: auto; overscroll-behavior: contain; margin-top: 8px; }
-.turn-label, .end-label { padding: 4px 0; font-size: 11px; color: var(--el-text-color-secondary); }
-.group-head { display: flex; align-items: center; gap: 6px; padding: 4px 0; border: 0; background: transparent; font: inherit; font-size: 11px; color: var(--el-text-color-secondary); cursor: pointer; }
+.turn-label, .end-label { padding: 4px 0; font-size: var(--pg-font-note); color: var(--el-text-color-secondary); }
+.group-head { display: flex; align-items: center; gap: 6px; padding: 4px 0; border: 0; background: transparent; font: inherit; font-size: var(--pg-font-note); color: var(--el-text-color-secondary); cursor: pointer; }
 .group-head:disabled { cursor: default; opacity: 1; }
 .group-body { padding-left: 8px; border-left: 1px solid var(--el-border-color-lighter); }
-@keyframes pulse { 50% { opacity: .35; } }
 @media (prefers-reduced-motion: reduce) { .running .summary-state::before { animation: none; } }
 @media (max-width: 480px) { .subagent-summary { padding: 8px; } .summary-title { flex-basis: calc(100% - 80px); } .open-transcript { margin-left: 0; } }
 </style>

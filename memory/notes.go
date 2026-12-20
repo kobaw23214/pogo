@@ -31,19 +31,77 @@ var (
 )
 
 type Note struct {
-	Path          string    `json:"path"`
-	Type          NoteType  `json:"type"`
-	Content       string    `json:"content"`
-	Modified      time.Time `json:"modified"`
-	Created       time.Time `json:"created,omitempty"`
-	SourceSession string    `json:"source_session,omitempty"`
-	Origin        string    `json:"origin"`
-	SizeBytes     int64     `json:"size_bytes"`
+	Path string   `json:"path"`
+	Type NoteType `json:"type"`
+	// Description is the note's one-line summary (CleanDescription); "" for
+	// none. Saving without one keeps the note's previous summary, unless
+	// ExactDescription says the empty summary is meant (a restored version).
+	Description      string    `json:"description,omitempty"`
+	ExactDescription bool      `json:"-"`
+	Content          string    `json:"content"`
+	Modified         time.Time `json:"modified"`
+	Created          time.Time `json:"created,omitempty"`
+	SourceSession    string    `json:"source_session,omitempty"`
+	Origin           string    `json:"origin"`
+	// ExternalInput marks a note written automatically by a run that had read
+	// content from outside the conversation — a web page, the browser, an MCP
+	// server. Such content can carry sentences written to be remembered, so the
+	// note is kept apart from notes without the mark (only the conversation
+	// that wrote it continues it, and it never replaces one of them), and
+	// consolidation checks it once, beside that conversation, keeping what the
+	// user's own words there support; the check takes the mark off. Host
+	// metadata, set by the distiller; stored as "inputs: external" in the
+	// frontmatter.
+	ExternalInput bool  `json:"external_input,omitempty"`
+	SizeBytes     int64 `json:"size_bytes"`
 }
 
-var noteName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,47}\.md$`)
+// Where a note came from, as its frontmatter says. A file without one was
+// written straight into the directory — in practice by a session using its
+// file tools, which is how most notes are made — and is OriginSession: the
+// directory is writable by every session of its scope, so no origin in a file
+// proves who wrote it; the labels only sort notes into "a person wrote this"
+// and "the agent did" for how a change to them is proposed.
+const (
+	OriginManual       = "manual"       // saved by a person on the memory page
+	OriginSession      = "session"      // written into the directory by a session
+	OriginDistill      = "auto-distill" // the automatic distiller after a run
+	OriginConsolidated = "consolidated" // an accepted consolidation proposal
+	OriginAssistant    = "assistant"    // a preference the assistant recorded
+)
 
+// noteStem is a managed note's name without ".md": letters and digits of any
+// script, "_" and "-", at most 64 characters, starting with a letter or digit.
+// No dot, slash or space, so a name is never a path and a kept version's name
+// (history.go) splits at its first dot. It used to be lowercase ASCII with
+// hyphens only, which hid the notes sessions name themselves — 生产服务端口.md,
+// production_service.md — from the memory page and from consolidation.
+const noteStem = `[\p{L}\p{N}][\p{L}\p{M}\p{N}_-]{0,63}`
+
+var (
+	noteName = regexp.MustCompile(`^` + noteStem + `\.md$`)
+	slugName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,47}\.md$`)
+)
+
+// ValidNoteName reports a name the managed layer reads and writes.
 func ValidNoteName(path string) bool { return noteName.MatchString(path) }
+
+// ValidNewNoteName is the stricter name a model may give a note it creates:
+// a lowercase slug, so machine-made notes stay predictable to search and to
+// tell apart. Notes that already exist keep whatever valid name they have.
+func ValidNewNoteName(path string) bool { return slugName.MatchString(path) }
+
+// maxDescription bounds a note's summary, in runes.
+const maxDescription = 160
+
+// CleanDescription makes a summary one line of at most maxDescription runes.
+func CleanDescription(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if r := []rune(s); len(r) > maxDescription {
+		s = strings.TrimSpace(string(r[:maxDescription])) + "…"
+	}
+	return s
+}
 
 func ValidNoteType(kind NoteType) bool {
 	switch kind {
@@ -92,7 +150,7 @@ func ReadNote(root, path string) (Note, error) {
 	if !ValidNoteName(path) {
 		return Note{}, ErrInvalidNote
 	}
-	handle, err := os.OpenRoot(root)
+	handle, err := OpenDir(root)
 	if err != nil {
 		return Note{}, ErrNoteNotFound
 	}
@@ -120,32 +178,65 @@ func ReadNote(root, path string) (Note, error) {
 	if err != nil {
 		return Note{}, err
 	}
+	// A file a session wrote carries no dates: the file's own time stands in,
+	// so it sorts and shows where it belongs and a later change is noticed.
+	if note.Modified.IsZero() {
+		note.Modified = info.ModTime().UTC()
+	}
+	if note.Created.IsZero() {
+		note.Created = note.Modified
+	}
 	note.SizeBytes = info.Size()
 	return note, nil
 }
 
 func ListNotes(root string) ([]Note, error) {
-	entries, err := os.ReadDir(root)
-	if os.IsNotExist(err) {
-		return []Note{}, nil
-	}
+	notes := []Note{}
+	err := VisitNotes(root, func(n Note) bool {
+		notes = append(notes, n)
+		return true
+	})
 	if err != nil {
 		return nil, err
-	}
-	notes := make([]Note, 0, len(entries))
-	for _, entry := range entries {
-		if entry.IsDir() || strings.HasPrefix(entry.Name(), ".") || !ValidNoteName(entry.Name()) {
-			continue
-		}
-		note, err := ReadNote(root, entry.Name())
-		if err == nil {
-			notes = append(notes, note)
-		}
 	}
 	return notes, nil
 }
 
+// VisitNotes reads only current, top-level managed notes through the same
+// held handles as the management view. Returning false stops before the
+// next read, so a bounded search need not materialize an oversized root.
+func VisitNotes(root string, visit func(Note) bool) error {
+	entries, err := readDir(root)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !ValidNoteName(entry.Name()) {
+			continue
+		}
+		note, err := ReadNote(root, entry.Name())
+		if err == nil && !visit(note) {
+			break
+		}
+	}
+	return nil
+}
+
 func SaveNote(root string, note Note, rejectSensitive bool) (Note, error) {
+	return saveNote(root, note, rejectSensitive, false)
+}
+
+// SaveNoteWithinBudget rejects a save whose resulting directory exceeds either
+// Agent limit, before changing the note or its history. The caller holds
+// LockNoteRoot, as with SaveNote.
+func SaveNoteWithinBudget(root string, note Note, rejectSensitive bool) (Note, error) {
+	return saveNote(root, note, rejectSensitive, true)
+}
+
+func saveNote(root string, note Note, rejectSensitive, bounded bool) (Note, error) {
 	if !ValidNoteName(note.Path) || !ValidNoteType(note.Type) {
 		return Note{}, ErrInvalidNote
 	}
@@ -156,13 +247,21 @@ func SaveNote(root string, note Note, rejectSensitive bool) (Note, error) {
 	if len(note.Content) > MaxManagedNoteBytes {
 		return Note{}, ErrNoteTooLarge
 	}
-	if rejectSensitive && ContainsSensitive(note.Content) {
+	note.Description = CleanDescription(note.Description)
+	// The summary too: it goes into every session's listing once reviewed.
+	if rejectSensitive && (ContainsSensitive(note.Content) || ContainsSensitive(note.Description)) {
 		return Note{}, ErrSensitiveNote
 	}
-	if err := os.MkdirAll(root, 0o700); err != nil {
+	if err := MakeDir(root); err != nil {
 		return Note{}, err
 	}
-	if previous, err := ReadNote(root, note.Path); err == nil {
+	var previous Note
+	existed := false
+	if found, err := ReadNote(root, note.Path); err == nil {
+		previous, existed = found, true
+		if note.Description == "" && !note.ExactDescription {
+			note.Description = previous.Description
+		}
 		if note.Created.IsZero() {
 			note.Created = previous.Created
 		}
@@ -183,16 +282,35 @@ func SaveNote(root string, note Note, rejectSensitive bool) (Note, error) {
 		note.Created = note.Modified
 	}
 	if note.Origin == "" {
-		note.Origin = "manual"
+		note.Origin = OriginManual
 	}
 	data := []byte(formatNote(note))
-	handle, err := os.OpenRoot(root)
+	if bounded {
+		bytes, count, err := Usage(root)
+		if err != nil {
+			return Note{}, err
+		}
+		if existed {
+			bytes -= previous.SizeBytes
+		} else {
+			count++
+		}
+		if bytes+int64(len(data)) > AgentBudgetBytes || count > AgentMaxNotes {
+			return Note{}, ErrAgentBudgetExceeded
+		}
+	}
+	handle, err := OpenDir(root)
 	if err != nil {
 		return Note{}, err
 	}
 	defer handle.Close()
 	if info, statErr := handle.Lstat(note.Path); statErr == nil && !info.Mode().IsRegular() {
 		return Note{}, ErrInvalidNote
+	}
+	// The version it replaces is kept (history.go), unless nothing a reader
+	// sees changes.
+	if existed && (previous.Content != note.Content || previous.Description != note.Description || previous.Type != note.Type) {
+		snapshotNote(handle, note.Path)
 	}
 	tmp := fmt.Sprintf(".%s.%d.tmp", note.Path, time.Now().UnixNano())
 	file, err := handle.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
@@ -227,7 +345,7 @@ func DeleteNote(root, path string) error {
 	if !ValidNoteName(path) {
 		return ErrInvalidNote
 	}
-	handle, err := os.OpenRoot(root)
+	handle, err := OpenDir(root)
 	if err != nil {
 		return ErrNoteNotFound
 	}
@@ -236,11 +354,14 @@ func DeleteNote(root, path string) error {
 	if err != nil || !info.Mode().IsRegular() {
 		return ErrNoteNotFound
 	}
+	snapshotNote(handle, path)
 	return handle.Remove(path)
 }
 
 func parseNote(path, raw string) (Note, error) {
-	note := Note{Path: path, Type: NoteProject, Origin: "manual"}
+	// No frontmatter, or one that names no origin: not a file this package
+	// wrote (formatNote always names one).
+	note := Note{Path: path, Type: NoteProject, Origin: OriginSession}
 	metadata, body := splitNoteFrontmatter(raw)
 	for _, line := range strings.Split(metadata, "\n") {
 		key, value, ok := strings.Cut(line, ":")
@@ -257,8 +378,14 @@ func parseNote(path, raw string) (Note, error) {
 			note.Created, _ = time.Parse(time.RFC3339, value)
 		case "source_session":
 			note.SourceSession = value
+		case "description":
+			note.Description = CleanDescription(value)
 		case "origin":
-			note.Origin = value
+			if value != "" {
+				note.Origin = value
+			}
+		case "inputs":
+			note.ExternalInput = value == "external"
 		}
 	}
 	if !ValidNoteType(note.Type) {
@@ -269,8 +396,16 @@ func parseNote(path, raw string) (Note, error) {
 }
 
 func formatNote(note Note) string {
-	return fmt.Sprintf("---\ntype: %s\nmodified: %s\ncreated: %s\nsource_session: %s\norigin: %s\n---\n\n%s",
-		note.Type, note.Modified.UTC().Format(time.RFC3339Nano), note.Created.UTC().Format(time.RFC3339), note.SourceSession, note.Origin, note.Content)
+	description := ""
+	if d := CleanDescription(note.Description); d != "" {
+		description = "description: " + d + "\n"
+	}
+	inputs := ""
+	if note.ExternalInput {
+		inputs = "inputs: external\n"
+	}
+	return fmt.Sprintf("---\ntype: %s\n%smodified: %s\ncreated: %s\nsource_session: %s\norigin: %s\n%s---\n\n%s",
+		note.Type, description, note.Modified.UTC().Format(time.RFC3339Nano), note.Created.UTC().Format(time.RFC3339), note.SourceSession, note.Origin, inputs, note.Content)
 }
 
 func splitNoteFrontmatter(raw string) (metadata, body string) {

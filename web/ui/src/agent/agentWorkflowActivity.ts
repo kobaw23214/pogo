@@ -13,6 +13,8 @@ export interface AgentWorkflowNodeActivity {
   tool_count?: number;
   pending_tool_count?: number;
   approval_count?: number;
+  retry_in_seconds?: number;
+  rate_limited_items?: { index: number; session_id: string; active_run_id: string; retry_in_seconds: number }[];
   updated_at: number;
   connected?: boolean;
 }
@@ -24,9 +26,10 @@ export interface AgentWorkflowActivitySnapshot {
   updated_at: number;
   nodes: AgentWorkflowNodeActivity[];
 }
-const phases = new Set(['queued', 'preparing', 'running', 'model', 'thinking', 'answer', 'tool_input', 'tool', 'approval', 'completed', 'failed', 'interrupted', 'cancelled', 'skipped']);
+const phases = new Set(['queued', 'preparing', 'running', 'model', 'thinking', 'answer', 'tool_input', 'tool', 'approval', 'rate_limited', 'completed', 'failed', 'interrupted', 'cancelled', 'skipped']);
 const states = new Set(['queued', 'running', 'waiting_confirmation', 'completed', 'failed', 'interrupted', 'cancelled', 'skipped', 'pending', 'waiting']);
 const count = (value: unknown) => value === undefined || Number.isSafeInteger(value) && (value as number) >= 0 && (value as number) <= 1_000_000;
+const positiveSeconds = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 
 /** Validate the transport boundary before allowing a Run to affect its canvas. */
 export function workflowActivitySnapshot(value: unknown, agentId: string, workflowId: string, runId: string): AgentWorkflowActivitySnapshot | null {
@@ -38,9 +41,20 @@ export function workflowActivitySnapshot(value: unknown, agentId: string, workfl
     if (!node || !validAgentWorkflowId(node.step_id) || seen.has(node.step_id) || !states.has(node.status) || !phases.has(node.phase) || typeof node.observed !== 'boolean' || !Number.isSafeInteger(node.updated_at)) return null;
     if (node.session_id !== undefined && !validAgentWorkflowId(node.session_id) || node.active_run_id !== undefined && !validAgentWorkflowId(node.active_run_id)) return null;
     if (!count(node.turn) || !count(node.tool_count) || !count(node.pending_tool_count) || !count(node.approval_count) || node.tool_name !== undefined && (typeof node.tool_name !== 'string' || node.tool_name.length > 256)) return null;
+    if (node.phase === 'rate_limited') {
+      if (node.status !== 'running' || !node.observed || !positiveSeconds(node.retry_in_seconds)) return null;
+      if (node.rate_limited_items !== undefined && (!Array.isArray(node.rate_limited_items) || node.rate_limited_items.length > 100 || node.rate_limited_items.some(item =>
+        !item || !Number.isInteger(item.index) || item.index < 0 || item.index >= 100 || !validAgentWorkflowId(item.session_id) || !validAgentWorkflowId(item.active_run_id) || !positiveSeconds(item.retry_in_seconds)))) return null;
+    } else if (node.retry_in_seconds !== undefined || node.rate_limited_items !== undefined) return null;
     seen.add(node.step_id);
   }
   return raw;
+}
+
+// The stream supplies seconds from the server's actual wait timer. A stale
+// connection or a terminal stored record cannot advertise a current countdown.
+export function workflowRateLimitSeconds(status: string, activity?: AgentWorkflowNodeActivity) {
+  return status === 'running' && activity?.connected !== false && activity?.phase === 'rate_limited' ? activity.retry_in_seconds : undefined;
 }
 
 /** A live session/attempt must never be projected onto another node or retry. */

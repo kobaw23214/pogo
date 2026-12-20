@@ -1,65 +1,111 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { nextTick, onBeforeUnmount, ref, watch, type ComponentPublicInstance } from "vue";
 import { useI18n } from "vue-i18n";
-import { Brush, Check, CopyDocument, Download, FullScreen } from "@element-plus/icons-vue";
 import type { EChartsType } from "echarts/core";
+import PgIconButton from "@/components/base/PgIconButton.vue";
+import { toast } from "@/components/base/toast";
+import BlockCopy from "./blocks/BlockCopy.vue";
+import BlockFrame from "./blocks/BlockFrame.vue";
+import BlockGlyph from "./blocks/BlockGlyph.vue";
+import BlockRepair from "./blocks/BlockRepair.vue";
+import DiagramPaletteMenu from "./blocks/DiagramPaletteMenu.vue";
+import { useBlockRepair, withinRepairCaps, type BlockCheck } from "./blocks/blockRepair";
+import { tolerantJSON } from "./blocks/tolerantJSON";
+import { useBlockFullscreen } from "./blocks/useBlockFullscreen";
 import CodeBlock from "./CodeBlock.vue";
 import { echartsTheme, getECharts } from "./echartsRuntime";
 import { sanitizeEChartsOption } from "./sanitizeEChartsOption";
-import {
-  DIAGRAM_PALETTES,
-  applyDiagramPalette,
-  diagramPaletteId,
-  diagramPaletteVersion,
-  themeVersion,
-} from "@/theme";
+import { diagramPaletteVersion, themeVersion } from "@/theme";
+
+// A chart from an ```echarts block, in the frame every content block shares
+// (ui-details 06): "图表" in the header with copy, download, colours and
+// fullscreen beside it, and the plot area below with nothing laid over it.
+//
+// A block that is not the JSON option it should be is mended here when the
+// slip is a common one (tolerantJSON), and otherwise written again by a model
+// once its answer is complete (blocks/blockRepair.ts); what is drawn is always
+// an option sanitizeEChartsOption has passed.
+
+const props = defineProps<{
+  source: string;
+  /** The answer is complete: a broken block may be sent to be written again. */
+  settled?: boolean;
+  /** The conversation the block belongs to; absent where nothing is sent. */
+  conversation?: string | null;
+  /** The answer stopped inside the block: its fence was never closed. */
+  cut?: boolean;
+}>();
+
+const { t } = useI18n();
 
 // The same caps as mermaid: past this the option is a data dump, not a chart,
 // and rendering it would freeze the tab instead of informing the user.
-const MAX_SOURCE_BYTES = 64 * 1024;
-const MAX_SOURCE_LINES = 1_000;
-
-const props = defineProps<{ source: string }>();
-
-const { t } = useI18n();
-const error = ref("");
-const copied = ref(false);
-const notice = ref("");
-const fullscreen = ref(false);
-const styleOpen = ref(false);
+function checkOption(text: string): BlockCheck<Record<string, unknown>> {
+  if (!withinRepairCaps(text)) return { ok: false, error: t("echartsDiagram.tooLarge"), final: true };
+  const sanitized = sanitizeEChartsOption(text);
+  if (sanitized.ok) return { ok: true, value: sanitized.option };
+  switch (sanitized.reason) {
+    case "json":
+      return { ok: false, error: t("echartsDiagram.notJSON"), detail: `not valid JSON: ${parseError(text)}` };
+    case "shape":
+      return { ok: false, error: t("echartsDiagram.notObject"), detail: "the JSON is not an object" };
+    case "budget":
+      // Only an option that is past a budget (sanitizeEChartsOption): one
+      // holding null is an option like any other, drawn or mended as one.
+      return { ok: false, error: t("echartsDiagram.tooLarge"), detail: "the option is past the page's limits: 20,000 values, 64 levels deep, strings of 20,000 characters", final: true };
+  }
+}
+/** What JSON.parse says of a text, for the model: where the JSON breaks. */
+function parseError(text: string): string {
+  try {
+    JSON.parse(text);
+    return "";
+  } catch (cause) {
+    return cause instanceof Error ? cause.message : String(cause);
+  }
+}
+function mendOption(text: string): string[] {
+  const json = tolerantJSON(text, "option");
+  return json === null ? [] : [json];
+}
+const repair = useBlockRepair({
+  kind: "echarts",
+  source: () => props.source,
+  settled: () => props.settled ?? true,
+  conversation: () => props.conversation,
+  check: checkOption,
+  fixes: mendOption,
+  cut: () => !!props.cut,
+});
+/**
+ * What copy puts on the clipboard: the option drawn. One written as it is
+ * drawn is copied as it was written; one corrected here or written again
+ * comes back from JSON in one line, and is copied as an option is written to
+ * be read, two spaces a level.
+ */
+function drawnOption(): string {
+  if (repair.how === "source") return repair.text;
+  try {
+    return JSON.stringify(JSON.parse(repair.text), null, 2);
+  } catch {
+    return repair.text;
+  }
+}
 const canvas = ref<HTMLElement | null>(null);
+// The frame is what fills the window in fullscreen.
 const shell = ref<HTMLElement | null>(null);
+function bindFrame(instance: unknown) {
+  shell.value = (instance as ComponentPublicInstance | null)?.$el ?? null;
+}
+const { fullscreen, toggle: toggleFullscreen } = useBlockFullscreen(shell);
 let chart: EChartsType | null = null;
 let generation = 0;
-let copyTimer: number | undefined;
 let resizeObserver: ResizeObserver | null = null;
 
-function pickPalette(id: string) {
-  styleOpen.value = false;
-  if (id !== diagramPaletteId.value) applyDiagramPalette(id);
-}
-
-async function render(source: string) {
+async function render(option: Record<string, unknown> | null) {
   const current = ++generation;
-  error.value = "";
-  notice.value = "";
-
-  const bytes = new TextEncoder().encode(source).byteLength;
-  if (bytes > MAX_SOURCE_BYTES || source.split("\n").length > MAX_SOURCE_LINES) {
+  if (!option) {
     destroyChart();
-    error.value = t("echartsDiagram.tooLarge");
-    return;
-  }
-
-  const sanitized = sanitizeEChartsOption(source);
-  if (!sanitized.ok) {
-    destroyChart();
-    error.value =
-      sanitized.reason === "json"
-        ? t("echartsDiagram.notJSON")
-        : sanitized.reason === "shape"
-          ? t("echartsDiagram.notObject")
-          : t("echartsDiagram.tooLarge");
     return;
   }
 
@@ -77,7 +123,7 @@ async function render(source: string) {
   const host = canvas.value;
   if (!host) return;
   chart = echarts.init(host, echartsTheme(), { renderer: "svg" });
-  chart.setOption(sanitized.option, { notMerge: true });
+  chart.setOption(option, { notMerge: true });
   chart.resize();
 }
 
@@ -86,314 +132,136 @@ function destroyChart() {
   chart = null;
 }
 
-async function copySource() {
-  try {
-    await navigator.clipboard.writeText(props.source);
-    copied.value = true;
-    window.clearTimeout(copyTimer);
-    copyTimer = window.setTimeout(() => (copied.value = false), 1200);
-  } catch {
-    // Clipboard access can be denied; failing quietly is better than an alert.
-  }
-}
-
 /** getDataURL with the skin's canvas behind the SVG, so the exported PNG does
  * not carry transparent holes through every light surface it is pasted onto. */
 function downloadImage() {
   if (!chart) return;
   try {
     const link = document.createElement("a");
-    link.href = chart.getDataURL({ pixelRatio: 2, backgroundColor: "#ffffff" });
+    const background = (shell.value && getComputedStyle(shell.value).backgroundColor) || "#ffffff";
+    link.href = chart.getDataURL({ pixelRatio: 2, backgroundColor: background });
     link.download = `echarts-${new Date().toISOString().replace(/[:.]/g, "-")}.png`;
     link.click();
   } catch {
-    notice.value = t("echartsDiagram.downloadFailed");
+    toast(t("echartsDiagram.downloadFailed"), { tone: "error" });
   }
 }
 
-/**
- * Native fullscreen when the browser allows it, with an in-page overlay fallback so
- * the button always does something (permissions policy can block the API in frames).
- */
-async function toggleFullscreen() {
-  const element = shell.value;
-  if (!element) return;
-  try {
-    if (document.fullscreenElement) {
-      await document.exitFullscreen();
-    } else if (element.requestFullscreen) {
-      await element.requestFullscreen();
-    } else {
-      fullscreen.value = !fullscreen.value;
-    }
-  } catch {
-    fullscreen.value = !fullscreen.value;
-  }
-}
-
-function syncFullscreen() {
-  fullscreen.value = document.fullscreenElement === shell.value;
-}
-
-function onKeydown(event: KeyboardEvent) {
-  if (event.key === "Escape" && fullscreen.value && !document.fullscreenElement) {
-    fullscreen.value = false;
-  }
-}
-
-// Source, skin and palette are all render inputs, for the same reason as the
-// dispose-and-re-init comment in render(): none of them can be styled onto a
-// chart that is already on screen.
+// The option drawn, skin and palette are all render inputs, for the same
+// reason as the dispose-and-re-init comment in render(): none of them can be
+// styled onto a chart that is already on screen.
 watch(
-  [() => props.source, themeVersion, diagramPaletteVersion],
-  ([source]) => {
-    void render(source as string);
+  [() => (repair.phase === "drawn" ? repair.result : null), themeVersion, diagramPaletteVersion],
+  ([option]) => {
+    void render(option as Record<string, unknown> | null);
   },
   { immediate: true },
 );
-onMounted(() => {
-  document.addEventListener("fullscreenchange", syncFullscreen);
-  window.addEventListener("keydown", onKeydown);
-  // The conversation column and the dock panes both resize; echarts does not
-  // follow its container on its own.
-  if (typeof ResizeObserver === "function" && canvas.value) {
-    resizeObserver = new ResizeObserver(() => chart?.resize());
-    resizeObserver.observe(canvas.value);
-  }
+// The conversation column and the dock panes both resize; echarts does not
+// follow its container on its own. The plot area comes and goes with an
+// error, so the observer follows whichever element is there now.
+watch(canvas, element => {
+  resizeObserver?.disconnect();
+  resizeObserver = null;
+  if (!element || typeof ResizeObserver !== "function") return;
+  resizeObserver = new ResizeObserver(() => chart?.resize());
+  resizeObserver.observe(element);
 });
 onBeforeUnmount(() => {
   generation++;
-  window.clearTimeout(copyTimer);
   resizeObserver?.disconnect();
   destroyChart();
-  document.removeEventListener("fullscreenchange", syncFullscreen);
-  window.removeEventListener("keydown", onKeydown);
 });
 </script>
 
 <template>
-  <div ref="shell" class="echarts-diagram" :class="{ 'is-fullscreen': fullscreen }">
-    <div v-if="!error" class="bar">
-      <button class="act" @click="copySource">
-        <el-icon><Check v-if="copied" /><CopyDocument v-else /></el-icon>
-        <span>{{ copied ? t("common.copied") : t("echartsDiagram.copyCode") }}</span>
-      </button>
-      <button class="act" @click="downloadImage">
-        <el-icon><Download /></el-icon>
-        <span>{{ t("echartsDiagram.downloadImage") }}</span>
-      </button>
-      <!-- Not teleported: the popover must stay inside the shell, because in
-           fullscreen only the shell's subtree is painted. -->
-      <el-popover
-        v-model:visible="styleOpen"
-        placement="bottom-end"
-        trigger="click"
-        :width="220"
-        :teleported="false"
-        popper-class="diagram-style-pop"
-      >
-        <template #reference>
-          <button class="act">
-            <el-icon><Brush /></el-icon>
-            <span>{{ t("echartsDiagram.styleColor") }}</span>
-          </button>
-        </template>
-        <div class="palette-list">
-          <button
-            v-for="p in DIAGRAM_PALETTES"
-            :key="p.id"
-            class="palette-item"
-            :class="{ on: p.id === diagramPaletteId }"
-            @click="pickPalette(p.id)"
-          >
-            <span class="chips" aria-hidden="true">
-              <i v-for="chip in p.hues ?? ['var(--pg-diagram-node)', 'var(--pg-diagram-alt)', 'var(--pg-diagram-cluster)']" :key="chip" :style="{ background: chip }" />
-            </span>
-            <span class="palette-text">
-              <span class="palette-name">{{ p.id === "skin" ? t("echartsDiagram.paletteSkin") : p.name }}</span>
-              <span v-if="p.origin" class="palette-origin">{{ p.origin }}</span>
-            </span>
-            <span v-if="p.id === diagramPaletteId" class="tick">✓</span>
-          </button>
-        </div>
-      </el-popover>
-      <button class="act" @click="toggleFullscreen">
-        <el-icon><FullScreen /></el-icon>
-        <span>{{ fullscreen ? t("echartsDiagram.exitFullscreen") : t("echartsDiagram.fullscreen") }}</span>
-      </button>
-    </div>
-    <div v-if="notice" class="note">{{ notice }}</div>
+  <!-- An option that does not draw holds its place while a model writes it
+       again, and is otherwise shown as what it is: the reason, and the
+       source. No frame around a frame. -->
+  <BlockRepair
+    v-if="repair.phase === 'waiting' || repair.phase === 'failed'"
+    v-model:open="repair.sourceOpen"
+    class="echarts-diagram"
+    :state="repair.phase"
+    :label="t('contentBlock.chart')"
+    :source="source"
+    lang="json"
+    :hint="t(repair.waitsForAnswer ? 'blockRepair.afterAnswer.echarts' : 'blockRepair.hint.echarts')"
+    :reason="`ECharts: ${repair.error}`"
+    :retryable="repair.canRetry"
+    :unavailable="repair.unavailable"
+    :cut="cut"
+    @retry="repair.retry()"
+  />
+  <BlockFrame
+    v-else
+    :ref="bindFrame"
+    class="echarts-diagram"
+    :label="t('contentBlock.chart')"
+    :fullscreen="fullscreen"
+    :role="fullscreen ? 'dialog' : undefined"
+    :aria-modal="fullscreen ? 'true' : undefined"
+  >
+    <template v-if="repair.how !== 'source'" #status>
+      <BlockRepair v-model:open="repair.sourceOpen" :state="repair.how === 'model' ? 'redrawn' : 'fixed'" />
+    </template>
+    <template #actions>
+      <!-- What is drawn, which is what a corrected block's code now is. -->
+      <BlockCopy :content="drawnOption" :label="t('contentBlock.copyDiagramCode')" glyph="code" />
+      <PgIconButton :label="t('contentBlock.downloadImage')" :size="28" data-block-action="download" @click="downloadImage">
+        <BlockGlyph name="download" />
+      </PgIconButton>
+      <!-- Hidden while fullscreen, like the diagram's: a menu that opens on
+           the page is not painted then. -->
+      <DiagramPaletteMenu v-if="!fullscreen" />
+      <PgIconButton :label="t(fullscreen ? 'contentBlock.exitFullscreen' : 'contentBlock.fullscreen')" :size="28" data-block-action="fullscreen" @click="toggleFullscreen">
+        <BlockGlyph :name="fullscreen ? 'shrink' : 'expand'" />
+      </PgIconButton>
+    </template>
     <!-- The option was parsed as JSON and sanitized before reaching setOption. -->
-    <div v-if="!error" ref="canvas" class="canvas" />
-    <div v-else class="fallback">
-      <div class="note bad">ECharts: {{ error }}</div>
-      <CodeBlock :code="source" lang="json" :collapsed-height="240" />
-    </div>
-  </div>
+    <div ref="canvas" class="canvas" />
+    <CodeBlock v-if="repair.sourceOpen" class="original-source" :code="source" lang="json" :collapsed-height="240" />
+  </BlockFrame>
 </template>
 
 <style scoped lang="scss">
 .echarts-diagram {
-  position: relative;
-  margin: 0.7em 0;
   min-width: 0;
-
-  &.is-fullscreen {
-    position: fixed;
-    inset: 0;
-    z-index: 3000;
-    margin: 0;
-    display: flex;
-    flex-direction: column;
-    background: var(--el-bg-color);
-    padding: 44px 16px 16px;
-
-    .canvas {
-      flex: 1;
-      min-height: 0;
-      border: 0;
-    }
-  }
-
-  &:fullscreen {
-    background: var(--el-bg-color);
-    padding: 44px 16px 16px;
-  }
 }
 
-.bar {
-  position: absolute;
-  top: 8px;
-  right: 10px;
-  z-index: 1;
-  display: flex;
-  gap: 6px;
-}
-
-/* Against a white page a white button is invisible: these sit on the grey fill
-   ramp, one step darker on hover. */
-.act {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  border: 1px solid var(--el-border-color);
-  border-radius: 5px;
-  background: var(--el-fill-color-dark);
-  color: var(--el-text-color-regular);
-  font-size: 11px;
-  line-height: 1.6;
-  padding: 3px 9px;
-  cursor: pointer;
-
-  .el-icon {
-    font-size: 12px;
-  }
-
-  &:hover {
-    background: var(--el-fill-color-darker);
-    border-color: var(--el-border-color-dark);
-    color: var(--el-text-color-primary);
-  }
-
-  &:active {
-    background: var(--el-border-color-light);
-  }
-}
-
-/* echarts needs an explicit height to lay out against; the width follows the
-   column and the ResizeObserver relays it. */
+/* echarts lays out against an explicit height; the width follows the column
+   and the ResizeObserver relays it. */
 .canvas {
+  flex: none;
   height: 340px;
-  padding: 6px 10px;
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: 6px;
-  background: var(--el-bg-color);
-}
-
-.note {
-  margin-bottom: 6px;
-  font-size: 12px;
-  color: var(--el-text-color-secondary);
-
-  &.bad {
-    color: var(--el-color-danger);
-  }
-}
-
-:deep(.diagram-style-pop) {
-  padding: 6px !important;
-  border-radius: 12px !important;
-}
-
-.palette-list {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  max-height: 60vh;
-  overflow-y: auto;
-}
-
-.palette-item {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  width: 100%;
-  padding: 6px 8px;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
-  color: inherit;
-  text-align: left;
-  cursor: pointer;
-  transition: background var(--pg-transition);
-
-  &:hover {
-    background: var(--el-fill-color-light);
-  }
-
-  &.on {
-    background: var(--pg-accent-wash);
-  }
-}
-
-.chips {
-  flex: 0 0 auto;
-  display: inline-flex;
-  border-radius: 999px;
-  overflow: hidden;
-  box-shadow: inset 0 0 0 1px var(--el-border-color);
-
-  i {
-    display: block;
-    width: 8px;
-    height: 20px;
-  }
-}
-
-.palette-text {
-  flex: 1 1 auto;
   min-width: 0;
-  display: flex;
-  flex-direction: column;
+  padding: 16px;
 }
 
-.palette-name {
-  font-size: 12.5px;
-  font-weight: 550;
-  color: var(--el-text-color-primary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.echarts-diagram.is-fullscreen .canvas,
+.echarts-diagram:fullscreen .canvas {
+  flex: 1 1 auto;
+  height: auto;
+  min-height: 0;
 }
 
-.palette-origin {
-  font-size: 10px;
-  color: var(--el-text-color-secondary);
+/* What was written, under a chart drawn from a corrected option: part of
+   the frame, so the code block drops its own. */
+.original-source {
+  flex: none;
+  border: 0;
+  border-top: 1px solid var(--el-border-color-extra-light);
+  border-radius: 0;
+
+  :deep(.bar) {
+    display: none;
+  }
 }
 
-.tick {
-  flex: 0 0 auto;
-  font-size: 11px;
-  color: var(--el-color-primary);
+@media (max-width: 600px) {
+  .canvas {
+    height: 280px;
+    padding: 12px 8px;
+  }
 }
 </style>

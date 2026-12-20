@@ -6,6 +6,7 @@ package taskqueue
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 )
 
 const (
@@ -24,6 +25,10 @@ var (
 	ErrConflict = errors.New("taskqueue: conflicting content or execution revision")
 	ErrBusy     = errors.New("taskqueue: execution capacity unavailable")
 )
+
+// conflictBecause keeps errors.Is(err, ErrConflict) and says which rule
+// refused, so a caller that shows the error can tell the cases apart.
+func conflictBecause(why string) error { return fmt.Errorf("%w: %s", ErrConflict, why) }
 
 // Request is the immutable admission envelope. Payload is opaque JSON: its
 // original bytes are preserved, not re-encoded or interpreted by the queue.

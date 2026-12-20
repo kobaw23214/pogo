@@ -1,12 +1,19 @@
+import { bashDispatchStatus, shellJobActive } from "./shellTasks";
+import { receiptCounts, receiptDiff } from "./displayDiff";
+import { missingToolReasonOf } from "./missingTool";
 import type {
+  Author,
   BgTask,
   Block,
+  CallStats,
   InputLayout,
   CiteSource,
   IncomingArgs,
   Live,
+  LocalSend,
   MCPDetails,
   Message,
+  MessageOrigin,
   PendingGate,
   ReadFileDetails,
   ReadManyDetails,
@@ -24,8 +31,13 @@ import type {
 } from "@/api/types";
 import { collectSources, compareSourceLabels, numberCitations } from "@/agent/cite";
 import { gt } from "@/i18n";
+import { withoutCommandStatus, withoutStorageNote } from "@/agent/resultText";
+import { adoptSwapGate, linkServiceCalls, swapCall, WEB_SERVICE_SWAP } from "@/agent/webServiceSteps";
+import { adoptAskGate, askCall, WEB_SERVICE_REQUEST } from "@/agent/webServiceAsks";
 import { shortcutCallTool } from "@/agent/shortcutToolNames";
+import { roomEventsCounts } from "@/agent/rooms";
 import { normalizeMessageContent, normalizeMessages } from "@/api/messageContent";
+import { versionOf } from "@/components/web-services/versionLabel";
 
 // This module is deliberately free of Vue imports: it is a pure projection of
 // server state into what the view renders, so it can be unit tested without a
@@ -80,26 +92,46 @@ export interface TimelineCall {
    */
   corrects?: string;
   /**
-   * superseded marks a task-list write that a later one replaced.
+   * previousTodos is the list a task-list write replaced, for its row to say
+   * which items it changed (TodoResult).
    *
- * The todo tool holds no state: a task's current plan is whichever of its calls
- * wrote last, and earlier calls in that task are replaced snapshots.
-   * Rendering them all identically would put several contradictory checklists on
-   * one timeline, and someone scrolling up would read an old "1/3 done" as the
-   * present state. So the flag exists to let the card collapse the old ones —
-   * they stay visible, because how the plan changed is worth seeing, but they
-   * stop claiming to be the plan.
+   * The todo tool holds no state: a task's current plan is whichever of its
+   * calls wrote last, and the earlier ones are the snapshots it replaced. Each
+   * keeps the list its predecessor left, so an old row opens on what that
+   * update did rather than on a checklist that reads as the present state.
+   * Absent on a task's first write, and on the first after one that cleared
+   * the list — those start a plan rather than change one.
    */
-  superseded?: boolean;
+  previousTodos?: TodoItem[];
+  /**
+   * The Web service a web_service call is about, as this conversation knows
+   * it: its ID, and its name where a reply gave one (agent/webServiceSteps.ts).
+   */
+  service?: { id?: string; name?: string };
 }
 
 export interface UserItem {
+  diveTiming?: Message["dive_timing"];
   kind: "user";
   id: string;
   text: string;
   /** Send time, epoch ms. Absent on transcripts old enough to lack it. */
   ts?: number;
+  /** "person" when the host has said a person sent this (Message.origin): it
+   * is then their message whatever its text begins with — a notice or a task
+   * notification pasted back is drawn as what they said (isTaskNotice). */
+  origin?: MessageOrigin;
   steering?: boolean;
+  /** The page's "retry" after a failed run (walkthrough 13): drawn as one
+   * line, not as the person's bubble; the words went to the model as sent. */
+  retry?: boolean;
+  /** The turn's file changes were taken back (walkthrough 19), from the card
+   * under its answer or the changes panel; restorable while they can still be
+   * put back. Kept in the transcript, so a reload says the same. */
+  undone?: boolean;
+  restorable?: boolean;
+  turnChangeCount?: number;
+  turnChangePartial?: boolean;
   runId?: string;
   inboxId?: string;
   /** Attachment images in send order, workspace paths. */
@@ -111,6 +143,12 @@ export interface UserItem {
   /** Original user blocks for ordered input, retained across SSE and replay. */
   orderedContent?: Block[];
   inputLayout?: InputLayout;
+  /** Who wrote it, in a group conversation. */
+  author?: Author;
+  /** The room chat the Agent read alongside this request (group conversations). */
+  roomContext?: { count: number; omitted: number; images: number };
+  /** Sent from this page: drawn before the server had it (Message.local). */
+  local?: LocalSend;
 }
 
 /**
@@ -126,6 +164,10 @@ export interface NoticeItem {
   id: string;
   text: string;
   ts?: number;
+  /** "loop" when the host marked the message as the loop's own
+   * (Message.origin). Absent on a notice read by how its text begins, as
+   * every transcript from before the mark is (isLoopNoticeItem). */
+  origin?: MessageOrigin;
 }
 
 export interface TurnItem {
@@ -153,6 +195,8 @@ export interface TurnItem {
   ts?: number;
   /** Total thinking duration, ms, summed off the blocks that carry it. */
   thinkingMs?: number;
+  /** The model call behind this turn: first-token wait, total time, usage. */
+  call?: CallStats;
   answerReview?: AnswerReview;
   /**
    * Sources reached so far in this exchange, plus explicitly cited sources
@@ -173,9 +217,37 @@ export type TimelineItem = UserItem | NoticeItem | TurnItem;
 export const harnessNoticePrefix = "[pogo] ";
 
 /** isHarnessNotice reports whether a user-role text is the harness nudging
- * its own run rather than a person saying something. */
+ * its own run rather than a person saying something.
+ *
+ * It goes by the text alone. With the message in hand ask isLoopNotice: a
+ * person can send text that begins this way, and the message says whether
+ * one did. */
 export function isHarnessNotice(text: string): boolean {
   return text.startsWith(harnessNoticePrefix);
+}
+
+/**
+ * isLoopNotice reports whether a user-role message is the loop's own notice
+ * to the model rather than something a person said.
+ *
+ * The message's own word comes first (Message.origin, set by the host): what
+ * the loop wrote is a notice however it is worded — the correction after a
+ * broken tool call does not begin "[pogo] " — and what a person sent is theirs
+ * whatever it begins with, a notice pasted back with a question about it
+ * included. Only a message that says neither is read by its text: every
+ * transcript from before the mark, and what the host delivers unclassified.
+ * The server reads its transcripts the same way (session.IsLoopNotice).
+ */
+export function isLoopNotice(message: { origin?: MessageOrigin }, text: string): boolean {
+  if (message.origin === "loop") return true;
+  if (message.origin === "person") return false;
+  return isHarnessNotice(text);
+}
+
+/** isLoopNoticeItem is isLoopNotice for a notice already on the timeline:
+ * marked as the loop's, or read as one by how its text begins. */
+export function isLoopNoticeItem(notice: Pick<NoticeItem, "text" | "origin">): boolean {
+  return notice.origin === "loop" || isHarnessNotice(notice.text);
 }
 
 // taskNotificationMarker opens a background subagent's completion message. It
@@ -185,10 +257,22 @@ export function isHarnessNotice(text: string): boolean {
 // for re-queueing an undelivered one.
 export const taskNotificationMarker = "<task-notification>";
 
-/** isTaskNotification reports whether a user-role message is a background
- * completion notice rather than something the user typed. */
+/** isTaskNotification reports whether a user-role text is a background
+ * completion notice rather than something the user typed. By the text alone:
+ * for a message on the timeline ask isTaskNotice. */
 export function isTaskNotification(text: string): boolean {
   return text.startsWith(taskNotificationMarker);
+}
+
+/**
+ * isTaskNotice reports whether a user item is a notice the host delivered —
+ * a background command or task reaching its end, a late answer — rather than
+ * something a person sent. A person who pastes an envelope back to ask about
+ * it has sent a message: the item says so (UserItem.origin), and then its
+ * text is not read for the marker.
+ */
+export function isTaskNotice(user: Pick<UserItem, "text" | "origin">): boolean {
+  return user.origin !== "person" && isTaskNotification(user.text);
 }
 
 /**
@@ -211,7 +295,20 @@ export function taskNotificationBody(text: string): string {
  */
 export interface TaskNotice {
   id: string;
-  kind?: "shell";
+  /** shell: a background command; work: a run of a conversation the assistant
+   * handed work to (web/assistant_notices.go); service: something went wrong
+   * with a standing service and its Agent is asked to look into it
+   * (web/web_units_wake.go); absent: a background subagent. */
+  kind?: "shell" | "work" | "service";
+  /** service: which, what became of it, and when. */
+  service?: ServiceTrouble;
+  /** work: how the run ended. */
+  workStatus?: "done" | "blocked" | "needs_user";
+  /** work handed off by the account's own assistant (web/super_assistant_work.go):
+   *  the Agent that did it and the conversation it ran in. */
+  workAgent?: string;
+  workAgentId?: string;
+  workSession?: string;
   status?: ShellJobStatus;
   command?: string;
   workdir?: string;
@@ -231,11 +328,107 @@ export interface TaskNotice {
   turns?: number;
 }
 
+/** What became of a standing service, as the note its Agent is woken with says (web/web_units_wake.go). */
+export interface ServiceTrouble {
+  unit: string;
+  name: string;
+  /** gave-up, rolled-back, restore-interrupted, not-used, or one this page has no words for. */
+  event: string;
+  /** The version it is about, by what it is called (components/web-services/versionLabel.ts). */
+  version?: string;
+  /** The version that runs instead, or still. */
+  running?: string;
+  at?: string;
+  build?: string;
+  reason?: { code: string; message: string; details?: { memory_mib?: number; restarts?: number } };
+  /** Its owner asked the Agent to look into it, from the service's page. */
+  byOwner?: boolean;
+  /** Its owner had the conversation open: what needs them is asked on a card. */
+  present?: boolean;
+}
+
 function noticeString(value: string): string | null {
   try {
     const decoded: unknown = JSON.parse(value);
     return typeof decoded === "string" ? decoded : null;
   } catch { return null; }
+}
+
+/** A work item's notice to the assistant (web/assistant.go
+ * workNotificationText): the item, how its run ended, and its title and last
+ * answer as single-line JSON strings. The preamble is addressed to the model
+ * and never shown. */
+function parseWorkTaskNotification(body: string): TaskNotice | null {
+  // wN: assistant mode's items; sN: the account assistant's, which also name
+  // the Agent and the conversation.
+  const item = body.match(/^Work item: ([ws]\d{1,6})$/m);
+  const status = body.match(/^Status: (done|blocked|needs_user)$/m);
+  if (!item || !status) return null;
+  const titleField = body.match(/^Title: (.*)$/m), summaryField = body.match(/^Summary: (.*)$/m);
+  const title = titleField ? noticeString(titleField[1]) : null;
+  const summary = summaryField ? noticeString(summaryField[1]) : null;
+  const workStatus = status[1] as "done" | "blocked" | "needs_user";
+  const agentField = body.match(/^Agent: (.*)$/m);
+  const agentName = agentField ? noticeString(agentField[1]) : null;
+  const agentId = body.match(/^Agent id: ([A-Za-z0-9_-]{1,64})$/m)?.[1];
+  const session = body.match(/^Conversation: ([A-Za-z0-9_-]{1,160})$/m)?.[1];
+  return { id: item[1], kind: "work", workStatus, brief: title || item[1], failed: workStatus === "blocked", ...(summary ? { result: summary } : {}),
+    ...(agentName ? { workAgent: agentName } : {}), ...(agentId && session ? { workAgentId: agentId, workSession: session } : {}) };
+}
+
+/** A service's note (web/web_units_wake.go webUnitWakeText): its fields one a
+ * line, the free ones as JSON strings. What is for the model is not read. */
+/** The numbers a service note gives with its reason, as they are known; nothing else of it. */
+function noticeNumbers(raw: string | undefined): { memory_mib?: number; restarts?: number } | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const out: { memory_mib?: number; restarts?: number } = {};
+    for (const name of ["memory_mib", "restarts"] as const) {
+      const value = parsed[name];
+      if (typeof value === "number" && Number.isFinite(value) && value >= 0) out[name] = value;
+    }
+    return Object.keys(out).length ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseServiceTaskNotification(body: string): TaskNotice | null {
+  const unit = body.match(/^Web service: (\S{1,160})$/m)?.[1];
+  const event = body.match(/^Event: ([a-z-]{1,40})$/m)?.[1];
+  const nameField = body.match(/^Name: (.*)$/m);
+  const name = nameField ? noticeString(nameField[1]) : null;
+  if (!unit || !event || name === null) return null;
+  // A version by what it is called; a note from before versions had labels gives its number.
+  const version = (field: string) => { const found = body.match(new RegExp(`^${field}: (v\\d{1,9}\\.\\d{1,9}\\.\\d{1,9}(?:-rc\\.\\d{1,9})?|\\d{1,9})$`, "m")); return found ? versionOf(found[1].startsWith("v") ? found[1] : Number(found[1])) : ""; };
+  const at = body.match(/^At: (\d{4}-\d{2}-\d{2}T[0-9:.]+Z)$/m)?.[1];
+  const build = body.match(/^Build: (\S{1,160})$/m)?.[1];
+  const reasonField = body.match(/^Reason: (.*)$/m);
+  const reasonText = reasonField ? noticeString(reasonField[1]) : null;
+  const service: ServiceTrouble = { unit, name, event };
+  const about = version("Version"), running = version("Running");
+  if (about) service.version = about;
+  if (running) service.running = running;
+  if (at) service.at = at;
+  if (build) service.build = build;
+  if (reasonText) {
+    const cut = reasonText.indexOf(": ");
+    service.reason = cut > 0 ? { code: reasonText.slice(0, cut), message: reasonText.slice(cut + 2) } : { code: reasonText, message: "" };
+    // The numbers the reason is shown with: the memory it may use, how often it was started again.
+    const details = noticeNumbers(body.match(/^Details: (\{.*\})$/m)?.[1]);
+    if (details) service.reason.details = details;
+  }
+  if (/^Asked by: owner$/m.test(body)) service.byOwner = true;
+  if (/^Owner present: yes$/m.test(body)) service.present = true;
+  return { id: unit, kind: "service", brief: name || unit, failed: true, service };
+}
+
+/** The envelopes of one message: the host delivers several notices that
+ * arrive together in one message. A message that holds none whole is one. */
+export function taskNotificationEnvelopes(text: string): string[] {
+  const envelopes = text.match(/^<task-notification>[\s\S]*?^<\/task-notification>/gm);
+  return envelopes?.length ? envelopes : [text];
 }
 
 /** Shell fields are single-line JSON strings written by the host. Output is
@@ -278,6 +471,10 @@ export function parseTaskNotification(text: string): TaskNotice | null {
   const body = taskNotificationBody(text);
   const shell = parseShellTaskNotification(body);
   if (shell) return shell;
+  const work = parseWorkTaskNotification(body);
+  if (work) return work;
+  const service = parseServiceTaskNotification(body);
+  if (service) return service;
   const task = body.match(/^Task: (\S+?)(?: \(mode "([^"]*)"\))? — ([^\n]*)$/m);
   if (!task) return null;
   const out: TaskNotice = { id: task[1], mode: task[2] || undefined, brief: task[3], failed: false };
@@ -371,6 +568,24 @@ export function transcriptAction(messages: Message[], results: Record<string, To
 }
 
 /**
+ * The result as the reader sees it: without the host's note to the model, and
+ * without the status line a failed command ends with when the step's row says
+ * the same (its exit code, that it timed out). Cached per result, so an
+ * unchanged one keeps its identity between rebuilds.
+ */
+const readableResults = new WeakMap<ToolResult, ToolResult>();
+function readable(result: ToolResult | undefined): ToolResult | undefined {
+  if (!result || typeof result.text !== "string") return result;
+  const kept = readableResults.get(result);
+  if (kept) return kept;
+  const noted = withoutStorageNote(result.text);
+  const text = result.is_error && isBashDetails(result.details) ? withoutCommandStatus(noted, result.details) : noted;
+  const out = text === result.text ? result : { ...result, text };
+  readableResults.set(result, out);
+  return out;
+}
+
+/**
  * buildTimeline projects the server state into a flat list of exchanges.
  *
  * pogo's shape is a flat sequence of turns — one LLM call plus the tools it
@@ -390,7 +605,9 @@ export function buildTimeline(
   const items: TimelineItem[] = [];
   const taskNotices = new Map<string, TaskNotice>();
   for (const message of messages) {
-    if (message.role !== "user") continue;
+    // An envelope a person pasted reports on nothing: only the host's own
+    // deliveries settle a background task's card.
+    if (message.role !== "user" || message.origin === "person") continue;
     const text = message.content.filter((block): block is Extract<Block, { type: "text" }> => block.type === "text").map(block => block.text).join("");
     // Several background completions can be delivered in one parent wake.
     for (const envelope of text.match(/^<task-notification>[\s\S]*?^<\/task-notification>/gm) ?? []) {
@@ -418,27 +635,38 @@ export function buildTimeline(
 
   for (const m of messages) {
     if (m.role === "user") {
-      const text = m.content
+      // A group conversation's request opens with the room chat the Agent was
+      // handed. That is context, not the member's words: the bubble, copy and
+      // edit all leave it out, and a note under the bubble says it was there.
+      // Images members shared ride along the same way and are counted there.
+      const fromRoom = (b: (typeof m.content)[number]) => (b.type === "text" || b.type === "image") && !!b.input_room_events;
+      const roomBlock = m.content.find((b): b is Extract<typeof b, { type: "text" }> => b.type === "text" && !!b.input_room_events);
+      const content = m.content.some(fromRoom) ? m.content.filter((b) => !fromRoom(b)) : m.content;
+      const roomCounts = roomBlock ? roomEventsCounts(roomBlock.text) : null;
+      const roomContext = roomCounts ? { ...roomCounts, images: m.content.filter((b) => b.type === "image" && fromRoom(b)).length } : null;
+      const text = content
         .filter((b): b is Extract<typeof b, { type: "text" }> => b.type === "text")
         .map((b) => b.text)
         .join("");
       // A harness nudge is not an exchange boundary: the run it landed in is
       // still the same run, and counting from 第 1 轮 again after a soft-cap
-      // checkpoint read as a restart that never happened.
-      if (isHarnessNotice(text)) {
-        items.push({ kind: "notice", id: m.id, text, ts: m.ts });
+      // checkpoint read as a restart that never happened. Whose the message
+      // is comes from the message where it says (isLoopNotice), so a person's
+      // own words are never folded away as a nudge.
+      if (isLoopNotice(m, text)) {
+        items.push({ kind: "notice", id: m.id, text, ts: m.ts, ...(m.origin === "loop" ? { origin: m.origin } : {}) });
         continue;
       }
-      const images = m.content
+      const images = content
         .filter((b): b is Extract<typeof b, { type: "image" }> => b.type === "image")
         .map((b) => b.image_ref);
       const imageAlts: Record<string, string> = {};
-      for (const b of m.content) {
+      for (const b of content) {
         // The vision helper's description travels as the block's alt: patched
         // live by image_describe_end, persisted in the transcript after.
         if (b.type === "image" && b.image_alt) imageAlts[b.image_ref] = b.image_alt;
       }
-      const files = m.content
+      const files = content
         .filter((b): b is Extract<typeof b, { type: "file" }> => b.type === "file")
         .map((b) => ({ path: b.file_path, name: b.file_name ?? b.file_path }));
       items.push({
@@ -446,14 +674,25 @@ export function buildTimeline(
         id: m.id,
         text,
         ts: m.ts,
-        ...(m.input_layout || m.content.some(block => block.type === "text" && (block.input_shortcut || block.input_office || block.input_mcp))
-          ? { orderedContent: m.content, inputLayout: m.input_layout || "top" } : {}),
+        ...(m.origin === "person" ? { origin: m.origin } : {}),
+        ...(m.input_layout || content.some(block => block.type === "text" && (block.input_shortcut || block.input_office || block.input_mcp)
+          || (block.type === "file" || block.type === "image") && block.attachment_id)
+          ? { orderedContent: content, inputLayout: m.input_layout || "top" } : {}),
         ...(m.steering ? { steering: true } : {}),
+        ...(m.retry ? { retry: true } : {}),
+        ...(m.turn_change_partial ? { turnChangePartial: true } : {}),
+        ...(m.dive_timing ? { diveTiming: m.dive_timing } : {}),
+        ...(m.turn_change_count !== undefined ? { turnChangeCount: m.turn_change_count } : {}),
+        ...(m.undone ? { undone: true } : {}),
+        ...(m.undone && m.restorable ? { restorable: true } : {}),
         ...(m.run_id ? { runId: m.run_id } : {}),
         ...(m.inbox_id ? { inboxId: m.inbox_id } : {}),
         ...(images.length ? { images } : {}),
         ...(Object.keys(imageAlts).length ? { imageAlts } : {}),
         ...(files.length ? { files } : {}),
+        ...(m.author ? { author: m.author } : {}),
+        ...(roomContext ? { roomContext } : {}),
+        ...(m.local ? { local: m.local } : {}),
       });
       if (!m.steering) {
         turnIndex = 0;
@@ -473,7 +712,7 @@ export function buildTimeline(
         thinkingMs += b.duration_ms ?? 0;
       } else if (b.type === "text") text.push(b.text);
       else if (b.type === "tool_use") {
-        const result = results[b.id];
+        const result = readable(results[b.id]);
         const pending = live.pending_tools.find((t) => t.call_id === b.id);
         // A backgrounded dispatch settles its own call immediately — the ack is
         // the result — so the running state and the process frames come from the
@@ -518,6 +757,7 @@ export function buildTimeline(
       streaming: false,
       ts: m.ts,
       thinkingMs: thinkingMs > 0 ? thinkingMs : undefined,
+      ...(m.call ? { call: m.call } : {}),
       ...(m.answer_review ? { answerReview: m.answer_review } : {}),
       sources: sourcesFor(answerText),
     });
@@ -540,6 +780,7 @@ export function buildTimeline(
     });
   }
 
+  linkServiceCalls(items);
   adoptOrphanGates(items, live, turnIndex);
   if (answerReview?.message_id) {
     const target = items.find(item => item.kind === "turn" && item.id === answerReview.message_id);
@@ -557,11 +798,16 @@ export function buildTimeline(
   for (const item of items) {
     if (item.kind !== "turn") continue;
     for (const call of item.calls) {
-      const result = call.result, details = result?.details;
+      let result = call.result;
+      const details = result?.details;
       if (call.name !== "bash" || !result || !isBashDetails(details) || !details.background || !details.task_id) continue;
+      const dispatch = bashDispatchStatus(details);
+      if (dispatch && result.source?.type === "command_exec" && !result.source.command_status) {
+        result = { ...result, source: { ...result.source, command_status: dispatch } };
+      }
       const task = shellTasks[details.task_id];
       const notice = taskNotices.get(details.task_id);
-      if (!task || task.status === "running" && notice?.kind === "shell") {
+      if (!task || shellJobActive(task.status) && notice?.kind === "shell") {
         if (notice?.kind === "shell" && notice.status) {
           call.result = { ...result, text: notice.result ?? notice.error ?? "", is_error: notice.failed,
             details: { ...details, status: notice.status, exit_code: notice.exitCode, duration_ms: undefined } };
@@ -574,8 +820,8 @@ export function buildTimeline(
       }
       call.result = {
         ...result,
-        text: task.output_tail || (task.status === "running" ? result.text : task.error || ""),
-        is_error: task.status !== "running" && task.status !== "completed",
+        text: task.output_tail || (shellJobActive(task.status) ? result.text : task.error || ""),
+        is_error: !shellJobActive(task.status) && task.status !== "completed",
         details: { ...details, status: task.status, exit_code: task.exit_code,
           duration_ms: task.ended_at ? Math.max(0, task.ended_at - task.started_at) : details.duration_ms,
           truncated: task.output_truncated },
@@ -583,7 +829,7 @@ export function buildTimeline(
     }
   }
   linkCorrections(items);
-  markSupersededTodos(items);
+  linkPreviousTodos(items);
   return items;
 }
 
@@ -606,8 +852,20 @@ function adoptOrphanGates(items: TimelineItem[], live: Live, turnIndex: number):
   const orphans = live.pending_gates.filter((g) => !known.has(g.call_id));
   if (orphans.length === 0) return;
 
+  const calls = items.flatMap(item => item.kind === "turn" ? item.calls : []);
   const host = hostForLive(items, live, turnIndex);
   for (const gate of orphans) {
+    // Whether to put a proposed version into use is asked by the call that
+    // proposed it, and the card has no call ID: it goes on that call's row.
+    if (gate.tool === WEB_SERVICE_SWAP) {
+      if (!adoptSwapGate(calls, gate)) host.calls.push(swapCall(gate));
+      continue;
+    }
+    // So is what an Agent asks its owner to do to a service.
+    if (gate.tool === WEB_SERVICE_REQUEST) {
+      if (!adoptAskGate(calls, gate)) host.calls.push(askCall(gate));
+      continue;
+    }
     host.calls.push({
       callId: gate.call_id,
       name: gate.tool,
@@ -680,34 +938,30 @@ function linkCorrections(items: TimelineItem[]): void {
 }
 
 /**
- * markSupersededTodos flags every task-list write except the last valid settled
- * one within each user task. A later question never supersedes an old task.
+ * linkPreviousTodos gives every settled task-list write the list it replaced
+ * (TimelineCall.previousTodos), so its row can say what the update changed.
  *
  * A second pass rather than a check inside the projection, for the same reason
- * linkCorrections is one: "is this the newest" is a fact about the whole timeline,
- * and a loop building items one at a time cannot know it until it has finished.
+ * linkCorrections is one: which write came before is a fact about the whole
+ * timeline, and a loop building items one at a time sees it only at the end.
  *
- * Only settled, successful writes count as the current plan. A rejected call
- * changed nothing — a list with two items in_progress never became the state — so
- * it must not demote the good list before it. A still-running one has not written
- * anything yet either, and letting it demote its predecessor would blank the plan
- * for as long as the call is in flight.
+ * A new question starts a new plan; steering continues the one in flight, and
+ * notices (soft-cap nudges among them) are not questions at all. Only settled,
+ * successful writes count: a rejected one changed nothing — a list with two
+ * items in_progress never became the state — and one with no result, still in
+ * flight or orphaned by a dead process, has not written anything yet. A
+ * cleared list leaves nothing to compare with: the write after it starts over.
  */
-function markSupersededTodos(items: TimelineItem[]): void {
-  let newest: TimelineCall | undefined;
+function linkPreviousTodos(items: TimelineItem[]): void {
+  let previous: TodoItem[] | undefined;
   for (const item of items) {
-    // A new question owns a new plan. Steering continues the task already in
-    // flight; notices (including soft-cap nudges) are not questions at all.
-    if (item.kind === "user" && !item.steering) newest = undefined;
+    if (item.kind === "user" && !item.steering) previous = undefined;
     if (item.kind !== "turn") continue;
     for (const call of item.calls) {
-      if (call.name !== "todo") continue;
-      // No result means nothing was written, which covers both a call still in
-      // flight and one orphaned by a dead process — a `running` clause would be
-      // unreachable here, since the result only arrives at tool_end.
-      if (!call.result || call.result.is_error || !isTodoDetails(call.result.details)) continue;
-      if (newest) newest.superseded = true;
-      newest = call;
+      if (call.name !== "todo" || !call.result || call.result.is_error || !isTodoDetails(call.result.details)) continue;
+      call.previousTodos = previous;
+      const todos = call.result.details.todos ?? [];
+      previous = todos.length ? todos : undefined;
     }
   }
 }
@@ -717,6 +971,7 @@ export function targetOf(name: ToolName, args: unknown): string {
   const shortcutName = shortcutCallTool(name, args);
   if (shortcutName !== name) return `${name}:${shortcutName}:${targetOf(shortcutName, args)}`;
   const a = (args ?? {}) as Record<string, unknown>;
+  if (name === "read" && typeof a.attachment_id === "string" && a.attachment_id) return a.attachment_id;
   if (name === "bash") return String(a.command ?? "");
   if (name === "browser" && a.action === "open_pages") {
     return JSON.stringify([a.action, Array.isArray(a.urls) ? a.urls.filter(url => typeof url === "string").slice(0, 8) : []]);
@@ -731,6 +986,7 @@ export function targetOf(name: ToolName, args: unknown): string {
   if (name.startsWith("agent_workflow_")) return JSON.stringify([a.workflow_id || "", a.run_id || "", a.action || "", a.expected_revision || "", a.request_id || ""]);
   if (name === "background_task") return JSON.stringify([a.source || "", a.action || "", a.task_id || a.script_path || a.title || ""]);
   if (name === "watch_test") return String(a.watch_id || a.script_path || "");
+  if (name === "memory_search") return typeof a.query === "string" ? a.query.trim() : "";
   if (name === "skill_search") return String(a.query || "");
   if (name === "skill_read") return `${String(a.skill || "")}:${String(a.path || "SKILL.md")}`;
   if (name === "skill_save") return String(a.skill_id || a.request_id || "");
@@ -756,10 +1012,22 @@ function shortArgValue(v: unknown): string {
 
 /** summarizeArgs is the one-line label next to a tool call. */
 export function summarizeArgs(name: ToolName, args: unknown): string {
+  if (name === "computer") return ""; // Raw typed text and node labels stay off the timeline.
   const shortcutName = shortcutCallTool(name, args);
   if (shortcutName !== name) return summarizeArgs(shortcutName, args);
   const a = (args ?? {}) as Record<string, unknown>;
   if (name === "bash") return String(a.command ?? "");
+  if (name === "memory_search") {
+    const query = targetOf(name, args);
+    return query && typeof a.limit === "number" && Number.isSafeInteger(a.limit) && a.limit > 0
+      ? `${query} · ${gt("toolCall.memorySearchLimit", { n: a.limit })}` : query;
+  }
+  if (name === "shell_describe") {
+    for (const value of [a.query, a.name]) {
+      if (typeof value === "string" && value.trim()) return value.trim();
+    }
+    return gt("toolCall.shellOverview");
+  }
   if (name === "analyze_image") return String(a.image || "latest");
   if (name === "browser" && (a.action === "open_pages" || a.action === "observe_pages")) {
     const items = a.action === "open_pages" ? a.urls : a.pages;
@@ -820,7 +1088,7 @@ export function summarizeArgs(name: ToolName, args: unknown): string {
       .map(([k, v]) => `${k}: ${shortArgValue(v)}`)
       .join(", ");
   }
-  const path = String(a.path ?? "");
+  const path = String(a.path ?? (name === "read" && typeof a.attachment_id === "string" ? a.attachment_id : ""));
   // ls defaults to the working directory, and a bare label reads as a missing
   // argument rather than as that default.
   if (name === "ls") return path || ".";
@@ -869,13 +1137,10 @@ export interface DiffPayload {
  * produce one, and write only when it overwrote an existing file.
  */
 export function diffOf(details: ToolDetails | undefined): DiffPayload | null {
-  if (!details || !("diff" in details) || !details.diff) return null;
-  return {
-    diff: details.diff,
-    added: details.added ?? 0,
-    removed: details.removed ?? 0,
-    path: details.path,
-  };
+  if (!isEditDetails(details) && !isWriteDetails(details)) return null;
+  const diff = receiptDiff(details);
+  if (!diff) return null;
+  return { diff, path: details.path, ...(receiptCounts(details) ?? { added: 0, removed: 0 }) };
 }
 
 export function isBashDetails(d: ToolDetails | undefined): d is Extract<ToolDetails, { command: string }> {
@@ -906,6 +1171,8 @@ export interface SubagentStep {
   label: string;
   detail?: string;
   bad?: boolean;
+  /** Tool rows: a call to a tool the child's conversation does not have, skipped rather than failed (missingTool.ts). */
+  skipped?: boolean;
   /** Present on tool rows, so a result attaches to the call it belongs to. */
   callId?: string;
   done?: boolean;
@@ -942,32 +1209,82 @@ export function childSessionId(path: string | undefined): string | undefined {
   return id || undefined;
 }
 
-/**
- * subagentLiveness maps each delegation's child session id to whether it is
- * still running, read off the parent's own timeline: a synchronous call
- * between tool_start and tool_end, or a background task whose status says so.
- * The dock drives its subagent tabs' polling and status dots off this map —
- * the tab strip must not ask each sheet to guess.
- */
-export function subagentLiveness(items: TimelineItem[]): Record<string, boolean> {
-  const out: Record<string, boolean> = {};
+export interface SubagentSession {
+  running: boolean;
+  frames?: SubagentFrame[];
+  agentId?: string;
+}
+
+/** Both the dock and the assistant peek follow the child's own dispatch on
+ * the parent stream, including when a background task outlives its parent run. */
+export function subagentSessions(items: TimelineItem[]): Record<string, SubagentSession> {
+  const out: Record<string, SubagentSession> = Object.create(null);
   for (const item of items) {
     if (item.kind !== "turn") continue;
     for (const call of item.calls) {
       if (call.name !== "subagent") continue;
-      const details = call.result?.details;
-      const id =
-        childSessionId(call.bgTask?.details?.session) ??
-        childSessionId(isSubagentDetails(details) ? details.session : undefined) ??
-        childSessionId((call.bgTask?.frames ?? call.liveFrames ?? []).find((f) => f.session)?.session);
+      const details = call.bgTask?.details ?? (isSubagentDetails(call.result?.details) ? call.result.details : undefined);
+      const frames = call.bgTask?.frames ?? call.liveFrames;
+      const header = frames?.find(frame => frame.type === "session");
+      const id = childSessionId(details?.session) ?? childSessionId(header?.session);
       if (!id) continue;
       const running = call.bgTask ? call.bgTask.status === "running" : call.running;
-      // An id could in principle recur (same transcript referenced twice); any
-      // live sighting wins over a settled one.
-      out[id] = (out[id] ?? false) || running;
+      // A retained child can be continued. Prefer the active dispatch.
+      if (running || !out[id]?.running) out[id] = { running, frames, agentId: details?.agent_id ?? header?.agent_id };
     }
   }
   return out;
+}
+
+/** Pair recent activity with already recorded calls. Show any newer calls
+ * and text immediately, then let the complete transcript replace them. */
+export function withSubagentProgress(history: TimelineItem[], frames?: SubagentFrame[]): TimelineItem[] {
+  if (!frames?.length) return history;
+  // Keep repeated call IDs in their own turns. Match in chronological order
+  // and leave settled results untouched.
+  const recorded = new Map<string, TimelineCall[]>();
+  for (const item of history) {
+    if (item.kind !== "turn") continue;
+    for (const call of item.calls) {
+      const queue = recorded.get(call.callId) ?? [];
+      queue.push(call);
+      recorded.set(call.callId, queue);
+    }
+  }
+  const updates = new Map<TimelineCall, TimelineCall>();
+  const turns = new Map<number, TurnItem>();
+  function newTurn(index: number) {
+    let turn = turns.get(index);
+    if (!turn) {
+      turn = { kind: "turn", id: `subagent-live-${index}`, index, thinking: "", text: "", streaming: false, calls: [] };
+      turns.set(index, turn);
+    }
+    return turn;
+  }
+  let index = 1;
+  for (const step of subagentSteps(frames)) {
+    if (step.turn) index = step.turn;
+    if (step.kind !== "tool" || !step.callId) continue;
+    const known = recorded.get(step.callId)?.shift();
+    if (known?.result) continue;
+    const name = known?.name ?? step.name ?? "tool";
+    const call: TimelineCall = {
+      callId: step.callId, name, args: step.args, ...known, running: !step.done, orphaned: false,
+      result: step.done ? { call_id: step.callId, name, text: step.text ?? "", details: step.details, is_error: step.bad || step.skipped } : undefined,
+    };
+    if (known) updates.set(known, call);
+    else newTurn(index).calls.push(call);
+  }
+  // These are coalesced excerpts. A tool or turn boundary retires the tail.
+  const last = frames[frames.length - 1];
+  if ((last.type === "thinking" || last.type === "token") && last.text) {
+    const turn = newTurn(index);
+    turn.streaming = true;
+    turn[last.type === "thinking" ? "thinking" : "text"] = last.text;
+  }
+  const out = history.map(item => item.kind === "turn" && item.calls.some(call => updates.has(call))
+    ? { ...item, calls: item.calls.map(call => updates.get(call) ?? call) } : item);
+  return [...out, ...turns.values()];
 }
 
 /**
@@ -1020,7 +1337,11 @@ export function subagentSteps(frames: SubagentFrame[] | undefined): SubagentStep
             ...(knownTurn !== undefined ? { turn: knownTurn } : {}), ...(identity ? { identity } : {}) }),
           out[out.length - 1]);
         target.done = true;
-        target.bad = f.is_error === true || isBashDetails(f.details) && typeof f.details.exit_code === "number" && f.details.exit_code !== 0;
+        // A tool the child's conversation does not have (an explore child calling
+        // bash, say) was skipped: not a failure of the delegated work.
+        const skipped = !!missingToolReasonOf(f.name ?? target.name ?? "", { is_error: f.is_error === true, text: f.text, details: f.details });
+        if (skipped) target.skipped = true;
+        target.bad = !skipped && (f.is_error === true || isBashDetails(f.details) && typeof f.details.exit_code === "number" && f.details.exit_code !== 0);
         target.detail = target.bad ? gt("timeline.failed") : undefined;
         // The output and details ride the same frame kinds the parent renders
         // its own results from, so an expanded row shows what the call produced.
@@ -1402,9 +1723,7 @@ export function isEditDetails(d: ToolDetails | undefined): d is Extract<ToolDeta
   return !!d && "edits" in d;
 }
 
-export function formatDuration(ms: number): string {
-  if (ms < 1000) return `${ms}ms`;
-  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
-  const m = Math.floor(ms / 60_000);
-  return `${m}m${Math.round((ms % 60_000) / 1000)}s`;
-}
+// How long something took is written in one place (agent/timeText.ts): whole
+// units, nothing under a second. Re-exported here for the callers that already
+// import it with the rest of the timeline.
+export { formatDuration } from "./timeText";

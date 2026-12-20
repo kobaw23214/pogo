@@ -85,7 +85,7 @@ const missed = computed(() => props.details.matches === 0);
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
-  font-size: 11px;
+  font-size: var(--pg-font-note);
   color: var(--el-text-color-secondary);
   margin-bottom: 4px;
 }
@@ -95,11 +95,11 @@ const missed = computed(() => props.details.matches === 0);
 }
 
 .warn {
-  color: var(--el-color-warning);
+  color: var(--pg-warning-text);
 }
 
 .miss {
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--el-text-color-secondary);
   background: var(--el-fill-color-lighter);
   border-radius: 4px;
@@ -118,7 +118,7 @@ const missed = computed(() => props.details.matches === 0);
   background: var(--el-fill-color-lighter);
   border-radius: 4px;
   font-family: ui-monospace, monospace;
-  font-size: 12px;
+  font-size: 0.75rem;
   line-height: 1.6;
 }
 
@@ -136,7 +136,7 @@ const missed = computed(() => props.details.matches === 0);
 }
 
 .path {
-  color: var(--el-color-primary);
+  color: var(--pg-accent-text);
 }
 
 .lineno {
@@ -153,9 +153,9 @@ const missed = computed(() => props.details.matches === 0);
   margin-top: 6px;
   border: 1px solid var(--el-border-color);
   background: transparent;
-  color: var(--el-color-primary);
+  color: var(--pg-accent-text);
   border-radius: 4px;
-  font-size: 11px;
+  font-size: var(--pg-font-note);
   padding: 3px 8px;
   cursor: pointer;
 }

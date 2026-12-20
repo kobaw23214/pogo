@@ -23,5 +23,5 @@ const rows = computed(() => props.diagnostics.map(diagnostic => hostWorkflowDiag
 </template>
 
 <style scoped>
-.workflow-diagnostics{margin:12px 0;padding-left:20px;overflow-wrap:anywhere}.workflow-diagnostics li{margin:10px 0;line-height:1.6}.workflow-diagnostics strong{font-weight:600}.workflow-diagnostics p{margin:4px 0}.workflow-diagnostics small,.workflow-diagnostics summary{color:var(--el-text-color-secondary);font-size:12px}.workflow-diagnostics code{white-space:normal}.workflow-diagnostics details{margin-top:4px}.workflow-diagnostics summary{cursor:pointer}.workflow-diagnostics pre{font:inherit;font-size:12px;white-space:pre-wrap;margin:5px 0;color:var(--el-text-color-secondary)}
+.workflow-diagnostics{margin:12px 0;padding-left:20px;overflow-wrap:anywhere}.workflow-diagnostics li{margin:10px 0;line-height:1.6}.workflow-diagnostics strong{font-weight:600}.workflow-diagnostics p{margin:4px 0}.workflow-diagnostics small,.workflow-diagnostics summary{color:var(--el-text-color-secondary);font-size:0.75rem}.workflow-diagnostics code{white-space:normal}.workflow-diagnostics details{margin-top:4px}.workflow-diagnostics summary{cursor:pointer}.workflow-diagnostics pre{font:inherit;font-size:0.75rem;white-space:pre-wrap;margin:5px 0;color:var(--el-text-color-secondary)}
 </style>

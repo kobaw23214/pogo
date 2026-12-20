@@ -51,6 +51,37 @@ admin volume belongs only to the gateway and Pogo Manager, and must be hidden
 from ordinary command/Skill execution. Do not mount it into runtime containers
 or browser workers. A separate Web Runner, not this command, controls Docker.
 
+`-website-pool` is the private IPv4 network, for example `10.213.0.0/16`, from
+which the runner cuts the networks of websites that may open connections. Such a
+network holds one website and this gateway, so this gateway is all the website
+could reach, with the main site behind it. With the option set, both public
+listeners (`-listen` and `-preview-listen`) reset a connection from inside the
+pool as soon as it is accepted: nothing is read from it, no byte is sent to it
+and it uses no connection slot. Connections the gateway itself opens to a
+website, for health checks and forwarding, are unaffected. Refusals are logged
+to stderr as addresses and a count, at most one line a minute. Empty, the
+default, changes nothing.
+
+The value must be a single network in canonical form (`10.213.0.0/16`, not
+`10.213.0.1/16`) inside 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16, and the same
+as the runner's. Anyone whose address is inside it is disconnected, so it must
+not overlap a network from which people, the Pogo host or browser workers reach
+this gateway. The gateway refuses a pool that covers a literal address in its own
+configuration; it cannot see an overlap with a client's network. Peers are
+recognized by their IPv4 address, so a website network must not carry IPv6: over
+it a website would reach this gateway, and the host, from outside the pool.
+
+A record with `runtime.network` set to `loopback` is only routed when its upstream
+is inside the pool; any other value that is not empty is refused, and so is
+`loopback` without a pool (`INVALID_ROUTE`). Records without the field are treated
+as before.
+
+Stop every website on that layout before changing or removing the option, and
+before going back to a gateway that does not have it (an older binary exits on
+the unknown flag). The runner reattaches a recreated gateway to the networks of
+running websites, and without the pool nothing would keep them from the main
+site.
+
 `-state-path` defaults to `gateway-state.json` beside the admin socket. Its
 parent must be an owned 0700 directory; the private state file is mode 0600.
 Persist it across gateway replacement, on a volume available only to the
@@ -68,6 +99,16 @@ Main HTTP and raw TURN remain independent of that control lease. After a gateway
 restart or management replacement, the Manager must Preflight and republish its
 verified route snapshot. Old generation/revision events cannot reactivate a
 revoked generation.
+
+NewAdminClient also implements webservice.CapabilityGateway. The `capabilities`
+action reports the website pool and whether this process refuses its peers,
+which is true only once the pool guards a listener. Only the current management
+session is answered, and asking changes nothing: it neither takes control nor
+keeps it alive. A gateway that predates the action replies `INVALID_REQUEST`
+("unknown control action"), equally without effect. Any other error, such as
+`GATEWAY_UNAVAILABLE` or `CONTROL_SUPERSEDED`, says nothing about what the gateway
+supports; ask again after the next Preflight, as the gateway behind the socket
+may have been replaced.
 
 Current Manager records carry a durable `LeaseID`. The gateway derives their
 192-bit URL token from its persisted signing key, owner/session/service lease

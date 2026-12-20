@@ -1,7 +1,8 @@
 import { normalizeMessageContent, normalizeMessages } from "@/api/messageContent";
 import { emptyLive, type AgentEvent, type BgTask, type Snapshot } from "@/api/types";
+import { appendSubagentFrame } from "./subagentFrames";
 
-const outputLimit = 32 * 1024, frameLimit = 400;
+const outputLimit = 32 * 1024;
 const tail = (value: string, limit: number) => value.length > limit ? value.slice(-limit) : value;
 
 /** View-only metadata; older shared sessions do not retain per-node readings. */
@@ -19,12 +20,23 @@ export function reduceTaskSessionEvent(previous: Snapshot | null, event: AgentEv
   if (!previous || event.seq && event.seq <= previous.seq) return previous;
   const next = { ...previous, seq: event.seq || previous.seq, live: { ...previous.live }, run: { ...previous.run } };
   const live = next.live;
+  if (event.context_prompt) {
+    next.context_prompt = event.context_prompt;
+    if (!next.context_tokens || next.context_estimated) {
+      next.context_tokens = event.context_prompt.composition.estimated;
+      next.context_estimated = true;
+    }
+  }
+  if (event.overhead_tokens !== undefined) {
+    next.overhead_tokens = event.overhead_tokens;
+    next.overhead_breakdown = event.overhead_breakdown;
+  }
   switch (event.type) {
     case "run_start":
       next.answer_review = undefined;
       next.context_tokens = 0; next.context_estimated = false;
       next.live = { ...emptyLive(), active: true, run_id: event.run_id, pending_gates: live.pending_gates.filter(gate => !!gate.origin), pending_user_inputs: live.pending_user_inputs.filter(item => item.async) };
-      next.run = { ...next.run, active: true, run_id: event.run_id, model: event.model || next.run.model, provider: event.provider || next.run.provider, end_reason: undefined, error: undefined };
+      next.run = { ...next.run, active: true, run_id: event.run_id, model: event.model || next.run.model, provider: event.provider || next.run.provider, end_reason: undefined, error: undefined, ...(event.author ? { driver: event.author } : {}) };
       break;
     case "user_message":
     case "message": {
@@ -32,8 +44,12 @@ export function reduceTaskSessionEvent(previous: Snapshot | null, event: AgentEv
       const review = event.answer_review || (next.answer_review?.message_id === id ? next.answer_review : undefined);
       const message = { id, role: event.type === "user_message" ? "user" as const : event.role || "assistant" as const,
         content: normalizeMessageContent(event.content, event.text), ts: event.ts,
+        ...(event.message_origin ? { origin: event.message_origin } : {}),
         ...(event.run_id ? { run_id: event.run_id } : {}), ...(event.inbox_id ? { inbox_id: event.inbox_id } : {}),
-        ...(event.input_layout ? { input_layout: event.input_layout } : {}), ...(event.steering ? { steering: true } : {}), ...(review ? { answer_review: review } : {}) };
+        ...(event.input_layout ? { input_layout: event.input_layout } : {}), ...(event.steering ? { steering: true } : {}), ...(event.retry ? { retry: true } : {}), ...(review ? { answer_review: review } : {}),
+        // Who asked, in a group conversation: a request that arrives live keeps
+        // its author the way a snapshot's does (useAgentStream does the same).
+        ...(event.author ? { author: event.author } : {}) };
       next.messages = [...next.messages.filter(item => item.id !== id), message];
       if (event.type === "message") { live.text = ""; live.thinking = ""; if (event.usage?.input) { next.context_tokens = event.usage.input; next.context_estimated = false; } }
       else next.followups = undefined;
@@ -58,7 +74,7 @@ export function reduceTaskSessionEvent(previous: Snapshot | null, event: AgentEv
     case "tool_partial":
       live.pending_tools = live.pending_tools.map(item => item.call_id === event.call_id ? { ...item,
         ...(event.text ? { output: tail((item.output || "") + event.text, outputLimit) } : {}),
-        ...(event.frame ? { frames: [...(item.frames || []), event.frame].slice(-frameLimit) } : {}) } : item); break;
+        ...(event.frame ? { frames: appendSubagentFrame(item.frames, event.frame) } : {}) } : item); break;
     case "tool_end": {
       if (!event.call_id) break;
       const pending = live.pending_tools.find(item => item.call_id === event.call_id);
@@ -79,7 +95,7 @@ export function reduceTaskSessionEvent(previous: Snapshot | null, event: AgentEv
       if (!resolution) break;
       const pending = live.pending_user_inputs.find(item => item.request_id === resolution.request_id);
       live.pending_user_inputs = live.pending_user_inputs.filter(item => item.request_id !== resolution.request_id);
-      if (resolution.async && resolution.call_id && next.results[resolution.call_id]) {
+      if (pending?.source?.kind !== "dsh" && resolution.async && resolution.call_id && next.results[resolution.call_id]) {
         const current = next.results[resolution.call_id];
         const previous = current.details && typeof current.details === "object" && "questions" in current.details ? current.details.questions : [];
         const details = { request_id: resolution.request_id, call_id: resolution.call_id, status: resolution.status, async: true,
@@ -94,16 +110,18 @@ export function reduceTaskSessionEvent(previous: Snapshot | null, event: AgentEv
     case "policy_changed": case "policy_reverted": if (event.policy) next.policy = event.policy; break;
     case "model_changed":
       if (next.run.model !== event.model || next.run.provider !== event.provider) next.context_estimated = next.context_tokens > 0;
-      next.run = { ...next.run, model: event.model, provider: event.provider, context_window: event.context_window, model_config_pending: false };
+      next.run = { ...next.run, model: event.model, provider: event.provider, context_window: event.context_window, working_window: event.working_window, model_config_pending: false };
       if (event.clear_trigger !== undefined) next.clear_trigger = event.clear_trigger;
-      if (event.overhead_tokens !== undefined) next.overhead_tokens = event.overhead_tokens; break;
+      break;
     case "model_config_pending": next.run.model_config_pending = event.model_config_pending; break;
+    case "compact_start": next.compacting = event.compact; break;
+    case "compact_end": next.compacting = undefined; break;
     case "inbox_updated": if (event.item) next.inbox = [...(next.inbox || []).filter(item => item.id !== event.item!.id), event.item]; break;
-    case "followups": next.followups = { message_id: event.message_id, chips: event.chips || [] }; break;
+    case "followups": next.followups = { message_id: event.message_id, chips: event.chips || [], ...(event.next_step != null ? { next_step: event.next_step } : {}) }; break;
     case "subagent_start":
       if (event.task_id && !next.bg_tasks?.some(item => item.task_id === event.task_id)) next.bg_tasks = [...(next.bg_tasks || []), { task_id: event.task_id, mode: event.name || "", task: event.text || "", status: "running", started_at: event.ts, frames: [] }]; break;
     case "subagent_frame":
-      next.bg_tasks = next.bg_tasks?.map(item => item.task_id === event.task_id && event.frame ? { ...item, frames: [...(item.frames || []), event.frame].slice(-frameLimit) } : item); break;
+      next.bg_tasks = next.bg_tasks?.map(item => item.task_id === event.task_id && event.frame ? { ...item, frames: appendSubagentFrame(item.frames, event.frame) } : item); break;
     case "subagent_end":
       next.bg_tasks = next.bg_tasks?.map(item => item.task_id === event.task_id ? { ...item, status: event.is_error ? "failed" : "done", error: event.error,
         details: event.details as BgTask["details"], duration_ms: event.duration_ms, frames: (event.frames?.length || 0) > (item.frames?.length || 0) ? event.frames : item.frames } : item);

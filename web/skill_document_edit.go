@@ -44,11 +44,11 @@ func (m *Manager) skillDocumentEditMetadata(skill skills.Skill, relative string)
 		return skillDocumentEditMetadata{Reason: "仅支持编辑 SKILL.md，其他包内文件保持只读"}
 	}
 	if !m.removableSkill(skill) || skill.Path != filepath.Join(skill.Dir, "SKILL.md") {
-		return skillDocumentEditMetadata{Reason: "仅上传的普通 Skill 可编辑；内置、目录挂载及运行时包保持只读"}
+		return skillDocumentEditMetadata{Reason: "仅上传的普通技能可编辑；内置、目录挂载及运行时包保持只读"}
 	}
 	root, err := m.openEditableSkillRoot(skill)
 	if err != nil {
-		return skillDocumentEditMetadata{Reason: "Skill 路径不可安全写入，符号链接或异常占用文件保持只读"}
+		return skillDocumentEditMetadata{Reason: "技能路径不可安全写入，符号链接或异常占用文件保持只读"}
 	}
 	defer root.Close()
 	_, data, err := readEditableSkill(root)
@@ -62,7 +62,7 @@ func (m *Manager) skillDocumentEditMetadata(skill skills.Skill, relative string)
 // between packages and symlinked files, including links pointing inside root.
 func (m *Manager) openEditableSkillRoot(skill skills.Skill) (*os.Root, error) {
 	if !m.removableSkill(skill) || skill.Path != filepath.Join(skill.Dir, "SKILL.md") {
-		return nil, errors.New("此 Skill 文档只读")
+		return nil, errors.New("此技能文档只读")
 	}
 	root, err := os.OpenRoot(m.uploadedSkillRoot())
 	if err != nil {
@@ -72,7 +72,7 @@ func (m *Manager) openEditableSkillRoot(skill skills.Skill) (*os.Root, error) {
 	name := filepath.Base(skill.Dir)
 	before, err := root.Lstat(name)
 	if err != nil || !before.IsDir() || before.Mode()&os.ModeSymlink != 0 {
-		return nil, errors.New("Skill 目录不能是符号链接")
+		return nil, errors.New("技能目录不能是符号链接")
 	}
 	pkg, err := root.OpenRoot(name)
 	if err != nil {
@@ -81,7 +81,7 @@ func (m *Manager) openEditableSkillRoot(skill skills.Skill) (*os.Root, error) {
 	actual, err := pkg.Stat(".")
 	if err != nil || !os.SameFile(before, actual) {
 		pkg.Close()
-		return nil, errors.New("Skill 目录已改变，请重新加载")
+		return nil, errors.New("技能目录已改变，请重新加载")
 	}
 	return pkg, nil
 }
@@ -130,7 +130,7 @@ func validateEditableSkillDocument(data []byte, skill skills.Skill) (string, err
 		return "", err
 	}
 	if name != skill.Name {
-		return "", errors.New("不能修改 Skill 的 name；更名请重新导入，以免破坏已有 Agent 绑定")
+		return "", errors.New("不能修改技能的 name；更名请重新导入，以免破坏已有 Agent 绑定")
 	}
 	fields, _ := skills.ParseFrontmatter(string(data))
 	truthy := func(v string) bool {
@@ -141,7 +141,7 @@ func validateEditableSkillDocument(data []byte, skill skills.Skill) (string, err
 		return false
 	}
 	if truthy(fields["browser-task"]) != skill.BrowserTask || truthy(fields["disable-model-invocation"]) != skill.DisableModelInvocation {
-		return "", errors.New("不能在文档编辑中修改 browser-task 或 disable-model-invocation 能力标记；请重新导入 Skill")
+		return "", errors.New("不能在文档编辑中修改 browser-task 或 disable-model-invocation 能力标记；请重新导入技能")
 	}
 	return description, nil
 }
@@ -194,7 +194,7 @@ func validateEditableFrontmatter(text string) error {
 func (s *Server) handleManageSkillSaveContent(w http.ResponseWriter, r *http.Request) {
 	relative, err := skills.DocumentPath(r.URL.Query().Get("path"))
 	if err != nil || relative != "SKILL.md" {
-		writeErr(w, 400, errors.New("仅支持保存当前 Skill 的 SKILL.md"))
+		writeErr(w, 400, errors.New("仅支持保存当前技能的 SKILL.md"))
 		return
 	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, (2<<20)+1))
@@ -254,8 +254,8 @@ func (s *Server) handleManageSkillSaveContent(w http.ResponseWriter, r *http.Req
 	writeSkillDocumentBytes(w, saved, "SKILL.md", content, false, skillDocumentEditMetadata{Editable: true})
 }
 
-var errSkillDocumentReadOnly = errors.New("此 Skill 文档只读；仅支持编辑上传的普通 Skill 的 SKILL.md")
-var errSkillDocumentWrite = errors.New("Skill 文档保存失败，请检查写入权限后重试")
+var errSkillDocumentReadOnly = errors.New("此技能文档只读；仅支持编辑上传的普通技能的 SKILL.md")
+var errSkillDocumentWrite = errors.New("技能文档保存失败，请检查写入权限后重试")
 
 func (m *Manager) saveManagedSkillDocument(id string, content []byte, expected string) (skills.Skill, error) {
 	skill, ok := m.skillCatalogIDs()[id]

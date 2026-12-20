@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { vTip } from "@/components/base/tip";
 // One node of a sent message's attachment tree. A directory row is a
 // disclosure button (caret + folder + name + descendant count, toggling on
 // any click); a file row keeps the flat chip's behaviour — click opens the
@@ -6,8 +7,8 @@
 // the parent's v-for, so expanding one folder never disturbs another.
 import { ref } from "vue";
 import { useI18n } from "vue-i18n";
-import { Icon } from "@iconify/vue";
-import { CaretRight } from "@element-plus/icons-vue";
+import { Icon } from "@iconify/vue/offline";
+import { CaretRight } from "@/components/icons/lineIcons";
 import { attachFolderIcon, fileIcon } from "@/components/fileIcons";
 import type { AttachFile, AttachNode } from "@/agent/attachTree";
 
@@ -25,7 +26,7 @@ const nodeKey = (n: AttachNode) => `${n.dir ? "d" : "f"}:${n.path}`;
     class="ask-tree-row dir"
     :class="{ open }"
     :aria-expanded="open"
-    :title="`${props.node.name} · ${t('agentView.attach.folderCount', { n: props.node.count })}`"
+    v-tip="`${props.node.name} · ${t('agentView.attach.folderCount', { n: props.node.count })}`"
     @click="open = !open"
   >
     <el-icon class="ask-tree-caret"><CaretRight /></el-icon>
@@ -36,7 +37,7 @@ const nodeKey = (n: AttachNode) => `${n.dir ? "d" : "f"}:${n.path}`;
   <button
     v-else
     class="ask-tree-row file"
-    :title="t('agentView.attach.open')"
+    v-tip="t('agentView.attach.open')"
     @click="emit('open', props.node.file!)"
   >
     <!-- The empty caret slot keeps leaf labels aligned with branch labels. -->
@@ -57,9 +58,9 @@ const nodeKey = (n: AttachNode) => `${n.dir ? "d" : "f"}:${n.path}`;
   width: 100%;
   padding: 3px 6px;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--pg-radius-tag);
   background: transparent;
-  font-size: 12px;
+  font-size: 0.75rem;
   line-height: 1.6;
   color: var(--el-text-color-regular);
   cursor: pointer;
@@ -73,9 +74,9 @@ const nodeKey = (n: AttachNode) => `${n.dir ? "d" : "f"}:${n.path}`;
 .ask-tree-caret {
   width: 12px;
   flex: none;
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--el-text-color-secondary);
-  transition: transform 0.15s ease;
+  transition: transform var(--pg-dur-fast) var(--pg-ease);
 }
 
 .ask-tree-row.dir.open .ask-tree-caret {
@@ -84,7 +85,7 @@ const nodeKey = (n: AttachNode) => `${n.dir ? "d" : "f"}:${n.path}`;
 
 .ask-tree-icon {
   flex: none;
-  font-size: 18px;
+  font-size: 1.125rem;
 }
 
 .ask-tree-name {
@@ -98,9 +99,9 @@ const nodeKey = (n: AttachNode) => `${n.dir ? "d" : "f"}:${n.path}`;
   margin-left: auto;
   flex: none;
   padding: 0 7px;
-  border-radius: 999px;
+  border-radius: var(--pg-radius-full);
   background: var(--el-fill-color);
-  font-size: 11px;
+  font-size: var(--pg-font-note);
   color: var(--el-text-color-secondary);
 }
 

@@ -99,6 +99,15 @@ type Event struct {
 	RunID        string                  `json:"run_id,omitempty"`
 	InputLayout  string                  `json:"input_layout,omitempty"`
 	Steering     bool                    `json:"steering,omitempty"`
+	// MessageOrigin is whose a UserMessage is, where the host has said
+	// (llm.Message.Origin): "loop" for one of the loop's own notices, "person"
+	// for what a person sent, absent for a message nobody classified. A
+	// consumer that tells a notice from a person's words by how the text
+	// begins should read this first: a person can type the same beginning.
+	MessageOrigin llm.Origin `json:"message_origin,omitempty"`
+	// Author names who wrote a steering message in a conversation several
+	// accounts share.
+	Author *llm.Author `json:"author,omitempty"`
 
 	// CallID ties ToolArgs, ToolStart, ToolPartial and ToolEnd together. It is what
 	// makes out-of-order completion in a parallel batch need no special handling: a
@@ -137,7 +146,10 @@ type Event struct {
 	// Message it is that turn's own report, on RunEnd it is the run total. Only
 	// the per-turn number says anything about context occupancy.
 	Usage *llm.Usage `json:"usage,omitempty"`
-	Error string     `json:"error,omitempty"`
+	// Call is the model call behind a Message: time to first token, total time
+	// and that call's own usage. Absent when nothing was measured.
+	Call  *llm.CallStats `json:"call,omitempty"`
+	Error string         `json:"error,omitempty"`
 	// Undelivered lists steering messages the run accepted but never passed to
 	// the model. A client should offer the text back rather than let it vanish.
 	Undelivered []string `json:"undelivered,omitempty"`
@@ -169,6 +181,7 @@ func FromAgent(e agent.Event) (Event, bool) {
 		out.Type, out.Role, out.Content, out.Usage =
 			Message, string(e.Message.Role), e.Message.Content, &usage
 		out.AnswerReview = e.Message.AnswerReview.Clone()
+		out.Call = e.Message.Call.Clone()
 
 	case agent.EventAnswerReview:
 		out.Type, out.AnswerReview = AnswerReview, e.AnswerReview.Clone()
@@ -198,6 +211,8 @@ func FromAgent(e agent.Event) (Event, bool) {
 		out.Content = e.Message.Content
 		out.InboxID, out.RunID, out.Steering = e.Message.InboxID, e.Message.RunID, e.Message.Steering
 		out.InputLayout = e.Message.InputLayout
+		out.MessageOrigin = e.Message.Origin
+		out.Author = e.Message.Author.Clone()
 
 	case agent.EventAgentEnd:
 		usage := e.Usage

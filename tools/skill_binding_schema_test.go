@@ -17,19 +17,41 @@ import (
 // through llm.ToolsWireJSON like the request path.
 //
 // Measured on 2026-11-01: agent-workflows 26119 bytes (agent_workflow_edit
-// alone 17988), background-tasks 7512, browser-use 7192 (native backend),
+// alone 17988), browser-use 7192 (native backend),
 // skill-creator 1853. Like the core ceiling, each number sits a couple of
 // hundred bytes above that, so a growth has to argue past a failing test.
 // Raise one deliberately and say what the new text buys.
+//
+// 2026-11-13: agent-workflows 7937 bytes (agent_workflow_edit 3924), once the
+// declarations named nested fields instead of spelling them out; the shapes
+// and rules are in the Skill's references/fields.md, and
+// TestAgentWorkflowDeclarationsNameEveryAcceptedField keeps the two in step.
+// Its ceiling is the 8 KB goal itself (docs/sota-agent-core-roadmap.md,
+// item 5, third batch): above it, the case for declaring the group up front
+// gets weaker, not just bigger.
+//
+// The same day skill-creator went to 1,964, inside its ceiling: skill_save
+// took the sentence on what to read before an update, which skill_read had
+// been carrying into every conversation (115 bytes there, 111 here).
+//
+// 2026-11-30: agent-workflows 7937 → 9491 bytes, ceiling 9700. Sixteen
+// actions the panel had and a conversation could not reach: a dataflow
+// workflow's MCP event triggers (event_sources, event_types, event_bindings,
+// event_preview, event_history; bind_event, update_binding, enable_binding,
+// pause_binding, archive_binding, skip_event), saved versions and restoring
+// one (versions, version, restore), and templates (export_template,
+// import_template). The declarations name the new fields only; their shapes
+// are in references/fields.md and the procedure in references/triggers.md.
+// The group is still appended once its Skill is read, so a conversation that
+// does not use workflows pays nothing for it.
 func TestSkillBindingGroupSchemasStaySmall(t *testing.T) {
 	ceilings := map[string]int{
-		"agent-workflows":  26400,
-		"background-tasks": 7700,
-		"browser-use":      7400,
-		"skill-creator":    2000,
+		"agent-workflows": 9700,
+		"browser-use":     7400,
+		"skill-creator":   1750,
 	}
 	r := New(Options{Cwd: t.TempDir(), Browser: &stubLink{}, SkillAuthor: &skillAuthorFixture{},
-		BackgroundTasks: &fakeBackgroundTaskBackend{}, AgentWorkflows: &agentWorkflowFixture{}})
+		AgentWorkflows: &agentWorkflowFixture{}})
 	for _, name := range SkillBindingNames() {
 		ceiling, ok := ceilings[name]
 		if !ok {

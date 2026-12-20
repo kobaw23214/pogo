@@ -1,0 +1,61 @@
+/* Form controls at the form's size (ui-details 27).
+ *
+ * In a form an input is 36 high with corners of 8 and its value in ink at the
+ * UI size; the label and the hint above it come from base/PgField.vue.
+ * Element's inputs and selects are 32 everywhere else — a toolbar, a filter
+ * row — so a form opts in by carrying .pg-form on itself or any ancestor
+ * (a dialog's body, a page's panel).
+ *
+ * Focus — the darker border and the 3px glow — is drawn once for every
+ * Element field in _element.scss; nothing here repeats it.
+ */
+.pg-form {
+  --el-component-size: 2.25rem;
+  /* A field that cannot be changed still says what it holds (ui-details 27):
+     its value in secondary text, not the placeholder's. */
+  --el-disabled-text-color: var(--el-text-color-secondary);
+
+  .el-input,
+  .el-textarea {
+    --el-input-text-color: var(--el-text-color-primary);
+    --el-input-border-radius: var(--pg-radius-control);
+    font-size: var(--pg-font-ui);
+  }
+
+  .el-input__wrapper {
+    padding: 1px 10px;
+  }
+
+  .el-textarea__inner {
+    min-height: 36px;
+    padding: 8px 10px;
+    line-height: var(--pg-line-ui);
+  }
+
+  .el-select__wrapper {
+    min-height: 36px;
+    padding: 4px 10px;
+    border-radius: var(--pg-radius-control);
+    font-size: var(--pg-font-ui);
+  }
+
+  /* The chosen option is a value, in ink; only a true placeholder is quiet. */
+  .el-select__placeholder:not(.is-transparent) {
+    color: var(--el-text-color-primary);
+  }
+
+  /* A value that is code — an address, a variable name, JSON — is set in the
+     code face, so a letter O is never a zero. */
+  .is-code .el-input__inner,
+  .is-code .el-textarea__inner {
+    font-family: var(--pg-mono);
+    font-size: var(--pg-font-code);
+  }
+
+  /* A value that does not pass: the border goes red. The reason is written
+     under the field by PgField, never left to the colour alone. */
+  .is-invalid .el-input__wrapper,
+  .is-invalid .el-textarea__inner {
+    box-shadow: 0 0 0 1px var(--el-color-danger) inset;
+  }
+}

@@ -16,7 +16,6 @@ import (
 	"github.com/yosukeno/pogo/llm"
 	"github.com/yosukeno/pogo/sentinel"
 	"github.com/yosukeno/pogo/sentinelexec"
-	"github.com/yosukeno/pogo/skills"
 	"github.com/yosukeno/pogo/tools"
 )
 
@@ -38,16 +37,27 @@ func newSentinelHarness(t *testing.T, turns []llm.Response) (*harness, *studioCa
 
 func sentinelTestSession(t *testing.T, h *harness) *Session {
 	t.Helper()
-	loaded := h.mgr.Skills()
-	if !slices.ContainsFunc(loaded, func(sk skills.Skill) bool { return sk.Name == "background-tasks" && sk.Source == "embedded" }) {
-		loaded = bindingTestSkills(t)
-		h.mgr.SetSkills(loaded)
-	}
 	a := postStudioAgent(t, h, studioAgentCapsBody("Generic sentinel", "ready", map[string]any{
-		"skills":       []string{bindingSkillID(t, loaded, "background-tasks")},
 		"instructions": "Carry out the user's standing instruction.",
 	}), 201)
+	a = restoreTestSentinelGrants(t, h.mgr.studio, a)
 	return h.session(startStudioConversation(t, h, a.ID))
+}
+
+// Load the explicit legacy grants of an Agent with an existing collector
+// straight into the test store. New definitions cannot issue these grants.
+func restoreTestSentinelGrants(t *testing.T, registry *studioStore, a studioAgent) studioAgent {
+	t.Helper()
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
+	selected := explicitNativeSelection(a.Tools, false)
+	selected = append(selected, tools.LegacyBackgroundPermissions()...)
+	a.Tools = &selected
+	registry.data.Agents[a.ID] = a
+	if err := registry.save(registry.data); err != nil {
+		t.Fatal(err)
+	}
+	return a
 }
 func sentinelTestBundle(t *testing.T, s *Session) string {
 	t.Helper()
@@ -186,13 +196,13 @@ func TestSentinelDryRunDoesNotCommitCursorQueueOrWakeAgent(t *testing.T) {
 		}
 		return accept(sentinel.Frame{V: 1, ID: "test_frame", Events: []sentinel.InputEvent{{Key: "custom:42", Summary: "Test observation"}}, State: json.RawMessage(`{"progress":42}`), Cursor: json.RawMessage(`{"cursor":"new"}`)})
 	}
-	result, err := h.mgr.backgroundTaskBackend(s).Task(context.Background(), json.RawMessage(studioBody(map[string]any{"action": "check", "source": "sentinel", "task_id": w.Spec.ID, "timeout_seconds": 2})))
+	result, err := h.mgr.sentinelBackend(s).Test(context.Background(), json.RawMessage(studioBody(map[string]any{"watch_id": w.Spec.ID, "timeout_seconds": 2})))
 	if err != nil {
 		t.Fatal(err)
 	}
-	view, ok := result.Result.(map[string]any)
+	view, ok := result.(map[string]any)
 	if !ok || view["test_only"] != true || view["agent_woken"] != false || view["cursor_committed"] != false || calls != 1 {
-		t.Fatalf("bad dry-run receipt: %+v", result.Result)
+		t.Fatalf("bad dry-run receipt: %+v", result)
 	}
 	db, _ := h.mgr.sentinels.database(true)
 	after, err := db.Get(w.Spec.ID)

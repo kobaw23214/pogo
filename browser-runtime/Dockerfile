@@ -26,7 +26,8 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build -trimpath -ldflags "-s 
 FROM ${BASE_IMAGE}
 LABEL io.pogo.browser.gateway-route="canonical-ip-host-mapping-v1"
 USER root
-RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv \
+# libnss3-tools: certutil writes the company CA (init/ca) into each session's NSS database; see src/company-ca.js.
+RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv libnss3-tools \
     libavcodec60 libavfilter9 libx264-164 libxkbcommon0 libwayland-client0 libwayland-server0 libpixman-1-0 libinput10 \
     && rm -rf /var/lib/apt/lists/* && python3 -m venv /opt/wl
 COPY --from=native-build /wheels/ /tmp/wheels/

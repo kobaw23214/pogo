@@ -115,45 +115,45 @@ function fmtBytes(n: number): string {
 <style scoped>
 .sf { display: flex; flex-direction: column; gap: 4px; }
 .sf-head { display: flex; align-items: center; justify-content: space-between; }
-.sf-count { color: var(--el-text-color-secondary); font-size: 11px; }
+.sf-count { color: var(--el-text-color-secondary); font-size: var(--pg-font-note); }
 .sf-view { display: inline-flex; border: 1px solid var(--el-border-color); border-radius: 4px; overflow: hidden; }
 .sf-view button {
   border: none; background: none; color: var(--el-text-color-secondary);
-  font-size: 11px; padding: 1px 8px; cursor: pointer; font: inherit;
+  font-size: var(--pg-font-note); padding: 1px 8px; cursor: pointer; font: inherit;
 }
 .sf-view button.on { background: var(--el-fill-color); color: var(--el-text-color-primary); }
 .sf-card {
   display: flex; align-items: center; flex-wrap: wrap; gap: 6px; width: 100%;
   border: 1px solid var(--el-border-color-lighter); border-left: 3px solid var(--el-border-color);
   border-radius: 4px; background: var(--el-fill-color-blank); padding: 3px 8px;
-  cursor: pointer; font: inherit; font-size: 12px; text-align: left;
+  cursor: pointer; font: inherit; font-size: 0.75rem; text-align: left;
   color: var(--el-text-color-primary);
 }
 .sf-card:hover { background: var(--el-fill-color-light); }
 .sf-card.response { border-left-color: var(--el-color-success); }
 .sf-card.error { border-left-color: var(--el-color-error); }
-.sf-card.notification { border-left-color: #58a6ff; }
+.sf-card.notification { border-left-color: var(--pg-link-color); }
 .sf-idx { color: var(--el-text-color-secondary); font-variant-numeric: tabular-nums; width: 1.4em; }
 .sf-badge {
-  font-size: 10px; line-height: 16px; padding: 0 5px; border-radius: 3px;
+  font-size: var(--pg-font-note); line-height: 1rem; padding: 0 5px; border-radius: 3px;
   border: 1px solid var(--el-border-color); color: var(--el-text-color-secondary);
 }
-.sf-badge.response { color: var(--el-color-success); border-color: var(--el-color-success-light-5); }
-.sf-badge.error { color: var(--el-color-error); border-color: var(--el-color-error-light-5); }
-.sf-badge.notification { color: #58a6ff; border-color: #58a6ff66; }
+.sf-badge.response { color: var(--pg-success-text); border-color: var(--el-color-success-light-5); }
+.sf-badge.error { color: var(--pg-danger-text); border-color: var(--el-color-error-light-5); }
+.sf-badge.notification { color: var(--pg-link-color); border-color: color-mix(in srgb, var(--pg-link-color) 40%, transparent); }
 .sf-mono { font-family: var(--font-mono, monospace); max-width: 180px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.sf-err { color: var(--el-color-error); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.sf-err { color: var(--pg-danger-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .sf-spacer { flex: 1; }
-.sf-partial { color: var(--el-color-warning); font-size: 10px; }
+.sf-partial { color: var(--pg-warning-text); font-size: var(--pg-font-note); }
 .sf-size { color: var(--el-text-color-secondary); }
 .sf-arrow { display: inline-block; color: var(--el-text-color-secondary);
-  transition: transform 0.12s ease; }
+  transition: transform var(--pg-dur-fast) var(--pg-ease); }
 .sf-arrow.open { transform: rotate(90deg); }
 .sf-body {
   flex-basis: 100%; margin: 4px 0 2px; padding: 6px 8px;
   background: var(--el-fill-color-darker, #1b1b1b); border-radius: 4px; cursor: default;
 }
-.sf-body pre { margin: 0; font-size: 11px; white-space: pre-wrap; word-break: break-all; }
+.sf-body pre { margin: 0; font-size: var(--pg-font-note); white-space: pre-wrap; word-break: break-all; }
 .mono { font-family: var(--font-mono, ui-monospace, monospace); }
 </style>

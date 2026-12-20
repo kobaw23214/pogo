@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Real built UI -> Go bridge -> Chromium. Uses only exclusively owned test
 // sessions, isolated browser storage and a nonce-scoped synthetic website.
+import { readAgentDeleteKey } from '../../scripts/agent-delete-key.cjs';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
@@ -12,6 +13,7 @@ const cfg = JSON.parse(await readFile(process.argv[2], 'utf8'));
 const output = process.argv[3];
 assert.ok(output && !output.includes('/private/'), 'fresh evidence directory required');
 const origin = loopbackOrigin(cfg.appURL);
+const deleteKey = readAgentDeleteKey();
 await mkdir(output, { recursive: false, mode: 0o700 });
 const report = { scope: 'Actual built UI, Go and Chromium; independent browser Sheets in an owned session; synthetic website only', passed: false, checks: [], cleanup: {} };
 const check = (name, ok) => { assert.ok(ok, name); report.checks.push(name); };
@@ -125,7 +127,7 @@ try {
     const scale = Math.min(box.width / 1280, box.height / 800);
     await page.mouse.click(box.x + (box.width - 1280 * scale) / 2 + x * scale, box.y + (box.height - 800 * scale) / 2 + y * scale);
   };
-  const close = async tab => { await sheet(tab).locator('.tab-close,.close,.x,[aria-label="关闭"]').first().click(); };
+  const close = async tab => { await sheet(tab).locator('..').getByRole('button', { name: /^关闭/ }).click(); };
   await page.goto(`${origin}/manage/agents/${agent.id}/chat?c=${sid}`, { waitUntil: 'domcontentloaded' });
   await sheet(a).waitFor({ timeout: 30000 });
   await select(a);
@@ -217,7 +219,7 @@ try {
     catch { report.cleanup.session = 'failed'; report.passed = false; }
   }
   if (agent) {
-    try { good(await api(`/api/manage/agents/${agent.id}`, 'DELETE'), 'owned agent retirement'); report.cleanup.agent = 'retired'; }
+    try { good(await api(`/api/manage/agents/${agent.id}`, 'DELETE', { credential: deleteKey }), 'owned agent retirement'); report.cleanup.agent = 'retired'; }
     catch { report.cleanup.agent = 'failed'; report.passed = false; }
   }
   if (site) { site.closeAllConnections(); await new Promise(resolve => site.close(resolve)); }

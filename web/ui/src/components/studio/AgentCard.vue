@@ -1,35 +1,34 @@
 <script setup lang="ts">
+import { computed, useId } from "vue";
 import { useI18n } from "vue-i18n";
-const { t: tr } = useI18n();
-import { onBeforeUnmount, ref, watch } from "vue";
-import {
-  ArrowRight,
-  ChatDotRound,
-  Delete,
-  Document,
-  Edit,
-  Link,
-  MoreFilled,
-} from "@element-plus/icons-vue";
+import { Delete, Document, Edit, Link, More as MoreIcon } from "@/components/icons/lineIcons";
 import AgentAvatar from "@/components/AgentAvatar.vue";
+import { PgIconButton, PgMenu, type PgMenuEntry } from "@/components/base";
 import type { PlatformAgent } from "@/agent/platformTypes";
-import { formatAgentTime } from "@/agent/studioPresentation";
+import { agentCardParts } from "@/agent/agentCardLine";
+import { studioPath } from "@/agent/studioContext";
 import { navigateStudio } from "@/api/platform";
 
 /**
- * One Agent as a card (grid) or row (list). The primary action is always the
- * obvious next step: 进入对话 for a published Agent, 继续配置 for a draft;
- * everything else lives in the overflow menu. 发布与嵌入 only appears for a
- * published Agent — a draft has no public URL to hand out.
+ * One Agent on "My Agents" (ui-details 30): who it is, what it does, when it
+ * was last used. Choosing between Agents needs no more; models, skills and
+ * MCP are on the edit page.
+ *
+ *   [◇] Code walkthrough                                   ⋯
+ *   Explains code: the overall idea, the key logic, the risks.
+ *
+ *   3 sessions · last used today 18:05
+ *
+ * The whole card is the way in: a published Agent opens a session, a draft
+ * opens its editor. "Last used …" is a way of its own, straight back to that
+ * conversation, in session mode (walk of 2026-11-15, item 2). "More" (edit, publish and embed, memory, delete) shows on
+ * hover and keyboard focus, and is a real menu: arrows, Esc, focus returns.
+ * In the list view the same three things sit on one row.
  */
 const props = withDefaults(
   defineProps<{
     agent: PlatformAgent;
     canManage: boolean;
-    /** Pre-rendered "provider · model" label from the parent. */
-    modelLabel: string;
-    /** One concise capability count/inheritance line from the pure helper. */
-    capabilitySummary?: string;
     layout?: "grid" | "list";
   }>(),
   { layout: "grid" },
@@ -41,96 +40,64 @@ const emit = defineEmits<{
   publish: [agent: PlatformAgent];
   remove: [agent: PlatformAgent];
 }>();
+const { t } = useI18n();
 
-const menuOpen = ref(false);
+const draft = computed(() => props.agent.status === "draft");
+const description = computed(() => props.agent.description || (props.canManage ? props.agent.instructions : ""));
+const line = computed(() => agentCardParts(props.agent));
+const lastHref = computed(() => (line.value.lastId ? studioPath(props.agent.id, line.value.lastId, { managedChat: true }) : ""));
+const lineId = `agent-card-line-${useId()}`;
+const moreLabel = computed(() => t("studioManagement.text005", { value0: props.agent.name }));
 
-function toggleMenu() {
-  menuOpen.value = !menuOpen.value;
-}
-
-function onDocClick(e: MouseEvent) {
-  if (!(e.target as HTMLElement | null)?.closest(".card-menu")) menuOpen.value = false;
-}
-
-watch(menuOpen, (v) => {
-  if (v) document.addEventListener("click", onDocClick, true);
-  else document.removeEventListener("click", onDocClick, true);
+const menu = computed<PgMenuEntry[]>(() => {
+  const items: PgMenuEntry[] = [];
+  if (props.canManage) items.push({ key: "edit", label: t("studioManagement.text006"), icon: Edit });
+  if (!draft.value) items.push({ key: "publish", label: t("studioManagement.text007"), icon: Link });
+  items.push({ key: "memory", label: t("memoryPanel.manageAction"), icon: Document });
+  if (props.canManage) items.push({ separator: true }, { key: "remove", label: t("studioManagement.text008"), icon: Delete, danger: true });
+  return items;
 });
 
-onBeforeUnmount(() => document.removeEventListener("click", onDocClick, true));
-
-function primary() {
-  if (props.agent.status === "draft") emit("edit", props.agent);
+function open() {
+  if (draft.value) emit("edit", props.agent);
   else emit("open", props.agent);
 }
 
-function choose(action: "edit" | "publish" | "remove") {
-  menuOpen.value = false;
-  if (action === "edit") emit("edit", props.agent);
-  else if (action === "publish") emit("publish", props.agent);
-  else emit("remove", props.agent);
+function openLast(event: MouseEvent) {
+  // A new tab or window, the browser's own way: the link is a real one.
+  if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  void navigateStudio(lastHref.value);
 }
 
-function manageMemory() {
-  menuOpen.value = false;
-  void navigateStudio(`/manage/memory?agent=${encodeURIComponent(props.agent.id)}`);
+function choose(key: string) {
+  if (key === "edit") emit("edit", props.agent);
+  else if (key === "publish") emit("publish", props.agent);
+  else if (key === "remove") emit("remove", props.agent);
+  else if (key === "memory") void navigateStudio(`/manage/memory?agent=${encodeURIComponent(props.agent.id)}`);
 }
 </script>
 
 <template>
-  <article class="card" :class="layout">
-    <div class="card-top">
-      <AgentAvatar :icon="agent.icon" :color="agent.color" :size="44" />
-      <div class="card-head">
-        <button
-          type="button"
-          class="card-name"
-          :title="agent.status === 'draft' ? tr('studioManagement.text001', { value0: agent.name }) : tr('studioManagement.text002', { value0: agent.name })"
-          @click="primary"
-        >
-          {{ agent.name }}
-        </button>
-        <div class="chip-line">
-          <span class="st-chip" :class="agent.status">{{ agent.status === "ready" ? tr('studioManagement.text003') : tr('studioManagement.text004') }}</span>
-          <span class="md-chip">{{ modelLabel }}</span>
-          <span v-if="capabilitySummary" class="cap-chip" :title="capabilitySummary">{{ capabilitySummary }}</span>
-        </div>
-      </div>
-      <div class="card-menu">
-        <button
-          type="button"
-          class="iconbtn"
-          aria-haspopup="menu"
-          :aria-expanded="menuOpen"
-          :aria-label="tr('studioManagement.text005', { value0: agent.name })"
-          @click.stop="toggleMenu"
-        >
-          <el-icon aria-hidden="true"><MoreFilled /></el-icon>
-        </button>
-        <div v-if="menuOpen" class="menu" role="menu" @click.stop @keydown.esc.stop="menuOpen = false">
-          <button type="button" role="menuitem" class="menu-item" @click="manageMemory">
-            <el-icon aria-hidden="true"><Document /></el-icon>{{ tr('memoryPanel.manageAction') }}</button>
-          <button v-if="canManage" type="button" role="menuitem" class="menu-item" @click="choose('edit')">
-            <el-icon aria-hidden="true"><Edit /></el-icon>{{ tr('studioManagement.text006') }} </button>
-          <button v-if="agent.status === 'ready'" type="button" role="menuitem" class="menu-item" @click="choose('publish')">
-            <el-icon aria-hidden="true"><Link /></el-icon>{{ tr('studioManagement.text007') }} </button>
-          <button v-if="canManage" type="button" role="menuitem" class="menu-item danger" @click="choose('remove')">
-            <el-icon aria-hidden="true"><Delete /></el-icon>{{ tr('studioManagement.text008') }} </button>
-        </div>
-      </div>
+  <article class="card" :class="[layout, { draft }]" :data-agent-id="agent.id">
+    <div class="card-head">
+      <AgentAvatar :icon="agent.icon" :color="agent.color" :size="40" :radius="8" :glyph="20" />
+      <!-- Named by what is written on it, the Agent's name (ui-details 45);
+           what the line under it says is read after it. -->
+      <button type="button" class="card-name" :aria-describedby="lineId" @click="open">{{ agent.name }}</button>
+      <span v-if="draft" class="card-draft">{{ t("agentCard.draft") }}</span>
     </div>
-
-    <p class="card-desc" :class="{ muted: !agent.description }">{{ agent.description || tr('studioManagement.text009') }}</p>
-
-    <div class="card-foot">
-      <span class="card-stat">
-        <el-icon class="stat-ico" aria-hidden="true"><ChatDotRound /></el-icon>
-        {{ tr('studioSentences.sessionConversationStats', { sessions: agent.conversation_count, conversations: agent.user_message_count ?? 0 }) }} <template v-if="formatAgentTime(agent.updated_at)"> {{ tr('studioSentences.updatedAt', { time: formatAgentTime(agent.updated_at) }) }}</template>
-      </span>
-      <button type="button" class="enter" :class="{ solid: agent.status === 'ready' }" @click="primary">
-        {{ agent.status === "draft" ? tr('studioManagement.text012') : tr('studioManagement.text013') }}
-        <el-icon aria-hidden="true"><ArrowRight /></el-icon>
-      </button>
+    <p class="card-desc" :class="{ muted: !description }">{{ description || t("studioManagement.text009") }}</p>
+    <p :id="lineId" class="card-line">
+      <template v-if="lastHref">{{ line.lead }} · <a class="card-last" :href="lastHref" data-testid="agent-card-last" @click="openLast">{{ line.last }}</a></template>
+      <template v-else>{{ line.last ? `${line.lead} · ${line.last}` : line.lead }}</template>
+    </p>
+    <div class="card-menu">
+      <PgMenu :items="menu" placement="bottom-end" :label="moreLabel" @select="choose">
+        <template #trigger="{ props: trigger, open: menuOpen }">
+          <PgIconButton v-bind="trigger" class="card-more" :class="{ shown: menuOpen }" :size="28" :label="moreLabel"><MoreIcon /></PgIconButton>
+        </template>
+      </PgMenu>
     </div>
   </article>
 </template>
@@ -138,263 +105,91 @@ function manageMemory() {
 <style scoped>
 .card {
   position: relative;
+  display: flex;
+  flex-direction: column;
+  min-height: 164px;
+  padding: 16px;
+  /* Board 30: the edge at rest, and the deeper one a pointed-at card takes —
+     the step between the skin's dark and darker lines, which the ramp has no
+     name for. */
+  --card-edge-hover: color-mix(in srgb, var(--el-border-color-dark), var(--el-border-color-darker));
+  border: 1px solid var(--el-border-color-light);
+  border-radius: var(--pg-radius-bubble);
   background: var(--el-bg-color);
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: var(--pg-radius-card);
-  padding: 16px 18px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  transition: border-color var(--pg-transition), box-shadow var(--pg-transition);
+  color: var(--el-text-color-primary);
+  transition: border-color var(--pg-dur-fast) var(--pg-ease), box-shadow var(--pg-dur-fast) var(--pg-ease);
 }
-.card:hover,
-.card:focus-within {
-  border-color: var(--el-border-color);
-  box-shadow: var(--el-box-shadow-light);
-}
+.card:hover, .card:focus-within { border-color: var(--card-edge-hover); box-shadow: var(--el-box-shadow-light); }
 
-.card-top {
-  display: flex;
-  align-items: flex-start;
-  gap: 12px;
-  min-width: 0;
-}
-.card-head {
-  min-width: 0;
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  padding-top: 1px;
-}
+.card-head { display: flex; align-items: center; gap: 12px; min-width: 0; padding-right: 36px; }
 .card-name {
-  align-self: flex-start;
+  min-width: 0;
+  overflow: hidden;
+  padding: 0;
   border: 0;
   background: none;
-  padding: 0;
-  margin: 0;
+  color: inherit;
   font: inherit;
-  font-size: 15px;
-  font-weight: 650;
-  color: var(--el-text-color-primary);
-  cursor: pointer;
-  text-align: left;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  border-radius: 4px;
-  transition: color var(--pg-transition);
-}
-.card-name:hover {
-  color: var(--el-color-primary);
-}
-
-.chip-line {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.md-chip,
-.cap-chip,
-.st-chip {
-  font-size: 11.5px;
-  border-radius: 999px;
-  padding: 2px 9px;
-  max-width: 220px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.md-chip {
-  background: var(--el-fill-color-light);
-  color: var(--el-text-color-secondary);
-}
-.cap-chip {
-  max-width: 170px;
-  background: var(--el-fill-color-extra-light);
-  color: var(--el-text-color-secondary);
-}
-.st-chip {
+  font-size: var(--pg-font-body);
+  line-height: 1.5rem;
   font-weight: 600;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
 }
-.st-chip.ready {
-  background: var(--el-color-success-light-9);
-  color: var(--el-color-success);
+/* The name is the card's one way in; this stretches it over the whole card. */
+.card-name::after { content: ""; position: absolute; inset: 0; border-radius: inherit; }
+.card-name:focus-visible { outline: 0; }
+.card:has(.card-name:focus-visible) { outline: 2px solid var(--el-color-primary); outline-offset: 2px; }
+.card-draft {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: var(--pg-radius-tag);
+  background: var(--el-fill-color-light);
+  color: var(--el-text-color-regular);
+  font-size: var(--pg-font-note);
+  line-height: var(--pg-line-note);
+  font-weight: 500;
 }
-.st-chip.draft {
-  background: var(--el-color-warning-light-9);
-  color: var(--el-color-warning);
-}
+/* Top right, above the stretched link, and only when the card is pointed at or reached. */
+.card-menu { position: absolute; top: 22px; right: 14px; z-index: 1; }
+/* Drawn as a filled tile while the card is pointed at, so it reads as a button
+   before the pointer reaches it; its own hover is one step deeper. */
+.card-more { opacity: 0; background: var(--el-fill-color-light); transition: opacity var(--pg-dur-fast) var(--pg-ease), background-color var(--pg-dur-fast) var(--pg-ease); }
+.card-more:hover, .card-more.shown { background: var(--el-fill-color); }
+.card:hover .card-more, .card:focus-within .card-more, .card-more.shown { opacity: 1; }
+@media (hover: none) { .card-more { opacity: 1; } }
 
 .card-desc {
-  margin: 0;
-  color: var(--el-text-color-regular);
-  font-size: 13px;
-  line-height: 1.6;
   display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
+  /* Two lines' room whether it has one or two, so the last line sits where
+     the board puts it: 12 under the description, not on the card's floor. */
+  min-height: calc(var(--pg-line-ui) * 2);
+  margin: 12px 0 0;
   overflow: hidden;
-  min-height: 41px;
-}
-.card-desc.muted {
-  color: var(--el-text-color-placeholder);
-}
-
-.card-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  margin-top: auto;
-  padding-top: 11px;
-  border-top: 1px solid var(--el-border-color-extra-light);
-}
-.card-stat {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  color: var(--el-text-color-secondary);
-  min-width: 0;
-}
-.stat-ico {
-  font-size: 14px;
-  flex: none;
-}
-
-/* The card's primary action: quiet for drafts (the work is unfinished), the
-   one solid button per card for a published Agent's conversation. */
-.enter {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  border: 1px solid var(--el-border-color);
-  background: var(--el-bg-color);
-  color: var(--el-text-color-primary);
-  border-radius: 8px;
-  padding: 6px 12px;
-  font: inherit;
-  font-size: 12.5px;
-  font-weight: 550;
-  cursor: pointer;
-  transition: background var(--pg-transition), border-color var(--pg-transition), color var(--pg-transition);
-}
-.enter:hover {
-  border-color: var(--el-border-color-hover);
-  background: var(--el-fill-color-light);
-}
-.enter.solid {
-  background: var(--pg-solid);
-  border-color: var(--pg-solid);
-  color: var(--pg-on-solid);
-}
-.enter.solid:hover {
-  background: var(--pg-solid-hover);
-  border-color: var(--pg-solid-hover);
-}
-
-/* overflow menu */
-.card-menu {
-  position: relative;
-  flex: none;
-}
-.iconbtn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 30px;
-  height: 30px;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--el-text-color-secondary);
-  cursor: pointer;
-  transition: background var(--pg-transition), color var(--pg-transition);
-}
-.iconbtn:hover {
-  background: var(--el-fill-color-light);
-  color: var(--el-text-color-primary);
-}
-.menu {
-  position: absolute;
-  right: 0;
-  top: calc(100% + 4px);
-  z-index: 40;
-  min-width: 152px;
-  background: var(--el-bg-color-overlay);
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: 10px;
-  box-shadow: var(--el-box-shadow);
-  padding: 4px;
-}
-.menu-item {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  width: 100%;
-  border: 0;
-  background: none;
-  border-radius: 6px;
-  padding: 8px 10px;
-  font: inherit;
-  font-size: 13px;
   color: var(--el-text-color-regular);
-  cursor: pointer;
-  text-align: left;
-  transition: background var(--pg-transition), color var(--pg-transition);
+  font-size: var(--pg-font-ui);
+  line-height: var(--pg-line-ui);
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
 }
-.menu-item .el-icon {
-  font-size: 14px;
-  color: var(--el-text-color-secondary);
-}
-.menu-item:hover {
-  background: var(--el-fill-color-light);
-  color: var(--el-text-color-primary);
-}
-.menu-item.danger {
-  color: var(--el-color-danger);
-}
-.menu-item.danger .el-icon {
-  color: var(--el-color-danger);
-}
-.menu-item.danger:hover {
-  background: var(--el-color-danger-light-9);
-}
+.card-desc.muted { color: var(--el-text-color-secondary); }
+.card-line { margin: 12px 0 0; overflow: hidden; color: var(--el-text-color-secondary); font-size: var(--pg-font-note); line-height: var(--pg-line-note); text-overflow: ellipsis; white-space: nowrap; }
+/* Above the card's stretched link, like the menu: its own way in. */
+.card-last { position: relative; z-index: 1; color: inherit; text-decoration: underline; text-decoration-color: transparent; text-underline-offset: 2px; transition: color var(--pg-dur-fast) var(--pg-ease), text-decoration-color var(--pg-dur-fast) var(--pg-ease); }
+.card-last:hover { color: var(--el-text-color-primary); text-decoration-color: currentColor; }
 
-/* Rows share the card's parts; the grid switches, the parts do not. */
-.card.list {
-  display: grid;
-  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1.8fr) auto;
-  align-items: center;
-  gap: 16px;
-  padding: 13px 16px;
-}
-.card.list .card-top {
-  align-items: center;
-}
-.card.list .card-desc {
-  -webkit-line-clamp: 1;
-  min-height: 0;
-}
-.card.list .card-foot {
-  border-top: 0;
-  padding-top: 0;
-  margin-top: 0;
-}
+/* The list view: the same things on one row, "more" at its end. */
+.card.list { flex-direction: row; align-items: center; gap: 20px; min-height: 0; padding: 12px 16px; }
+.card.list .card-head { flex: 0 1 30%; padding-right: 0; }
+.card.list .card-desc { flex: 1; min-height: 0; margin: 0; -webkit-line-clamp: 1; }
+.card.list .card-line { flex: none; margin: 0; padding: 0; }
+.card.list .card-menu { position: relative; top: auto; right: auto; }
 @media (max-width: 720px) {
-  .card.list {
-    display: flex;
-    flex-direction: column;
-    align-items: stretch;
-    gap: 10px;
-  }
-  .card.list .card-foot {
-    border-top: 1px solid var(--el-border-color-extra-light);
-    padding-top: 11px;
-  }
+  .card.list { flex-wrap: wrap; gap: 8px; }
+  .card.list .card-head { flex-basis: calc(100% - 44px); }
+  .card.list .card-desc, .card.list .card-line { flex-basis: 100%; }
+  .card.list .card-menu { position: absolute; top: 12px; right: 12px; }
 }
 </style>

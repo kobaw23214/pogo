@@ -5,9 +5,12 @@ export function validAnswerReview(value: unknown): value is AnswerReview {
   if (!value || typeof value !== "object") return false;
   const review = value as Partial<AnswerReview>;
   return (review.kind === "citation" || review.kind === "quote") &&
-    ["running", "completed", "fallback", "cancelled"].includes(review.state ?? "") &&
+    ["running", "completed", "fallback", "cancelled", "missing"].includes(review.state ?? "") &&
+    // Only a citation can be missing; a quotation check either ran or did not.
+    (review.state !== "missing" || review.kind === "citation") &&
     typeof review.turn === "number" && Number.isInteger(review.turn) && review.turn > 0 &&
-    typeof review.started_at === "number" && Number.isFinite(review.started_at) && review.started_at > 0;
+    typeof review.started_at === "number" && Number.isFinite(review.started_at) && review.started_at > 0 &&
+    (review.places === undefined || typeof review.places === "number" && Number.isInteger(review.places) && review.places > 0);
 }
 
 /** A disconnected/ended run must never leave an immortal running indicator. */

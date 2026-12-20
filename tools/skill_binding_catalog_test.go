@@ -8,10 +8,9 @@ import (
 
 func TestSkillBindingCatalogKeepsIndependentPermissionsSeparate(t *testing.T) {
 	want := map[string][]string{
-		"agent-workflows":  {AgentWorkflowReadName, AgentWorkflowEditName, AgentWorkflowEnableName, AgentWorkflowRunName},
-		"background-tasks": {BackgroundTaskName},
-		"browser-use":      {"browser"},
-		"skill-creator":    {SkillSaveName},
+		"agent-workflows": {AgentWorkflowReadName, AgentWorkflowEditName, AgentWorkflowEnableName, AgentWorkflowRunName},
+		"browser-use":     {"browser"},
+		"skill-creator":   {SkillSaveName},
 	}
 	names := SkillBindingNames()
 	if len(names) != len(want) {
@@ -37,7 +36,7 @@ func TestSkillBindingCatalogKeepsIndependentPermissionsSeparate(t *testing.T) {
 			t.Fatalf("general permission was hidden or absorbed by a Skill: %s", name)
 		}
 	}
-	for _, name := range []string{WatchName, WatchTestName, WatchDecideName} {
+	for _, name := range []string{BackgroundTaskName, WatchName, WatchTestName, WatchDecideName} {
 		if seen[name] || !BuiltinNameSet()[name] {
 			t.Fatalf("compatibility/context name must be hidden but loadable: %s", name)
 		}
@@ -48,10 +47,27 @@ func TestSkillBindingCatalogKeepsIndependentPermissionsSeparate(t *testing.T) {
 			runtimeOnly[info.Name] = info
 		}
 	}
-	if len(runtimeOnly) != 6 || !runtimeOnly[WatchName].Legacy || !runtimeOnly[WatchTestName].Legacy || !runtimeOnly[WatchDecideName].ContextOnly || runtimeOnly[WatchDecideName].ReadOnly {
+	if len(runtimeOnly) != 10 || !runtimeOnly[WatchDecideName].ContextOnly || runtimeOnly[WatchDecideName].ReadOnly {
 		t.Fatalf("runtime-only compatibility/context metadata: %+v", runtimeOnly)
 	}
-	for _, name := range []string{ShellTasksName, ShellOutputName, ShellStopName} {
+	for _, name := range []string{MemorySearchName, WorkspaceInfoName} {
+		info := runtimeOnly[name]
+		if !info.ContextOnly || !info.Protected || !info.ReadOnly || info.Legacy || info.SkillBinding != "" || BuiltinNameSet()[name] {
+			t.Fatalf("context lookup must be read-only and unavailable as a grant: %+v", info)
+		}
+	}
+	// The host supplies DSH configuration only to an eligible session.
+	// It can propose changes and is never a selectable Agent permission.
+	if dsh := runtimeOnly[DSHPluginsName]; !dsh.ContextOnly || dsh.ReadOnly || dsh.Legacy || dsh.SkillBinding != "" {
+		t.Fatalf("DSH plugin administration runtime metadata: %+v", dsh)
+	}
+	if git := runtimeOnly[ProjectGitName]; !git.ContextOnly || git.ReadOnly || git.Legacy {
+		t.Fatalf("project Git runtime metadata: %+v", git)
+	}
+	if shell := runtimeOnly[ShellDescribeName]; !shell.ContextOnly || !shell.ReadOnly || shell.Legacy || BuiltinNameSet()[ShellDescribeName] {
+		t.Fatalf("shell inventory must be available only through Bash: %+v", shell)
+	}
+	for _, name := range []string{ShellTaskName, ShellTasksName, ShellOutputName, ShellStopName} {
 		if !runtimeOnly[name].ContextOnly {
 			t.Fatalf("shell helper is not marked context-only: %+v", runtimeOnly[name])
 		}
@@ -63,32 +79,12 @@ func TestSkillBindingCatalogCannotBeMutatedByCallers(t *testing.T) {
 	names[0] = "outside"
 	grants := SkillBindingTools("agent-workflows")
 	grants[0] = "bash"
-	legacy := SkillBindingLegacyTools("background-tasks")
-	legacy[0] = BackgroundTaskName
-	if SkillBindingNames()[0] != "agent-workflows" || SkillBindingTools("agent-workflows")[0] != AgentWorkflowReadName || SkillBindingLegacyTools("background-tasks")[0] != WatchName {
+	legacy := LegacyBackgroundPermissions()
+	legacy[0] = "bash"
+	if SkillBindingNames()[0] != "agent-workflows" || SkillBindingTools("agent-workflows")[0] != AgentWorkflowReadName || LegacyBackgroundPermissions()[0] != BackgroundTaskName {
 		t.Fatal("caller changed the host-owned binding catalog")
 	}
-	if SkillBindingTools("outside") != nil || SkillBindingLegacyTools("outside") != nil || SkillBindingForTool("outside") != "" {
+	if SkillBindingTools("outside") != nil || SkillBindingForTool("outside") != "" {
 		t.Fatal("unknown names acquired a binding")
-	}
-}
-
-func TestLegacySentinelSelectionsDoNotAcquireUnifiedBackgroundAuthority(t *testing.T) {
-	for _, grant := range []string{WatchName, WatchTestName} {
-		t.Run(grant, func(t *testing.T) {
-			selected := []string{grant}
-			r := New(Options{Cwd: t.TempDir(), Enabled: &selected, Watches: &fakeWatchBackend{}, BackgroundTasks: &fakeBackgroundTaskBackend{}})
-			if _, ok := r.Get(grant); !ok {
-				t.Fatalf("historical permission was dropped: %s", grant)
-			}
-			for _, other := range []string{WatchName, WatchTestName, BackgroundTaskName} {
-				if other == grant {
-					continue
-				}
-				if _, ok := r.Get(other); ok {
-					t.Fatalf("%s escalated into %s", grant, other)
-				}
-			}
-		})
 	}
 }

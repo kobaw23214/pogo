@@ -35,6 +35,7 @@ func (s *studioStore) resetFormat(raw []byte) error {
 		a.SkillBinding = nil
 		a.Status, a.ConversationCount = "draft", 0
 		a.UserMessageCount = 0
+		a.LastConversationAt, a.LastConversationID = "", ""
 		a.Revision++
 		a.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
 		next.Agents[id] = a

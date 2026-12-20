@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Built UI -> real Go/Chromium; isolated storage and exclusively owned
 // agent/session/nonce-scoped local fixture. No model calls or live user pages.
+import { readAgentDeleteKey } from '../../scripts/agent-delete-key.cjs';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
@@ -10,6 +11,7 @@ import { httpTransport, loopbackOrigin } from './native-only-deployed.mjs';
 const cfg=JSON.parse(await readFile(process.argv[2],'utf8'));
 const origin=loopbackOrigin(cfg.appURL),output=process.argv[3];
 assert.ok(output&&!output.includes('/private/'),'fresh evidence directory required');
+const deleteKey = readAgentDeleteKey();
 await mkdir(output,{recursive:false,mode:0o700});
 const api=httpTransport(origin,{Authorization:`Bearer ${cfg.token}`,...(cfg.releaseToken?{'X-Pogo-Release':cfg.releaseToken}:{})});
 const report={scope:'Real built UI/Go/Chromium; hostname validation and failed-document input; owned synthetic session only',passed:false,checks:[],cleanup:{}};
@@ -62,5 +64,5 @@ try{
  check('test performed no website writes, browser exceptions or outside-session requests',counts.writes===0&&errors.length===0&&denied.length===0);
  report.passed=true;
 }catch(error){report.error=String(error.message).split('\n')[0].slice(0,300);try{await context?.pages()[0]?.screenshot({path:`${output}/failure.png`});}catch{}}
-finally{await context?.close();await browser?.close();if(sid){try{good(await api(`/api/sessions/${sid}`,'DELETE'),'session cleanup');assert.equal((await api(`/api/sessions/${sid}`)).status,404);report.cleanup.session='deleted and verified';}catch{report.cleanup.session='failed';report.passed=false;}}if(agent){try{good(await api(`/api/manage/agents/${agent.id}`,'DELETE'),'agent cleanup');report.cleanup.agent='retired';}catch{report.cleanup.agent='failed';report.passed=false;}}if(site){site.closeAllConnections();await new Promise(resolve=>site.close(resolve));}report.counters=counts;await writeFile(`${output}/summary.json`,JSON.stringify(report,null,2),{mode:0o600});}
+finally{await context?.close();await browser?.close();if(sid){try{good(await api(`/api/sessions/${sid}`,'DELETE'),'session cleanup');assert.equal((await api(`/api/sessions/${sid}`)).status,404);report.cleanup.session='deleted and verified';}catch{report.cleanup.session='failed';report.passed=false;}}if(agent){try{good(await api(`/api/manage/agents/${agent.id}`,'DELETE',{credential:deleteKey}),'agent cleanup');report.cleanup.agent='retired';}catch{report.cleanup.agent='failed';report.passed=false;}}if(site){site.closeAllConnections();await new Promise(resolve=>site.close(resolve));}report.counters=counts;await writeFile(`${output}/summary.json`,JSON.stringify(report,null,2),{mode:0o600});}
 console.log(JSON.stringify({passed:report.passed,checks:report.checks.length,output}));process.exitCode=report.passed?0:1;

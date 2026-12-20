@@ -352,10 +352,11 @@ func TestConfigGetPutReloads(t *testing.T) {
 	if got.Path != cfgPath || len(got.Providers) != 1 || !got.Providers[0].Configured {
 		t.Fatalf("get config: %+v", got)
 	}
-	// The live value behind key_env rides along ("test-key" is what newHarness
-	// installs): the dialog's curl preview reproduces the real request.
-	if got.Providers[0].KeyValue == nil || *got.Providers[0].KeyValue != "test-key" {
-		t.Fatalf("live key value not reported: %+v", got.Providers[0])
+	// The value behind key_env ("test-key" is what newHarness installs) is
+	// write-only: the answer says a key is configured and never what it is
+	// (secretmask_test.go covers the whole response).
+	if got.Providers[0].KeyValue != nil {
+		t.Fatalf("the key value was sent to the browser: %+v", got.Providers[0])
 	}
 
 	// PUT via the raw editor: move the base URL, rotate the key through env.

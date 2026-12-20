@@ -49,7 +49,7 @@ describe("minimized session public activity", () => {
   it.each(["turn_limit", "token_budget", "cost_budget", "time_budget", "context_overflow", "max_tokens"])("uses harness limit %s before the provider stop reason", end_reason => {
     expect(foldSessionProgress([], e("run_end", 5, { end_reason, stop_reason: "end_turn", error: "budget explanation" }))[0]!.kind).toBe("limited");
   });
-  it.each(["stagnation", "transport_error", "tool_protocol"])("shows harness failure %s without reading its raw error", end_reason => {
+  it.each(["stagnation", "transport_error", "computer_decision", "computer_control", "tool_protocol"])("shows harness failure %s without reading its raw error", end_reason => {
     expect(foldSessionProgress([], e("run_end", 5, { end_reason, stop_reason: "end_turn" }))[0]!.kind).toBe("failed");
   });
   it("uses neutral ended status for unknown endings and distinguishes explicit cancellation", () => {

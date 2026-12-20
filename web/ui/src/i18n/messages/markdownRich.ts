@@ -9,6 +9,11 @@ export default {
       backToText: "返回正文",
       headingLink: "链接到此标题",
       footnote: "脚注",
+      calloutNote: "说明",
+      calloutTip: "提示",
+      calloutImportant: "重要",
+      calloutWarning: "注意",
+      calloutCaution: "警告",
     },
     en: {
       toc: "Contents",
@@ -18,6 +23,11 @@ export default {
       backToText: "Back to content",
       headingLink: "Link to this heading",
       footnote: "Footnote",
+      calloutNote: "Note",
+      calloutTip: "Tip",
+      calloutImportant: "Important",
+      calloutWarning: "Warning",
+      calloutCaution: "Caution",
     },
   },
 };

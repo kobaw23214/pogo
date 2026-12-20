@@ -80,6 +80,23 @@ by Chromium; the overlay drops capabilities, makes the root filesystem read-only
 provides private `/tmp` and shared memory. The worker HTTP listener stays private;
 only the configured WebRTC UDP media range is published.
 
+### Company certificate authority
+
+An intranet site signed by the company's own CA opens like any other once the
+CA's public certificates (PEM) are in `POGO_BROWSER_CA_DIR` (default
+`/etc/pogo-ca`; the offline bundle mounts its `init/ca` there read-only). Chromium
+on Linux reads locally added trust from `$HOME/.pki/nssdb`, not from
+`SSL_CERT_DIR`, and every native session runs Chromium with a HOME of its own. So
+the worker writes one NSS database with `certutil` (`libnss3-tools`) when it
+starts, an authority trusted to issue (`C,,`) and a self-signed server
+certificate as itself (`P,,`), and copies it into each session's HOME before
+that session's Chromium starts (`src/company-ca.js`). Any regular file in the
+directory counts, PEM certificate blocks only, the way Go reads `SSL_CERT_DIR`;
+a private key next to them is never read into anything. Nothing there, an
+unreadable file or no `certutil` never stops the worker: it starts without the
+company's sites and logs why (`Company CA: …`). There is no switch that skips
+certificate verification.
+
 ### WebRTC network configuration
 
 Both Compose overlays use the same external/internal UDP range, defaulting to
@@ -164,7 +181,7 @@ All requests require `Authorization: Bearer <POGO_BROWSER_TOKEN>`.
 
 | Endpoint | Behavior |
 | --- | --- |
-| `PUT /sessions/:id` | Idempotent creation; 1280×800 viewport, native scale factor 1.25. |
+| `PUT /sessions/:id` | Idempotent creation by session ID. Send `{}` or an empty body. The viewport starts at 1280×800. |
 | `GET /sessions/:id/state` | Backend, viewed-tab control/control_epoch, context generation, version, URL/title, tabs with owner metadata, Agent active_tab, viewport, pick_pending, pending dialog, debugger_paused and devtools_blocked. Never returns lease tokens. |
 | `GET /sessions/:id/frame` | JPEG UI frame with `X-Browser-Version`; transient page changes can return 409. |
 | `GET /sessions/:id/live?tab_id=...&context_ref=...` | Authenticated WebSocket protocol 2; WebRTC signalling and bounded human input on that same Sheet. |
@@ -178,6 +195,10 @@ All requests require `Authorization: Bearer <POGO_BROWSER_TOKEN>`.
 | `POST /sessions/:id/pick` | Strict read-only `{x,y,version,tab_id,context_ref?,preview_token?}` observation; returns bounded visible element facts and a viewport rectangle, or `element:null`. A supplied token must match the exact previewed node and coordinates. No human lease or input events. |
 | `POST /sessions/:id/auth` | Retired manual API grant route; returns 410. Login state remains in the browser context. |
 | `DELETE /sessions/:id` | Idempotent context cleanup. |
+
+When upgrading services separately, update the Go server first. Older servers
+send metadata on session creation that this worker rejects with HTTP 400.
+For rollback, restore the previous worker before the previous Go server.
 
 ### Web live view
 
@@ -257,8 +278,9 @@ context-wide protection; switching or creating a tab cannot bypass them.
 A timeout preserves uncertain action
 tracking and requires explicit cancellation instead of retrying a mutation.
 Continuous frames are viewing/input coordinates, not a DOM citation capability:
-element-reference mode temporarily uses one strict `/frame` observation and
-the existing read-only `/pick` endpoint, then resumes the live compositor view.
+element-reference mode temporarily uses a `/frame` screenshot (replaced by
+point-certified screenshots while the page changes, see below) and the
+read-only preview/`/pick` endpoints, then resumes the live compositor view.
 
 Run `node --test test/live.test.js` for real Chromium coverage of Unicode text,
 textarea Enter/Backspace, pointer dragging, resizing, duplicate sequence rejection,
@@ -266,20 +288,50 @@ lease handoff, disconnect cleanup, presentation fencing and independent viewers.
 
 ### Lightweight element preview and strict commit
 
-Hover preview uses two fast revision checks around one combined native hit and
-geometry evaluation per ordinary frame. It does not walk the selected subtree
-for names/text or allocate `pN` references. Crossing an ordinary iframe adds a
-node-identity check and actual child-frame resolution. Coordinates include the
-frame's border and padding; transformed or uncertain frames stay on the frame
-container. Geometry uses captured native getters rather than site overrides.
+Element selection shows a still screenshot, and an outline must always
+describe those pixels. Each `/frame` capture is remembered per Page (the last
+six) with what is known about the page at that instant. Its version keeps the
+generation, tab, document, visual epoch, control epoch and viewport fields of
+the page version; the revision field is the page revision for a stable capture
+and an opaque `u-…` tag for a capture taken while the page changed. Such a
+frame is viewable and still selectable: it simply grants nothing by itself.
+
+A preview is one synchronous observation per document on the path to the
+point (the top document and each iframe the point falls into): revision
+tuple, the hit element and its geometry, running animations that can move or
+re-stack anything (with where their subtree is) and boxes changed recently.
+There is no page-wide revision read. The displayed screenshot is reused when,
+for every document on that path, nothing changed since its capture, or every
+change since then is provably confined away from the point: a style edit that
+only moves or repaints its own subtree (transforms, opacity, colours…), or any
+change inside an `<svg>`, whose box never depends on its content. Changes in
+other iframes are ignored: they cannot move or cover the point. Coverage must
+be complete for this reuse.
+
+Otherwise the worker captures a new screenshot and certifies it at the point:
+the same observation is taken immediately before and after the capture. The
+hit element, its rectangle, the frame boxes and scroll offsets must be
+identical, any change journaled between the two reads must be confined away
+from the point, no running animation's extent may reach it, and a subtree
+watch on the element must have seen nothing. The JPEG is returned with the
+preview as `frame: {version, identity, jpeg}`; its `c-…` version names it, and
+the element, rectangle and token belong to it. Up to three captures are tried
+before answering 409 `PICK_TARGET_CHANGING` (the point itself keeps changing,
+or the element is animating). The UI swaps in the certified screenshot and
+draws the outline only once those pixels are displayed. The residual risk is
+the one any before/after bracket has: something that is at neither instant
+but crosses the point strictly inside the capture window.
 
 Each non-null preview returns a `pv_` plus 48-hex-character capability and
 `expires_in_ms:3000`. The server retains at most 32 per Page and 512 per session.
 A token binds the owning context, tab, generation, control epoch, displayed
-version, exact x/y and private per-document node identity. Strict `/pick` consumes
-it once, performs the existing complete revision validation and text observation,
-and refuses replacement nodes or expired/stale positions. Token-free strict
-`/pick` remains available for the existing desktop inspector and compatibility.
+version, exact x/y, private per-document node identity, the observation of
+every document on the path and the subtree watch. `/pick` consumes it once and
+reads the same point again on both sides of one synchronous summary of the
+element: it refuses a replacement node, a moved or changed element and
+expired or stale positions. A click answered by a newly certified screenshot
+is not committed: the user clicked the earlier pixels and clicks again.
+Token-free strict `/pick` keeps the whole-page revision validation.
 
 Preview has a 750 ms HTTP observation budget; strict commit has 1500 ms. They
 share one actual pending observation per Page. On timeout, the response is 504
@@ -290,17 +342,13 @@ drain and then observe the current pointer without replaying an old commit.
 
 Fast revision checks drain `MutationObserver.takeRecords`, discover only new
 subtrees, observe newly attached shadow roots, and retain scroll, resize,
-font/loading and animation boundaries. Common CSSOM mutators also dirty the
-revision. Detached roots release observers/listeners and can be observed again
-after reinsertion. Strict screenshots/commits still perform the full bounded
-discovery scan; incomplete coverage refuses selection. This is bounded DOM
-observation, not proof that every compositor-only visual change is tracked.
-
-`node --test test/picker-preview.test.js` covers 10k-node lightweight observations,
-token identity/expiry/capacity, actual pending-read drain, shadow lifecycle,
-cross-origin padded iframe hit accuracy, hostile geometry getters, and version
-invalidation. Physical hover latency in Docker/Web must be measured separately;
-these correctness tests are not a user-device performance acceptance.
+font/loading and animation boundaries (animations inside shadow roots
+included). Common CSSOM mutators also dirty the revision. Detached roots release
+observers/listeners and can be observed again after reinsertion. Strict
+screenshots/commits still perform the full bounded discovery scan (200,000
+elements, 4,096 shadow roots); incomplete coverage refuses reuse of a
+screenshot and strict token-free selection. This is bounded DOM observation,
+not proof that every compositor-only visual change is tracked.
 
 Destructive cancellation includes paused page/worker execution even when no
 ordinary browser action remains in flight. It temporarily isolates this
@@ -421,8 +469,8 @@ Human input types: `click`, `key` (Playwright key syntax), `text` (Unicode inser
 return 409; bearer failures return 401.
 
 Element selection uses a separate single-flight reader with a 1500 ms deadline.
-It checks document revision, tab, generation and action sequence before and after
-reading. Selection never focuses, hovers, scrolls or clicks the page, and never
+It checks tab, generation, document, control epoch, viewport and action sequence
+before and after reading, and the selected point itself as described above. Selection never focuses, hovers, scrolls or clicks the page, and never
 reads input values or calls the site's custom data hooks. The returned `pN`
 observation identifier is stable for that node/document and is explicitly
 rejected as an action target; it does not replace or invalidate existing `eN`
@@ -433,8 +481,10 @@ Ordinary cross-origin frames and open shadow roots are supported. Transformed
 frames fall back to the iframe container when coordinate conversion is uncertain;
 closed shadow roots and canvas internals are not decoded. Versions track observable
 document/layout changes, rather than every compositor pixel. Animating targets
-are refused; continuously changing canvas or other unobserved visual changes are
-outside the guarantee. Resource and traversal budgets may refuse a selection while
+are refused (a colour or opacity animation on the element itself is not
+movement); animations elsewhere only matter where they can reach the point.
+Continuously changing canvas or other unobserved visual changes are outside the
+guarantee. Resource and traversal budgets may refuse a selection while
 leaving ordinary browser viewing available.
 
 Viewer state includes `activity.last_action` and up to eight `recent_actions`.

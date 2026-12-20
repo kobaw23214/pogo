@@ -43,6 +43,13 @@ describe("managed memory API scope", () => {
     expect(fetchResponse).toHaveBeenCalledOnce();
   });
 
+  it("preserves the fixed budget error and does not retry an oversized save", async () => {
+    fetchResponse.mockResolvedValueOnce(new Response('{"error":"memory_budget_exceeded"}', { status: 413 }));
+    await expect(client.api.saveManagedMemoryNote("agent:ag_a", { path: "new.md", type: "project", content: "new" }))
+      .rejects.toMatchObject({ status: 413, details: { error: "memory_budget_exceeded" } });
+    expect(fetchResponse).toHaveBeenCalledOnce();
+  });
+
   it("carries create-only intent without adding an edit token", async () => {
     fetchResponse.mockResolvedValueOnce(new Response("{}", { status: 200 }));
     await client.api.saveManagedMemoryNote("user", { path: "new-memory.md", type: "user", content: "A new fact", create_only: true });

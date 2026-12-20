@@ -234,3 +234,65 @@ func TestNativeBrowserPickPendingStateAndErrorCodeRemainExplicit(t *testing.T) {
 		})
 	}
 }
+
+func TestNativeBrowserPickPreviewCertifiedFrame(t *testing.T) {
+	input := nativePickInputFixture()
+	jpeg := append([]byte{0xff, 0xd8, 0xff, 0xe0}, []byte("fixture pixels")...)
+	var base map[string]any
+	if err := json.Unmarshal([]byte(nativePreviewFixture), &base); err != nil {
+		t.Fatal(err)
+	}
+	withFrame := func(change func(frame map[string]any, value map[string]any)) []byte {
+		value := map[string]any{}
+		for key, item := range base {
+			value[key] = item
+		}
+		frame := map[string]any{"version": "1:t1:1:1:c0123:0:1280x800", "identity": "1:t1:1", "jpeg": jpeg}
+		value["frame"], value["version"] = frame, frame["version"]
+		change(frame, value)
+		raw, _ := json.Marshal(value)
+		return raw
+	}
+	result, err := decodeNativeBrowserPickPreview(withFrame(func(map[string]any, map[string]any) {}), input)
+	if err != nil || result.Frame == nil || result.Frame.Version != "1:t1:1:1:c0123:0:1280x800" || string(result.Frame.JPEG) != string(jpeg) || result.Version != result.Frame.Version {
+		t.Fatalf("certified frame rejected or altered: %v", err)
+	}
+	raw, _ := json.Marshal(result)
+	var echoed struct {
+		Frame struct{ JPEG []byte } `json:"frame"`
+	}
+	if json.Unmarshal(raw, &echoed) != nil || string(echoed.Frame.JPEG) != string(jpeg) {
+		t.Fatal("certified frame pixels did not survive re-encoding")
+	}
+	for name, change := range map[string]func(frame map[string]any, value map[string]any){
+		"same version": func(frame map[string]any, value map[string]any) {
+			frame["version"], value["version"] = input.Version, input.Version
+		},
+		"empty version": func(frame map[string]any, _ map[string]any) { frame["version"] = "" },
+		"long version":  func(frame map[string]any, _ map[string]any) { frame["version"] = strings.Repeat("1", 257) },
+		"bad identity":  func(frame map[string]any, _ map[string]any) { frame["identity"] = "chromium-target-1" },
+		"not a jpeg":    func(frame map[string]any, _ map[string]any) { frame["jpeg"] = []byte("<svg/>") },
+		"no element": func(_ map[string]any, value map[string]any) {
+			value["element"] = nil
+			delete(value, "preview_token")
+			delete(value, "expires_in_ms")
+		},
+		"no token":       func(_ map[string]any, value map[string]any) { delete(value, "preview_token") },
+		"other version":  func(_ map[string]any, value map[string]any) { value["version"] = "1:t1:1:1:c9999:0:1280x800" },
+		"echoed version": func(_ map[string]any, value map[string]any) { value["version"] = input.Version },
+	} {
+		if _, err := decodeNativeBrowserPickPreview(withFrame(change), input); err == nil {
+			t.Fatalf("invalid certified frame accepted: %s", name)
+		}
+	}
+	// Only a preview that carries a frame may be large.
+	large := map[string]any{}
+	for key, item := range base {
+		large[key] = item
+	}
+	large["padding"] = strings.Repeat("x", 9<<10)
+	raw, _ = json.Marshal(large)
+	if _, err := decodeNativeBrowserPickPreview(raw, input); err == nil {
+		t.Fatal("oversized frameless preview accepted")
+	}
+}

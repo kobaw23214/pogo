@@ -104,7 +104,7 @@ func TestToolResultAdaptivePagingThroughAgentPreservesFirstFive(t *testing.T) {
 		}
 		return call(tools.ToolResultReadName, map[string]any{"result_id": id, "view": "query", "pointer": "/rows", "offset": next, "limit": 5 - len(seen), "select": []string{"/id", "/amount_cents"}}), nil
 	}
-	a := New(Config{Client: client, Registry: registry, Citations: true, MaxTurns: 12, ToolOutputBudget: ToolOutputBudgetConfig{PerResultTokens: 384, BatchTokens: 2048}})
+	a := newWithEvidence(Config{Client: client, Registry: registry, Citations: true, MaxTurns: 12, ToolOutputBudget: ToolOutputBudgetConfig{PerResultTokens: 384, BatchTokens: 2048}})
 	events := drain(a.Run(context.Background(), "Read the first five stored rows in original order."))
 	if end := events[len(events)-1]; end.Err != nil || len(seen) != 5 || len(action.callArgs()) != 1 {
 		t.Fatalf("paging did not recover the first five with one original action: seen=%v calls=%d end=%+v", seen, len(action.callArgs()), end)

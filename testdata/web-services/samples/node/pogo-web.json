@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "sample-node",
+  "profile": "node-web",
+  "version": "24",
+  "build": [
+    { "toolchain": "node", "argv": ["npm", "ci"] },
+    { "toolchain": "node", "argv": ["npm", "run", "build"] },
+    { "toolchain": "node", "argv": ["npm", "prune", "--omit=dev"] }
+  ],
+  "test": [
+    { "toolchain": "node", "argv": ["npm", "ci"] },
+    { "toolchain": "node", "argv": ["npm", "test"], "report": "reports/*.xml" }
+  ],
+  "artifact": { "include": ["package.json", "dist/**", "node_modules/**"], "entry": "dist/server.js" },
+  "start": ["node", "{{ARTIFACT}}"],
+  "health": "/health",
+  "start_timeout_seconds": 60,
+  "resources": { "cpus": 1, "memory_mib": 256, "pids": 64 },
+  "env": [
+    { "name": "APP_MODE", "value": "demo" },
+    { "name": "API_TOKEN", "secret": true }
+  ]
+}

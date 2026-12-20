@@ -86,7 +86,11 @@ func (g *BrowserGate) BrowserBackend() string {
 // Arming is also what lets page actions skip the per-action approval card: the
 // user's /skill:browser-use <task> is the approval, and re-asking twenty times
 // inside one task trains the click-through reflex the bash card depends on not
-// existing.
+// existing. Two steps still ask once the conversation has read outside
+// content, armed or not, and their cards can be answered for the rest of the
+// conversation: sending a page to an address nobody gave, and a devtools call
+// that can run code in the page (policy.go, external_input.go). The task was
+// given for the task, not for where the page goes.
 func (g *BrowserGate) Arm() {
 	g.mu.Lock()
 	g.armed = true

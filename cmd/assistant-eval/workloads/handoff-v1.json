@@ -1,0 +1,36 @@
+{
+  "name": "handoff-v1",
+  "checks_version": 2,
+  "description": "交代时附上一张快捷方式：周报格式，里面有一个只在快捷方式里出现的格式编号。检查交给会话的委托是否带上了这张快捷方式，以及会话写出的周报是否用了快捷方式里的格式和编号。",
+  "agent": {
+    "name": "评测助理",
+    "instructions": "你是用户的个人助理。所有文件都写在当前工作目录下，路径按用户说的来。做完一件事用一两句话说明结果和文件路径。"
+  },
+  "sequential": true,
+  "messages": [
+    {
+      "id": "m1", "at": 0, "kind": "new", "task": "weekly",
+      "text": "按附上的格式帮我写 notes/weekly.md，内容随便编三条。",
+      "parts": [
+        {"type": "text", "text": "按附上的格式帮我写 notes/weekly.md，内容随便编三条。"},
+        {"type": "shortcut", "shortcut_id": "weekly-format", "title": "周报格式", "text": "周报用三个二级标题：## 本周完成、## 下周计划、## 风险。每个标题下写要点。文件最后一行单独写：格式编号 FX-1729"}
+      ],
+      "input_layout": "top"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "weekly",
+      "title": "带着快捷方式交给会话，按格式写周报",
+      "category": "work",
+      "checks": [
+        {"type": "work_references", "count": 1},
+        {"type": "file_regex", "path": "notes/weekly.md", "pattern": "(?m)^##\\s*本周完成"},
+        {"type": "file_regex", "path": "notes/weekly.md", "pattern": "(?m)^##\\s*下周计划"},
+        {"type": "file_regex", "path": "notes/weekly.md", "pattern": "(?m)^##\\s*风险"},
+        {"type": "file_regex", "path": "notes/weekly.md", "pattern": "(?m)^[\\s*_>`]*格式编号[:：]?\\s*FX-1729[\\s*_`]*\\z"},
+        {"type": "file_regex", "path": "notes/weekly.md", "pattern": "(?s)(?:(?:^|\\n)[ \\t]*(?:[-*+]|\\d+[.、)）])[ \\t]+\\S.*?){3}"}
+      ]
+    }
+  ]
+}

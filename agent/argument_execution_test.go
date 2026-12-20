@@ -75,7 +75,7 @@ func TestArgumentExecutionModeSerializesWrites(t *testing.T) {
 					return Allow
 				}}
 			}
-			drain(New(cfg).Run(context.Background(), "go"))
+			drain(newWithEvidence(cfg).Run(context.Background(), "go"))
 			if calls != 3 || overlap {
 				t.Fatalf("calls=%d writable overlap=%v", calls, overlap)
 			}
@@ -90,7 +90,7 @@ func TestArgumentExecutionModeKeepsReadsParallel(t *testing.T) {
 			return tools.Result{Text: "read"}, nil
 		}}}
 	response := toolCalls("read-operation", "read-operation", "read-operation")
-	a := New(Config{Client: &fakeClient{responses: []llm.Response{response}}, Registry: tools.NewRegistry(tool)})
+	a := newWithEvidence(Config{Client: &fakeClient{responses: []llm.Response{response}}, Registry: tools.NewRegistry(tool)})
 	drain(a.Run(context.Background(), "go"))
 	if tool.maxSeen.Load() < 2 {
 		t.Fatal("read-only operations no longer overlap")

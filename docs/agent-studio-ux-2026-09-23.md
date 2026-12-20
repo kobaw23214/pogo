@@ -78,10 +78,10 @@
 - 账号文件、部署环境文件、供应商配置和身份配置哈希保持不变；`19778` 的 `pogo-yw-delegated` 容器未重启、未改动。
 - 验收后已关闭本轮独立容器、Vite 与 iframe 测试服务，释放 `19779`、`5179`、`17882`；保留验收数据卷与正式部署前快照。
 
-完整构建、测试、部署和数据校验日志位于本机 `C:/Users/14777/.codex/agent-worker/maintenance/pogo-studio-ux-20260923/`。恢复旧镜像时在 `pogo` 目录运行：
+完整构建、测试、部署和数据校验日志位于本机 `%USERPROFILE%/.codex/agent-worker/maintenance/pogo-studio-ux-20260923/`。恢复旧镜像时在 `pogo` 目录运行：
 
 ```powershell
-docker compose -f compose.yml -f C:/Users/14777/.codex/agent-worker/maintenance/pogo-studio-ux-20260923/rollback.compose.yml up -d --no-build --no-deps pogo
+docker compose -f compose.yml -f %USERPROFILE%/.codex/agent-worker/maintenance/pogo-studio-ux-20260923/rollback.compose.yml up -d --no-build --no-deps pogo
 ```
 
 普通 iframe 沿用 Pogo 现有登录与权限；本轮没有增加匿名访问、自动建号或跨系统 SSO。复制地址以当前访问域名为准，业务系统应使用浏览器能访问到的 Pogo 地址。

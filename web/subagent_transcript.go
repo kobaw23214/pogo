@@ -39,6 +39,7 @@ func (s *Server) handleSubagentTranscript(w http.ResponseWriter, r *http.Request
 	hub.SetUsage(usage)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"session_id": strings.TrimSuffix(filepath.Base(child.Session), ".jsonl"),
+		"running":    child.Status == "queued" || child.Status == "running",
 		"snapshot":   hub.Snapshot(),
 	})
 }

@@ -1,6 +1,43 @@
 {
   "tools": [
     {
+      "name": "docs.read",
+      "title": "PDF / Word / Excel 解析",
+      "description": "只读解析工作区里的 PDF、Word（.docx）、Excel（.xlsx）。按文件类型选 action：先用 pdf-info、docx-info、xlsx-info 看页数、标题树、表名和规模，再用 pdf-text（按页）、docx-text（按块，转 Markdown）、xlsx-sheet（按行列取表）分段取，不传范围取全文；pdf-links 列出链接。扫描版 PDF 会报告没有文字层，老式 .doc 不支持。在线打开和编辑用 docs_office。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": { "type": "string", "enum": ["pdf-info", "pdf-text", "pdf-links", "docx-info", "docx-text", "xlsx-info", "xlsx-sheet"], "description": "要做的事，见说明" },
+          "file": { "type": "string", "minLength": 1, "description": "文件的工作区相对路径" },
+          "first_page": { "type": "integer", "minimum": 1, "description": "pdf-text 的起始页（1 起）" },
+          "last_page": { "type": "integer", "minimum": 1, "description": "pdf-text 的结束页（含）" },
+          "first_block": { "type": "integer", "minimum": 1, "description": "docx-text 的起始块（1 起）" },
+          "last_block": { "type": "integer", "minimum": 1, "description": "docx-text 的结束块（含）" },
+          "sheet": { "type": "string", "minLength": 1, "description": "xlsx-sheet 必填：表名（优先）或 1 起序号" },
+          "first_row": { "type": "integer", "minimum": 1, "maximum": 1048576, "description": "xlsx-sheet 的起始行，默认 1" },
+          "last_row": { "type": "integer", "minimum": 1, "maximum": 1048576, "description": "xlsx-sheet 的结束行（含），默认取 100 行，最多 1000 行" },
+          "first_column": { "type": "integer", "minimum": 1, "maximum": 16384, "description": "xlsx-sheet 的起始列（A=1），默认 1" },
+          "last_column": { "type": "integer", "minimum": 1, "maximum": 16384, "description": "xlsx-sheet 的结束列（含），默认取 30 列，最多 100 列" }
+        },
+        "required": ["action", "file"],
+        "additionalProperties": false
+      },
+      "annotations": { "readOnlyHint": true, "idempotentHint": true },
+      "x-pogo-actions": {
+        "pdf-info": { "x-pogo-exec": { "argv": ["$SKILL_DIR/scripts/pdf-info"], "map": { "file": "append" } }, "x-pogo-renderer": "code" },
+        "pdf-text": { "x-pogo-exec": { "argv": ["$SKILL_DIR/scripts/pdf-text"], "map": { "file": "append", "first_page": "append", "last_page": "append" } }, "x-pogo-renderer": "text" },
+        "pdf-links": { "x-pogo-exec": { "argv": ["$SKILL_DIR/scripts/pdf-links"], "map": { "file": "append" } }, "x-pogo-renderer": "code" },
+        "docx-info": { "x-pogo-exec": { "argv": ["$SKILL_DIR/scripts/docx-info"], "map": { "file": "append" } }, "x-pogo-renderer": "code" },
+        "docx-text": { "x-pogo-exec": { "argv": ["$SKILL_DIR/scripts/docx-text"], "map": { "file": "append", "first_block": "append", "last_block": "append" } }, "x-pogo-renderer": "text" },
+        "xlsx-info": { "x-pogo-exec": { "argv": ["$SKILL_DIR/scripts/xlsx-info"], "map": { "file": "append" } }, "x-pogo-renderer": "code" },
+        "xlsx-sheet": {
+          "x-pogo-exec": { "argv": ["$SKILL_DIR/scripts/xlsx-sheet"], "map": { "file": { "flag": "--file" }, "sheet": { "flag": "--sheet" }, "first_row": { "flag": "--first-row" }, "last_row": { "flag": "--last-row" }, "first_column": { "flag": "--first-column" }, "last_column": { "flag": "--last-column" } } },
+          "required": ["sheet"],
+          "x-pogo-renderer": "table"
+        }
+      }
+    },
+    {
       "name": "docs.pdf-info",
       "title": "PDF 导航信息",
       "description": "读取 PDF 的首屏导航信息：页数、元数据、书签目录、每页字符数、是否有文字层。长文档先用它定位，再按页取正文。扫描版（无文字层）此工具会如实报告。",
@@ -13,6 +50,7 @@
         "additionalProperties": false
       },
       "annotations": { "readOnlyHint": true, "idempotentHint": true },
+      "x-pogo-declared": false,
       "x-pogo-renderer": "code",
       "x-pogo-exec": {
         "argv": ["$SKILL_DIR/scripts/pdf-info"],
@@ -34,6 +72,7 @@
         "additionalProperties": false
       },
       "annotations": { "readOnlyHint": true, "idempotentHint": true },
+      "x-pogo-declared": false,
       "x-pogo-renderer": "text",
       "x-pogo-exec": {
         "argv": ["$SKILL_DIR/scripts/pdf-text"],
@@ -53,6 +92,7 @@
         "additionalProperties": false
       },
       "annotations": { "readOnlyHint": true, "idempotentHint": true },
+      "x-pogo-declared": false,
       "x-pogo-renderer": "code",
       "x-pogo-exec": {
         "argv": ["$SKILL_DIR/scripts/pdf-links"],
@@ -72,6 +112,7 @@
         "additionalProperties": false
       },
       "annotations": { "readOnlyHint": true, "idempotentHint": true },
+      "x-pogo-declared": false,
       "x-pogo-renderer": "code",
       "x-pogo-exec": {
         "argv": ["$SKILL_DIR/scripts/docx-info"],
@@ -93,6 +134,7 @@
         "additionalProperties": false
       },
       "annotations": { "readOnlyHint": true, "idempotentHint": true },
+      "x-pogo-declared": false,
       "x-pogo-renderer": "text",
       "x-pogo-exec": {
         "argv": ["$SKILL_DIR/scripts/docx-text"],
@@ -112,6 +154,7 @@
         "additionalProperties": false
       },
       "annotations": { "readOnlyHint": true, "idempotentHint": true },
+      "x-pogo-declared": false,
       "x-pogo-renderer": "code",
       "x-pogo-exec": {
         "argv": ["$SKILL_DIR/scripts/xlsx-info"],
@@ -136,6 +179,7 @@
         "additionalProperties": false
       },
       "annotations": { "readOnlyHint": true, "idempotentHint": true },
+      "x-pogo-declared": false,
       "x-pogo-renderer": "table",
       "x-pogo-exec": {
         "argv": ["$SKILL_DIR/scripts/xlsx-sheet"],

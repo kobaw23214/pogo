@@ -44,10 +44,8 @@ func TestBrowserAuthoringOwnedHiddenAndBrowserOnly(t *testing.T) {
 		switch {
 		case r.Method == http.MethodPut:
 			puts.Add(1)
-			var metadata map[string]string
-			_ = json.NewDecoder(r.Body).Decode(&metadata)
-			if !isBrowserAuthoringID(metadata["client_session_id"]) || len(metadata["profile_key"]) != 64 {
-				t.Error("authoring lacked fresh private browser profile identity")
+			if body, err := io.ReadAll(r.Body); err != nil || string(body) != "{}" {
+				t.Error("worker creation should send only an empty object, without account or session metadata")
 			}
 			writeJSON(w, 200, map[string]bool{"ok": true})
 		case r.Method == http.MethodDelete:
@@ -212,16 +210,6 @@ func TestBrowserAuthoringRejectsCallerAuthorityAndBoundsConcurrentEditors(t *tes
 	}
 	// Alice's cap is not charged to another isolated owner.
 	_ = authoringCreate(t, h, bobToken)
-}
-
-func TestBrowserAuthoringHonorsBoundDesktopOwner(t *testing.T) {
-	h := newMultiuserHarness(t, scriptedTurns(textTurn("must not execute")))
-	h.mgr.cfg.browser = nativeTestConfig(t, func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, map[string]bool{"ok": true}) })
-	alice := h.psrv.localIdentity("alice").Scope
-	h.mgr.cfg.browserDesktopOwner = &alice
-	t.Cleanup(h.psrv.closeBrowserAuthoring)
-	_ = authoringCreate(t, h, aliceToken)
-	authoringStatus(t, h, bobToken, "POST", "/api/browser/authoring-sessions", `{}`, 403)
 }
 
 func TestBrowserAuthoringSingleUserStillHasNoConversationAccess(t *testing.T) {

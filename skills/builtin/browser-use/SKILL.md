@@ -47,8 +47,8 @@ browser-task: true
 
 ### Pogo 文件 → 网页上传与前端解析
 
-使用 `browser` 的独立 `upload` 动作：`{"action":"upload","target":"#file-input","files":["uploads/report.xlsx"],"upload_mode":"input"}`。
-`files` 是本会话工作区中已有附件、下载或 Agent 生成文件的路径，不是浏览器容器路径。
+使用 `browser` 的独立 `upload` 动作：`{"action":"upload","target":"#file-input","files":[".pogo/uploads/report.xlsx"],"upload_mode":"input"}`。
+`files` 使用会话工作区中的实际文件路径。附件或下载直接沿用回执里的路径，旧会话可能返回 `uploads/…`。
 主服务会将真实文件传给同一浏览器会话；不必操作系统文件选择窗口，也不要绕过网页直调业务上传接口。
 `input` 适用于普通或隐藏的文件输入框；点击按钮才创建控件时，使用 `chooser` 并把按钮作为 target；
 纯拖放区域使用 `drop`，传递实际文件内容。先观察当前页面识别入口，iframe 可用该页观察到的 ref。

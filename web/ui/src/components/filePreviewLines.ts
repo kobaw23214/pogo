@@ -11,6 +11,11 @@ export function preservePreviewTrailingLine(content: FileContent): boolean {
   return content.truncated === true && content.truncated_by === "lines";
 }
 
+export function previewLineCount(content: FileContent): number {
+  const text = content.text ?? "";
+  return text.length === 0 ? 0 : text.split("\n").length - (text.endsWith("\n") && !preservePreviewTrailingLine(content) ? 1 : 0);
+}
+
 /** Never clamp to another line: a citation beyond this preview is unavailable.
  * A byte-limited final line is incomplete and cannot represent full evidence. */
 export function fileLineSelection(
@@ -26,7 +31,7 @@ export function fileLineSelection(
   if (content.binary || content.text === undefined) return { status: "unavailable", reason: "nonText" };
   const text = content.text;
   const preservesLastLine = preservePreviewTrailingLine(content);
-  const rows = text.length === 0 ? 0 : text.split("\n").length - (text.endsWith("\n") && !preservesLastLine ? 1 : 0);
+  const rows = previewLineCount(content);
   // Older responses can omit the truncation kind. Treat the last line as
   // incomplete unless a newline or an explicit line-limit response proves it.
   const completeRows = content.truncated && !preservesLastLine && !text.endsWith("\n") ? Math.max(0, rows - 1) : rows;

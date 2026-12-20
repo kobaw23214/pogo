@@ -10,7 +10,7 @@ import (
 
 func TestReplaceSkillContextCommitFailurePreservesHistoryAndRegistry(t *testing.T) {
 	registry := tools.New(tools.Options{Cwd: t.TempDir(), Todo: true})
-	a := New(Config{Registry: registry, SystemPrompt: "old prompt", Citations: true})
+	a := newWithEvidence(Config{Registry: registry, SystemPrompt: "old prompt", Citations: true})
 	msgs := []llm.Message{{Role: llm.RoleUser, Content: []llm.Block{{Type: llm.BlockText, Text: "history"}}}}
 	a.SetMessages(msgs)
 	sources := a.sources

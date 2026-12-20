@@ -59,20 +59,20 @@ describe("ansiToLines", () => {
 
 describe("colorizeLongListing", () => {
   it("colours a directory's name sky blue", () => {
-    const [line] = colorizeLongListing(ansiToLines("drwxr-xr-x@ 31 wangy staff 992 Aug  6 19:18 tools"));
+    const [line] = colorizeLongListing(ansiToLines("drwxr-xr-x@ 31 alice staff 992 Aug  6 19:18 tools"));
     expect(line).toHaveLength(2);
     expect(line[1].text).toBe("tools");
     expect(line[1].style).toContain("color:#0ea5e9");
-    expect(line[0].text).toBe("drwxr-xr-x@ 31 wangy staff 992 Aug  6 19:18 ");
+    expect(line[0].text).toBe("drwxr-xr-x@ 31 alice staff 992 Aug  6 19:18 ");
     expect(line[0].style).toBeUndefined();
   });
 
   it("colours symlinks cyan and executables green, plain files not at all", () => {
-    const link = colorizeLongListing(ansiToLines("lrwxrwxrwx 1 wangy staff 10 Aug 6 19:18 bin -> /usr/bin"));
+    const link = colorizeLongListing(ansiToLines("lrwxrwxrwx 1 alice staff 10 Aug 6 19:18 bin -> /usr/bin"));
     expect(styleOf(link, "bin -> /usr/bin")).toContain("color:#56b6c2");
-    const exe = colorizeLongListing(ansiToLines("-rwxr-xr-x 1 wangy staff 10 Aug 6 19:18 run.sh"));
+    const exe = colorizeLongListing(ansiToLines("-rwxr-xr-x 1 alice staff 10 Aug 6 19:18 run.sh"));
     expect(styleOf(exe, "run.sh")).toContain("color:#98c379");
-    const plain = colorizeLongListing(ansiToLines("-rw-r--r-- 1 wangy staff 10 Aug 6 19:18 note.txt"));
+    const plain = colorizeLongListing(ansiToLines("-rw-r--r-- 1 alice staff 10 Aug 6 19:18 note.txt"));
     expect(plain[0]).toHaveLength(1);
   });
 

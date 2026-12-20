@@ -7,14 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"io/fs"
-	"os"
-	"path/filepath"
-	"strings"
 	"testing"
 
-	"github.com/yosukeno/pogo/internal/testfs"
-	"github.com/yosukeno/pogo/llm"
 	"github.com/yosukeno/pogo/skillruntime"
 	"github.com/yosukeno/pogo/skillruntime/core"
 )
@@ -69,7 +63,7 @@ func platformUploadZIP(t *testing.T, arch, version string) []byte {
 	return webZip(t, entries)
 }
 
-func TestSkillUploadReportsPlatformReadinessWithoutExecuting(t *testing.T) {
+func TestSkillUploadChecksPlatformBeforeInstallationWithoutExecuting(t *testing.T) {
 	t.Setenv("POGO_PLATFORM", "")
 	for _, tc := range []struct {
 		name, hostArch, packageArch string
@@ -82,73 +76,68 @@ func TestSkillUploadReportsPlatformReadinessWithoutExecuting(t *testing.T) {
 		{"executor-unavailable", "", "amd64", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			root := testfs.SealedTempDir(t)
-			// Installed bundles are immutable. Restore only this test's private
-			// directory permissions before testing.TempDir removes the fixture.
-			t.Cleanup(func() {
-				_ = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
-					if err == nil && entry.IsDir() {
-						return os.Chmod(path, 0o700)
-					}
-					return err
-				})
-			})
-			service, err := skillruntime.NewManagementService(root)
-			if err != nil {
-				t.Fatal(err)
-			}
+			s, service, user := usabilityUploadServer(t)
 			executor := &platformUploadExecutor{platform: "linux/" + tc.hostArch}
 			if tc.hostArch != "" {
 				service.Executor = executor
 			} else {
+				service.Executor = nil
 				service.ExecutionIssue = "部署平台与当前运行架构不一致"
 				service.ExecutionIssueCode = "PLATFORM_MISMATCH"
 			}
-			h, _ := newStudioHarness(t, []llm.Response{textTurn("unused")}, func(c *Config) { c.SkillRuntime = service })
-			var result struct {
-				Status    string
-				Ready     bool
-				SkillIDs  []string `json:"skill_ids"`
-				Execution skillruntime.ExecutionStatus
-				Issues    []skillruntime.SelectionIssue
-			}
-			runtimeSkillResponse(t, postSkillZip(t, h, platformUploadZIP(t, tc.packageArch, "1.0.0")), 201, &result)
-			if result.Status != "installed" || result.Ready != tc.ready || len(result.SkillIDs) != 1 || len(service.List()) != 1 {
-				t.Fatalf("installation and execution readiness were conflated: %+v", result)
-			}
-			if tc.ready && len(result.Issues) != 0 || !tc.ready && len(result.Issues) == 0 {
-				t.Fatalf("readiness lacks matching diagnostics: %+v", result)
-			}
-			if tc.hostArch == "" && !strings.Contains(result.Issues[0].Message, service.ExecutionIssue) {
-				t.Fatalf("lost execution failure: %+v", result)
-			}
-			if !tc.ready && tc.hostArch != "" {
-				raw, _ := json.Marshal(result.Issues)
-				if !bytes.Contains(raw, []byte("linux/amd64")) || !bytes.Contains(raw, []byte("linux/arm64")) {
-					t.Fatalf("platform mismatch does not explain both platforms: %s", raw)
+			w := usabilityUpload(s, platformUploadZIP(t, tc.packageArch, "1.0.0"))
+			if !tc.ready {
+				issues := unusableResponse(t, w)
+				if len(service.List()) != 0 {
+					t.Fatal("unusable package installed")
 				}
+				if tc.hostArch != "" {
+					raw, _ := json.Marshal(issues)
+					if !bytes.Contains(raw, []byte("linux/amd64")) || !bytes.Contains(raw, []byte("linux/arm64")) {
+						t.Fatalf("platform mismatch lacks both platforms: %s", raw)
+					}
+				}
+				assertNoSkillUploadDebris(t, service, user)
+				return
 			}
-			var plan skillruntime.SelectionPlan
-			runtimeSkillResponse(t, h.do("POST", "/api/manage/skill-selection", studioBody(map[string]any{"skill_ids": result.SkillIDs})), 200, &plan)
-			if plan.Ready != result.Ready {
-				t.Fatalf("upload and selection disagree: upload=%+v plan=%+v", result, plan)
+			var result struct {
+				Status   string
+				Ready    bool
+				SkillIDs []string `json:"skill_ids"`
+				Issues   []skillruntime.SelectionIssue
 			}
-			// Replacing an installed bundle uses the same readiness contract.
+			if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+				t.Fatal(err)
+			}
+			if w.Code != 201 || result.Status != "installed" || !result.Ready || len(result.SkillIDs) != 1 || len(result.Issues) != 0 {
+				t.Fatalf("HTTP %d %s", w.Code, w.Body)
+			}
+			plan, err := service.PlanSelection(skillruntime.Selection{SkillIDs: result.SkillIDs})
+			if err != nil || !plan.Ready {
+				t.Fatalf("upload and selection disagree: %+v %v", plan, err)
+			}
+			w = usabilityUpload(s, platformUploadZIP(t, tc.packageArch, "2.0.0"))
 			var confirmation struct {
 				Status string
 				Token  string `json:"confirm_token"`
 			}
-			runtimeSkillResponse(t, postSkillZip(t, h, platformUploadZIP(t, tc.packageArch, "2.0.0")), 200, &confirmation)
-			if confirmation.Status != "confirm_replace" || confirmation.Token == "" {
-				t.Fatalf("expected replacement confirmation: %+v", confirmation)
+			if err := json.Unmarshal(w.Body.Bytes(), &confirmation); err != nil {
+				t.Fatal(err)
 			}
-			runtimeSkillResponse(t, resolveSkillUpload(t, h, confirmation.Token, "replace"), 201, &result)
-			if result.Status != "installed" || result.Ready != tc.ready {
-				t.Fatalf("replacement lost readiness: %+v", result)
+			if w.Code != 200 || confirmation.Status != "confirm_replace" || confirmation.Token == "" {
+				t.Fatalf("HTTP %d %s", w.Code, w.Body)
+			}
+			w = usabilityResolve(s, confirmation.Token)
+			if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+				t.Fatal(err)
+			}
+			if w.Code != 201 || !result.Ready || len(service.List()) != 1 || service.List()[0].Ref.Version != "2.0.0" {
+				t.Fatalf("HTTP %d %s", w.Code, w.Body)
 			}
 			if executor.calls != 0 {
-				t.Fatalf("upload/selection ran package code %d times", executor.calls)
+				t.Fatalf("upload ran package code %d times", executor.calls)
 			}
+			assertNoSkillUploadDebris(t, service, user)
 		})
 	}
 }

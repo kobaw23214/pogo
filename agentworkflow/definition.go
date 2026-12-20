@@ -78,6 +78,33 @@ func ValidToolApprovalMode(mode string) bool {
 	return mode == "" || mode == ToolApprovalStandard || mode == ToolApprovalStrict || mode == ToolApprovalAuto
 }
 
+const (
+	StartManual   = "manual"
+	StartDataflow = "dataflow"
+)
+
+func (d Definition) EffectiveStartMode() string {
+	if d.StartMode != "" {
+		return d.StartMode
+	}
+	if d.LegacyDataflow {
+		return StartDataflow
+	}
+	return StartManual
+}
+
+// CanonicalizeStartMode prepares a newly authored revision for hashing and
+// persistence. Previously reviewed snapshots retain their original encoding.
+func (d *Definition) CanonicalizeStartMode() {
+	d.StartMode = d.EffectiveStartMode()
+	if d.StartMode == StartManual {
+		d.StartMode = ""
+	}
+	d.LegacyDataflow = false
+}
+
+func validStartMode(mode string) bool { return mode == StartManual || mode == StartDataflow }
+
 type Definition struct {
 	ID               string  `json:"id"`
 	OwnerID          string  `json:"owner_id"`
@@ -89,12 +116,16 @@ type Definition struct {
 	Steps            []Step  `json:"steps"`
 	Graph            *Graph  `json:"graph,omitempty"`
 	ToolApprovalMode string  `json:"tool_approval_mode,omitempty"`
+	StartMode        string  `json:"start_mode,omitempty"`
 	EnabledVersion   string  `json:"enabled_version,omitempty"`
 	DefinitionHash   string  `json:"definition_hash"`
 	Archived         bool    `json:"archived,omitempty"`
 	Deleted          bool    `json:"deleted,omitempty"`
 	CreatedAt        int64   `json:"created_at"`
 	UpdatedAt        int64   `json:"updated_at"`
+	// Loaded from the migration's trusted workflow ID set. Keep legacy
+	// version bytes and hashes intact, including those embedded in Runs.
+	LegacyDataflow bool `json:"-"`
 }
 type Operation struct {
 	Op               string          `json:"op"`
@@ -107,6 +138,7 @@ type Operation struct {
 	Inputs           *[]Input        `json:"inputs,omitempty"`
 	Graph            *Graph          `json:"graph,omitempty"`
 	ToolApprovalMode *string         `json:"tool_approval_mode,omitempty"`
+	StartMode        *string         `json:"start_mode,omitempty"`
 }
 type EditRequest struct {
 	Action           string      `json:"action"`
@@ -119,6 +151,7 @@ type EditRequest struct {
 	Steps            []Step      `json:"steps,omitempty"`
 	Graph            *Graph      `json:"graph,omitempty"`
 	ToolApprovalMode string      `json:"tool_approval_mode,omitempty"`
+	StartMode        string      `json:"start_mode,omitempty"`
 	Operations       []Operation `json:"operations,omitempty"`
 	VersionID        string      `json:"version_id,omitempty"`
 	TargetRevision   int         `json:"target_revision,omitempty"`
@@ -127,6 +160,7 @@ type EditRequest struct {
 // VersionSummary describes an actual retained definition. A content hash may
 // appear at several save revisions; callers identify a snapshot by both.
 type VersionSummary struct {
+	StartMode      string   `json:"start_mode"`
 	VersionID      string   `json:"version_id"`
 	Revision       int      `json:"revision"`
 	Name           string   `json:"name"`
@@ -166,6 +200,28 @@ type StepRun struct {
 	Attempts       []CodeAttempt   `json:"attempts,omitempty"`
 	FallbackUsed   bool            `json:"fallback_used,omitempty"`
 	Repeat         *RepeatRun      `json:"repeat,omitempty"`
+	// The three below are written only when a person goes on with a stopped
+	// run from where it stopped (taskqueue.Store.AWResume), and each is one an
+	// older version, after a rollback, can ignore and still run the step.
+	//
+	// Resumed counts the times the step was put back to queued that way. An
+	// iteration or loop names its items' snapshots and folders by it, so a
+	// later attempt never meets an earlier attempt's files.
+	Resumed int `json:"resumed,omitempty"`
+	// ResumeSessionID is the conversation a graph Agent node stopped in, kept
+	// while the node waits to go on there. A dispatcher that does not know it
+	// sees a queued node without a conversation and opens one of its own.
+	ResumeSessionID string `json:"resume_session_id,omitempty"`
+	// EarlierSessionIDs are conversations of earlier attempts that nothing
+	// else in the record names any more (an iteration's items before it
+	// started again). They stay the run's: openable, and deleted with it.
+	EarlierSessionIDs []string `json:"earlier_session_ids,omitempty"`
+	// SessionGone is written by an execution that could not open the
+	// conversation this step was to go on in (the one it or its run stopped
+	// in): going on from here would fail the same way every time, so the run
+	// can only run again from the first node (taskqueue.AWResumeFrom names no
+	// step, taskqueue.Store.AWResume refuses).
+	SessionGone bool `json:"session_gone,omitempty"`
 }
 type Run struct {
 	ID                 string            `json:"id"`
@@ -190,10 +246,15 @@ type Run struct {
 	Steps              []StepRun         `json:"steps"`
 	CurrentStep        int               `json:"current_step"`
 	Trial              bool              `json:"trial"`
+	FromSaved          bool              `json:"from_saved,omitempty"`
 	CancelRequested    bool              `json:"cancel_requested,omitempty"`
 	Revision           int64             `json:"revision"`
 	CreatedAt          int64             `json:"created_at"`
 	UpdatedAt          int64             `json:"updated_at"`
+	// ResumeFrom is filled in views only, never stored: the step "continue
+	// from where it stopped" would go on from (taskqueue.AWResumeFrom), empty
+	// when the run cannot be continued.
+	ResumeFrom string `json:"resume_from,omitempty"`
 }
 type Diagnostic struct {
 	Code      string `json:"code"`
@@ -226,7 +287,8 @@ func Hash(d Definition) string {
 		Inputs            []Input
 		Steps             []Step
 		ToolApprovalMode  string `json:",omitempty"`
-	}{d.Name, d.Description, d.Revision, d.Inputs, d.Steps, d.ToolApprovalMode}
+		StartMode         string `json:",omitempty"`
+	}{d.Name, d.Description, d.Revision, d.Inputs, d.Steps, d.ToolApprovalMode, d.StartMode}
 	// Preserve the legacy wire representation exactly, including its field
 	// names and order. Merely reading an old definition must not re-version it.
 	b, _ := json.Marshal(v)
@@ -238,7 +300,8 @@ func Hash(d Definition) string {
 			Steps             []Step
 			Graph             *Graph
 			ToolApprovalMode  string `json:",omitempty"`
-		}{d.Name, d.Description, d.Revision, d.Inputs, d.Steps, d.Graph, d.ToolApprovalMode})
+			StartMode         string `json:",omitempty"`
+		}{d.Name, d.Description, d.Revision, d.Inputs, d.Steps, d.Graph, d.ToolApprovalMode, d.StartMode})
 	}
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
@@ -256,7 +319,10 @@ func Validate(d Definition) []Diagnostic {
 		add("invalid_description", "", "description", "流程说明过长或包含无效字符")
 	}
 	if !ValidToolApprovalMode(d.ToolApprovalMode) {
-		add("invalid_tool_approval_mode", "", "tool_approval_mode", "默认工具审批仅支持standard、strict或auto")
+		add("invalid_tool_approval_mode", "", "tool_approval_mode", "默认工具确认仅支持standard、strict或auto")
+	}
+	if d.StartMode != "" && !validStartMode(d.StartMode) {
+		add("invalid_start_mode", "", "start_mode", "开始方式仅支持 manual 或 dataflow")
 	}
 	if len(d.Inputs) > 32 {
 		add("too_many_inputs", "", "inputs", "最多支持32个输入参数")
@@ -343,7 +409,7 @@ func Validate(d Definition) []Diagnostic {
 			ids   []string
 		}{{"skills", s.Skills}, {"shortcuts", s.Shortcuts}} {
 			if len(resource.ids) > 0 && s.Kind != "agent" {
-				add("invalid_resources", s.ID, resource.field, "仅Agent节点可以绑定Skill或快捷方式")
+				add("invalid_resources", s.ID, resource.field, "仅Agent节点可以绑定技能或快捷方式")
 			} else if err := ValidateResourceIDs(resource.ids); err != nil {
 				add("invalid_resources", s.ID, resource.field, err.Error())
 			}
@@ -547,6 +613,7 @@ func Patch(d Definition, ops []Operation) (Definition, error) {
 	b, _ := json.Marshal(d)
 	var next Definition
 	_ = json.Unmarshal(b, &next)
+	next.LegacyDataflow = d.LegacyDataflow
 	if len(ops) == 0 || len(ops) > MaxPatchOperations {
 		return d, fmt.Errorf("%w: need 1–%d patch operations", ErrInvalid, MaxPatchOperations)
 	}
@@ -559,9 +626,18 @@ func Patch(d Definition, ops []Operation) (Definition, error) {
 		return -1
 	}
 	for _, o := range ops {
+		if o.StartMode != nil && o.Op != "set_metadata" {
+			return d, fmt.Errorf("%w: start_mode requires set_metadata", ErrInvalid)
+		}
 		i := find(o.StepID)
 		switch o.Op {
 		case "set_metadata":
+			if o.StartMode != nil {
+				if !validStartMode(*o.StartMode) {
+					return d, fmt.Errorf("%w: invalid start_mode", ErrInvalid)
+				}
+				next.StartMode = *o.StartMode
+			}
 			if o.ToolApprovalMode != nil {
 				if *o.ToolApprovalMode == "" || !ValidToolApprovalMode(*o.ToolApprovalMode) {
 					return d, fmt.Errorf("%w: invalid tool_approval_mode", ErrInvalid)

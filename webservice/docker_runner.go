@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -19,6 +18,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,6 +35,8 @@ type DockerRunnerOptions struct {
 	NodeImage           string
 	NodePath            string
 	NodePythonPath      string
+	ProfilesFile        string
+	WebsitePool         string
 	GatewayContainer    string
 	Prefix              string
 	Installation        string
@@ -42,11 +44,30 @@ type DockerRunnerOptions struct {
 	RuntimeBytesLimit   int64
 	DataBytesLimit      int64
 	OwnerDataBytesLimit int64
+	// Builds. What is zero gets its default; BuildLimits are what a build has
+	// that names none.
+	BuildConcurrency   int
+	BuildLimits        BuildLimits
+	BuildCacheMiB      int
+	BuildSourceMiB     int
+	BuildSourceFiles   int
+	DependenciesVolume string // read-only to every build; its maven directory is a Maven repository
+	DependencyProxy    string // the container of the dependency proxy, if there is one
+	BuildPool          string // that the networks of builds and the proxy come from
+	// The egress gateway (docker_runner_egress.go), if there is one: its
+	// container, and the directory where its administrative socket and token
+	// are.
+	EgressGateway string
+	EgressAdmin   string
 }
 
 type DockerRunner struct {
 	opts                DockerRunnerOptions
+	profiles            []profileEntry // from the registry file; nil uses the flags
+	pool                websitePool
+	buildPool           websitePool
 	http                *http.Client
+	stream              *http.Client // without a limit of its own
 	mu                  sync.Mutex
 	storageMu           sync.Mutex
 	storagePassMu       sync.Mutex
@@ -61,6 +82,13 @@ type DockerRunner struct {
 	storageClosed       bool
 	storageContext      context.Context
 	storageCancel       context.CancelFunc
+	usageMu             sync.Mutex
+	cpuSamples          map[string]cpuSample // by container ID, as is downSince
+	downSince           map[string]time.Time
+	logged              map[string]bool // see logOnce
+	data                dataLocks
+	builds              builds
+	egress              egressState
 }
 
 var runnerID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
@@ -113,11 +141,39 @@ func NewDockerRunner(o DockerRunnerOptions) (*DockerRunner, error) {
 	if ok, _ := regexp.MatchString(`^1\.\d{2,3}$`, o.APIVersion); !ok {
 		return nil, Fail("INVALID_RUNNER_CONFIG", "invalid Docker API version")
 	}
+	profiles, err := loadProfiles(o.ProfilesFile)
+	if err != nil {
+		return nil, err
+	}
+	if o.WebsitePool == "" {
+		o.WebsitePool = DefaultWebsitePool
+	}
+	pool, err := parseWebsitePool(o.WebsitePool)
+	if err != nil {
+		return nil, err
+	}
+	if err := normalizeBuildOptions(&o); err != nil {
+		return nil, err
+	}
+	buildPool, err := normalizeBuildNetwork(&o, pool)
+	if err != nil {
+		return nil, err
+	}
+	if err := normalizeEgress(&o); err != nil {
+		return nil, err
+	}
 	transport := &http.Transport{Proxy: nil, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", o.SocketPath)
 	}}
 	storageContext, storageCancel := context.WithCancel(context.Background())
-	return &DockerRunner{opts: o, http: &http.Client{Transport: transport, Timeout: 30 * time.Second}, storageStops: map[string]bool{}, storageWarnings: map[string]*Error{}, storageMeters: map[string]bool{}, storageMeterVolumes: map[string][]string{}, storageVolumes: map[string]int{}, storageRetired: map[string]bool{}, storageChanged: make(chan struct{}), storageContext: storageContext, storageCancel: storageCancel}, nil
+	r := &DockerRunner{opts: o, profiles: profiles, pool: pool, buildPool: buildPool, http: &http.Client{Transport: transport, Timeout: 30 * time.Second}, stream: &http.Client{Transport: transport}, storageStops: map[string]bool{}, storageWarnings: map[string]*Error{}, storageMeters: map[string]bool{}, storageMeterVolumes: map[string][]string{}, storageVolumes: map[string]int{}, storageRetired: map[string]bool{}, storageChanged: make(chan struct{}), storageContext: storageContext, storageCancel: storageCancel, cpuSamples: map[string]cpuSample{}, downSince: map[string]time.Time{}, logged: map[string]bool{}, data: newDataLocks()}
+	r.builds.jobs, r.builds.busy, r.builds.readers, r.builds.grace, r.builds.latePause, r.builds.patience = map[string]*buildJob{}, map[string]bool{}, map[string]bool{}, createGrace, latePause, replacePatience
+	r.builds.large = make(chan struct{}, 1)
+	r.builds.ctx, r.builds.cancel = context.WithCancelCause(context.Background())
+	if err := r.loadRestores(); err != nil {
+		return nil, err
+	}
+	return r, r.loadBuilds()
 }
 
 type dockerError struct {
@@ -155,6 +211,10 @@ func (r *DockerRunner) request(ctx context.Context, method, endpoint string, bod
 }
 
 func (r *DockerRunner) raw(ctx context.Context, method, endpoint string, body io.Reader, content string) (*http.Response, error) {
+	return r.rawWith(r.http, ctx, method, endpoint, body, content)
+}
+
+func (r *DockerRunner) rawWith(client *http.Client, ctx context.Context, method, endpoint string, body io.Reader, content string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, method, "http://docker/v"+r.opts.APIVersion+endpoint, body)
 	if err != nil {
 		return nil, err
@@ -162,7 +222,7 @@ func (r *DockerRunner) raw(ctx context.Context, method, endpoint string, body io
 	if body != nil {
 		req.Header.Set("Content-Type", content)
 	}
-	res, err := r.http.Do(req)
+	res, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -184,45 +244,6 @@ func (r *DockerRunner) Preflight(ctx context.Context) error {
 	return err
 }
 
-// Profiles is an authenticated control-plane capability query. An optional
-// runtime is never advertised merely because a model knows its profile name.
-func (r *DockerRunner) Profiles(ctx context.Context) ([]string, error) {
-	if err := r.Preflight(ctx); err != nil {
-		return nil, err
-	}
-	profiles := []string{"python-web"}
-	if r.opts.NodeImage != "" {
-		if err := r.nodeImageAvailable(ctx); err == nil {
-			profiles = append(profiles, "node-web")
-		}
-	}
-	return profiles, nil
-}
-
-func (r *DockerRunner) nodeImageAvailable(ctx context.Context) error {
-	if r.opts.NodeImage == "" {
-		return Fail("PROFILE_UNAVAILABLE", "node-web has not been configured by the administrator")
-	}
-	var image struct {
-		Config struct{ Labels map[string]string }
-	}
-	if err := r.request(ctx, "GET", "/images/"+url.PathEscape(r.opts.NodeImage)+"/json", nil, &image); err != nil {
-		return Fail("PROFILE_UNAVAILABLE", "configured Node.js image is unavailable")
-	}
-	labels := image.Config.Labels
-	if labels["io.pogo.web.profile"] != "node-web" || labels["io.pogo.web.node"] != r.opts.NodePath || labels["io.pogo.web.python"] != r.opts.NodePythonPath {
-		return Fail("PROFILE_UNAVAILABLE", "Node.js image must declare its reviewed node-web profile and interpreters")
-	}
-	return nil
-}
-
-func (r *DockerRunner) supervisorPython(rec Record) string {
-	if rec.Spec.Profile == "node-web" {
-		return r.opts.NodePythonPath
-	}
-	return r.opts.PythonPath
-}
-
 // The gateway is an administrator-configured container name/ID, never an
 // application resource. Resolve its current ID so name replacement cannot
 // redirect an in-flight connect to a different container.
@@ -230,6 +251,9 @@ func (r *DockerRunner) configuredGateway(ctx context.Context) (dockerContainer, 
 	var gateway dockerContainer
 	if err := r.request(ctx, "GET", "/containers/"+url.PathEscape(r.opts.GatewayContainer)+"/json", nil, &gateway); err != nil || gateway.ID == "" || !gateway.State.Running {
 		return gateway, Fail("GATEWAY_UNAVAILABLE", "configured gateway container is not running")
+	}
+	if !r.gatewayPriority() {
+		return gateway, r.soleWayOut(ctx, gateway)
 	}
 	for _, endpoint := range gateway.NetworkSettings.Networks {
 		var network struct{ Internal bool }
@@ -240,28 +264,93 @@ func (r *DockerRunner) configuredGateway(ctx context.Context) (dockerContainer, 
 	return gateway, Fail("GATEWAY_UNAVAILABLE", "gateway needs a normal edge network with positive gateway priority")
 }
 
+// gatewayPriority is whether this Docker lets a container's networks say which
+// of them is its way out (API 1.48, Docker 28). The runner is told the API
+// version it speaks; one below 1.48 is a Docker before 28.
+func (r *DockerRunner) gatewayPriority() bool { return r.apiAtLeast(48) }
+
+// apiAtLeast is whether the API version the runner speaks is 1.minor or later.
+func (r *DockerRunner) apiAtLeast(minor int) bool {
+	major, text, ok := strings.Cut(r.opts.APIVersion, ".")
+	n, err := strconv.Atoi(text)
+	return !ok || major != "1" || err != nil || n >= minor
+}
+
+// soleWayOut checks the gateway where Docker has no gateway priority. Such a
+// Docker takes a container's default route from a network that is not internal
+// and never from an internal one, and every network the runner puts the gateway
+// on (the websites', the builds') is internal. So exactly one network of the
+// gateway that is not internal is its way out, the edge, and nothing the runner
+// joins it to can take that place.
+func (r *DockerRunner) soleWayOut(ctx context.Context, gateway dockerContainer) error {
+	outside := 0
+	for _, endpoint := range gateway.NetworkSettings.Networks {
+		var network struct{ Internal bool }
+		if endpoint.NetworkID == "" || r.request(ctx, "GET", "/networks/"+url.PathEscape(endpoint.NetworkID), nil, &network) != nil {
+			return Fail("GATEWAY_UNAVAILABLE", "the gateway's networks cannot be read")
+		}
+		if !network.Internal {
+			outside++
+		}
+	}
+	if outside != 1 {
+		return Fail("GATEWAY_UNAVAILABLE", "before Docker 28 the gateway needs exactly one network that is not internal, the edge")
+	}
+	return nil
+}
+
 type dockerContainer struct {
 	ID     string `json:"Id"`
-	Config struct{ Labels map[string]string }
-	State  struct {
-		Running  bool
-		Status   string
-		ExitCode int
+	Image  string // the ID of its image
+	Args   []string
+	Config struct {
+		Labels     map[string]string
+		Entrypoint []string
+		User       string
+	}
+	HostConfig struct {
+		Memory        int64
+		PidsLimit     int64
+		RestartPolicy struct{ Name string }
+		// Looked at of the egress gateway (egressUnsafe).
+		Privileged  bool
+		CapAdd      []string
+		Sysctls     map[string]string
+		NetworkMode string
+	}
+	State struct {
+		Running    bool
+		Paused     bool
+		Restarting bool
+		OOMKilled  bool
+		Status     string
+		ExitCode   int
+		StartedAt  string
 	}
 	NetworkSettings struct {
 		Networks map[string]struct {
 			NetworkID, IPAddress string
+			Gateway              string
 			GwPriority           int
+			IPAMConfig           *struct{ IPv4Address string }
 		}
 	}
 }
 
+// restarted says whether Docker starts it again when it ends.
+func (c dockerContainer) restarted() bool {
+	return c.HostConfig.RestartPolicy.Name != "" && c.HostConfig.RestartPolicy.Name != "no"
+}
+
 type dockerGenerationNetwork struct {
-	ID       string `json:"Id"`
-	Name     string
-	Driver   string
-	Internal bool
-	Labels   map[string]string
+	ID         string `json:"Id"`
+	Name       string
+	Driver     string
+	Internal   bool
+	EnableIPv6 bool
+	Labels     map[string]string
+	Options    map[string]string
+	IPAM       struct{ Config []struct{ Subnet string } }
 }
 
 func (r *DockerRunner) gatewayAttachment(ctx context.Context, rec Record, c dockerContainer) (dockerGenerationNetwork, dockerContainer, bool, error) {
@@ -281,6 +370,11 @@ func (r *DockerRunner) gatewayAttachment(ctx context.Context, rec Record, c dock
 	attached, exists := gateway.NetworkSettings.Networks[name]
 	if exists && (attached.NetworkID != network.ID || attached.GwPriority != 0) {
 		return network, gateway, false, Fail("PERMISSION_DENIED", "gateway application endpoint identity mismatch")
+	}
+	if !exists && rec.Runtime.Network == NetworkLoopback {
+		if err := r.mayRejoin(network, gateway); err != nil {
+			return network, gateway, false, err
+		}
 	}
 	return network, gateway, exists, nil
 }
@@ -314,6 +408,9 @@ func (r *DockerRunner) restoreGatewayLocked(ctx context.Context, rec Record, c d
 		return err
 	}
 	network, gateway, attached, err := r.gatewayAttachment(ctx, saved, current)
+	if errors.Is(err, errGatewayWithheld) {
+		return nil
+	}
 	if err != nil || attached {
 		return err
 	}
@@ -338,6 +435,9 @@ func (r *DockerRunner) restoreGateway(ctx context.Context, rec Record, c dockerC
 	bounded, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	_, _, attached, err := r.gatewayAttachment(bounded, rec, c)
+	if errors.Is(err, errGatewayWithheld) {
+		return nil
+	}
 	if err != nil || attached {
 		return err
 	}
@@ -375,13 +475,13 @@ func (r *DockerRunner) labels(rec Record, generation bool) map[string]string {
 }
 
 func (r *DockerRunner) validate(rec Record) error {
+	if rec.PreviewID != "" && (!previewIDForm.MatchString(rec.PreviewID) || rec.Unit != rec.PreviewID || rec.Session != unitSessionPrefix+rec.PreviewID || len(rec.Spec.Secrets) > 0) {
+		return Fail("PERMISSION_DENIED", "invalid isolated preview identity")
+	}
 	if rec.Installation != r.opts.Installation || !runnerID.MatchString(rec.ServiceID) || rec.Owner == "" || rec.Session == "" || rec.Generation < 1 || rec.SpecDigest == "" || rec.LeaseExpiresAt.IsZero() {
 		return Fail("PERMISSION_DENIED", "invalid runner ownership or generation")
 	}
-	if _, err := rec.Runtime.Normalized(); err != nil {
-		return Fail("INVALID_RUNNER_CONFIG", "invalid managed application runtime settings")
-	}
-	return nil
+	return validRuntime(rec.Runtime)
 }
 
 func matchLabels(have, want map[string]string) bool {
@@ -425,12 +525,25 @@ func (r *DockerRunner) ensureVolume(ctx context.Context, name string, labels map
 // Start is idempotent for the exact persisted service/generation/spec identity.
 // Failures deliberately leave discoverable labelled resources for Stop/reconcile.
 func (r *DockerRunner) Start(ctx context.Context, l Launch) (Instance, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	if l.Record.PreviewID != "" && len(l.Secrets) > 0 {
+		return Instance{}, Fail("PERMISSION_DENIED", "workspace previews cannot receive service secrets")
+	}
 	rec := l.Record
 	if err := r.validate(rec); err != nil {
 		return Instance{}, err
 	}
+	// Not while its data is copied or replaced, nor with data that is neither the
+	// one nor the other.
+	unlock, err := r.lockData(ctx, r.dataBase(rec))
+	if err != nil {
+		return Instance{}, err
+	}
+	defer unlock()
+	if err := r.finishRestore(ctx, r.dataBase(rec)); err != nil {
+		return Instance{}, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	_, _, retiredWork, _, _ := r.names(rec)
 	if r.runtimeStorageRetired(retiredWork) {
 		return Instance{}, Fail("SERVICE_EXITED", "generation storage was retired; use a new generation")
@@ -444,32 +557,24 @@ func (r *DockerRunner) Start(ctx context.Context, l Launch) (Instance, error) {
 	if !time.Now().Before(rec.LeaseExpiresAt) {
 		return Instance{}, Fail("LEASE_EXPIRED", "service lease has expired")
 	}
-	if len(rec.Spec.BuildArgv) > 0 || (rec.Spec.Profile != "python-web" && rec.Spec.Profile != "node-web") {
-		return Instance{}, Fail("PROFILE_UNAVAILABLE", "managed Python/Node.js profiles do not install dependencies or run a build phase")
+	// Of earlier generations only the last run may still be the one before.
+	if err := r.pruneRunLogs(rec, false); err != nil {
+		r.logOnce("prune runs "+rec.ServiceID, "web runner: earlier logs of %s were not removed: %v", rec.ServiceID, err)
 	}
-	image, supervisorPython := r.opts.Image, r.opts.PythonPath
-	if rec.Spec.Profile == "node-web" {
-		if err := r.nodeImageAvailable(ctx); err != nil {
-			return Instance{}, err
-		}
-		image, supervisorPython = r.opts.NodeImage, r.opts.NodePythonPath
-	}
-	settings, _ := rec.Runtime.Normalized() // validate above rejects invalid RPC input.
-	argv, err := r.argvFor(rec.Spec.Profile, rec.Spec.StartArgv, settings.InternalPort)
+	plan, err := r.planLaunch(ctx, l)
 	if err != nil {
 		return Instance{}, err
-	}
-	archive, err := runtimeArchive(l.Archive)
-	if err != nil {
-		return Instance{}, err
-	}
-	if rec.Spec.Profile == "node-web" {
-		if err := validateNodeArchive(archive); err != nil {
-			return Instance{}, err
-		}
 	}
 	if err := r.Preflight(ctx); err != nil {
 		return Instance{}, err
+	}
+	gateway := r.opts.GatewayContainer
+	if rec.Runtime.Network == NetworkLoopback {
+		guarding, err := r.guardingGateway(ctx)
+		if err != nil {
+			return Instance{}, err
+		}
+		gateway = guarding.ID // and no other that takes its name meanwhile
 	}
 	name, network, work, ctl, data := r.names(rec)
 	if c, err := r.inspect(ctx, rec); err == nil {
@@ -484,17 +589,7 @@ func (r *DockerRunner) Start(ctx context.Context, l Launch) (Instance, error) {
 		return Instance{}, err
 	}
 	labels := r.labels(rec, true)
-	var n struct {
-		ID     string `json:"Id"`
-		Labels map[string]string
-	}
-	err = r.request(ctx, "GET", "/networks/"+network, nil, &n)
-	if err == nil && !matchLabels(n.Labels, labels) {
-		return Instance{}, Fail("PERMISSION_DENIED", "network identity mismatch")
-	}
-	if statusIs(err, 404) {
-		err = r.request(ctx, "POST", "/networks/create", map[string]any{"Name": network, "Driver": "bridge", "Internal": true, "Labels": labels}, &n)
-	}
+	networkID, endpoint, err := r.ensureNetwork(ctx, rec, network, labels)
 	if err != nil {
 		return Instance{}, err
 	}
@@ -509,21 +604,64 @@ func (r *DockerRunner) Start(ctx context.Context, l Launch) (Instance, error) {
 	if err := r.initializeVolumes(ctx, rec, work, data); err != nil {
 		return Instance{}, err
 	}
+	if plan.artifact {
+		if err := r.copyArtifact(ctx, rec, work); err != nil {
+			return Instance{}, err
+		}
+	}
+	var egress egressOpening
+	if rec.Runtime.Egress != "" {
+		if r.opts.EgressGateway == "" {
+			return Instance{}, Fail("FEATURE_UNAVAILABLE", "this runner has no egress gateway; the service cannot reach outside")
+		}
+		if egress, err = r.openEgress(ctx, rec); err != nil {
+			return Instance{}, err
+		}
+	}
 	// Connect only the trusted gateway; its normal edge remains higher priority.
-	if err := r.request(ctx, "POST", "/networks/"+network+"/connect", map[string]any{"Container": r.opts.GatewayContainer, "EndpointConfig": map[string]any{"GwPriority": 0}}, nil); err != nil {
-		var gateway dockerContainer
-		if !statusIs(err, 403) || r.request(ctx, "GET", "/containers/"+url.PathEscape(r.opts.GatewayContainer)+"/json", nil, &gateway) != nil || gateway.NetworkSettings.Networks[network].NetworkID != n.ID {
+	if err := r.request(ctx, "POST", "/networks/"+network+"/connect", map[string]any{"Container": gateway, "EndpointConfig": map[string]any{"GwPriority": 0}}, nil); err != nil {
+		var attached dockerContainer
+		if !statusIs(err, 403) || r.request(ctx, "GET", "/containers/"+url.PathEscape(gateway)+"/json", nil, &attached) != nil || attached.NetworkSettings.Networks[network].NetworkID != networkID {
 			return Instance{}, err
 		}
 	}
 	mount := func(source, target string) map[string]any {
 		return map[string]any{"Type": "volume", "Source": source, "Target": target, "ReadOnly": false, "VolumeOptions": map[string]any{"NoCopy": true}}
 	}
+	supervisor := pythonSupervisor
+	containerLabels := r.labels(rec, true)
+	if plan.service {
+		supervisor = pythonServiceSupervisor
+		containerLabels[supervisorLabel] = "service"
+	}
+	if plan.secrets != nil {
+		containerLabels[secretsLabel] = "true"
+	}
+	settings := plan.settings
+	// Env is the platform's alone. It is also the environment of the root
+	// supervisor and of administrator execs; see supervisorConfig.Env.
 	body := map[string]any{
-		"Image": image, "Entrypoint": []string{supervisorPython, "-I", "-c", pythonSupervisor}, "Cmd": []string{}, "User": "0:0", "WorkingDir": "/workspace", "Labels": labels,
-		"Env":              []string{"HOST=0.0.0.0", "PORT=" + strconv.Itoa(settings.InternalPort), "HOME=/tmp", "PYTHONUNBUFFERED=1", "POGO_DATA_DIR=/data", "PATH=/opt/venv/bin:/usr/local/bin:/usr/bin:/bin"},
-		"HostConfig":       map[string]any{"NetworkMode": network, "ReadonlyRootfs": true, "CapDrop": []string{"ALL"}, "CapAdd": []string{"SETUID", "SETGID"}, "SecurityOpt": []string{"no-new-privileges:true"}, "Memory": int64(settings.MemoryMiB) << 20, "NanoCpus": int64(settings.CPUs * 1_000_000_000), "PidsLimit": 128, "Mounts": []any{mount(work, "/workspace"), mount(ctl, "/run/pogo-control"), mount(data, "/data")}, "Tmpfs": map[string]string{"/tmp": "rw,nosuid,nodev,size=1g,mode=1777"}, "LogConfig": map[string]any{"Type": "json-file", "Config": map[string]string{"max-size": "10m", "max-file": "1"}}},
-		"NetworkingConfig": map[string]any{"EndpointsConfig": map[string]any{network: map[string]any{"GwPriority": 0}}},
+		"Image": plan.entry.RunImage, "Entrypoint": []string{plan.entry.SupervisorPython, "-I", "-c", supervisor}, "Cmd": []string{}, "User": "0:0", "WorkingDir": "/workspace", "Labels": containerLabels,
+		"Env":              []string{"HOST=" + serviceHost, "PORT=" + strconv.Itoa(settings.InternalPort), "HOME=/tmp", "PYTHONUNBUFFERED=1", "POGO_DATA_DIR=" + serviceDataDir, "PATH=/opt/venv/bin:/usr/local/bin:/usr/bin:/bin"},
+		"HostConfig":       map[string]any{"NetworkMode": network, "ReadonlyRootfs": true, "CapDrop": []string{"ALL"}, "CapAdd": []string{"SETUID", "SETGID"}, "SecurityOpt": []string{"no-new-privileges:true"}, "Memory": int64(settings.MemoryMiB) << 20, "NanoCpus": int64(settings.CPUs * 1_000_000_000), "PidsLimit": plan.pids, "Mounts": []any{mount(work, "/workspace"), mount(ctl, controlDir), mount(data, serviceDataDir)}, "Tmpfs": map[string]string{"/tmp": "rw,nosuid,nodev,size=1g,mode=1777"}, "LogConfig": map[string]any{"Type": "json-file", "Config": map[string]string{"max-size": "10m", "max-file": "1"}}},
+		"NetworkingConfig": map[string]any{"EndpointsConfig": map[string]any{network: endpoint}},
+	}
+	if rec.Runtime.Restart == RestartOnFailure {
+		// The supervisor brings the application back. Docker brings the
+		// container back, after a restart of its own or of the host, unless it
+		// was stopped.
+		body["HostConfig"].(map[string]any)["RestartPolicy"] = map[string]any{"Name": "unless-stopped"}
+	}
+	if egress.id != "" {
+		// Docker's own resolver passes on what it does not know to the egress
+		// gateway, which answers for the names the service may reach.
+		body["HostConfig"].(map[string]any)["Dns"] = []string{egress.block.gateway.String()}
+		// Its second network, and its only way out, made with it where Docker
+		// takes two (API 1.44): only then does its hardware address there stay
+		// the same when Docker starts it again (egressMAC).
+		if r.apiAtLeast(44) {
+			body["NetworkingConfig"].(map[string]any)["EndpointsConfig"].(map[string]any)[r.egressNetworkName(rec)] = egressEndpoint(egress.block)
+		}
 	}
 	var created struct {
 		ID string `json:"Id"`
@@ -531,16 +669,31 @@ func (r *DockerRunner) Start(ctx context.Context, l Launch) (Instance, error) {
 	if err := r.request(ctx, "POST", "/containers/create?name="+name, body, &created); err != nil {
 		return Instance{}, err
 	}
-	if err := r.putArchive(ctx, name, "/workspace", archive); err != nil {
-		return Instance{}, err
+	if egress.id != "" && !r.apiAtLeast(44) {
+		// An older Docker takes one network at creation: the second is joined
+		// before it starts.
+		err := r.request(ctx, "POST", "/networks/"+egress.id+"/connect", map[string]any{"Container": created.ID, "EndpointConfig": egressEndpoint(egress.block)}, nil)
+		if err != nil && !statusIs(err, 403) && !statusIs(err, 409) {
+			return Instance{}, err
+		}
+	}
+	if !plan.artifact {
+		if err := r.putArchive(ctx, name, serviceWorkDir, plan.archive); err != nil {
+			return Instance{}, err
+		}
 	}
 	if err := r.putArchive(ctx, name, "/data", directoryArchive(1000)); err != nil {
 		return Instance{}, err
 	}
-	config, _ := json.Marshal(map[string]any{"argv": argv})
+	config := plan.configuration(rec)
 	lease, _ := json.Marshal(map[string]any{"expires_at": rec.LeaseExpiresAt.UnixMilli()})
-	if err := r.putArchive(ctx, name, "/run/pogo-control", controlArchive(map[string][]byte{"config.json": config, "lease.json": lease})); err != nil {
+	if err := r.putArchive(ctx, name, controlDir, controlArchive(map[string][]byte{"config.json": config, "lease.json": lease})); err != nil {
 		return Instance{}, err
+	}
+	if plan.secrets != nil {
+		if err := r.putArchive(ctx, name, controlDir, secretArchive(map[string][]byte{secretsFile: plan.secrets})); err != nil {
+			return Instance{}, err
+		}
 	}
 	if !time.Now().Before(rec.LeaseExpiresAt) {
 		return Instance{}, Fail("LEASE_EXPIRED", "service lease expired while preparing its runtime")
@@ -552,58 +705,48 @@ func (r *DockerRunner) Start(ctx context.Context, l Launch) (Instance, error) {
 	if err != nil {
 		return Instance{}, err
 	}
-	if !c.State.Running {
+	if !c.State.Running || c.State.Restarting {
 		return Instance{}, Fail("START_FAILED", "application supervisor exited before startup")
 	}
 	return r.instance(rec, c), nil
 }
 
-func (r *DockerRunner) argv(input []string) ([]string, error) {
-	return r.argvFor("python-web", input, 8080)
-}
-
-func (r *DockerRunner) argvFor(profile string, input []string, port int) ([]string, error) {
-	if len(input) == 0 || len(input) > 128 {
-		return nil, Fail("START_FAILED", "start_argv is required")
+// ensureNetwork makes the generation's network, or continues on the one an
+// earlier attempt made, and returns its ID and the application's endpoint.
+func (r *DockerRunner) ensureNetwork(ctx context.Context, rec Record, name string, labels map[string]string) (string, map[string]any, error) {
+	endpoint := map[string]any{"GwPriority": 0}
+	var n dockerGenerationNetwork
+	err := r.request(ctx, "GET", "/networks/"+name, nil, &n)
+	if err == nil && !matchLabels(n.Labels, labels) {
+		return "", nil, Fail("PERMISSION_DENIED", "network identity mismatch")
 	}
-	result := append([]string(nil), input...)
-	switch profile {
-	case "python-web":
-		if result[0] != "python" && result[0] != "python3" && result[0] != r.opts.PythonPath {
-			return nil, Fail("PROFILE_UNAVAILABLE", "python-web requires the configured Python executable")
+	if rec.Runtime.Network == NetworkLoopback {
+		var block websiteBlock
+		if statusIs(err, 404) {
+			block, n.ID, err = r.createLoopbackNetwork(ctx, name, labels)
+		} else if err == nil {
+			block, err = r.loopbackBlock(n)
 		}
-		result[0] = r.opts.PythonPath
-	case "node-web":
-		if r.opts.NodeImage == "" || (result[0] != "node" && result[0] != r.opts.NodePath) {
-			return nil, Fail("PROFILE_UNAVAILABLE", "node-web requires the configured Node.js executable")
-		}
-		result[0] = r.opts.NodePath
-	default:
-		return nil, Fail("PROFILE_UNAVAILABLE", "unsupported managed runtime profile")
+		endpoint["IPAMConfig"] = map[string]any{"IPv4Address": block.website.String()}
+		return n.ID, endpoint, err
 	}
-	for i, v := range result {
-		if len(v) > 16384 || strings.ContainsRune(v, 0) {
-			return nil, Fail("START_FAILED", "invalid argv token")
-		}
-		switch v {
-		case "{{HOST}}":
-			result[i] = "0.0.0.0"
-		case "{{PORT}}":
-			result[i] = strconv.Itoa(port)
-		default:
-			if strings.Contains(v, "{{") {
-				return nil, Fail("START_FAILED", "unsupported argv template")
-			}
-		}
+	if statusIs(err, 404) {
+		err = r.request(ctx, "POST", "/networks/create", map[string]any{"Name": name, "Driver": "bridge", "Internal": true, "Labels": labels}, &n)
 	}
-	return result, nil
+	return n.ID, endpoint, err
 }
 
 func (r *DockerRunner) instance(rec Record, c dockerContainer) Instance {
 	_, network, _, _, _ := r.names(rec)
 	endpoint := c.NetworkSettings.Networks[network]
+	address := endpoint.IPAddress
+	// While Docker brings a container back it has no address, but a fixed one
+	// will be its again.
+	if address == "" && endpoint.IPAMConfig != nil {
+		address = endpoint.IPAMConfig.IPv4Address
+	}
 	settings, _ := rec.Runtime.Normalized()
-	return Instance{ID: c.ID, NetworkID: endpoint.NetworkID, Upstream: net.JoinHostPort(endpoint.IPAddress, strconv.Itoa(settings.InternalPort))}
+	return Instance{ID: c.ID, NetworkID: endpoint.NetworkID, Upstream: net.JoinHostPort(address, strconv.Itoa(settings.InternalPort))}
 }
 
 func (r *DockerRunner) Inspect(ctx context.Context, rec Record) (RuntimeStatus, error) {
@@ -628,12 +771,14 @@ func (r *DockerRunner) Inspect(ctx context.Context, rec Record) (RuntimeStatus, 
 	r.storageMu.Unlock()
 	c, err := r.inspect(ctx, rec)
 	if statusIs(err, 404) {
+		r.forgetService(rec.Instance.ID)
 		return result, nil
 	}
 	if err != nil {
 		return RuntimeStatus{}, err
 	}
 	result.Exists, result.Running, result.ExitCode, result.Instance = true, c.State.Running, c.State.ExitCode, r.instance(rec, c)
+	r.reportService(ctx, rec, c, &result)
 	if c.State.Running && snapshot != nil && time.Since(snapshot.CheckedAt) > storageSnapshotStaleAfter && !storageFailure(result.LastError) {
 		result.StorageWarning = storageUnavailable()
 		result.StorageWarning.Phase = "stale_snapshot"
@@ -664,6 +809,15 @@ func (r *DockerRunner) ownedResource(ctx context.Context, endpoint string, label
 }
 
 func (r *DockerRunner) Stop(ctx context.Context, rec Record) error {
+	if err := r.validate(rec); err != nil {
+		return err
+	}
+	// Not while its data is copied: it would go on writing.
+	unlock, err := r.lockData(ctx, r.dataBase(rec))
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.stopLocked(ctx, rec)
@@ -690,6 +844,7 @@ func (r *DockerRunner) stopLocked(ctx context.Context, rec Record) error {
 		return err
 	}
 	if err == nil {
+		defer r.forgetService(c.ID)
 		if c.State.Running {
 			grace := "10"
 			if storageFailure(rec.LastError) {
@@ -707,12 +862,20 @@ func (r *DockerRunner) stopLocked(ctx context.Context, rec Record) error {
 			return Fail("STOP_UNCONFIRMED", "runtime still running")
 		}
 		if err == nil {
-			if log, logErr := r.readDockerLog(ctx, rec); logErr == nil {
-				if err := r.saveStoppedLog(rec, log); err != nil {
-					return err
-				}
-			} else {
+			runs, logErr := r.containerRuns(ctx, rec, c)
+			if errors.Is(logErr, errSecretsUnreadable) {
+				// Not a reason to leave a service running.
+				runs, logErr = []logRun{{Text: []byte("log withheld: the values to hide in it could not be read\n"), StartedAt: containerStarted(c)}}, nil
+			}
+			if logErr != nil {
 				return logErr
+			}
+			if err := r.saveStoppedRuns(rec, runs); err != nil {
+				return err
+			}
+			// Nor a reason to leave it running that older logs stay.
+			if err := r.pruneRunLogs(rec, len(runs) > 1); err != nil {
+				r.logOnce("prune runs "+rec.ServiceID, "web runner: earlier logs of %s were not removed: %v", rec.ServiceID, err)
 			}
 		}
 		if err := r.request(ctx, "DELETE", "/containers/"+name+"?v=false", nil, nil); err != nil && !statusIs(err, 404) {
@@ -726,7 +889,7 @@ func (r *DockerRunner) stopLocked(ctx context.Context, rec Record) error {
 		return err
 	}
 	if err := r.ownedResource(ctx, "/networks/"+network, r.labels(rec, true)); err == nil {
-		if err := r.request(ctx, "POST", "/networks/"+network+"/disconnect", map[string]any{"Container": r.opts.GatewayContainer, "Force": true}, nil); err != nil && !statusIs(err, 404) && !statusIs(err, 403) {
+		if err := r.request(ctx, "POST", "/networks/"+network+"/disconnect", map[string]any{"Container": r.opts.GatewayContainer, "Force": true}, nil); err != nil && !statusIs(err, 404) && !statusIs(err, 403) && !notConnected(err) {
 			return err
 		}
 		if err := r.request(ctx, "DELETE", "/networks/"+network, nil, nil); err != nil && !statusIs(err, 404) {
@@ -734,6 +897,13 @@ func (r *DockerRunner) stopLocked(ctx context.Context, rec Record) error {
 		}
 	} else if !statusIs(err, 404) {
 		return err
+	}
+	// Only a generation that was started to reach outside has an egress
+	// network; any other is stopped with exactly the requests it always was.
+	if rec.Runtime.Egress != "" {
+		if err := r.closeEgress(ctx, rec); err != nil {
+			return err
+		}
 	}
 	for _, v := range []string{work, ctl} {
 		if err := r.deleteVolume(ctx, v, r.labels(rec, true)); err != nil {
@@ -748,6 +918,12 @@ func (r *DockerRunner) stopLocked(ctx context.Context, rec Record) error {
 	}
 	rec.UpdatedAt = time.Now().UTC()
 	return r.saveLaunch(rec, true)
+}
+
+// notConnected: a gateway that was recreated, or withheld, is not on the network.
+func notConnected(err error) bool {
+	var refused *dockerError
+	return errors.As(err, &refused) && strings.Contains(refused.Message, "is not connected to")
 }
 
 func (r *DockerRunner) deleteVolume(ctx context.Context, name string, labels map[string]string) error {
@@ -765,14 +941,32 @@ func (r *DockerRunner) deleteVolume(ctx context.Context, name string, labels map
 }
 
 func (r *DockerRunner) DeleteData(ctx context.Context, rec Record) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	if err := r.validate(rec); err != nil {
 		return err
 	}
+	unlock, err := r.lockData(ctx, r.dataBase(rec))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := r.endData(ctx, rec); err != nil {
+		return err
+	}
+	if err := r.deleteDataLocked(ctx, rec); err != nil {
+		return err
+	}
+	return r.deleteBackups(ctx, rec)
+}
+
+func (r *DockerRunner) deleteDataLocked(ctx context.Context, rec Record) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	_, _, _, _, data := r.names(rec)
 	if r.storageVolumeBusy(data) {
 		return Fail("STOP_UNCONFIRMED", "storage meter still uses the retained data volume")
+	}
+	if err := r.deleteBuilds(ctx, rec); err != nil {
+		return err
 	}
 	if err := r.deleteVolume(ctx, data, r.labels(rec, false)); err != nil {
 		return err
@@ -788,7 +982,7 @@ func (r *DockerRunner) DeleteData(ctx context.Context, rec Record) error {
 			continue
 		}
 		p := filepath.Join(r.opts.StateDir, entry.Name())
-		if strings.HasSuffix(entry.Name(), ".launch.json") {
+		if isLaunchFile(entry.Name()) {
 			f, err := os.Open(p)
 			if err != nil {
 				return err
@@ -827,11 +1021,17 @@ func (r *DockerRunner) DeleteData(ctx context.Context, rec Record) error {
 }
 
 func (r *DockerRunner) Renew(ctx context.Context, rec Record) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	if err := r.validate(rec); err != nil {
 		return err
 	}
+	// Nothing can be done in a container that is paused.
+	unlock, err := r.lockData(ctx, r.dataBase(rec))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if snapshot, err := r.loadStorageSnapshot(rec); err != nil {
 		return err
 	} else if snapshot != nil && storageFailure(snapshot.Issue) {
@@ -853,20 +1053,20 @@ func (r *DockerRunner) Renew(ctx context.Context, rec Record) error {
 	}
 	data, _ := json.Marshal(map[string]any{"expires_at": rec.LeaseExpiresAt.UnixMilli()})
 	name, _, _, _, _ := r.names(rec)
-	if err := r.putArchive(ctx, name, "/run/pogo-control", controlArchive(map[string][]byte{"lease.next": data})); err != nil {
+	if err := r.putArchive(ctx, name, controlDir, controlArchive(map[string][]byte{"lease.next": data})); err != nil {
 		return err
 	}
-	if err := r.atomicLease(ctx, name, rec); err != nil {
+	if err := r.atomicLease(ctx, name, r.supervisorPython(rec, c)); err != nil {
 		return err
 	}
 	return r.saveLaunch(rec, true)
 }
 
-func (r *DockerRunner) atomicLease(ctx context.Context, name string, rec Record) error {
+func (r *DockerRunner) atomicLease(ctx context.Context, name, python string) error {
 	var created struct {
 		ID string `json:"Id"`
 	}
-	command := []string{r.supervisorPython(rec), "-I", "-c", "import os; os.replace('/run/pogo-control/lease.next', '/run/pogo-control/lease.json')"}
+	command := []string{python, "-I", "-c", "import os; os.replace('/run/pogo-control/lease.next', '/run/pogo-control/lease.json')"}
 	if err := r.request(ctx, "POST", "/containers/"+name+"/exec", map[string]any{"User": "0:0", "Cmd": command, "AttachStdout": true, "AttachStderr": true}, &created); err != nil {
 		return err
 	}
@@ -899,14 +1099,15 @@ func (r *DockerRunner) putArchive(ctx context.Context, name, target string, data
 	return nil
 }
 
-func directoryArchive(uid int) []byte               { return controlTar(uid, nil) }
-func controlArchive(files map[string][]byte) []byte { return controlTar(0, files) }
-func controlTar(uid int, files map[string][]byte) []byte {
+func directoryArchive(uid int) []byte               { return controlTar(uid, 0444, nil) }
+func controlArchive(files map[string][]byte) []byte { return controlTar(0, 0444, files) }
+func secretArchive(files map[string][]byte) []byte  { return controlTar(0, 0400, files) }
+func controlTar(uid int, mode int64, files map[string][]byte) []byte {
 	var out bytes.Buffer
 	w := tar.NewWriter(&out)
 	_ = w.WriteHeader(&tar.Header{Name: ".", Typeflag: tar.TypeDir, Mode: 0755, Uid: uid, Gid: uid})
 	for name, data := range files {
-		_ = w.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: 0444, Uid: 0, Gid: 0, Size: int64(len(data))})
+		_ = w.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: mode, Uid: 0, Gid: 0, Size: int64(len(data))})
 		_, _ = w.Write(data)
 	}
 	_ = w.Close()
@@ -938,10 +1139,8 @@ func runtimeArchive(input []byte) ([]byte, error) {
 		if name == ".." || strings.HasPrefix(name, "../") || path.IsAbs(name) || strings.Contains(name, "\\") {
 			return nil, Fail("INVALID_PROJECT_ROOT", "unsafe snapshot path")
 		}
-		for _, part := range strings.Split(name, "/") {
-			if part == ".git" || part == ".venv" || part == "node_modules" || part == ".env" || strings.HasPrefix(part, ".env.") {
-				return nil, Fail("INVALID_PROJECT_ROOT", "private or generated snapshot path")
-			}
+		if err := privatePath(name); err != nil {
+			return nil, err
 		}
 		if h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeRegA && h.Typeflag != tar.TypeDir {
 			return nil, Fail("INVALID_PROJECT_ROOT", "snapshot may contain only regular files and directories")
@@ -949,8 +1148,8 @@ func runtimeArchive(input []byte) ([]byte, error) {
 		if h.Size < 0 || h.Size > 50<<20 {
 			return nil, Fail("SNAPSHOT_LIMIT_EXCEEDED", "snapshot file too large")
 		}
-		if path.Base(name) == "requirements.txt" && h.Size > 0 {
-			return nil, Fail("DEPENDENCY_UNSUPPORTED", "dependency installation requires the controlled installer profile")
+		if err := needsInstaller(name, h.Size); err != nil {
+			return nil, err
 		}
 		if h.Typeflag != tar.TypeDir {
 			files++
@@ -959,18 +1158,15 @@ func runtimeArchive(input []byte) ([]byte, error) {
 		if files > 5000 || total > 50<<20 {
 			return nil, Fail("SNAPSHOT_LIMIT_EXCEEDED", "snapshot limit exceeded")
 		}
-		h.Name = name
-		h.Uid = 1000
-		h.Gid = 1000
-		h.Uname = ""
-		h.Gname = ""
-		h.Mode = 0644
+		// A fresh header: of everything the sender wrote about a file only its
+		// execute bit and its modification time, to the second, are kept.
+		clean := &tar.Header{Name: name, Typeflag: tar.TypeReg, Size: h.Size, Mode: 0644, Uid: 1000, Gid: 1000, ModTime: h.ModTime.Truncate(time.Second)}
 		if h.Typeflag == tar.TypeDir {
-			h.Mode = 0755
+			clean.Typeflag, clean.Size, clean.Mode = tar.TypeDir, 0, 0755
+		} else if h.Mode&0111 != 0 {
+			clean.Mode = 0755
 		}
-		h.PAXRecords = nil
-		h.Xattrs = nil
-		if err := w.WriteHeader(h); err != nil {
+		if err := w.WriteHeader(clean); err != nil {
 			return nil, err
 		}
 		if _, err := io.Copy(w, reader); err != nil {
@@ -984,57 +1180,6 @@ func runtimeArchive(input []byte) ([]byte, error) {
 		return nil, err
 	}
 	return out.Bytes(), nil
-}
-
-func (r *DockerRunner) Logs(ctx context.Context, rec Record, cursor string, limit int) (LogPage, error) {
-	if limit == 0 {
-		limit = 16 << 10
-	}
-	if limit < 1 || limit > 64<<10 {
-		return LogPage{}, Fail("INVALID_LOG_CURSOR", "invalid log page limit")
-	}
-	if err := r.validate(rec); err != nil {
-		return LogPage{}, err
-	}
-	c, inspectErr := r.inspect(ctx, rec)
-	var text []byte
-	if statusIs(inspectErr, 404) {
-		var err error
-		text, err = r.loadStoppedLog(rec)
-		if err != nil {
-			return LogPage{}, err
-		}
-	} else if inspectErr != nil {
-		return LogPage{}, inspectErr
-	} else {
-		var err error
-		text, err = r.readDockerLog(ctx, rec)
-		if err != nil {
-			return LogPage{}, err
-		}
-	}
-	truncated := len(text) >= maxRuntimeLog
-	stamp := digestID(string(text[:min(64, len(text))]))[:16]
-	scope := digestID(rec.ServiceID + ":" + strconv.Itoa(rec.Generation))[:16]
-	offset := 0
-	if cursor != "" {
-		b, err := base64.RawURLEncoding.DecodeString(cursor)
-		parts := strings.Split(string(b), ":")
-		if err != nil || len(parts) != 3 || parts[0] != scope {
-			return LogPage{}, Fail("INVALID_LOG_CURSOR", "cursor belongs to a different runtime")
-		}
-		offset, err = strconv.Atoi(parts[2])
-		if err != nil || offset < 0 {
-			return LogPage{}, Fail("INVALID_LOG_CURSOR", "invalid cursor")
-		}
-		if parts[1] != stamp || offset > len(text) {
-			offset = 0
-			truncated = true
-		}
-	}
-	end := min(offset+limit, len(text))
-	next := base64.RawURLEncoding.EncodeToString([]byte(scope + ":" + stamp + ":" + strconv.Itoa(end)))
-	return LogPage{Generation: rec.Generation, FromCursor: cursor, NextCursor: next, Text: string(text[offset:end]), Truncated: truncated, EOF: !c.State.Running && end == len(text)}, nil
 }
 
 func (r *DockerRunner) readDockerLog(ctx context.Context, rec Record) ([]byte, error) {
@@ -1060,69 +1205,38 @@ func (r *DockerRunner) readDockerLog(ctx context.Context, rec Record) ([]byte, e
 		decoded.Write(raw[8 : 8+n])
 		raw = raw[8+n:]
 	}
-	text := decoded.Bytes()
-	truncated := len(text) > maxRuntimeLog
-	if truncated {
-		text = text[len(text)-maxRuntimeLog:]
-	}
-	return append([]byte(nil), text...), nil
+	return decoded.Bytes(), nil
 }
 
-type stoppedLog struct {
-	Labels  map[string]string `json:"labels"`
-	SavedAt time.Time         `json:"saved_at"`
-	Text    []byte            `json:"text"`
+const (
+	launchSuffix        = ".launch.json"
+	serviceLaunchSuffix = ".service.json"
+)
+
+func isLaunchFile(name string) bool {
+	return strings.HasSuffix(name, launchSuffix) || strings.HasSuffix(name, serviceLaunchSuffix)
 }
 
-func (r *DockerRunner) logPath(rec Record) string {
-	name, _, _, _, _ := r.names(rec)
-	return filepath.Join(r.opts.StateDir, name+".log.json")
-}
-func (r *DockerRunner) saveStoppedLog(rec Record, text []byte) error {
-	b, err := json.Marshal(stoppedLog{Labels: r.labels(rec, true), SavedAt: time.Now(), Text: text})
-	if err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(r.opts.StateDir, ".log-*")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	defer os.Remove(tmp)
-	if err = f.Chmod(0600); err == nil {
-		_, err = f.Write(b)
-	}
-	if err == nil {
-		err = f.Sync()
-	}
-	closeErr := f.Close()
-	if err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return err
-	}
-	return os.Rename(tmp, r.logPath(rec))
-}
-func (r *DockerRunner) loadStoppedLog(rec Record) ([]byte, error) {
-	f, err := os.Open(r.logPath(rec))
-	if err != nil {
-		return nil, Fail("LOG_UNAVAILABLE", "runtime log is unavailable")
-	}
-	defer f.Close()
-	var log stoppedLog
-	if json.NewDecoder(io.LimitReader(f, 15<<20)).Decode(&log) != nil || !matchLabels(log.Labels, r.labels(rec, true)) || len(log.Text) > maxRuntimeLog {
-		return nil, Fail("LOG_UNAVAILABLE", "runtime log metadata is invalid")
-	}
-	if time.Since(log.SavedAt) > 7*24*time.Hour {
-		return nil, Fail("LOG_UNAVAILABLE", "runtime log has expired")
-	}
-	return log.Text, nil
-}
-
+// launchPath is where a generation's launch record is kept. That of a service
+// has another name, at which a runner from before the contract does not look:
+// without the fields it does not know, every label of the generation is a
+// mismatch to it. It would write files that this runner cannot accept later,
+// and refuse the owner any new website because it cannot measure this one.
+//
+// The name is settled when the generation starts. A website that is adopted by
+// a service unit keeps its record, and a service's tombstone its.
 func (r *DockerRunner) launchPath(rec Record) string {
 	name, _, _, _, _ := r.names(rec)
-	return filepath.Join(r.opts.StateDir, name+".launch.json")
+	paths := []string{filepath.Join(r.opts.StateDir, name+launchSuffix), filepath.Join(r.opts.StateDir, name+serviceLaunchSuffix)}
+	if serviceRecord(rec) {
+		slices.Reverse(paths)
+	}
+	for _, p := range paths {
+		if _, err := os.Lstat(p); err == nil {
+			return p
+		}
+	}
+	return paths[0]
 }
 func (r *DockerRunner) saveLaunch(rec Record, replace bool) error {
 	if !replace {
@@ -1180,7 +1294,7 @@ func (r *DockerRunner) ReconcileOwned(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if !f.Type().IsRegular() || !strings.HasSuffix(f.Name(), ".launch.json") {
+		if !f.Type().IsRegular() || !isLaunchFile(f.Name()) {
 			continue
 		}
 		file, err := os.Open(filepath.Join(r.opts.StateDir, f.Name()))
@@ -1227,6 +1341,11 @@ func (r *DockerRunner) ReconcileOwned(ctx context.Context) error {
 			continue
 		}
 		if !time.Now().Before(rec.LeaseExpiresAt) {
+			// Its data is being copied. It is stopped when that is over.
+			unlock, free := r.tryLockData(r.dataBase(rec))
+			if !free {
+				continue
+			}
 			// Renew may have committed while this scan waited. Decide expiry
 			// again under the same mutex as Renew, not from a stale snapshot.
 			r.mu.Lock()
@@ -1244,8 +1363,12 @@ func (r *DockerRunner) ReconcileOwned(ctx context.Context) error {
 				failures = append(failures, openErr)
 			}
 			r.mu.Unlock()
+			unlock()
 		} else if c, err := r.inspect(ctx, rec); err == nil {
 			if err := r.restoreGateway(ctx, rec, c); err != nil {
+				failures = append(failures, err)
+			}
+			if err := r.restoreEgress(ctx, rec, c); err != nil {
 				failures = append(failures, err)
 			}
 		} else if !statusIs(err, 404) {
@@ -1258,6 +1381,11 @@ func (r *DockerRunner) ReconcileOwned(ctx context.Context) error {
 // Close releases idle Docker HTTP connections. Running services keep their
 // root-owned, independently supervised lease; daemon shutdown is not stop-all.
 func (r *DockerRunner) Close() error {
+	r.builds.mu.Lock()
+	r.builds.closed = true
+	r.builds.mu.Unlock()
+	r.builds.cancel(errRunnerStopping)
+	r.builds.wg.Wait()
 	r.storageMu.Lock()
 	r.storageClosed = true
 	r.storageCancel()

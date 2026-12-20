@@ -1,30 +1,32 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
-import {
-  CaretTop,
-  ChatDotRound,
-  Collection,
-  FolderOpened,
-  Connection,
-  Cpu,
-  Document,
-  Lock,
-  Setting,
-  SwitchButton,
-} from "@element-plus/icons-vue";
-import type { Component } from "vue";
+import { Bell, ChatSquare, ChatTyping, Document, Edit, FolderOpened, Lock, Model, Monitor, More, Package, PieChart, Plug, Setting, SignOut, Skill, User } from "@/components/icons/lineIcons";
+import { onMounted, type Component } from "vue";
+import { checkUsageLines, usageAlerts } from "@/agent/usageAlerts";
+import { formatPercentOf } from "@/agent/usageSummary";
 import Logo from "@/components/Logo.vue";
-import ThemePicker from "@/components/ThemePicker.vue";
+import { vToolbar } from "@/a11y/toolbar";
+import MemberAvatar from "@/components/MemberAvatar.vue";
+import AvatarDialog from "@/components/AvatarDialog.vue";
+import NotificationSettings from "@/components/NotificationSettings.vue";
 import { navigateStudio } from "@/api/platform";
+import { superAssistantApi, superAssistantPath } from "@/api/superAssistant";
+import AgentMentionIcon from "@/components/AgentMentionIcon.vue";
+import { ElMessage } from "element-plus";
 import { api, setToken } from "@/api/client";
-import { visibleStudioNav, type StudioSection } from "@/agent/studioPresentation";
+import { USAGE_PATH, settingsPathForTab, visibleStudioNav, type StudioSection } from "@/agent/studioPresentation";
+import { PgMenu, vTip, type PgMenuEntry } from "@/components/base";
 
 /**
  * The Studio's navigation rail: the same chrome surface the workbench sidebar
  * uses (paper behind chrome, canvas behind content), so moving between the
  * conversation and the Studio never changes what the window frame looks like.
- * Fixed 224px on desktop; an overlay with a backdrop on narrow screens.
+ * 208px on desktop; an overlay with a backdrop on narrow screens.
+ *
+ * Its rows are the same row (ui-details 36): 36 high, the current one on a
+ * deeper fill at weight 500 — not the accent, which is for what is live. The
+ * modules are named by nouns alone; see studioShell in the message tables.
  */
 const props = withDefaults(
   defineProps<{
@@ -36,34 +38,89 @@ const props = withDefaults(
     /** Whether the users.json account system is on. Without it the account
      *  surfaces (账号与安全 / 设置) are not this deployment's to show. */
     passwordEnabled?: boolean;
+    computerUse?: boolean;
+    /** Whether the viewer holds the operator grant. An ordinary account
+     *  does not see the workspace modules (models, MCP, plugins, accounts). */
+    isAdmin?: boolean;
   }>(),
-  { open: false, agentCount: 0, accountName: "", passwordEnabled: false },
+  { open: false, agentCount: 0, accountName: "", passwordEnabled: false, isAdmin: true },
 );
 
 const emit = defineEmits<{ "update:open": [boolean] }>();
-const { t: tr } = useI18n();
+const { t: tr, locale } = useI18n();
 
 const SECTION_ICONS: Record<StudioSection, Component> = {
-  agents: ChatDotRound,
+  agents: ChatTyping,
+  rooms: ChatSquare,
   information: FolderOpened,
-  models: Cpu,
-  mcp: Connection,
-  skills: Collection,
+  models: Model,
+  mcp: Plug,
+  skills: Skill,
+  plugins: Package,
+  computers: Monitor,
   memory: Document,
   account: Lock,
   settings: Setting,
+  me: User,
+  usage: PieChart,
 };
+
+// A quota past the warning line (parity item 7) is the administrator's to
+// hear about: the account row carries a dot, and the usage row the fullest
+// window's figure. Asked once when the Studio opens; the usage page and the
+// conversation page's nudges keep the same list current.
+const usageAlert = computed(() => (props.isAdmin ? usageAlerts.value[0] : undefined));
+onMounted(() => {
+  if (props.isAdmin) void checkUsageLines();
+});
 
 const accountInitial = computed(() => {
   const n = (props.accountName ?? "").trim();
   return n ? n.charAt(0).toUpperCase() : "P";
 });
 
-/** The account chip's own menu — today just the way out. */
-const accountMenuOpen = ref(false);
+// Avatars belong to accounts: a token-only deployment has none to set.
+const hasAccount = computed(() => props.passwordEnabled && !!props.accountName);
+const avatarOpen = ref(false);
+// A token-only deployment has no account Settings route; keep its existing
+// notification dialog. Both account roles use the shared Settings tab.
+const notifyOpen = ref(false);
+
+/** The account row's menu: first the account's own page ("My account":
+ *  password, picture, language and skin — walk of 2026-11-15, item 40; where
+ *  someone looking for "change my password" looks first), its avatar, its
+ *  notifications in Settings (ui-details 42 — every account's own), and —
+ *  last, behind a separator (ui-details 43) —
+ *  the way out. */
+const accountItems = computed<PgMenuEntry[]>(() => [
+  ...(hasAccount.value ? [
+    { key: "me", label: tr("myAccount.nav"), icon: User },
+    { key: "avatar", label: tr("avatar.menu"), icon: Edit },
+  ] : []),
+  // Every account's own usage; an administrator's, everyone's (parity item 7).
+  {
+    key: "usage",
+    label: tr("usage.nav"),
+    icon: PieChart,
+    ...(usageAlert.value ? { hint: formatPercentOf(usageAlert.value.percent, String(locale.value)) } : {}),
+  },
+  { key: "notify", label: tr("notify.settingsTitle"), icon: Bell },
+  { separator: true as const },
+  { key: "logout", label: tr("studioManagement.text508"), icon: SignOut },
+]);
+
+function onAccount(key: string) {
+  if (key === "usage") go(USAGE_PATH);
+  else if (key === "me") void navigateStudio("/manage/me");
+  else if (key === "avatar") avatarOpen.value = true;
+  else if (key === "notify") {
+    if (props.passwordEnabled) go(settingsPathForTab("notify"));
+    else notifyOpen.value = true;
+  }
+  else if (key === "logout") void logout();
+}
 
 async function logout() {
-  accountMenuOpen.value = false;
   // A ?token= still in the address bar would log straight back in on the
   // reload below; the query string goes before anything else does.
   if (location.search) history.replaceState(null, "", location.pathname);
@@ -81,6 +138,22 @@ function go(path: string) {
   emit("update:open", false);
   navigateStudio(path);
 }
+
+// "我的助理" (docs/super-agent-design.md): the account's own assistant above
+// all of its Agents, made on first use; its page is its one conversation.
+const assistantOpening = ref(false);
+async function openMyAssistant() {
+  if (assistantOpening.value) return;
+  assistantOpening.value = true;
+  try {
+    const { agent_id, session_id } = await superAssistantApi.ensure();
+    go(superAssistantPath(agent_id, session_id));
+  } catch (error) {
+    ElMessage.error(tr("superAssistant.openFailed", { error: (error as Error).message }));
+  } finally {
+    assistantOpening.value = false;
+  }
+}
 </script>
 
 <template>
@@ -88,18 +161,31 @@ function go(path: string) {
     <div v-if="open" class="rail-backdrop" aria-hidden="true" @click="emit('update:open', false)" />
   </transition>
 
-  <aside class="rail" :class="{ open }" :aria-label="tr('studioManagement.text504')">
+  <!-- One area for F6 (ui-details 45); the navigation inside it is the landmark. -->
+  <div class="rail" :class="{ open }" data-region="nav">
     <div class="brand">
-      <Logo :size="30" class="brand-logo" />
-      <span class="brand-text">
-        <strong>pogo</strong>
-        <em>Agent Studio</em>
-      </span>
+      <Logo :size="24" class="brand-logo" />
+      <strong>pogo</strong>
     </div>
 
-    <nav class="rail-nav">
+    <!-- One stop, ↑ ↓ between the places (ui-details 45; a11y/toolbar.ts): ten
+         places were ten Tab stops before anything on the page. Tab lands on
+         the place the page is at. -->
+    <nav class="rail-nav" :aria-label="tr('studioManagement.text504')" v-toolbar="'vertical'">
       <button
-        v-for="item in visibleStudioNav(passwordEnabled)"
+        v-tip.right="tr('superAssistant.hint')"
+        type="button"
+        class="rail-tab"
+        data-testid="my-assistant"
+        :disabled="assistantOpening"
+        @click="openMyAssistant"
+      >
+        <span class="rail-ico" aria-hidden="true"><AgentMentionIcon /></span>
+        <span class="rail-label">{{ tr('superAssistant.title') }}</span>
+      </button>
+      <div class="rail-sep" aria-hidden="true" />
+      <button
+        v-for="item in visibleStudioNav(passwordEnabled, isAdmin, computerUse)"
         :key="item.section"
         type="button"
         class="rail-tab"
@@ -114,45 +200,27 @@ function go(path: string) {
     </nav>
 
     <div class="rail-foot">
-      <div class="rail-foot-row">
-        <div class="account-wrap">
-          <transition name="fade">
-            <div v-if="accountMenuOpen" class="account-backdrop" aria-hidden="true" @click="accountMenuOpen = false" />
-          </transition>
-          <button
-            type="button"
-            class="account"
-            :aria-expanded="accountMenuOpen"
-            aria-haspopup="menu"
-            :title="accountName || tr('studioManagement.text505')"
-            @click="accountMenuOpen = !accountMenuOpen"
-            @keydown.esc="accountMenuOpen = false"
-          >
-            <span class="account-initial" aria-hidden="true">{{ accountInitial }}</span>
-            <span class="account-meta">
-              <strong>{{ accountName || tr('studioManagement.text506') }}</strong>
-              <em>{{ tr('studioManagement.text505') }}</em>
-            </span>
-            <el-icon class="account-caret" aria-hidden="true"><CaretTop /></el-icon>
+      <PgMenu :items="accountItems" :label="tr('studioShell.accountMenu')" placement="top-start" :width="184" @select="onAccount">
+        <template #trigger="{ props: bind }">
+          <button v-bind="bind" type="button" class="account" data-testid="account-menu">
+            <span class="account-initial" aria-hidden="true"><MemberAvatar v-if="hasAccount" :name="accountName" /><template v-else>{{ accountInitial }}</template></span>
+            <span class="account-name">{{ accountName || tr('studioManagement.text506') }}</span>
+            <span v-if="usageAlert" class="account-alert" data-testid="account-usage-alert"><span class="pg-sr-only">{{ tr('usage.accountAlert') }}</span></span>
+            <More class="account-more" />
           </button>
-          <transition name="pop">
-            <div v-if="accountMenuOpen" class="account-pop" role="menu" :aria-label="tr('studioManagement.text507')">
-              <button type="button" role="menuitem" class="account-pop-item" @click="logout">
-                <el-icon aria-hidden="true"><SwitchButton /></el-icon> {{ tr('studioManagement.text508') }} </button>
-            </div>
-          </transition>
-        </div>
-        <!-- The skin switcher, the same window preference the workbench sidebar
-             keeps beside the account. -->
-        <ThemePicker icon placement="top-start" />
-      </div>
+        </template>
+      </PgMenu>
     </div>
-  </aside>
+  </div>
+  <AvatarDialog v-if="hasAccount" v-model="avatarOpen" :name="accountName" />
+  <el-dialog v-if="!passwordEnabled" v-model="notifyOpen" :title="tr('notify.settingsTitle')" width="min(520px, calc(100vw - 32px))" append-to-body data-testid="notify-dialog">
+    <NotificationSettings v-if="notifyOpen" bare />
+  </el-dialog>
 </template>
 
 <style scoped>
 .rail {
-  width: 224px;
+  width: 208px;
   flex: none;
   display: flex;
   flex-direction: column;
@@ -160,271 +228,181 @@ function go(path: string) {
      arrangement, so no border has to carry the separation alone. */
   background: var(--el-bg-color-page);
   border-right: 1px solid var(--el-border-color-lighter);
-  padding: 18px 12px 12px;
+  padding: 12px;
   position: sticky;
   top: 0;
   height: 100dvh;
+  min-height: 0;
   z-index: 60;
   box-sizing: border-box;
+  font-size: var(--pg-font-ui);
+  line-height: var(--pg-line-ui);
 }
 
 .brand {
+  flex: none;
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 2px 8px 18px;
-}
-.brand-logo {
-  border-radius: 8px;
-  box-shadow: var(--el-box-shadow-lighter);
-}
-.brand-text {
-  display: flex;
-  flex-direction: column;
-  line-height: 1.2;
+  gap: 8px;
+  height: 40px;
+  padding: 0 8px;
   min-width: 0;
 }
-.brand-text strong {
-  color: var(--el-text-color-primary);
-  font-size: 16px;
-  font-weight: 700;
-  letter-spacing: 0.01em;
+.brand-logo {
+  flex: none;
+  border-radius: var(--pg-radius-tag);
 }
-.brand-text em {
-  font-style: normal;
-  font-size: 11px;
-  color: var(--el-text-color-secondary);
-  letter-spacing: 0.05em;
-  margin-top: 2px;
+.brand strong {
+  color: var(--el-text-color-primary);
+  font-size: var(--pg-font-body);
+  font-weight: 600;
 }
 
+/* Board 36: the rows start right under the brand's 40. */
 .rail-nav {
+  /* A short window scrolls the navigation, not the whole workspace. The
+     brand and account controls stay reachable above and below it. */
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  margin-top: 4px;
 }
 .rail-tab {
+  flex: none;
   display: flex;
   align-items: center;
   gap: 10px;
   width: 100%;
-  padding: 8px 10px;
+  height: 36px;
+  padding: 0 8px;
   border: 0;
-  border-radius: 8px;
+  border-radius: var(--pg-radius-control);
   background: transparent;
-  color: var(--el-text-color-regular);
+  color: var(--el-text-color-primary);
   font: inherit;
-  font-size: 13.5px;
   cursor: pointer;
   text-align: left;
-  transition: background var(--pg-transition), color var(--pg-transition);
+  transition: background-color var(--pg-dur-fast) var(--pg-ease);
 }
 .rail-tab:hover {
-  background: var(--el-fill-color-light);
-  color: var(--el-text-color-primary);
+  background: var(--pg-chrome-hover);
+  transition-duration: 0s;
 }
+/* The current module: a deeper fill and a heavier weight. Selected is not
+   live, so it is not the accent. */
 .rail-tab.active {
-  background: var(--pg-accent-wash);
-  color: var(--el-color-primary);
-  font-weight: 600;
+  background: var(--pg-chrome-active);
+  font-weight: 500;
 }
+.rail-tab:disabled {
+  cursor: progress;
+  opacity: 0.7;
+}
+/* The glyph is the row's own ink, selected or not (board 36); the fill and
+   the weight say which row is current. */
 .rail-ico {
-  font-size: 16px;
   flex: none;
-  color: var(--el-text-color-secondary);
+  display: inline-flex;
+  font-size: 1rem;
 }
-.rail-tab:hover .rail-ico {
-  color: var(--el-text-color-regular);
-}
-.rail-tab.active .rail-ico {
-  color: var(--el-color-primary);
+.rail-sep {
+  flex: none;
+  height: 1px;
+  margin: 8px;
+  background: var(--el-border-color-lighter);
 }
 .rail-label {
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .rail-count {
-  margin-left: auto;
   flex: none;
-  font-size: 11.5px;
-  font-weight: 500;
-  background: var(--el-fill-color);
   color: var(--el-text-color-secondary);
-  border-radius: 999px;
-  padding: 1px 8px;
-}
-.rail-tab.active .rail-count {
-  background: var(--pg-accent-wash);
-  color: var(--el-color-primary);
-  box-shadow: inset 0 0 0 1px var(--pg-accent-line);
+  font-size: var(--pg-font-note);
+  font-weight: 400;
+  line-height: var(--pg-line-note);
+  font-variant-numeric: tabular-nums;
 }
 
 .rail-foot {
+  flex: 0 0 auto;
   margin-top: auto;
-  padding-top: 12px;
-  border-top: 1px solid var(--el-border-color-lighter);
   display: flex;
   flex-direction: column;
-  gap: 8px;
 }
-.rail-foot-row {
+/* PgMenu wraps its trigger; here the wrapper is the row. */
+.rail-foot > :deep(.pg-menu-anchor) {
   display: flex;
-  align-items: center;
-  gap: 6px;
-}
-.rail-foot-row .account-wrap {
-  flex: 1;
-}
-.account-wrap {
-  position: relative;
   min-width: 0;
-}
-.account-backdrop {
-  position: fixed;
-  inset: 0;
-  /* Under the rail (z-60) so the chip and menu stay clickable, over the page
-     so any click outside closes the menu. */
-  z-index: 59;
 }
 .account {
   display: flex;
   align-items: center;
   gap: 10px;
   width: 100%;
-  padding: 0 6px;
   min-width: 0;
+  height: 44px;
+  padding: 0 8px;
   border: 0;
-  border-radius: 8px;
+  border-radius: var(--pg-radius-control);
   background: transparent;
+  color: var(--el-text-color-primary);
   font: inherit;
   text-align: left;
   cursor: pointer;
-  transition: background var(--pg-transition);
+  transition: background-color var(--pg-dur-fast) var(--pg-ease);
 }
-.account:hover {
-  background: var(--el-fill-color-light);
-}
-.account:focus-visible {
-  outline: none;
-  box-shadow: var(--pg-ring);
-}
-.account-caret {
-  flex: none;
-  margin-left: auto;
-  font-size: 12px;
-  color: var(--el-text-color-placeholder);
-  transition: transform var(--pg-transition);
-}
-.account[aria-expanded="true"] .account-caret {
-  transform: rotate(180deg);
-}
-.account-pop {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: calc(100% + 8px);
-  z-index: 61;
-  background: var(--el-bg-color);
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: 10px;
-  box-shadow: var(--el-box-shadow-light);
-  padding: 5px;
-}
-.account-pop-item {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  border: 0;
-  border-radius: 7px;
-  background: transparent;
-  padding: 8px 10px;
-  font: inherit;
-  font-size: 12.8px;
-  color: var(--el-text-color-regular);
-  cursor: pointer;
-  text-align: left;
-  transition: background var(--pg-transition), color var(--pg-transition);
-}
-.account-pop-item:hover {
-  background: var(--el-color-danger-light-9);
-  color: var(--el-color-danger);
-}
-.account-pop-item .el-icon {
-  font-size: 14px;
-}
-.pop-enter-active,
-.pop-leave-active {
-  transition: opacity 0.14s ease, transform 0.14s ease;
-}
-.pop-enter-from,
-.pop-leave-to {
-  opacity: 0;
-  transform: translateY(4px);
+.account:hover,
+.account[aria-expanded="true"] {
+  background: var(--pg-chrome-hover);
+  transition-duration: 0s;
 }
 .account-initial {
-  width: 30px;
-  height: 30px;
   flex: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  width: 28px;
+  height: 28px;
+  overflow: hidden;
   border-radius: 50%;
-  background: var(--pg-accent-wash);
-  color: var(--el-color-primary);
-  font-size: 12.5px;
+  background: var(--pg-chrome-active);
+  color: var(--el-text-color-regular);
+  font-size: var(--pg-font-note);
   font-weight: 600;
-  box-shadow: inset 0 0 0 1px var(--pg-accent-line);
 }
-.account-meta {
-  display: flex;
-  flex-direction: column;
-  line-height: 1.3;
+.account-name {
+  flex: 1 1 auto;
   min-width: 0;
-}
-.account-meta strong {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--el-text-color-primary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.account-meta em {
-  font-style: normal;
-  font-size: 11px;
-  color: var(--el-text-color-secondary);
+.account-more {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  fill: var(--el-text-color-secondary);
 }
-
-/* Skin and language, the same pair the workbench sidebar footer keeps: both
-   are window preferences, so they live together here too. */
-.prefs {
-  display: flex;
-  align-items: center;
-  gap: 4px;
+/* A quota past the warning line: the amber of something waiting. Its words
+   are in the dot for a reader; the usage row of the menu has the figure. */
+.account-alert {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--el-color-warning);
 }
-.lang-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 8px;
-  border: 0;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--el-text-color-regular);
-  font: inherit;
-  font-size: 12px;
-  cursor: pointer;
-  transition: background var(--pg-transition);
-}
-.lang-btn:hover {
-  background: var(--el-fill-color-light);
-}
-.lang-btn .el-icon {
-  font-size: 14px;
+@media (forced-colors: active) {
+  .account-alert {
+    forced-color-adjust: none;
+    background: Highlight;
+  }
 }
 
 .rail-backdrop {
@@ -439,12 +417,17 @@ function go(path: string) {
     bottom: 0;
     transform: translateX(-102%);
     visibility: hidden;
-    transition: transform 0.24s ease, visibility 0.24s;
+    transition:
+      transform var(--pg-dur-slow) var(--pg-ease),
+      visibility 0s linear var(--pg-dur-slow);
     box-shadow: none;
   }
   .rail.open {
     transform: translateX(0);
     visibility: visible;
+    transition:
+      transform var(--pg-dur-slow) var(--pg-ease),
+      visibility 0s;
     box-shadow: var(--el-box-shadow-dark);
   }
   .rail-backdrop {
@@ -456,9 +439,11 @@ function go(path: string) {
   }
 }
 
-.fade-enter-active,
+.fade-enter-active {
+  transition: opacity var(--pg-dur-mid) var(--pg-ease);
+}
 .fade-leave-active {
-  transition: opacity 0.2s ease;
+  transition: opacity var(--pg-dur-fast) var(--pg-ease);
 }
 .fade-enter-from,
 .fade-leave-to {

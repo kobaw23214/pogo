@@ -467,8 +467,9 @@ func (s *Server) browserBookmarkRequestAgent(w http.ResponseWriter, r *http.Requ
 		writeErr(w, http.StatusNotFound, ErrNotFound)
 		return "", false
 	}
-	a, exists := s.mgr.studio.get(id)
-	if !exists || (a.Status != "ready" && !s.adminRequest(r)) {
+	// An Agent the caller reaches, or their own, and no other
+	// (reachableOrOwnAgent).
+	if _, reached := s.reachableOrOwnAgent(r, id); !reached {
 		writeErr(w, http.StatusNotFound, ErrNotFound)
 		return "", false
 	}

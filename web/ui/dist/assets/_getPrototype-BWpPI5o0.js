@@ -1,0 +1,1 @@
+import{d as e,p as t,u as n}from"./get-DRVRPdT6.js";function r(e,n,r){n==`__proto__`&&t?t(e,n,{configurable:!0,enumerable:!0,value:r,writable:!0}):e[n]=r}var i=Object.prototype.hasOwnProperty;function a(t,n,a){var o=t[n];(!(i.call(t,n)&&e(o,a))||a===void 0&&!(n in t))&&r(t,n,a)}var o=n(Object.getPrototypeOf,Object);export{a as n,r,o as t};

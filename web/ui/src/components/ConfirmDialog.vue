@@ -66,7 +66,7 @@ onBeforeUnmount(() => settle(false));
 <style scoped>
 .pgc-body {
   margin: 0;
-  font-size: 13px;
+  font-size: 0.8125rem;
   line-height: 1.8;
   color: var(--el-text-color-regular);
 }
@@ -77,10 +77,10 @@ onBeforeUnmount(() => settle(false));
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  border-radius: 8px;
+  border-radius: var(--pg-radius-control);
   padding: 8px 15px;
   font: inherit;
-  font-size: 13px;
+  font-size: 0.8125rem;
   font-weight: 550;
   cursor: pointer;
   border: 1px solid transparent;
@@ -105,12 +105,13 @@ onBeforeUnmount(() => settle(false));
   border-color: var(--pg-solid-hover);
 }
 .pgc-btn.danger {
-  background: var(--el-color-danger);
-  border-color: var(--el-color-danger);
-  color: var(--el-color-white, #fff);
+  background: var(--pg-danger-text);
+  border-color: var(--pg-danger-text);
+  color: var(--el-bg-color);
 }
+/* Towards the ink: darker on a light skin, lighter on a dark one, so the words keep their contrast. */
 .pgc-btn.danger:hover {
-  background: var(--el-color-danger-dark-2);
-  border-color: var(--el-color-danger-dark-2);
+  background: color-mix(in srgb, var(--pg-danger-text) 88%, var(--el-text-color-primary));
+  border-color: color-mix(in srgb, var(--pg-danger-text) 88%, var(--el-text-color-primary));
 }
 </style>

@@ -3,6 +3,7 @@ import { createRenderer, createSSRApp, defineComponent, h, nextTick, onMounted, 
 import { renderToString } from "vue/server-renderer";
 import { webArtifactNavigationKey, type WebArtifactNavigation } from "@/agent/webArtifactNavigation";
 import { clientComponent } from "./websiteComponentTestHarness";
+import { webServicesPanelKey } from "./web-services/panelKey";
 
 const mock = vi.hoisted(() => ({ mounted: [] as { sessionId: string; serviceId: string; active: boolean; openRequest: number }[], unmounted: vi.fn() }));
 vi.mock("vue-i18n", () => ({ useI18n: () => ({ t: (key: string) => key }) }));
@@ -42,6 +43,13 @@ describe("managed website artifact", () => {
     expect(navigation.openDock).toHaveBeenCalledExactlyOnceWith({ sessionId: "chat_one", serviceId: "ws_example", label: "Renamed Website", open: true });
     await click(find(root, n => n.props["data-browser"] === true));
     expect(navigation.openBrowser).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sessionId: "chat_one", serviceId: "ws_example", title: "Renamed Website" }));
+  });
+  it("opens the standing service that its own became", async () => {
+    const unitOfService = vi.fn((id: string) => id === "ws_example" ? { id: "unit-1" } : undefined);
+    const { root, navigation } = mount(app => app.provide(webServicesPanelKey, { unitOfService } as never));
+    await click(find(root, n => n.tag === "button" && content(n) === "htmlArtifact.load"));
+    await click(find(root, n => n.props["aria-label"] === "htmlArtifact.openDock"));
+    expect(navigation.openDock).toHaveBeenCalledExactlyOnceWith({ sessionId: "chat_one", serviceId: "ws_example", label: "Renamed Website", open: true, unitId: "unit-1" });
   });
   it("lazily activates when the card enters the viewport", async () => {
     let enter!: (entries: { isIntersecting: boolean }[]) => void;
@@ -83,13 +91,13 @@ const flat = (n: Node): Node[] => [n, ...n.children.flatMap(flat)];
 const content = (n: Node): string => n.text + n.children.map(content).join("");
 function find(root: Node, test: (n: Node) => boolean): Node { const result = flat(root).find(test); if (!result) throw new Error("Missing test node"); return result; }
 async function click(n: Node) { await (n.props.onClick as () => unknown)(); await nextTick(); }
-function mount() {
+function mount(provide: (app: App) => void = () => {}) {
   const props = reactive<{ source: string; scope: { sessionId: string } | null }>({ source, scope: { sessionId: "chat_one" } });
   const activeSession = ref("chat_one");
   const navigation: WebArtifactNavigation = { scope: () => ({ sessionId: activeSession.value }), openDock: vi.fn(), openBrowser: vi.fn() };
   const Client = clientComponent(WebServiceArtifact as Component, "./WebServiceArtifact.vue");
   const app = renderer.createApp({ render: () => h(Client, props) });
-  app.provide(webArtifactNavigationKey, navigation); app.provide(ssrContextKey, { modules: new Set() });
+  app.provide(webArtifactNavigationKey, navigation); app.provide(ssrContextKey, { modules: new Set() }); provide(app as App);
   app.component("WebServicePane", WebServicePane);
   app.component("Monitor", defineComponent({ setup: () => () => h("span") }));
   app.component("el-icon", defineComponent({ setup: (_, { slots }) => () => h("span", slots.default?.()) }));

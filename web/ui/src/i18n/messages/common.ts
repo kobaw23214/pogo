@@ -15,7 +15,7 @@ export default {
       expand: "展开",
       collapse: "折叠",
       retry: "重试",
-      loading: "加载中…",
+      loading: "正在加载…",
       send: "发送",
       save: "保存",
       create: "新建",

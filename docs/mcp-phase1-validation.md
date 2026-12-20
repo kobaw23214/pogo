@@ -36,7 +36,7 @@ Claude Code、Cursor、VS Code 已验证格式映射和浏览器预览；本次�
 
 完整日志、初始文件备份、源码 hash、Linux 快照、下载 JSON、临时实例状态及构建结果存放在：
 
-`C:/Users/14777/AppData/Local/Temp/pogo-mcp-phase1-20260921-022109`
+`%USERPROFILE%/AppData/Local/Temp/pogo-mcp-phase1-20260921-022109`
 
 保留既有未提交修改；内嵌前端先备份再合入新资源并更新 index，没有清除旧资源。没有提交代码、重启或部署现有业务服务。
 

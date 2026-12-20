@@ -68,6 +68,15 @@ describe("buildAttachTree", () => {
     expect(t.roots.map((r) => r.name).sort()).toEqual(["other", "uploads"]);
   });
 
+  it("groups attachments from both storage layouts while preserving their independent open paths", () => {
+    const files = [f("uploads/trip/old.pdf"), f(".pogo/uploads/trip/new.pdf"), f(".pogo/uploads/photo.jpg")];
+    const tree = buildAttachTree(files);
+    expect(tree.roots.map(row => row.name)).toEqual(["trip", "photo.jpg"]);
+    expect(tree.roots[0].children.map(row => row.file?.path)).toEqual([files[1].path, files[0].path]);
+    expect(tree.roots[1].path).toBe(files[2].path);
+    expect(buildAttachTree([files[2]]).hasDir).toBe(false);
+  });
+
   it("handles a bare filename with no slash", () => {
     const t = buildAttachTree([f("plain.txt")]);
     expect(t.hasDir).toBe(false);

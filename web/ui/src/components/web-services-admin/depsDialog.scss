@@ -1,0 +1,31 @@
+// The dialogs of the dependency settings at phone width (ui-details 62–64, 13):
+// they rise from the bottom, a screen wide, and their buttons are 48 high, one
+// above the other, what is done on top. Element puts a dialog in the body, out
+// of reach of scoped styles.
+@media (max-width: 599px) {
+  .el-overlay-dialog:has(> .el-dialog.deps-dialog) {
+    display: flex;
+    align-items: flex-end;
+  }
+
+  .el-dialog.deps-dialog {
+    width: 100% !important;
+    max-width: 100%;
+    max-height: calc(100dvh - 24px);
+    margin: auto 0 0 !important;
+    overflow-y: auto;
+    border-radius: var(--pg-radius-bubble) var(--pg-radius-bubble) 0 0;
+    box-shadow: var(--pg-shadow-sheet);
+  }
+
+  .el-dialog.deps-dialog .el-dialog__footer:has(> .pg-btn),
+  .el-dialog.deps-dialog .el-dialog__footer > div {
+    flex-direction: column-reverse;
+    align-items: stretch;
+  }
+
+  .el-dialog.deps-dialog .el-dialog__footer .pg-btn {
+    width: 100%;
+    height: 48px;
+  }
+}

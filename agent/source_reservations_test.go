@@ -139,7 +139,7 @@ func TestLiveAssistantCitationIsReservedBeforeItsToolResults(t *testing.T) {
 	call.Message.Content = append([]llm.Block{{Type: llm.BlockText, Text: "Premature download claim. [1](#cite:S1)"}}, call.Message.Content...)
 	link := &downloadReceiptLink{reply: tools.BrowserReply{OK: true, Data: json.RawMessage(`{"supported":true,"downloads":[]}`)}}
 	client := &fakeClient{responses: []llm.Response{call, downloadReceiptAnswer("Recorded status only. [1](#cite:S2)")}}
-	a := New(Config{Client: client, Registry: tools.NewRegistry(&tools.Browser{Link: link}), Citations: true})
+	a := newWithEvidence(Config{Client: client, Registry: tools.NewRegistry(&tools.Browser{Link: link}), Citations: true})
 	events := citeRun(t, a, "Check download status")
 	ends := eventsOf(events, EventToolEnd)
 	if len(ends) != 1 || ends[0].Source == nil || ends[0].Source.Label != "S2" {
@@ -158,7 +158,7 @@ func TestResumedDownloadSkipsHistoricalGuessAndStreamsRealCitation(t *testing.T)
 			emit(llm.Delta{Kind: llm.DeltaText, Text: answer})
 		}
 	}}
-	a := New(Config{Client: client, Registry: tools.NewRegistry(&tools.Browser{Link: link}), Citations: true})
+	a := newWithEvidence(Config{Client: client, Registry: tools.NewRegistry(&tools.Browser{Link: link}), Citations: true})
 	a.SetMessages(citationHistory(t, "S83", "Old unsupported answer. [1](#cite:S84)"))
 	events := citeRun(t, a, "再检查下载状态")
 	if len(eventsOf(events, EventSteer)) != 0 || client.callCount() != 2 {

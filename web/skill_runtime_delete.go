@@ -19,7 +19,7 @@ func (s *Server) handleRuntimeSkillDelete(w http.ResponseWriter, r *http.Request
 	}
 	digest := r.PathValue("digest")
 	if !core.IsDigest(digest) {
-		writeErr(w, 400, errors.New("Skill 版本标识无效"))
+		writeErr(w, 400, errors.New("技能版本标识无效"))
 		return
 	}
 	// Definitions and session bindings cannot appear between the reference
@@ -74,7 +74,7 @@ func (m *Manager) checkRuntimeSkillDelete(installed skillruntime.Installed) erro
 			Packages []core.PackageRef `json:"packages"`
 		}
 		if err := json.Unmarshal(raw, &value); err != nil {
-			return false, errors.New("无法核验已有Skill 绑定，请先修复配置")
+			return false, errors.New("无法核验已有技能绑定，请先修复配置")
 		}
 		for _, runtimeSkill := range value.Packages {
 			if runtimeSkill.PackageDigest == ref.PackageDigest {
@@ -140,7 +140,7 @@ func (m *Manager) checkRuntimeSkillDelete(installed skillruntime.Installed) erro
 		}
 	}
 	if len(agentNames)+len(sessionIDs)+len(orphanIDs) > 0 {
-		return fmt.Errorf("此 Skill 版本仍被引用：%s。可强制删除：引用它的 Agent/会话会保留，但不再能使用此 Skill。", strings.Join(referenceSummary(agentNames, sessionIDs, orphanIDs), "；"))
+		return fmt.Errorf("此技能版本仍被引用：%s。可强制删除：引用它的 Agent/会话会保留，但不再能使用此技能。", strings.Join(referenceSummary(agentNames, sessionIDs, orphanIDs), "；"))
 	}
 	return nil
 }

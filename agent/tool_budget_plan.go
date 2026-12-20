@@ -2,7 +2,13 @@ package agent
 
 // ToolOutputBudgetConfig limits the text a completed tool batch contributes to
 // the next model request. These are estimates (ceil(text bytes / 4), including
-// citation text), not provider-tokenizer counts or image token charges.
+// citation text), not provider-tokenizer counts.
+//
+// Images are not budgeted here — how many travel as pixels is ImageBudgetConfig's
+// business — but they are not ignored either: the prompt size the plan is given
+// counts the images already in the history as they are sent, and the caller
+// adds what the batch's own images will cost, so the room planned for text is
+// the room that is really left.
 //
 // Non-positive limits select defaults. Disabled preserves the original costs.
 // A context window is optional: unknown must not be treated as zero free space.

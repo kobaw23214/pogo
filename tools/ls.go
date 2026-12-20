@@ -28,21 +28,19 @@ type Ls struct {
 	// canonical. See tools.CanonicalRoots.
 	Roots      []string
 	FileAccess *FileAccess
+	// handles: work beneath directory handles (file_ops.go). Set by New.
+	handles bool
 }
 
 type lsArgs struct {
-	Path  string `json:"path,omitempty" description:"Directory to list (relative or absolute). Defaults to the working directory"`
-	Limit int    `json:"limit,omitempty" description:"Maximum entries to return (default 500)"`
+	Path  string `json:"path,omitempty" description:"Directory or ZIP path (default working directory)"`
+	Limit int    `json:"limit,omitempty" description:"Maximum entries (default 500)"`
 }
 
 func (*Ls) Name() string { return "ls" }
 
 func (*Ls) Description() string {
-	return fmt.Sprintf(
-		"List the contents of a directory, one level deep. Entries are sorted alphabetically and "+
-			"directories carry a trailing '/'. Dotfiles are included. Truncated to %d entries or %dKB, "+
-			"whichever is hit first.",
-		DefaultLsLimit, MaxBytes/1024)
+	return fmt.Sprintf("List one directory level alphabetically, including dotfiles. Directories end in '/'. An empty directory exists and has no visible entries. Missing or inaccessible directories return errors. Browse ZIP archives without extracting: ls(path=\"docs.zip\") or ls(path=\"docs.zip/subdir\"). Use read for a text member. Use find for recursive searches on disk. Output stops at the entry limit or %dKB.", MaxBytes/1024) + literalPathNote
 }
 
 // ExecutionMode is Parallel: listing is pure I/O and cannot interfere with a
@@ -51,8 +49,8 @@ func (*Ls) ExecutionMode() ExecutionMode { return Parallel }
 
 func (*Ls) InputSchema() map[string]any {
 	return object(nil, map[string]any{
-		"path":  prop("string", "Directory to list (relative or absolute). Defaults to the working directory"),
-		"limit": prop("number", fmt.Sprintf("Maximum entries to return (default %d)", DefaultLsLimit)),
+		"path":  prop("string", "Directory or ZIP path (default working directory)"),
+		"limit": prop("number", fmt.Sprintf("Maximum entries (default %d)", DefaultLsLimit)),
 	})
 }
 
@@ -73,76 +71,52 @@ func (t *Ls) Execute(ctx context.Context, raw json.RawMessage) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	dir, err := resolve(t.Cwd, a.Path, roots...)
-	if err != nil {
-		return Result{}, err
-	}
-	info, err := os.Stat(dir)
-	if err != nil {
-		return Result{}, err
-	}
-	if !info.IsDir() {
-		return Result{}, fmt.Errorf("not a directory: %s", a.Path)
-	}
-
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return Result{}, err
-	}
-
+	ops := fileOpsFor(t.handles, t.Cwd, roots, t.FileAccess)
+	defer ops.Close()
 	limit := a.Limit
 	if limit <= 0 {
 		limit = DefaultLsLimit
 	}
-
-	// Case-insensitive so that a mixed-case directory reads the way a person
-	// would list it, with a case-sensitive tiebreak to keep the order stable.
-	sort.Slice(entries, func(i, j int) bool {
-		a, b := strings.ToLower(entries[i].Name()), strings.ToLower(entries[j].Name())
-		if a == b {
-			return entries[i].Name() < entries[j].Name()
-		}
-		return a < b
-	})
-
-	names := make([]string, 0, min(len(entries), limit))
-	dirs, files := 0, 0
-	limited := false
-	for _, e := range entries {
-		if len(names) >= limit {
-			limited = true
-			break
-		}
-		name := e.Name()
-		// Follow symlinks for the type marker only. A link to a directory is a
-		// directory as far as the next call is concerned, and a broken link is
-		// still worth listing, so a failed stat is not a reason to skip it.
-		isDir := e.IsDir()
-		if e.Type()&os.ModeSymlink != 0 {
-			if st, err := os.Stat(filepath.Join(dir, name)); err == nil {
-				isDir = st.IsDir()
-			}
-		}
-		if isDir {
-			name += "/"
-			dirs++
-		} else {
-			files++
-		}
-		names = append(names, name)
+	view, err := lookupZIP(ctx, ops, t.Cwd, roots, a.Path, limit, true, nil)
+	if err != nil {
+		return Result{}, projectPathError("ls", t.Cwd, a.Path, err)
+	}
+	if view != nil {
+		return lsResult(a.Path, *view.dir, limit), nil
+	}
+	dir, err := resolve(t.Cwd, a.Path, roots...)
+	if err != nil {
+		return Result{}, projectPathError("ls", t.Cwd, a.Path, err)
+	}
+	info, err := ops.Stat(dir)
+	if err != nil {
+		return Result{}, suggestZIP(ops, t.Cwd, roots, a.Path, projectPathError("ls", t.Cwd, a.Path, err))
+	}
+	if !info.IsDir() {
+		return Result{}, fmt.Errorf("ls: not a directory: %q (resolved to %q). Use read for a file or ls(path=%q) for its parent", a.Path, dir, relTo(t.Cwd, filepath.Dir(dir)))
 	}
 
-	if len(names) == 0 {
+	l, err := listDir(ops, dir, limit)
+	if err != nil {
+		return Result{}, projectPathError("ls", t.Cwd, a.Path, err)
+	}
+
+	l.describeWorkspace(ops, t.Cwd, dir, t.FileAccess)
+	return l.withNote(lsResult(a.Path, l, limit)), nil
+}
+
+func lsResult(path string, l dirListing, limit int) Result {
+	if len(l.names) == 0 {
 		return Result{
-			Text:    "(empty directory)",
-			Details: LsDetails{Path: a.Path, Entries: 0},
-		}, nil
+			Text:    emptyDirectoryNote,
+			Details: LsDetails{Path: path, Entries: 0},
+		}
 	}
 
-	tr := TruncateHead(strings.Join(names, "\n"))
+	tr := TruncateHead(strings.Join(l.names, "\n"))
 	out := tr.Content
 	var notes []string
-	if limited {
+	if l.limited {
 		notes = append(notes, fmt.Sprintf("%d entries limit reached, use limit=%d for more", limit, limit*2))
 	}
 	if tr.Truncated {
@@ -153,12 +127,76 @@ func (t *Ls) Execute(ctx context.Context, raw json.RawMessage) (Result, error) {
 	}
 
 	return Result{Text: out, Details: LsDetails{
-		Path:         a.Path,
+		Path:         path,
 		Entries:      tr.OutputLines,
-		Dirs:         dirs,
-		Files:        files,
-		Total:        len(entries),
-		Truncated:    limited || tr.Truncated,
-		EntryLimited: limited,
-	}}, nil
+		Dirs:         l.dirs,
+		Files:        l.files,
+		Total:        l.total,
+		Truncated:    l.limited || tr.Truncated,
+		EntryLimited: l.limited,
+	}}
+}
+
+// emptyDirectoryNote is the whole listing of a directory with nothing in it.
+const emptyDirectoryNote = "(empty directory)"
+
+// dirListing is one directory level as ls shows it.
+type dirListing struct {
+	note string // Workspace guidance outside the raw directory entry lines.
+	// names is in listing order, a directory's name ending in '/'.
+	names []string
+	// dirs and files count what names holds; total counts the whole directory.
+	dirs, files, total int
+	// limited: the directory holds more than the entry limit let through.
+	limited bool
+}
+
+// listDir reads one level of dir the way ls shows it, at most limit entries.
+// read uses it too, for a path that names a directory, so the two list a
+// directory the same way and through the same file operations.
+func listDir(ops fileOps, dir string, limit int) (dirListing, error) {
+	entries, err := ops.ReadDir(dir)
+	if err != nil {
+		return dirListing{}, err
+	}
+
+	return sortedListing(entries, limit, ops, dir), nil
+}
+
+func sortedListing(entries []os.DirEntry, limit int, ops fileOps, dir string) dirListing {
+	// Case-insensitive so that a mixed-case directory reads the way a person
+	// would list it, with a case-sensitive tiebreak to keep the order stable.
+	sort.Slice(entries, func(i, j int) bool {
+		a, b := strings.ToLower(entries[i].Name()), strings.ToLower(entries[j].Name())
+		if a == b {
+			return entries[i].Name() < entries[j].Name()
+		}
+		return a < b
+	})
+
+	l := dirListing{names: make([]string, 0, min(len(entries), limit)), total: len(entries)}
+	for _, e := range entries {
+		if len(l.names) >= limit {
+			l.limited = true
+			break
+		}
+		name := e.Name()
+		// Follow symlinks for the type marker only. A link to a directory is a
+		// directory as far as the next call is concerned, and a broken link is
+		// still worth listing, so a failed stat is not a reason to skip it.
+		isDir := e.IsDir()
+		if ops != nil && e.Type()&os.ModeSymlink != 0 {
+			if st, err := ops.Stat(filepath.Join(dir, name)); err == nil {
+				isDir = st.IsDir()
+			}
+		}
+		if isDir {
+			name += "/"
+			l.dirs++
+		} else {
+			l.files++
+		}
+		l.names = append(l.names, name)
+	}
+	return l
 }

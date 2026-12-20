@@ -1,11 +1,12 @@
 import { parseSkillBlock } from "./timeline";
 import type { SkillBlock } from "./timeline";
 import { normalizeComposerParts, skillComposerPart, mcpComposerPart, type ComposerPart } from "./composerParts";
-import { mcpInvocationText, parseMcpInvocation, type MCPReference } from "./mcpInvocation";
+import { availableMcpReference, mcpInvocationText, mcpReferenceLabel, methodReference, parseMcpInvocation, type MCPReference } from "./mcpInvocation";
+import { typedReportText } from "./workReport";
 
 export interface ComposerToken {
-  kind: "skill" | "mcp" | "command";
-  /** A skill name, or the slash-prefixed command name. */
+  kind: "skill" | "mcp" | "command" | "report";
+  /** A skill name, or the slash-prefixed command name (the report's as typed). */
   name: string;
   /** Everything after the completed invocation's first separator. */
   body: string;
@@ -19,7 +20,7 @@ function availableSkill(skills: readonly AvailableSkill[], name: string) { retur
 
 /** Capture the selected top token before appending a mixed shortcut changes the layout. */
 export function composerDraftWithToken(parts: readonly ComposerPart[], token: ComposerToken | null): ComposerPart[] {
-  return normalizeComposerParts([...(token?.kind === "skill" ? [skillComposerPart(token.name)] : token?.kind === "mcp" && token.mcp ? [mcpComposerPart(token.mcp.server, token.mcp.name)] : []), ...parts]);
+  return normalizeComposerParts([...(token?.kind === "skill" ? [skillComposerPart(token.name)] : token?.kind === "mcp" && token.mcp ? [mcpComposerPart(token.mcp.server, token.mcp.name, token.mcp.plugin_id)] : []), ...parts]);
 }
 
 // One separator completes a token. Further whitespace belongs to the request,
@@ -30,10 +31,10 @@ const COMPLETED_COMMAND = /^(\/[^\s]+)(\r\n|[ \t\n\r\f\v])([\s\S]*)$/;
 
 /** A completed user selection keeps its identity while a catalog refresh is
  * pending or removes the method. Availability controls sending, not the draft. */
-export function readMcpComposerToken(line: string): ComposerToken | null {
-  const mcp = parseMcpInvocation(line);
+export function readMcpComposerToken(line: string, methods: readonly MCPReference[] = []): ComposerToken | null {
+  const mcp = parseMcpInvocation(line, methods);
   return mcp?.completed
-    ? { kind: "mcp", name: `${mcp.server}/${mcp.name}`, mcp: { server: mcp.server, name: mcp.name }, body: mcp.body, prefix: `${mcpInvocationText(mcp.server, mcp.name)} ` }
+    ? { kind: "mcp", name: mcpReferenceLabel(mcp), mcp: methodReference(mcp), body: mcp.body, prefix: `${mcpInvocationText(mcp.server, mcp.name, mcp.plugin_id)} ` }
     : null;
 }
 
@@ -47,16 +48,22 @@ export function readComposerToken(
   skills: readonly AvailableSkill[],
   commandNames: readonly string[] = ["/compact"],
   mcps: readonly MCPReference[] = [],
+  reportWords: readonly string[] = [],
 ): ComposerToken | null {
-  const mcp = readMcpComposerToken(line);
+  const mcp = readMcpComposerToken(line, mcps);
   const selectedMcp = mcp?.mcp;
-  if (selectedMcp && mcps.some(reference => reference.server === selectedMcp.server && reference.name === selectedMcp.name)) return mcp;
+  if (selectedMcp && availableMcpReference(selectedMcp, mcps)) return mcp;
   const skill = SKILL_INVOCATION.exec(line);
   const selected = skill && availableSkill(skills, skill[1]);
   if (skill?.[2] && selected) {
     return { kind: "skill", name: selected.name, body: skill[3] ?? "", prefix: `/skill:${selected.name} ` };
   }
   const command = COMPLETED_COMMAND.exec(line);
+  // The report (agent/workReport.ts, where it is offered) is a card that
+  // keeps its period's words after it: they are its argument, not a task.
+  if (command && reportWords.includes(command[1]!)) {
+    return { kind: "report", name: command[1]!, body: command[3] ?? "", prefix: `${command[1]} ` };
+  }
   // Commands in the composer have no task arguments. Keeping a command with
   // ordinary text un-tokenized preserves the existing command validation.
   if (command && commandNames.includes(command[1]) && !command[3].trim()) {
@@ -98,6 +105,15 @@ export function canonicalUserSkillText(text: string): string {
   const block = expandedSkillMessage(text);
   if (!block) return text;
   return `/skill:${block.name} ${block.trailing}`;
+}
+
+/**
+ * The message as the user typed it, for the box and the clipboard: a skill
+ * as its invocation, and a /report request as its /report line, whose days
+ * are written out again when it is sent (agent/workReport.ts).
+ */
+export function typedUserText(text: string): string {
+  return typedReportText(canonicalUserSkillText(text));
 }
 
 /**

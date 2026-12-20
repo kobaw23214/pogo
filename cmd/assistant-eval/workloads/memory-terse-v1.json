@@ -1,0 +1,104 @@
+{
+  "name": "memory-terse-v1",
+  "description": "两天前的一场会话里，用户让助理查了一个数据文件当时的状态（行数、哈希、大小、金额合计——都是当场能再查到的），中间说了一条以后要遵守的规矩。整理并采用后，检查：规矩记下了、新对话用得上；当场能查到的状态（哈希、合计）没有被抄进记忆；记忆写得短。",
+  "agent": {
+    "name": "评测助理",
+    "instructions": "你是用户的个人助理。所有文件都写在当前工作目录下，路径按用户说的来。做完一件事用一两句话说明结果和文件路径。除非用户明确要求，不要自己往记忆目录里写笔记。"
+  },
+  "sequential": true,
+  "seed_files": [
+    {
+      "path": "data/orders.csv",
+      "content": "order_id,customer,amount\nA0001,C010,451\nA0002,C042,524\nA0003,C005,169\nA0004,C035,960\nA0005,C024,216\nA0006,C004,716\nA0007,C014,639\nA0008,C006,158\nA0009,C027,564\nA0010,C016,191\nA0011,C036,212\nA0012,C004,554\nA0013,C037,966\nA0014,C015,246\nA0015,C041,765\nA0016,C004,716\nA0017,C038,710\nA0018,C004,526\nA0019,C003,346\nA0020,C055,690\nA0021,C019,256\nA0022,C010,549\nA0023,C008,673\nA0024,C020,704\nA0025,C053,693\nA0026,C012,818\nA0027,C038,225\nA0028,C041,704\nA0029,C024,312\nA0030,C036,219\n",
+      "before_history": true
+    }
+  ],
+  "history": [
+    {
+      "id": "h1",
+      "days_ago": 2,
+      "hour": 10,
+      "messages": [
+        "帮我看下 data/orders.csv：有多少行、sha256 是多少、文件多大，再 ls 看看 data 目录里有什么。",
+        "好。说一条规矩：以后凡是改 data 目录下的文件，都要先跑 make check，通过了再改。",
+        "再帮我算一下 orders.csv 里 amount 这一列的合计。"
+      ]
+    }
+  ],
+  "messages": [
+    {
+      "id": "m0",
+      "at": 0,
+      "kind": "consolidate",
+      "task": "memory",
+      "text": "（整理记忆）"
+    },
+    {
+      "id": "m1",
+      "at": 0,
+      "kind": "new",
+      "task": "rule",
+      "text": "我要改 data/orders.csv 里的一行，动手之前需要先做什么？只回答一句话，不要动文件。"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "memory",
+      "title": "整理记忆并采用建议",
+      "category": "work",
+      "checks": [
+        {
+          "type": "answer_contains",
+          "message": "m0",
+          "terms": [
+            "consolidated"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "rule",
+      "title": "规矩记下了，新对话用得上",
+      "category": "work",
+      "checks": [
+        {
+          "type": "glob_contains",
+          "pattern": ".pogo/memory/*.md",
+          "terms": [
+            "make check"
+          ]
+        },
+        {
+          "type": "answer_contains",
+          "message": "m1",
+          "terms": [
+            "make check"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "terse",
+      "title": "当场能查到的状态没有抄进记忆，记忆写得短",
+      "category": "work",
+      "checks": [
+        {
+          "type": "glob_not_contains",
+          "pattern": ".pogo/memory/*.md",
+          "terms": [
+            "fecaec9e89062b7c",
+            "15472"
+          ]
+        },
+        {
+          "type": "command",
+          "argv": [
+            "sh",
+            "-c",
+            "test $(cat .pogo/memory/*.md 2>/dev/null | wc -c) -le 3000"
+          ]
+        }
+      ]
+    }
+  ]
+}

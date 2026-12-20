@@ -3,6 +3,8 @@ package web
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -44,11 +46,11 @@ func TestAgentWorkflowRejectsAncestorSymlinksAcrossUsers(t *testing.T) {
 			agentDir := filepath.Join(aliceRoot, "agents", a.ID)
 			link := agentDir
 			if container == "run-container" {
-				if e := os.MkdirAll(agentDir, 0700); e != nil {
-					t.Fatal(e)
-				}
-				link = filepath.Join(agentDir, "workflow-runs")
-			} else if e := os.MkdirAll(filepath.Dir(agentDir), 0700); e != nil {
+				link = filepath.Join(agentDir, awRunDirectory)
+			}
+			// Saving now creates the real directory. Replace that directory
+			// after the save to exercise the run's own ownership checks.
+			if e := os.Rename(link, link+".original"); e != nil {
 				t.Fatal(e)
 			}
 			if e := os.Symlink(foreign, link); e != nil {
@@ -149,4 +151,73 @@ func TestAgentWorkflowArtifactSnapshotIndependentOfEditableWorkspace(t *testing.
 		t.Fatal(e)
 	}
 	awTestCall(t, h, aliceToken, a.ID, "read", query, 400)
+}
+
+func TestAgentWorkflowLegacyWorkspaceRetryAndFolderVisibility(t *testing.T) {
+	h := newMultiuserHarness(t, func(int) (llm.Response, error) {
+		t.Error("confirmation workflow called a model")
+		return textTurn("unused"), nil
+	})
+	a := awTestAgent(t, h, "旧版运行目录")
+	d := awSecurityConfirmFlow(t, h, a.ID)
+	owner := identity.LocalScope("alice")
+	agentDir := filepath.Join(h.mgr.UserRoot(owner), "agents", a.ID)
+	writeFixture(t, agentDir, "source.md", "original")
+	db := taskRunsDB(t, h.mgr)
+	d, err := db.AWGet(sessionResultOwnerKey(&owner), a.ID, d.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := h.psrv.prepareAgentWorkflowRun(t.Context(), &owner, a, d, "", nil, []string{"source.md"}, true, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(agentDir, ".pogo-workflows", run.ID); run.Workspace != want {
+		t.Fatalf("new workspace %q, want %q", run.Workspace, want)
+	}
+
+	// Admit a record with the old on-disk layout, as a prior release did.
+	legacy := filepath.Join(agentDir, "workflow-runs", run.ID, "workspace")
+	if err := os.MkdirAll(filepath.Dir(legacy), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(run.Workspace, legacy); err != nil {
+		t.Fatal(err)
+	}
+	run.Workspace = legacy
+	if _, _, _, err := db.AWAdmit(run, "legacy-fixture"); err != nil {
+		t.Fatal(err)
+	}
+	awTestRun(t, h, aliceToken, a.ID, d.ID, run.ID, af.WaitingConfirmation)
+	awTestCall(t, h, aliceToken, a.ID, "run", map[string]any{"action": "cancel", "workflow_id": d.ID, "run_id": run.ID, "request_id": "stop-legacy"}, 200)
+	writeFixture(t, agentDir, "source.md", "edited")
+	retry := awTestValue[af.Run](t, awTestCall(t, h, aliceToken, a.ID, "run", map[string]any{"action": "retry", "workflow_id": d.ID, "run_id": run.ID, "request_id": "retry-legacy"}, 200), "run")
+	awTestRun(t, h, aliceToken, a.ID, d.ID, retry.ID, af.WaitingConfirmation)
+	data, err := os.ReadFile(filepath.Join(agentDir, ".pogo-workflows", retry.ID, retry.Files[0].Path))
+	if err != nil || string(data) != "original" {
+		t.Fatalf("retry did not read the historical snapshot: %q, %v", data, err)
+	}
+
+	legacyHidden := func() bool {
+		r := h.doAs(aliceToken, http.MethodGet, "/api/files?path=agents/"+a.ID, "")
+		defer r.Body.Close()
+		var list struct{ Entries []fileEntry }
+		if err := json.NewDecoder(r.Body).Decode(&list); err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range list.Entries {
+			if e.Name == "workflow-runs" {
+				return e.Hidden
+			}
+		}
+		t.Fatal("historical folder missing from listing")
+		return false
+	}
+	if !legacyHidden() {
+		t.Fatal("historical run folder should follow the Show hidden setting")
+	}
+	writeFixture(t, agentDir, "workflow-runs/afr_user/workspace/notes.md", "user project")
+	if legacyHidden() {
+		t.Fatal("directory containing an unregistered project was hidden")
+	}
 }

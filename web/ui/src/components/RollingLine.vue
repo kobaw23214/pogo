@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref, watch } from "vue";
 import { continuesLine } from "@/agent/textTail";
+import { rollDelay } from "@/agent/statusLine";
 
 /**
  * A single line that rolls: the newest text slides up in while the old slides
@@ -24,7 +25,16 @@ import { continuesLine } from "@/agent/textTail";
  * times a minute would shred announcements. Milestones go through the separate
  * role="status" announcer instead.
  */
-const props = withDefaults(defineProps<{ text: string; interval?: number }>(), { interval: 800 });
+const props = withDefaults(defineProps<{
+  text: string;
+  interval?: number;
+  /**
+   * This text replaces the last one at once, without waiting out the interval:
+   * for a change that would otherwise leave something untrue on screen — a
+   * wait that is already over, a step named while the run waits for someone.
+   */
+  immediate?: boolean;
+}>(), { interval: 800, immediate: false });
 
 const shown = ref(props.text);
 const rolls = ref(true);
@@ -42,7 +52,7 @@ watch(
         shown.value = value;
         lastChange = Date.now();
       },
-      Math.max(0, props.interval - elapsed),
+      rollDelay(elapsed, props.interval, props.immediate),
     );
   },
 );
@@ -83,8 +93,7 @@ onBeforeUnmount(() => window.clearTimeout(timer));
 .roll-enter-active,
 .roll-leave-active {
   transition:
-    transform 0.22s cubic-bezier(0.2, 0, 0, 1),
-    opacity 0.22s;
+    transform var(--pg-dur-slow) var(--pg-ease), opacity var(--pg-dur-slow) var(--pg-ease);
 }
 
 .roll-enter-from {
@@ -107,7 +116,7 @@ onBeforeUnmount(() => window.clearTimeout(timer));
 @media (prefers-reduced-motion: reduce) {
   .roll-enter-active,
   .roll-leave-active {
-    transition: opacity 0.15s;
+    transition: opacity var(--pg-dur-fast) var(--pg-ease);
   }
 
   .roll-enter-from,

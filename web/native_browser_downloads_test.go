@@ -52,7 +52,7 @@ func TestNativeBrowserDownloadsImportAndRetainEditedFile(t *testing.T) {
 	}
 	item := first.Downloads[0]
 	namespace := sha256.Sum256([]byte("pogo-browser-download-v1:" + b.id))
-	wanted := "uploads/browser/" + hex.EncodeToString(namespace[:12]) + "/" + downloadTestID + "/report.csv"
+	wanted := ".pogo/uploads/browser/" + hex.EncodeToString(namespace[:12]) + "/" + downloadTestID + "/report.csv"
 	if item.Path != wanted || item.Filename != "report.csv" {
 		t.Fatalf("identity: %+v", item)
 	}
@@ -103,6 +103,33 @@ func TestNativeBrowserDownloadsImportAndRetainEditedFile(t *testing.T) {
 	}
 }
 
+func TestNativeBrowserDownloadsRetryLegacyReceipt(t *testing.T) {
+	b, s := downloadTestBrowser(t, func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "incoming bytes")
+	}, 1024)
+	namespace := sha256.Sum256([]byte("pogo-browser-download-v1:" + b.id))
+	legacy := "uploads/browser/" + hex.EncodeToString(namespace[:12]) + "/" + downloadTestID + "/report.csv"
+	ledger := filepath.Join(s.cwd, legacyUploadLedgerName(s.ID))
+	for _, name := range []string{filepath.Join(s.cwd, legacy), ledger} {
+		if err := os.MkdirAll(filepath.Dir(name), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(ledger, []byte(`["`+legacy+`"]`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s.cwd, legacy), []byte("already edited"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	meta, err := b.downloads.importFile(context.Background(), nativeBrowserDownload{ID: downloadTestID, Filename: "report.csv"}, map[string]bool{".csv": true}, 1024)
+	if err != nil || meta.Path != legacy {
+		t.Fatalf("legacy download retry returned %+v, %v", meta, err)
+	}
+	if _, err := os.Stat(filepath.Join(s.cwd, ".pogo", legacy)); !os.IsNotExist(err) {
+		t.Fatalf("legacy download duplicated in new directory: %v", err)
+	}
+}
+
 func TestNativeBrowserDownloadsAttachmentLimitsAndSymlinks(t *testing.T) {
 	for _, test := range []struct {
 		name, filename, body string
@@ -129,7 +156,7 @@ func TestNativeBrowserDownloadsAttachmentLimitsAndSymlinks(t *testing.T) {
 			}, test.limit)
 			outside := t.TempDir()
 			if test.symlink {
-				if err := os.Symlink(outside, filepath.Join(s.cwd, "uploads")); err != nil {
+				if err := os.Symlink(outside, filepath.Join(s.cwd, ".pogo")); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -185,7 +212,7 @@ func TestNativeBrowserDownloadsCloseCancelsImport(t *testing.T) {
 	if err := <-done; err == nil {
 		t.Fatal("cancelled content was treated as success")
 	}
-	if _, err := os.Stat(filepath.Join(s.cwd, "uploads")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(s.cwd, UploadsDir)); !os.IsNotExist(err) {
 		t.Fatalf("cancelled import created files: %v", err)
 	}
 }
@@ -264,10 +291,10 @@ func TestNativeBrowserDownloadsRepairLedgerWithoutOverwriting(t *testing.T) {
 		}
 		writeJSON(w, 200, map[string]any{"downloads": []nativeBrowserDownload{{ID: downloadTestID, Filename: "report.csv", State: "completed"}}})
 	}, 1024)
-	if err := os.MkdirAll(filepath.Join(s.cwd, "uploads"), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Join(s.cwd, UploadsDir), 0755); err != nil {
 		t.Fatal(err)
 	}
-	blocker := filepath.Join(s.cwd, "uploads", attachCacheDir)
+	blocker := filepath.Join(s.cwd, UploadsDir, attachCacheDir)
 	if err := os.WriteFile(blocker, []byte("ledger unavailable"), 0600); err != nil {
 		t.Fatal(err)
 	}

@@ -1,11 +1,13 @@
 package session
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/yosukeno/pogo/llm"
 )
@@ -112,7 +114,20 @@ func TestListHealsIndexDrift(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	before, err := os.Stat(s.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(s.Path(), append(mustRead(t, s.Path()), []byte("\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A listed session's Updated is its file's mtime (summariseRecords). File
+	// times move at the clock tick on Linux, so a write in the same tick as the
+	// file's creation can leave the mtime where it was: the row is still
+	// re-summarised, because the size changed, but its timestamp cannot move.
+	// The mtime is moved on explicitly, so the test does not depend on timing.
+	later := before.ModTime().Add(2 * time.Second)
+	if err := os.Chtimes(s.Path(), later, later); err != nil {
 		t.Fatal(err)
 	}
 
@@ -121,8 +136,9 @@ func TestListHealsIndexDrift(t *testing.T) {
 		t.Fatalf("listed %d sessions after drift, want 2", len(healed))
 	}
 	again := findInfo(t, healed, first.ID)
-	if again.Updated == first.Updated {
-		t.Error("re-summarised session kept the stale row's timestamp")
+	if again.Updated == first.Updated || again.Updated != later.UnixMilli() {
+		t.Errorf("re-summarised session's timestamp = %d, want the file's new mtime %d (the stale row had %d)",
+			again.Updated, later.UnixMilli(), first.Updated)
 	}
 
 	// And a file that disappears leaves no row behind.
@@ -257,6 +273,117 @@ func TestMatchBlocksGroupsNearSplitsFar(t *testing.T) {
 	}
 }
 
+func TestSearchWithinRestrictsBeforeRankingAndLimit(t *testing.T) {
+	for _, mode := range []string{"indexed", "scan"} {
+		t.Run(mode, func(t *testing.T) {
+			if mode == "scan" {
+				t.Setenv("POGO_SESSION_INDEX", "off")
+			}
+			dir := t.TempDir()
+			id := func(s *Store) string { return strings.TrimSuffix(filepath.Base(s.Path()), ".jsonl") }
+			// The allowed session is the oldest and the weakest match, so an
+			// unrestricted search with limit 1 would never return it.
+			mine := newStoreIn(t, dir, "整理季度报表")
+			for i := 0; i < 3; i++ {
+				newStoreIn(t, dir, "季度报表 季度报表 季度报表 别人的会话")
+			}
+			for _, q := range []string{"报表", "季度报表"} { // LIKE and FTS forms
+				hits, err := SearchWithin(dir, q, []string{id(mine)}, 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(hits) != 1 || hits[0].ID != id(mine) {
+					t.Fatalf("%q: got %+v, want only the allowed session", q, hits)
+				}
+			}
+			if hits, err := SearchWithin(dir, "报表", nil, 5); err != nil || hits != nil {
+				t.Fatalf("no ids must mean no sessions: %+v %v", hits, err)
+			}
+			// A query past the ceiling is refused with or without sessions to
+			// search: the answer must not depend on what the caller has.
+			for _, ids := range [][]string{nil, {id(mine)}} {
+				if _, err := SearchWithin(dir, strings.Repeat("报", MaxSearchQueryRunes+1), ids, 5); !errors.Is(err, ErrSearchQueryTooLong) {
+					t.Fatalf("an over-long query with ids %v: %v, want ErrSearchQueryTooLong", ids, err)
+				}
+			}
+			if hits, err := Search(dir, "季度报表", 10); err != nil || len(hits) != 4 {
+				t.Fatalf("unrestricted search changed: %d hits, %v", len(hits), err)
+			}
+		})
+	}
+}
+
+// A word shorter than three runes is under the trigram floor, and a query
+// made only of such words ("第 1 节", "部署 失败") found nothing (the 11-16
+// recheck, N1). Every word is still required; the conversation holding the
+// words as typed comes first, and its quote is that place.
+func TestSearchFindsWordsShorterThanATrigram(t *testing.T) {
+	for _, mode := range []string{"indexed", "scan"} {
+		t.Run(mode, func(t *testing.T) {
+			if mode == "scan" {
+				t.Setenv("POGO_SESSION_INDEX", "off")
+			}
+			dir := t.TempDir()
+			id := func(s *Store) string { return strings.TrimSuffix(filepath.Base(s.Path()), ".jsonl") }
+			say := func(s *Store, text string) {
+				t.Helper()
+				if err := s.Append(llm.Message{Role: llm.RoleAssistant, Content: []llm.Block{{Type: llm.BlockText, Text: text}}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			sections := newStoreIn(t, dir, "写一个很长的回答")
+			say(sections, "下面一共 24 节。\n\n### 第 1 节\n\n先看目录结构。\n\n### 第 2 节\n\n再看入口。")
+			// The same three characters, never side by side: found, but after.
+			scattered := newStoreIn(t, dir, "第二天在 1 号会议室过节")
+			deploy := newStoreIn(t, dir, "昨晚部署的时候失败了")
+			say(deploy, "看了 deploy.log：失败在数据库迁移那一步。")
+			steps := newStoreIn(t, dir, "for each step, check the log")
+			search := func(q string) ([]Hit, []string) {
+				t.Helper()
+				hits, err := Search(dir, q, 10)
+				if err != nil {
+					t.Fatalf("%q: %v", q, err)
+				}
+				var ids []string
+				for _, h := range hits {
+					ids = append(ids, h.ID)
+				}
+				return hits, ids
+			}
+
+			hits, got := search("第 1 节")
+			if !reflect.DeepEqual(got, []string{id(sections), id(scattered)}) {
+				t.Fatalf(`"第 1 节": got %v, want the sections, then the scattered words`, got)
+			}
+			if len(hits[0].Blocks) == 0 || !strings.Contains(hits[0].Blocks[0].Text, "第 1 节") {
+				t.Fatalf(`"第 1 节" should quote where it was said, got %+v`, hits[0].Blocks)
+			}
+			if _, got := search("1 节"); len(got) != 2 || got[0] != id(sections) {
+				t.Fatalf(`"1 节": got %v, want the sections first`, got)
+			}
+			if _, got := search("部署 失败"); !reflect.DeepEqual(got, []string{id(deploy)}) {
+				t.Fatalf(`"部署 失败": got %v, want the deploy conversation`, got)
+			}
+			// A long word and a short one: a MATCH and a LIKE together.
+			if _, got := search("deploy.log 失败"); !reflect.DeepEqual(got, []string{id(deploy)}) {
+				t.Fatalf(`"deploy.log 失败": got %v`, got)
+			}
+			if _, got := search("for step"); !reflect.DeepEqual(got, []string{id(steps)}) {
+				t.Fatalf(`"for step": got %v`, got)
+			}
+			// Every word is still required.
+			if _, got := search("部署 成功"); len(got) != 0 {
+				t.Fatalf(`"部署 成功": got %v, want nothing`, got)
+			}
+			// And the scope still applies before the ranking and the limit.
+			within, err := SearchWithin(dir, "第 1 节", []string{id(scattered)}, 1)
+			if err != nil || len(within) != 1 || within[0].ID != id(scattered) {
+				t.Fatalf("within one session: %+v %v", within, err)
+			}
+		})
+	}
+}
+
 func TestSearchWorksWithoutIndex(t *testing.T) {
 	// Off before anything touches the directory: the index file must never
 	// come into existence, which is the point of the switch.
@@ -333,6 +460,48 @@ func TestSidebarEditsReachTheIndex(t *testing.T) {
 	}
 	if len(hits) != 1 || hits[0].Title != "renamed" {
 		t.Errorf("search misses custom title: %+v", hits)
+	}
+}
+
+// Putting a conversation away in the archive is a sidebar edit like a pin: the
+// latest record wins, in the index row, in a listing re-read from disk, and in
+// a search hit (the sidebar marks archived hits).
+func TestArchiveReachesTheIndexAndTheLastOneWins(t *testing.T) {
+	dir := t.TempDir()
+	s := newStoreIn(t, dir, "finished work")
+	on, off := true, false
+	if err := s.AppendMeta(&Meta{Archived: &on}); err != nil {
+		t.Fatal(err)
+	}
+	if info := findInfo(t, mustList(t, dir), s.Path()); !info.Archived {
+		t.Fatalf("index row missed the archive: %+v", info)
+	}
+	hits, err := Search(dir, "finished", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 1 || !hits[0].Archived {
+		t.Fatalf("search hit does not say archived: %+v", hits)
+	}
+	if err := s.AppendMeta(&Meta{Archived: &off}); err != nil {
+		t.Fatal(err)
+	}
+	if info := findInfo(t, mustList(t, dir), s.Path()); info.Archived {
+		t.Fatalf("taken out of the archive, the row still says archived: %+v", info)
+	}
+	// Re-read from disk, not from the row touchIndex wrote: the walk merges
+	// the same way.
+	if _, err := RebuildIndex(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AppendMeta(&Meta{Archived: &on}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RebuildIndex(dir); err != nil {
+		t.Fatal(err)
+	}
+	if info := findInfo(t, mustList(t, dir), s.Path()); !info.Archived {
+		t.Fatalf("rebuilt index lost the archive: %+v", info)
 	}
 }
 

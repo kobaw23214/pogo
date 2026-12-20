@@ -10,7 +10,7 @@ export interface CitePresentation {
   label: string;
   /** A recorded, validated position. Never inferred from the answer or output. */
   location?: string;
-  /** Shared CiteTypeIcon / citeIconSvg glyph key. */
+  /** The source kind's glyph key (agent/citeIcons.ts). */
   iconType: string;
 }
 

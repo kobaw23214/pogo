@@ -215,9 +215,13 @@ func updateStudioAgent(t *testing.T, h *harness, id string, revision int, name, 
 	return a
 }
 
+func studioDeleteCredentialBody(credential string) string {
+	return studioBody(map[string]string{"credential": credential})
+}
+
 func deleteStudioAgent(t *testing.T, h *harness, id string) {
 	t.Helper()
-	resp := h.do(http.MethodDelete, "/api/manage/agents/"+id, "")
+	resp := h.do(http.MethodDelete, "/api/manage/agents/"+id, studioDeleteCredentialBody(testAgentDeleteKey))
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusNoContent {
 		msg, _ := io.ReadAll(resp.Body)
@@ -272,6 +276,7 @@ func studioStatus(t *testing.T, h *harness, method, path, body string) int {
 // studioAsk subscribes, sends one prompt, and waits for the run to settle.
 func studioAsk(t *testing.T, h *harness, sid, prompt string) Event {
 	t.Helper()
+	routerQuiet(t, h, sid)
 	s := h.stream(sid, "")
 	if first := s.next(t); first.Type != EvSnapshot {
 		t.Fatalf("first frame = %s, want snapshot", first.Type)
@@ -397,7 +402,12 @@ func TestStudioConversationBoundaryEndToEnd(t *testing.T) {
 	}
 	// A Studio conversation enters the ordinary Pogo Web runtime: the normal
 	// workbench surfaces are present, then its immutable Agent persona follows.
-	for _, inherited := range []string{"secret.md", "leakskill", "# Agent configuration", "STUDIO-INSTRUCTIONS-7f3a"} {
+	// Memory is the exception: an Agent conversation has one memory, its
+	// Agent's own (agent_memory_test.go), so the host's notes are not listed.
+	if strings.Contains(systems[0], "secret.md") {
+		t.Fatalf("an Agent conversation listed the host's memory:\n%s", systems[0])
+	}
+	for _, inherited := range []string{"leakskill", "# Agent configuration", "STUDIO-INSTRUCTIONS-7f3a"} {
 		if !strings.Contains(systems[0], inherited) {
 			t.Fatalf("system prompt missed %q:\n%s", inherited, systems[0])
 		}
@@ -608,15 +618,16 @@ func TestStudioManagementAndConversationsAreUserScoped(t *testing.T) {
 		t.Fatalf("anonymous manage request: %d, want 401", res.StatusCode)
 	}
 
+	// Every account authors its own Agents now (studio_owners_test.go covers
+	// ownership); an Agent that is not the caller's answers as missing.
 	for _, check := range []struct{ method, path, body string }{
-		{http.MethodPost, "/api/manage/agents", studioBody(studioAgentBody("Nope", "nope", "ready"))},
 		{http.MethodPatch, "/api/manage/agents/ag_missing", `{"revision":1}`},
 		{http.MethodDelete, "/api/manage/agents/ag_missing", ""},
 	} {
 		resp := h.doAs(alice, check.method, check.path, check.body)
 		resp.Body.Close()
-		if resp.StatusCode != http.StatusForbidden {
-			t.Fatalf("ordinary user %s %s: %d, want 403", check.method, check.path, resp.StatusCode)
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("ordinary user %s %s: %d, want 404", check.method, check.path, resp.StatusCode)
 		}
 	}
 

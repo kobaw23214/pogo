@@ -1,0 +1,10 @@
+{
+  "//": "Stricter checks that pogo/scripts/lint.sh applies to changed lines only; see docs/lint.md. npm run check keeps using tsconfig.json.",
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noImplicitReturns": true,
+    "noImplicitOverride": true,
+    "allowUnreachableCode": false,
+    "allowUnusedLabels": false
+  }
+}

@@ -113,7 +113,7 @@ func TestInformationResolveReuseFailedLaterAssetCannotDeleteBorrowedFile(t *test
 	if again.Attachments[0].Path != p {
 		t.Fatal("successful earlier reference lost")
 	}
-	if pending, _ := filepath.Glob(filepath.Join(h.session(sid).cwd, "uploads/information/.pending-*")); len(pending) != 0 {
+	if pending, _ := filepath.Glob(filepath.Join(h.session(sid).cwd, ".pogo/uploads/information/.pending-*")); len(pending) != 0 {
 		t.Fatal("failed reference leaked partial stages", pending)
 	}
 }
@@ -134,8 +134,11 @@ func TestInformationResolveReuseLegacyWitnessIsCurrentOwnedSessionLedger(t *test
 	}
 	noteSessionUpload(cwd, sid, legacy)
 	result := informationReuseResolve(t, h, sid, e)
-	if result.Attachments[0].Path != legacy {
-		t.Fatal("authenticated persisted legacy witness not reused")
+	if !strings.HasPrefix(result.Attachments[0].Path, UploadsDir+"/information/") {
+		t.Fatal("new reference did not materialize in the system directory")
+	}
+	if data, err := os.ReadFile(filepath.Join(cwd, legacy)); err != nil || string(data) != "source" {
+		t.Fatal("legacy reference lost", err)
 	}
 }
 
@@ -154,7 +157,7 @@ func TestInformationResolveReuseWorkspaceCopySurvivesOriginalSessionDeletion(t *
 	}
 	cwd := h.session(sid).cwd
 	noteSessionUpload(cwd, sid, p)
-	ordinary := "uploads/ordinary.txt"
+	ordinary := UploadsDir + "/ordinary.txt"
 	if err := os.WriteFile(filepath.Join(cwd, ordinary), []byte("ordinary"), 0600); err != nil {
 		t.Fatal(err)
 	}

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/yosukeno/pogo/identity"
 	"github.com/yosukeno/pogo/llm"
 	"github.com/yosukeno/pogo/skills"
 	"github.com/yosukeno/pogo/tools"
@@ -46,7 +47,7 @@ func TestStudioSkillToolBindingTrustedSelectionAndNoStandaloneGrant(t *testing.T
 	if err := m.normalizeStudioSkillTools(&in, nil); err != nil {
 		t.Fatal(err)
 	}
-	if len(in.SkillToolBindings) != 4 || !tools.BuiltinSelected(in.Tools, "write") || tools.BuiltinSelected(in.Tools, tools.BackgroundTaskName) {
+	if len(in.SkillToolBindings) != len(tools.SkillBindingNames()) || !tools.BuiltinSelected(in.Tools, "write") || tools.BuiltinSelected(in.Tools, tools.BackgroundTaskName) {
 		t.Fatalf("bad normalized selection: %+v", in)
 	}
 	for _, name := range tools.SkillBindingTools("agent-workflows") {
@@ -120,8 +121,7 @@ func TestStudioSkillToolBindingLegacyPartialAndMonotoneAdoption(t *testing.T) {
 func TestStudioSkillToolBindingBackgroundLegacyAliasesAreNotExpanded(t *testing.T) {
 	list := bindingTestSkills(t)
 	m := &Manager{cfg: Config{Skills: list}}
-	id := bindingSkillID(t, list, "background-tasks")
-	old := studioAgent{studioInput: studioInput{Skills: bindingStrings(id), Tools: bindingStrings(tools.WatchTestName)}}
+	old := studioAgent{studioInput: studioInput{Skills: bindingStrings(), Tools: bindingStrings(tools.WatchTestName)}}
 	noChange := old.studioInput
 	if err := m.normalizeStudioSkillTools(&noChange, &old); err != nil {
 		t.Fatal(err)
@@ -134,8 +134,8 @@ func TestStudioSkillToolBindingBackgroundLegacyAliasesAreNotExpanded(t *testing.
 	if err := m.normalizeStudioSkillTools(&adopted, &old); err != nil {
 		t.Fatal(err)
 	}
-	if !tools.BuiltinSelected(adopted.Tools, tools.BackgroundTaskName) || tools.BuiltinSelected(adopted.Tools, tools.WatchTestName) || tools.BuiltinSelected(adopted.Tools, tools.WatchName) {
-		t.Fatal("adoption did not consolidate the background entry")
+	if !slices.Equal(*adopted.Tools, *old.Tools) || tools.BuiltinSelected(adopted.Tools, "bash") {
+		t.Fatal("a retired Skill changed the historical grants")
 	}
 }
 
@@ -158,7 +158,7 @@ func TestStudioSkillToolBindingRuntimeSyncAndBackendRevocation(t *testing.T) {
 	})
 	id := bindingSkillID(t, list, "agent-workflows")
 	a := postStudioAgent(t, h, studioAgentCapsBody("Linked workflow", "ready", map[string]any{"skills": []string{id}, "tools": []string{"write"}, "skill_tool_bindings": []string{"agent-workflows"}}), http.StatusCreated)
-	if len(a.SkillToolBindings) != 4 {
+	if len(a.SkillToolBindings) != len(tools.SkillBindingNames()) {
 		t.Fatalf("new definition lacks mandatory association rules: %+v", a.SkillToolBindings)
 	}
 	sid := startStudioConversation(t, h, a.ID)
@@ -234,9 +234,28 @@ func TestStudioSkillToolBindingLegacyInheritedPickerSaveRetainsHiddenGrants(t *t
 	}
 }
 
+func TestStudioSkillToolBindingLegacyInheritedExplicitRevocation(t *testing.T) {
+	m := &Manager{}
+	old := studioAgent{}
+	for _, names := range [][]string{{}, {tools.WatchTestName}, {tools.WatchName}} {
+		in := studioInput{Skills: bindingStrings(), Tools: &names, SkillToolBindings: tools.SkillBindingNames()}
+		if err := m.normalizeStudioSkillTools(&in, &old); err != nil {
+			t.Fatal(err)
+		}
+		saved := studioAgent{studioInput: in}
+		for _, grant := range tools.LegacyBackgroundPermissions() {
+			if m.legacySentinelPermission(saved, grant) != slices.Contains(names, grant) {
+				t.Fatalf("explicit %v changed historical authorization for %s", names, grant)
+			}
+		}
+	}
+}
+
 func TestStudioSkillToolBindingCapabilityMetadataSeparatesSystemAndSelectable(t *testing.T) {
 	list := bindingTestSkills(t)
 	m := &Manager{cfg: Config{Skills: list}}
+	m.cfg.browser = &nativeBrowserConfig{}
+	m.officeForSession = func(string, string, *identity.Scope, *Hub) tools.OfficeLink { return nil }
 	entries, _ := m.skillCapabilities()
 	found := map[string]bool{}
 	for _, raw := range entries {
@@ -253,7 +272,7 @@ func TestStudioSkillToolBindingCapabilityMetadataSeparatesSystemAndSelectable(t 
 			t.Fatalf("unrelated system Skill lost required flag: %+v", entry)
 		}
 	}
-	if len(found) != 4 {
+	if len(found) != len(tools.SkillBindingNames()) {
 		t.Fatalf("missing binding groups: %+v", found)
 	}
 }

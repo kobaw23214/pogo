@@ -1,9 +1,10 @@
 /** Management locations and published conversation links are distinct surfaces. */
-export type StudioSection = "agents" | "information" | "models" | "mcp" | "skills" | "account" | "settings" | "memory";
+export type StudioSection = "agents" | "rooms" | "information" | "models" | "mcp" | "skills" | "plugins" | "computers" | "account" | "settings" | "memory" | "me" | "usage";
 
 export type StudioRoute =
   | { kind: "manage"; section: StudioSection }
   | { kind: "chat"; agentId: string; managedChat: boolean; embedded: boolean }
+  | { kind: "workflows"; agentId: string; workflowId?: string; embedded: boolean }
   | { kind: "invalid"; management: boolean };
 
 export function parseStudioRoute(pathname: string, search = ""): StudioRoute | null {
@@ -12,10 +13,18 @@ export function parseStudioRoute(pathname: string, search = ""): StudioRoute | n
   // address of that section.
   if (pathname === "/" || pathname === "") return { kind: "manage", section: "agents" };
   if (/^\/manage\/?$/.test(pathname)) return { kind: "manage", section: "agents" };
-  const section = /^\/manage\/(information|models|mcp|skills|account|settings|memory)\/?$/.exec(pathname);
+  const section = /^\/manage\/(rooms|information|models|mcp|skills|plugins|computers|account|settings|memory|me|usage)\/?$/.exec(pathname);
+  // Compatibility with links sent before devices had their own module.
+  if (section?.[1] === "settings" && new URLSearchParams(search).get("tab") === "computers")
+    return { kind: "manage", section: "computers" };
   if (section) return { kind: "manage", section: section[1] as StudioSection };
   const preview = /^\/manage\/agents\/([a-zA-Z0-9_-]+)\/chat\/?$/.exec(pathname);
   if (preview) return { kind: "chat", agentId: preview[1]!, managedChat: true, embedded: false };
+  const workflows = /^\/a\/([a-zA-Z0-9_-]{1,160})\/workflows(?:\/([a-zA-Z0-9_-]{1,160}))?\/?$/.exec(pathname);
+  if (workflows) return {
+    kind: "workflows", agentId: workflows[1]!, workflowId: workflows[2],
+    embedded: new URLSearchParams(search).get("embed") === "1",
+  };
   const published = /^\/a\/([a-zA-Z0-9_-]+)\/?$/.exec(pathname);
   if (published) {
     return {
@@ -34,7 +43,7 @@ export function isStudioPath(path: string): boolean {
 
 export function studioAgentId(path: string): string | undefined {
   const route = parseStudioRoute(path);
-  return route?.kind === "chat" ? route.agentId : undefined;
+  return route?.kind === "chat" || route?.kind === "workflows" ? route.agentId : undefined;
 }
 
 /** Only known local routes may be pushed; never navigate to external or malformed URLs. */

@@ -78,7 +78,7 @@ func TestMaterializeWorkspaceData(t *testing.T) {
 		t.Fatalf("plan: %+v %v", plan, err)
 	}
 	ws := t.TempDir()
-	if err := s.MaterializeWorkspaceData(plan.Binding, ws); err != nil {
+	if err := s.MaterializeWorkspaceData(plan.Binding, ws, ws); err != nil {
 		t.Fatalf("materialize: %v", err)
 	}
 	for _, rel := range []string{"atkweb/index.json", "atkweb/raw/report.pdf", "atkweb/" + workspaceDataMarker} {
@@ -95,7 +95,7 @@ func TestMaterializeWorkspaceData(t *testing.T) {
 	// Idempotent: a second pass over the same marker neither errors nor
 	// touches mtimes.
 	before, _ := os.Stat(filepath.Join(ws, "atkweb", "index.json"))
-	if err := s.MaterializeWorkspaceData(plan.Binding, ws); err != nil {
+	if err := s.MaterializeWorkspaceData(plan.Binding, ws, ws); err != nil {
 		t.Fatalf("second materialize: %v", err)
 	}
 	after, _ := os.Stat(filepath.Join(ws, "atkweb", "index.json"))
@@ -106,7 +106,7 @@ func TestMaterializeWorkspaceData(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(ws, "atkweb", workspaceDataMarker), []byte(`{"assetDigest":"stale"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.MaterializeWorkspaceData(plan.Binding, ws); err != nil {
+	if err := s.MaterializeWorkspaceData(plan.Binding, ws, ws); err != nil {
 		t.Fatalf("refresh materialize: %v", err)
 	}
 	data, err := os.ReadFile(filepath.Join(ws, "atkweb", "index.json"))
@@ -123,9 +123,112 @@ func TestMaterializeWorkspaceDataBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.MaterializeWorkspaceData(plan.Binding, t.TempDir()); err == nil {
+	budgetWS := t.TempDir()
+	if err := s.MaterializeWorkspaceData(plan.Binding, budgetWS, budgetWS); err == nil {
 		t.Fatal("budget cap not enforced")
 	}
+}
+
+// The rebuild removes the destination and writes the asset there, so it is
+// done beneath the workspace's root: a conversation's directory swapped for a
+// link to another account's workspace, or the destination itself made one,
+// leads nowhere outside it. Followed as a path, the first deleted the other
+// account's folder of that name and wrote the asset into it.
+func TestWorkspaceDataStaysInsideItsRoot(t *testing.T) {
+	s := newStubService(t)
+	installed := installWorkspaceFixture(t, s, nil)
+	plan, err := s.PlanSelection(Selection{SkillIDs: []string{PackageSkillID(installed.Ref)}})
+	if err != nil || !plan.Ready {
+		t.Fatalf("plan: %+v %v", plan, err)
+	}
+	root, other := t.TempDir(), t.TempDir()
+	keep := filepath.Join(other, "atkweb", "keep.txt")
+	if err := os.MkdirAll(filepath.Dir(keep), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keep, []byte("another account's"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	untouched := func(t *testing.T) {
+		t.Helper()
+		if data, err := os.ReadFile(keep); err != nil || string(data) != "another account's" {
+			t.Fatalf("the folder outside the root was changed: %q %v", data, err)
+		}
+		var found []string
+		_ = filepath.WalkDir(other, func(p string, d os.DirEntry, err error) error {
+			if rel, _ := filepath.Rel(other, p); err == nil && rel != "." {
+				found = append(found, filepath.ToSlash(rel))
+			}
+			return nil
+		})
+		if strings.Join(found, " ") != "atkweb atkweb/keep.txt" {
+			t.Fatalf("written outside the root: %v", found)
+		}
+	}
+	mkdir := func(rel string) string {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	mkdir("agents")
+	mkdir("real")
+
+	// The conversation's directory is a link out of the root.
+	if err := os.Symlink(other, filepath.Join(root, "agents", "out")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MaterializeWorkspaceData(plan.Binding, root, filepath.Join(root, "agents", "out")); err == nil {
+		t.Error("a workspace that is a link out of its root was written")
+	}
+	untouched(t)
+
+	// So is a directory above it, by a relative link.
+	rel, err := filepath.Rel(root, other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(rel, filepath.Join(root, "up")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MaterializeWorkspaceData(plan.Binding, root, filepath.Join(root, "up", "atkweb")); err == nil {
+		t.Error("a workspace under a relative link out of its root was written")
+	}
+	untouched(t)
+
+	// The destination is a link out: it is replaced by a real directory.
+	ws := mkdir("ws")
+	if err := os.Symlink(filepath.Join(other, "atkweb"), filepath.Join(ws, "atkweb")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MaterializeWorkspaceData(plan.Binding, root, ws); err != nil {
+		t.Fatalf("materialize over a link at the destination: %v", err)
+	}
+	untouched(t)
+	if fi, err := os.Lstat(filepath.Join(ws, "atkweb")); err != nil || !fi.IsDir() {
+		t.Fatalf("the destination is not a real directory: %v %v", fi, err)
+	}
+	if _, err := os.Stat(filepath.Join(ws, "atkweb", "index.json")); err != nil {
+		t.Fatalf("the asset is missing: %v", err)
+	}
+
+	// A link that stays inside the root is followed as before.
+	if err := os.Symlink(filepath.Join("..", "real"), filepath.Join(root, "agents", "in")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MaterializeWorkspaceData(plan.Binding, root, filepath.Join(root, "agents", "in")); err != nil {
+		t.Fatalf("materialize through a link inside the root: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "real", "atkweb", "index.json")); err != nil {
+		t.Fatalf("the asset is missing: %v", err)
+	}
+
+	// A workspace that is not under the root at all is refused.
+	if err := s.MaterializeWorkspaceData(plan.Binding, root, other); err == nil {
+		t.Error("a workspace outside the root was written")
+	}
+	untouched(t)
 }
 
 func TestManifestRejectsUnknownWorkspaceAsset(t *testing.T) {

@@ -96,3 +96,22 @@ describe("host workflow diagnostic localization", () => {
     }
   });
 });
+
+describe("the executor's fix hints", () => {
+  const english = "Select at least one account from the available approver catalog.";
+
+  it("are shown in the reader's language when they are ones it is known to write", () => {
+    setLocale("zh-CN");
+    expect(hostWorkflowDiagnostic({ code: "x", message: "m", fix_hint: english }, "agentWorkflow").hint).toBe(catalogText("zh-CN", ["workflowDiagnostics", "hints", "hint12"]));
+    setLocale("en");
+    expect(hostWorkflowDiagnostic({ code: "x", message: "m", fix_hint: english }, "agentWorkflow").hint).toBe(english);
+  });
+
+  it("keep one they have not written before as it was sent, and the original stays available", () => {
+    setLocale("zh-CN");
+    const d = hostWorkflowDiagnostic({ code: "x", message: "m", fix_hint: "Something new." }, "agentWorkflow");
+    expect(d.hint).toBe("Something new.");
+    const known = hostWorkflowDiagnostic({ code: "x", message: "m", fix_hint: english }, "agentWorkflow");
+    expect(known.original).toContain(english);
+  });
+});

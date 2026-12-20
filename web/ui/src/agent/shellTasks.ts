@@ -1,7 +1,30 @@
 import type { ShellJobRecord, ShellJobStatus } from "@/api/types";
 
-const statuses: readonly ShellJobStatus[] = ["running", "completed", "failed", "cancelled", "timed_out", "interrupted"];
+const statuses: readonly ShellJobStatus[] = ["queued", "running", "completed", "failed", "cancelled", "timed_out", "interrupted"];
 const nonNegativeInteger = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+export function shellJobActive(status: ShellJobStatus): boolean {
+  return status === "queued" || status === "running";
+}
+
+export function bashDispatchStatus(details?: { background?: unknown; status?: unknown }) {
+  if (!details?.background) return undefined;
+  if (details.status === "queued" || details.status === "running") return details.status;
+  return details.status ? undefined : "dispatched";
+}
+
+export function dispatchStatusLabel(status: "queued" | "running" | "dispatched") {
+  if (status === "queued") return "backgroundShell.state_queued";
+  return status === "running" ? "bashResult.backgroundRunning" : "bashResult.backgroundDispatched";
+}
+
+/** A late list response or event cannot move a process back to a prior phase. */
+export function acceptsShellJob(previous: ShellJobRecord | undefined, next: ShellJobRecord): boolean {
+  if (!previous) return true;
+  if (next.revision <= previous.revision) return false;
+  if (next.status === "queued") return previous.status === "queued";
+  return next.status !== "running" || shellJobActive(previous.status);
+}
 
 /** Both streamed updates and snapshots must pass the same host-record boundary. */
 export function validShellJobRecord(value: unknown): value is ShellJobRecord {
@@ -26,7 +49,7 @@ export function shellJobSnapshot(value: unknown): Record<string, ShellJobRecord>
   for (const task of value) {
     if (!validShellJobRecord(task)) continue;
     const previous = records[task.task_id];
-    if (previous && (previous.revision >= task.revision || previous.status !== "running" && task.status === "running")) continue;
+    if (!acceptsShellJob(previous, task)) continue;
     records[task.task_id] = { ...task };
   }
   return records;

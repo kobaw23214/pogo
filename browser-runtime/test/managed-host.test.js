@@ -223,10 +223,10 @@ test('managed viewport controls state, pixels, coordinate capabilities, picker a
   assertNoFallback(fixture);
 });
 
-test('factory metadata binds a private worker session to one client and profile without accepting paths or extra fields', async t => {
-  const received = [], profile = 'a'.repeat(64);
+test('session creation uses only the worker ID and rejects extra fields before allocating a host', async t => {
+  const received = [];
   const worker = await createWorker({ token: 'managed-test', allowBrowserLaunch: false, isConnected: () => true,
-    sessionFactory: async args => { received.push(args); return managedFixture(); } });
+    sessionFactory: async ({ id }) => { received.push(id); return managedFixture(); } });
   await worker.listen(0); t.after(() => worker.close());
   const request = async (id, body, method = 'PUT') => {
     const response = await fetch(`http://127.0.0.1:${worker.server.address().port}/sessions/${id}`, {
@@ -235,26 +235,22 @@ test('factory metadata binds a private worker session to one client and profile 
     });
     return { status: response.status, data: await response.json() };
   };
-  const metadata = { client_session_id: 'studio-session_123', profile_key: profile };
-  assert.equal((await request('private-worker', metadata)).status, 200);
-  assert.equal(received[0].id, 'private-worker');
-  assert.equal(received[0].clientSessionId, 'studio-session_123'); assert.equal(received[0].profileKey, profile);
-  assert.equal((await request('private-worker', metadata)).status, 200); assert.equal(received.length, 1);
-  assert.equal((await request('private-worker', { ...metadata, client_session_id: 'another-studio' })).status, 409);
-  assert.equal((await request('private-worker', { ...metadata, profile_key: 'b'.repeat(64) })).status, 409);
-  assert.equal((await request('private-worker', {})).status, 409);
-  for (const invalid of [
-    { client_session_id: 'studio' }, { profile_key: profile }, { ...metadata, extra: true },
-    { ...metadata, profile_key: '/Users/private/profile' }, { ...metadata, profile_key: 'A'.repeat(64) },
-    { ...metadata, client_session_id: '../another' }, { ...metadata, client_session_id: 'x'.repeat(161) },
-    { ...metadata, client_session_id: null },
-  ]) assert.equal((await request('invalid', invalid)).status, 400, JSON.stringify(invalid));
-  assert.equal(received.length, 1, 'invalid or conflicting metadata must never create a session');
-  assert.equal((await request('legacy-experiment', undefined)).status, 200);
-  assert.equal(received[1].clientSessionId, undefined); assert.equal(received[1].profileKey, undefined);
+  for (const invalid of [{ id: 'another' }, { extra: true }, [], null]) {
+    assert.equal((await request('invalid', invalid)).status, 400, JSON.stringify(invalid));
+  }
+  assert.deepEqual(received, []);
+  const created = await request('private-worker', {});
+  assert.equal(created.status, 200);
+  const repeated = await request('private-worker');
+  assert.equal(repeated.status, 200);
+  assert.equal(repeated.data.context_ref, created.data.context_ref);
+  assert.equal((await request('private-worker', { extra: true })).status, 400);
+  assert.deepEqual(received, ['private-worker']);
   assert.equal((await request('private-worker', undefined, 'DELETE')).status, 200);
-  assert.equal((await request('private-worker', { ...metadata, profile_key: 'b'.repeat(64) })).status, 200, 'confirmed deletion releases the old binding');
-  assert.equal(received[2].profileKey, 'b'.repeat(64));
+  const recreated = await request('private-worker', {});
+  assert.equal(recreated.status, 200);
+  assert.notEqual(recreated.data.context_ref, created.data.context_ref);
+  assert.deepEqual(received, ['private-worker', 'private-worker']);
 });
 
 test('concurrent DELETE acknowledgements wait for confirmed managed source destruction', async t => {

@@ -30,6 +30,34 @@ func (s *Server) registerScheduleRoutes() {
 	s.mux.HandleFunc("POST /api/schedule/jobs/{id}/run-now", s.handleScheduleRunNow)
 	s.mux.HandleFunc("GET /api/schedule/jobs/{id}/runs", s.handleScheduleRuns)
 }
+func (m *Manager) prepareBoundScheduleInput(owner *identity.Scope, target string, a studioAgent, b *scheduleJobBody) error {
+	prompt, _, err := normalizeMessageInput(b.Prompt, nil, b.Parts, b.InputLayout)
+	if err != nil {
+		return err
+	}
+	if slashCommand(prompt) != "" {
+		return errors.New("控制命令不可作为定时任务")
+	}
+	parts := scheduleInvocationParts(b.Prompt, b.Parts)
+	if _, _, err = normalizeMessageInput(b.Prompt, nil, parts, b.InputLayout); err != nil {
+		return err
+	}
+	subset, _ := m.studioSelection(a)
+	if subset == nil {
+		subset = m.Skills()
+	}
+	candidate := &Session{mgr: m, cwd: target, owner: owner, studioID: a.ID, studioWeb: true, invocationSkills: subset}
+	if err = candidate.checkInputSkillAccess(parts); err != nil {
+		return err
+	}
+	parts, err = m.freezeScheduleParts(owner, target, parts)
+	if err != nil {
+		return err
+	}
+	b.Parts = inputref.Clone(parts)
+	return nil
+}
+
 func decodeScheduleBody(r *http.Request, b *scheduleJobBody) error {
 	d := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20))
 	d.DisallowUnknownFields()
@@ -43,7 +71,7 @@ func decodeScheduleBody(r *http.Request, b *scheduleJobBody) error {
 	return nil
 }
 func (s *Server) scheduleVisible(r *http.Request, j schedule.Job) bool {
-	if j.WorkflowID != "" {
+	if j.WorkflowID != "" || s.mgr.assistantTask(j) {
 		return false
 	}
 	if j.AgentID == "" {
@@ -108,6 +136,10 @@ func scheduleRunViews(runs []schedule.RunRecord, aid string) []map[string]any {
 // prepareScheduleBody resolves identities and files from trusted host state.
 // Snapshot text is data, never a way to grant the Agent another capability.
 func (s *Server) prepareScheduleBody(r *http.Request, b *scheduleJobBody, old *schedule.Job) (*identity.Scope, error) {
+	continuing := b.ContinueSession != nil && *b.ContinueSession
+	if continuing && (b.SourceSessionID == "" || b.AgentID == "") {
+		return nil, errors.New("回到原来的对话需要 source_session_id 和 Agent")
+	}
 	if old != nil && (old.AgentID != b.AgentID || old.WorkflowID != "") {
 		return nil, errors.New("任务绑定不可更换；平台工作流计划已不再支持")
 	}
@@ -123,9 +155,15 @@ func (s *Server) prepareScheduleBody(r *http.Request, b *scheduleJobBody, old *s
 		}
 		return nil, nil
 	}
-	a, ok := s.mgr.studio.get(b.AgentID)
-	if !ok || a.Status != "ready" {
-		return nil, errors.New("Agent 不存在或尚未就绪")
+	// An Agent the caller may run on their own (runnableAgent). Published was
+	// all this asked: a task could be made for another account's assistant,
+	// and an id was told to be one by the answer.
+	a, ok := s.runnableAgent(r, b.AgentID)
+	if !ok {
+		return nil, errAgentUnreached
+	}
+	if s.mgr.studio.isSuper(a.ID) {
+		return nil, errAssistantUnscheduled
 	}
 	var owner *identity.Scope
 	if sc, ok := s.ownerScope(r); ok {
@@ -154,6 +192,12 @@ func (s *Server) prepareScheduleBody(r *http.Request, b *scheduleJobBody, old *s
 		binding, found := s.mgr.studio.binding(b.SourceSessionID)
 		if !found || binding.Agent.ID != a.ID || !s.ownsSession(r, b.SourceSessionID) {
 			return nil, scheduleHTTPError{404, ErrNotFound}
+		}
+		if continuing {
+			_, isRoom := s.roomOf(b.SourceSessionID)
+			if isRoom || binding.Owner != nil && binding.Owner.IsRoom() {
+				return nil, errors.New("群聊会话不能作为定时任务的原对话")
+			}
 		}
 		if err := s.mgr.rejectBackgroundConversation(b.SourceSessionID); err != nil {
 			return nil, scheduleHTTPError{http.StatusConflict, err}
@@ -240,6 +284,9 @@ func (s *Server) handleScheduleUpdateJob(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	next.Owner = owner
+	if body.ContinueSession == nil {
+		next.ContinueSessionID = old.ContinueSessionID
+	}
 	var installer func(schedule.Job, schedule.Job) error
 	if next.AgentID == "" && (old.Timezone == "" || next.Timezone == "") {
 		be, e := s.scheduleBackend(schedule.DefaultDir())

@@ -161,7 +161,7 @@ func (a *Agent) rebuildMCPView() {
 		a.mcpSelected = nil
 		schemas := make([]llm.ToolSchema, 0, len(all))
 		for _, t := range all {
-			if withheld[t.Name()] || revealed[t.Name()] {
+			if withheld[t.Name()] || revealed[t.Name()] || !tools.Declared(t) {
 				continue
 			}
 			schemas = append(schemas, modelToolSchema(t))
@@ -238,7 +238,7 @@ func (a *Agent) rebuildMCPView() {
 				continue
 			}
 			keyParts = append(keyParts, mt.Name()+"="+mt.DefinitionFingerprint())
-		} else if withheld[t.Name()] || revealed[t.Name()] {
+		} else if withheld[t.Name()] || revealed[t.Name()] || !tools.Declared(t) {
 			continue
 		}
 		schemas = append(schemas, modelToolSchema(t))

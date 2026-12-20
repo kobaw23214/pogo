@@ -11,6 +11,7 @@ import { gatewayChromeArguments } from './gateway-config.js';
 import { connectNativeBootstrap } from './native-bootstrap.js';
 import { BrowserDownloads } from './downloads.js';
 import { isNavigationContextError, navigationObservationError } from './navigation-recovery.js';
+import { installCompanyTrust, prepareCompanyTrust } from './company-ca.js';
 
 const runtimeRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -72,15 +73,17 @@ export function waylandCaptureScale(viewport, preferred = 1.5, maximum = 2) {
 // are separate native app windows on private outputs, never a screenshot loop
 // or a hidden alternate browser. Only the worker owns process/IPC capabilities.
 export class WaylandRuntime {
-  constructor(config, { python = process.env.POGO_WAYLAND_PYTHON || '/opt/wl/bin/python3', stream = process.env.POGO_WAYLAND_STREAM || '/opt/pogo/bin/pogo-wlstream', scale = 1.5, sandbox = true, onFailure } = {}) {
+  constructor(config, { python = process.env.POGO_WAYLAND_PYTHON || '/opt/wl/bin/python3', stream = process.env.POGO_WAYLAND_STREAM || '/opt/pogo/bin/pogo-wlstream', scale = 1.5, sandbox = true, onFailure, companyCA = {} } = {}) {
     this.gatewayChromeArgs = gatewayChromeArguments();
     this.maxScale = config.deviceScaleFactor ?? 2;
     this.config = config; this.python = python; this.stream = stream; this.scale = waylandCaptureScale({ width: 1280, height: 800 }, scale, this.maxScale); this.sandbox = sandbox;
-    this.onFailure = onFailure;
+    this.onFailure = onFailure; this.companyCA = companyCA;
     this.hosts = new Map(); this.closed = false; this.factoryQueue = Promise.resolve();
   }
   async start() {
     this.dir = await mkdtemp('/tmp/pogo-wl-');
+    // The company's CA (init/ca), written once; each session copies it below.
+    this.companyTrust = await prepareCompanyTrust({ ...this.companyCA, work: join(this.dir, 'company-ca') });
     this.streamDir = join(this.dir, 'stream'); await mkdir(this.streamDir, { mode: 0o700 });
     const token = id() + id();
     this.child = spawn(this.stream, ['--dir', this.streamDir, '--udp-range', this.config.udpPortRange, '--network', this.config.network, '--playout-delay', this.config.playoutDelay, '--max-peers', '32'], { env: { ...browserEnv(), POGO_WLSTREAM_TOKEN: token, POGO_WLSTREAM_ICE_SERVERS: '[]' }, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -155,6 +158,8 @@ export class WaylandSessionHost {
   }
   async start() {
     this.dir = join(this.runtime.dir, id()); await mkdir(this.dir, { mode: 0o700 });
+    // Chromium reads trust from $HOME/.pki/nssdb, and this directory is its HOME.
+    await installCompanyTrust(this.runtime.companyTrust?.database, this.dir);
     this.sessionCap = id() + id();
     await this.runtime.rpc.request('register_session', { session: this.id, token: this.sessionCap });
     this.registered = true;

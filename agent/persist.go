@@ -71,6 +71,9 @@ func (p *TurnPersister) OnEvent(e Event) {
 		p.flush()
 		m := e.Message
 		if m.Role == "" {
+			// An event built by hand with its text alone. The loop's own
+			// carry the message (notify), mark included; this one is written
+			// without a mark, since nothing here says whose it is.
 			m = llm.UserText(e.Text)
 		}
 		p.emit(m)

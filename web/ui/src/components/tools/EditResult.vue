@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { useI18n } from "vue-i18n";
+import { receiptCounts, receiptDiff } from "@/agent/displayDiff";
 import DiffView from "../DiffView.vue";
 import type { EditDetails } from "@/api/types";
 
@@ -13,7 +14,7 @@ const { t } = useI18n();
 
 <template>
   <div class="edit">
-    <DiffView :diff="details.diff" :path="details.path" :added="details.added" :removed="details.removed" />
+    <DiffView :diff="receiptDiff(details)" :path="details.path" v-bind="receiptCounts(details) ?? { added: 0, removed: 0 }" />
     <div v-if="details.edits > 1" class="meta">{{ t("editResult.edits", { n: details.edits }) }}</div>
   </div>
 </template>
@@ -21,7 +22,7 @@ const { t } = useI18n();
 <style scoped lang="scss">
 .meta {
   margin-top: 4px;
-  font-size: 11px;
+  font-size: var(--pg-font-note);
   color: var(--el-text-color-secondary);
 }
 </style>

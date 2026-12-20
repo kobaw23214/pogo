@@ -36,10 +36,9 @@ type capabilitySkill struct {
 	// Builtin identifies trusted system origin. BuiltinRequired separately
 	// identifies always-present guidance; native-linked Skills are selectable
 	// because checking them controls executable capability grants.
-	Builtin           bool     `json:"builtin"`
-	BuiltinRequired   bool     `json:"builtin_required"`
-	NativeTools       []string `json:"native_tools,omitempty"`
-	LegacyNativeTools []string `json:"legacy_native_tools,omitempty"`
+	Builtin         bool     `json:"builtin"`
+	BuiltinRequired bool     `json:"builtin_required"`
+	NativeTools     []string `json:"native_tools,omitempty"`
 	// BrowserTask marks the arm-the-gate kind (browser-use): invoking the
 	// skill opens the browser gate for that run. Surfaced so the picker and
 	// the library card can say "增强内置" rather than leaving the checkbox's
@@ -151,17 +150,17 @@ func (m *Manager) validateStudioRefs(in *studioInput) error {
 			}
 		}
 		seenNames := map[string]bool{}
-		retired := m.retiredPlatformSkillIDs()
+		retired := m.retiredConversationSkillIDs()
 		for _, id := range *in.Skills {
 			if retired[id] {
 				continue
 			} // Compatibility only; never registered for execution.
 			sk, ok := known[id]
 			if !ok {
-				return fmt.Errorf("未知的 Skill：%s", id)
+				return fmt.Errorf("未知的技能：%s", id)
 			}
 			if seenNames[sk.Name] {
-				return fmt.Errorf("Skill 名称重复：%s，请只选择一个版本", sk.Name)
+				return fmt.Errorf("技能名称重复：%s，请只选择一个版本", sk.Name)
 			}
 			seenNames[sk.Name] = true
 		}
@@ -336,6 +335,10 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	skillEntries, runtimeSkillCatalog := s.mgr.skillCapabilities()
+	builtin := tools.BuiltinCatalog()
+	if !s.computersEnabled(r) {
+		builtin = slices.DeleteFunc(builtin, func(t tools.BuiltinInfo) bool { return t.Name == tools.ComputerName })
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"skills":      skillEntries,
@@ -343,7 +346,7 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		// The native half of the capability model: what the Agent editor's
 		// built-in column is built from. Static per binary, so it comes from
 		// the tools package's own catalog rather than a manager view.
-		"builtin_tools":              tools.BuiltinCatalog(),
+		"builtin_tools":              builtin,
 		"runtime_tools":              runtimeSkillCatalog.Tools,
 		"skill_execution_configured": runtimeSkillCatalog.ExecutionConfigured,
 	})
@@ -356,6 +359,12 @@ func (m *Manager) skillCapabilities() ([]any, skillruntime.SelectionCatalog) {
 	}
 	skillEntries := []any{}
 	for _, sk := range m.Skills() {
+		// Office stays listed without the Office runtime: its own document readers
+		// (docs.read, PDF/Word/Excel) run from the Skill's scripts; only online
+		// editing needs Office, and that tool is simply absent then.
+		if sk.BrowserTask && m.cfg.browser == nil {
+			continue
+		}
 		id := skillIDOf(sk)
 		if id == "" {
 			continue
@@ -363,15 +372,26 @@ func (m *Manager) skillCapabilities() ([]any, skillruntime.SelectionCatalog) {
 		skillEntries = append(skillEntries, capabilitySkill{
 			ID: id, Name: sk.Name, Aliases: sk.Aliases, Description: sk.Description,
 			Hidden: sk.DisableModelInvocation, ToolCount: toolCounts[sk.Name],
-			Builtin: sk.Source == "embedded", BuiltinRequired: sk.Source == "embedded" && !trustedNativeSkill(sk), NativeTools: nativeToolsForSkill(sk), LegacyNativeTools: legacyNativeToolsForSkill(sk), BrowserTask: sk.BrowserTask, Source: sk.Source, State: "available", Removable: m.removableSkill(sk),
+			Builtin: sk.Source == "embedded", BuiltinRequired: sk.Source == "embedded" && !trustedNativeSkill(sk), NativeTools: nativeToolsForSkill(sk), BrowserTask: sk.BrowserTask, Source: sk.Source, State: "available", Removable: m.removableSkill(sk),
 		})
 	}
 	runtimeSkillCatalog := skillruntime.SelectionCatalog{Skills: []skillruntime.SkillEntry{}, Tools: []skillruntime.ToolEntry{}}
 	if m.cfg.SkillRuntime != nil {
 		runtimeSkillCatalog = m.cfg.SkillRuntime.SelectionCatalog()
+		available := map[string]bool{}
+		visible := []skillruntime.SkillEntry{}
 		for _, entry := range runtimeSkillCatalog.Skills {
+			if !m.cfg.SkillRuntime.SkillUsability(entry.ID).Usable {
+				continue
+			}
+			available[entry.Package.PackageDigest] = true
+			visible = append(visible, entry)
 			skillEntries = append(skillEntries, entry)
 		}
+		runtimeSkillCatalog.Skills = visible
+		runtimeSkillCatalog.Tools = slices.DeleteFunc(runtimeSkillCatalog.Tools, func(tool skillruntime.ToolEntry) bool {
+			return !available[tool.Package.PackageDigest]
+		})
 	}
 	return skillEntries, runtimeSkillCatalog
 }
@@ -414,7 +434,7 @@ func (s *Server) handleStudioSessionCapabilities(w http.ResponseWriter, r *http.
 		sort.Strings(skillIDs)
 	}
 	knownSkills := s.mgr.skillCatalogIDs()
-	retiredSkills := s.mgr.retiredPlatformSkillIDs()
+	retiredSkills := s.mgr.retiredConversationSkillIDs()
 	skillIDs = slices.DeleteFunc(skillIDs, func(id string) bool {
 		sk, ok := knownSkills[id]
 		return retiredSkills[id] || ok && !agentConversationSkill(sk)
@@ -441,15 +461,11 @@ func (s *Server) handleStudioSessionCapabilities(w http.ResponseWriter, r *http.
 		}
 	}
 	toolNames := slices.Clone(toolState.Tools)
-	if !s.browserAllowedRequest(r) {
-		toolNames = slices.DeleteFunc(toolNames, func(name string) bool { return name == "browser" })
-		browserSkills := map[string]bool{}
-		for _, sk := range s.mgr.Skills() {
-			if sk.BrowserTask {
-				browserSkills[skillIDOf(sk)] = true
-			}
-		}
-		skillIDs = slices.DeleteFunc(skillIDs, func(id string) bool { return browserSkills[id] })
+	if !s.computersEnabled(r) || !s.authorsStudioAgent(r, b.Agent.ID) || b.Assistant != nil || b.MCPExport || b.DelegatedBy != "" || b.ScheduleContinuation || b.Owner != nil && b.Owner.IsRoom() {
+		toolNames = slices.DeleteFunc(toolNames, func(n string) bool { return n == tools.ComputerName })
+	}
+	if s.roomWithoutShell(sid) {
+		toolNames = slices.DeleteFunc(toolNames, isShellTool)
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	model, modelList, modelRevision := s.mgr.effectiveStudioModel(sid, b)

@@ -104,23 +104,47 @@ func TestStudioWebRuntimeMatchesAnOrdinarySessionPlusAgentInstructions(t *testin
 		return strings.TrimSuffix(prompt, hint)
 	}
 	ordinaryPrompt := withoutAccess(systems[0], h.session(ordinary))
-	studioSystem := withoutAccess(systems[1], h.session(web.ID))
-	// Only Studio owns the host-bound task tools, so it also receives their
-	// conditional handoff guide. Its exact content/tool-selection behavior is
-	// covered by agent tests; compare the ordinary runtime independently here.
-	studioPrompt, handoffGuide, hasHandoff := strings.Cut(studioSystem, "\n\nFor background-task setup requests,")
-	if !hasHandoff || !strings.Contains(handoffGuide, "Do not sleep") || !strings.Contains(handoffGuide, "registration alone is never proof") {
-		t.Fatal("Studio task tools missed their foreground-handoff guidance")
+	studioPrompt := withoutAccess(systems[1], h.session(web.ID))
+	// Both sessions have file tools and a writable shell. Their shared guides
+	// follow the Studio persona; verify the entire suffix before comparing it.
+	const fileGuideStart = "\n\nWhen a change fixes a defect:"
+	ordinaryPrompt, ordinaryGuides, ordinaryFound := strings.Cut(ordinaryPrompt, fileGuideStart)
+	studioPrompt, studioGuides, studioFound := strings.Cut(studioPrompt, fileGuideStart)
+	if !ordinaryFound || !studioFound || ordinaryGuides != studioGuides ||
+		!strings.Contains(ordinaryGuides, "check the callers of what you fixed") ||
+		!strings.Contains(ordinaryGuides, "staged and unstaged changes") {
+		t.Fatalf("file and commit guidance differs or is missing:\nordinary:\n%s\nStudio:\n%s", ordinaryGuides, studioGuides)
 	}
 	// The two sessions' <env> name their own working directories — the
 	// ordinary one at the root, the Studio one in its Agent's agents/<id>
 	// slice. That difference is by design; everything else must match, so the
 	// working-directory line is normalized away before the exact compare.
+	// The memory section differs by design too: a conversation has one memory,
+	// the ordinary one the host's, the Studio one only its Agent's own
+	// (agent_memory_test.go). It is set aside like the lines above.
+	withoutMemory := func(prompt string) string {
+		start := strings.Index(prompt, "You keep notes across sessions")
+		if start < 0 {
+			return prompt
+		}
+		end := strings.Index(prompt[start:], "</memory>")
+		if end < 0 {
+			t.Fatalf("memory section is not closed:\n%s", prompt)
+		}
+		return strings.TrimSuffix(prompt[:start], "\n\n") + prompt[start+end+len("</memory>"):]
+	}
+	if !strings.Contains(systems[0], "note.md") {
+		t.Fatalf("the ordinary prompt missed the host's memory:\n%s", systems[0])
+	}
+	if strings.Contains(systems[1], "note.md") {
+		t.Fatalf("the Studio prompt listed the host's memory:\n%s", systems[1])
+	}
+	ordinaryPrompt, studioPrompt = withoutMemory(ordinaryPrompt), withoutMemory(studioPrompt)
 	envWorkdir := regexp.MustCompile(`(?m)^working directory: .*$`)
 	if got, plain := envWorkdir.ReplaceAllString(studioPrompt, "working directory: <ws>"), envWorkdir.ReplaceAllString(ordinaryPrompt+suffix, "working directory: <ws>"); got != plain {
 		t.Fatalf("Studio prompt is not the ordinary prompt plus its Agent instructions:\nordinary:\n%s\nstudio:\n%s", plain, got)
 	}
-	for _, surface := range []string{"note.md", "studioskill"} {
+	for _, surface := range []string{"studioskill"} {
 		if !strings.Contains(systems[1], surface) {
 			t.Fatalf("Studio prompt missed ordinary surface %q:\n%s", surface, systems[1])
 		}
@@ -132,7 +156,7 @@ func TestStudioWebRuntimeMatchesAnOrdinarySessionPlusAgentInstructions(t *testin
 	}
 	// Private shortcut, Skill lifecycle and workflow tools require a host-bound Agent
 	// identity; ordinary sessions cannot select an Agent's private stores.
-	shortcutNames := []string{tools.ShortcutQueryName, tools.ShortcutManageName, tools.ShortcutDeleteName, tools.ShortcutMergeName, tools.SkillSearchName, tools.SkillReadName, tools.SkillSaveName, tools.BackgroundTaskName, tools.WatchName, tools.WatchTestName, tools.AgentWorkflowReadName, tools.AgentWorkflowEditName, tools.AgentWorkflowEnableName, tools.AgentWorkflowRunName}
+	shortcutNames := []string{tools.ShortcutQueryName, tools.ShortcutManageName, tools.ShortcutDeleteName, tools.ShortcutMergeName, tools.SkillSearchName, tools.SkillReadName, tools.SkillSaveName, tools.AgentWorkflowReadName, tools.AgentWorkflowEditName, tools.AgentWorkflowEnableName, tools.AgentWorkflowRunName}
 	for _, name := range shortcutNames {
 		if slices.Contains(schemas[0], name) || !slices.Contains(schemas[1], name) {
 			t.Fatalf("shortcut scope registration incorrect: ordinary=%v studio=%v", schemas[0], schemas[1])
@@ -413,7 +437,7 @@ func TestStudioWebNativeEndpointsWorkAndModelSwitchStaysInAllowlist(t *testing.T
 	}
 
 	upload := upload2(t, h, sid, pngBytes2(t, 4, 4), "studio-native.png")
-	if !strings.HasPrefix(filepath.ToSlash(upload.Path), "uploads/") {
+	if !strings.HasPrefix(filepath.ToSlash(upload.Path), UploadsDir+"/") {
 		t.Fatalf("attachment path = %q, want an upload path", upload.Path)
 	}
 	cwd, _ := sessionCwdAndModel(h.session(sid))

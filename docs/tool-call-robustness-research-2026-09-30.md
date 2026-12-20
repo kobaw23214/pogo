@@ -59,6 +59,6 @@
 
 验证环境记录：首次离线 Linux 测试缺少已锁定依赖的缓存，改用主机现有模块下载缓存，无需开放网络；未使用 --init 的容器在已有子进程回收测试中失败，加 --init 后单项及完整相关包 race 均通过。未修改该子进程测试或生产逻辑。宿主 shell 没有默认 provider 配置，之后从 compose 挂载关系找到实际配置完成 GLM 探针；没有生成或覆盖用户配置。
 
-本次证据目录：`C:/Users/14777/AppData/Local/Temp/pogo-tool-robustness-ebe1da74c8774f1682925f6ea9746e08/`。其中 `linux-race.jsonl` 是测试事件，`glm-5.3-contract.json` 是脱敏模型探针报告，`changed-paths.json` 与 `baseline.json` 用于区分本轮修改和原有工作区改动；目录是本机临时产物，不作为持久部署记录。
+本次证据目录：`%USERPROFILE%/AppData/Local/Temp/pogo-tool-robustness-ebe1da74c8774f1682925f6ea9746e08/`。其中 `linux-race.jsonl` 是测试事件，`glm-5.3-contract.json` 是脱敏模型探针报告，`changed-paths.json` 与 `baseline.json` 用于区分本轮修改和原有工作区改动；目录是本机临时产物，不作为持久部署记录。
 
 下一步：先在隔离验收环境部署候选版本，对实际线上模型运行 contract 探针；用其实际 model ID、相同思考参数和新会话验证 Yw 只读查询，核对工具真实返回的 total、日期口径、最终回答及重载。协议错误需先判断服务模板/解析器和兼容配置；探针通过后仍不直接宣称业务验收通过。

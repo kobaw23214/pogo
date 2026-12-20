@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { extractModelMetadata, modelMetadataRequest, type ModelMetadataPreset } from "./modelMetadata";
+import { extractModelMetadata, modelMetadataRequest, ollamaWindow, type ModelMetadataPreset } from "./modelMetadata";
 
 describe("read-only model metadata request mapping", () => {
   it("preserves nested gateway prefixes and never changes the selected origin", () => {
@@ -86,5 +86,35 @@ describe("model metadata evidence extraction", () => {
   it("distinguishes malformed responses from valid JSON without recognizable metadata", () => {
     for (const raw of ["", "<html>upstream error</html>", '{"data":[']) expect(extractModelMetadata(raw, "vllm")).toEqual({ validJSON: false, rows: [] });
     for (const raw of ["null", "[]", "true", '"131072"', "{}", '{"error":"not supported"}', '{"data":[null,1,{},[]]}']) expect(extractModelMetadata(raw, "vllm")).toEqual({ validJSON: true, rows: [] });
+  });
+});
+
+describe("the window of a model on an Ollama server", () => {
+  const show = (parameters: string | undefined, extra: Record<string, unknown> = {}) => JSON.stringify({
+    license: "Gemma Terms of Use", modelfile: "FROM gemma4:12b", ...(parameters === undefined ? {} : { parameters }),
+    model_info: { "general.architecture": "gemma4", "gemma4.context_length": 131072, "gemma4.vision.context_length": 4096, ...extra },
+    tensors: Array.from({ length: 20 }, (_, i) => ({ name: `blk.${i}.attn_k.weight`, type: "Q4_K_M", shape: [3840, 2048] })),
+  });
+
+  it("is what its Modelfile runs it with, else what it was made for", () => {
+    expect(ollamaWindow(show(undefined))).toBe(131072);
+    expect(ollamaWindow(show("temperature                    1\nnum_ctx                        8192\nstop                           \"<end>\""))).toBe(8192);
+    expect(ollamaWindow(show("stop \"<end>\""))).toBe(131072);
+  });
+
+  it("is read from an answer that arrived cut off", () => {
+    const cut = (body: string) => body.slice(0, body.indexOf("blk.15."));
+    expect(() => JSON.parse(cut(show(undefined)))).toThrow();
+    expect(ollamaWindow(cut(show(undefined)))).toBe(131072);
+    expect(ollamaWindow(cut(show("num_ctx                        8192\nstop                           \"<end>\"")))).toBe(8192);
+  });
+
+  it("is not guessed from what does not say", () => {
+    expect(ollamaWindow("")).toBeUndefined();
+    expect(ollamaWindow("<html>404</html>")).toBeUndefined();
+    expect(ollamaWindow(JSON.stringify({ model_info: { "general.architecture": "gemma4" } }))).toBeUndefined();
+    // Cut in the middle of the number: not a number to rely on.
+    const body = show(undefined);
+    expect(ollamaWindow(body.slice(0, body.indexOf("131072") + 3))).toBeUndefined();
   });
 });

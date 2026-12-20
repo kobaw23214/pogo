@@ -17,9 +17,10 @@ import type { ToolName, ToolResult } from "@/api/types";
 
 const props = defineProps<{ step: SubagentStep; open: boolean; disclosureId?: string }>();
 const emit = defineEmits<{ toggle: [SubagentStep] }>();
-const canOpen = computed(() => props.step.done === true && (props.step.text !== undefined || props.step.details !== undefined));
+// A skipped call to a tool the child does not have is its row and nothing more (missingTool.ts).
+const canOpen = computed(() => props.step.done === true && !props.step.skipped && (props.step.text !== undefined || props.step.details !== undefined));
 const result = computed<ToolResult>(() => ({ call_id: props.step.callId ?? "", name: props.step.name as ToolName | undefined,
-  text: props.step.text ?? "", is_error: props.step.bad || undefined, details: props.step.details }));
+  text: props.step.text ?? "", is_error: props.step.bad || props.step.skipped || undefined, details: props.step.details }));
 const presentation = computed(() => presentToolCall({ callId: props.step.callId ?? "", name: (props.step.name ?? "tool") as ToolName,
   args: props.step.args, running: !props.step.done, orphaned: false, ...(props.step.done ? { result: result.value } : {}) }));
 </script>
@@ -34,7 +35,7 @@ const presentation = computed(() => presentToolCall({ callId: props.step.callId 
       <SkillResult v-else-if="isSkillDetails(step.details)" :result="result" :details="step.details" :args="step.args" headerless :disclosure-key="disclosureId ? `${disclosureId}:params` : null" />
       <ReadResult v-else-if="step.name === 'read' && isReadDetails(step.details)" :result="result" :details="step.details" />
       <ReadManyResult v-else-if="step.name === 'read' && isReadManyDetails(step.details)" :result="result" :details="step.details" />
-      <LsResult v-else-if="step.name === 'ls' && isLsDetails(step.details)" :result="result" :details="step.details" />
+      <LsResult v-else-if="(step.name === 'ls' || step.name === 'read') && isLsDetails(step.details)" :result="result" :details="step.details" />
       <SearchResult v-else-if="(step.name === 'find' || step.name === 'grep') && isSearchDetails(step.details)" :result="result" :details="step.details" :kind="step.name" />
       <BashResult v-else-if="isBashDetails(step.details)" :result="result" :details="step.details" />
       <EditResult v-else-if="isEditDetails(step.details)" :details="step.details" />
@@ -50,5 +51,5 @@ const presentation = computed(() => presentToolCall({ callId: props.step.callId 
 /* These suggestions target the parent's composer, whose execution context is
    different. Keep the child's recorded content, not a dead continuation UI. */
 .row-result :deep(button.more) { display: none; }
-.error-text { margin: 4px 0 8px 22px; padding: 6px 8px; border-left: 2px solid var(--el-color-danger); color: var(--el-color-danger); background: var(--el-color-danger-light-9); border-radius: 5px; font-size: 12px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+.error-text { margin: 4px 0 8px 22px; padding: 6px 8px; border-left: 2px solid var(--el-color-danger); color: var(--pg-danger-text); background: var(--el-color-danger-light-9); border-radius: var(--pg-radius-tag); font-size: 0.75rem; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
 </style>

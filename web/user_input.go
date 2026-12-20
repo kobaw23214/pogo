@@ -31,6 +31,15 @@ type PendingUserInput struct {
 	Questions []tools.UserInputQuestion `json:"questions"`
 	Deadline  int64                     `json:"deadline"`
 	Async     bool                      `json:"async"`
+	// Plan is the plan this question is the decision on, when it is one
+	// (plan.go). The questions are then the host's, not the model's.
+	Plan *tools.PlanProposal `json:"plan,omitempty"`
+	// Source is set when this is an MCP server's request for input rather
+	// than the model's question (mcp_elicit.go): then Questions is empty,
+	// and Fields (a form) or URL (a page to open) say what is asked.
+	Source *MCPInputSource `json:"source,omitempty"`
+	Fields []MCPInputField `json:"fields,omitempty"`
+	URL    string          `json:"url,omitempty"`
 }
 
 type UserInputResolution struct {
@@ -43,9 +52,15 @@ type UserInputResolution struct {
 }
 
 type userInputOutcome struct {
-	status  string
-	answers map[string][]string
-	reason  string
+	dshAdmin bool // set only by the authenticated operator's confirmation handler
+	status   string
+	answers  map[string][]string
+	reason   string
+	// content is a server's form as answered, typed (mcp_elicit.go). It is
+	// handed to the waiting call and not remembered: digest stands for it in
+	// the record of settled requests.
+	content map[string]any
+	digest  string
 }
 
 type pendingUserInput struct {
@@ -143,6 +158,7 @@ func (u *WebUserInput) Ask(ctx context.Context, input tools.UserInputRequest) (m
 		request: PendingUserInput{
 			RequestID: fmt.Sprintf("q%s_%d", u.epoch, u.n), CallID: input.CallID, Revision: 1,
 			Questions: questions, Deadline: time.Now().Add(u.timeout).UnixMilli(),
+			Plan: input.Plan,
 		},
 		decide: make(chan userInputOutcome, 1),
 	}
@@ -158,8 +174,8 @@ func (u *WebUserInput) Ask(ctx context.Context, input tools.UserInputRequest) (m
 		}
 		return cloneUserInputAnswers(outcome.answers), nil
 	case <-timer.C:
-		u.finish(p.request.RequestID, userInputOutcome{status: "timeout", reason: fmt.Sprintf("The user did not answer within %s. Do not select an option or infer a preference on their behalf.", u.timeout)})
-		return nil, fmt.Errorf("the user did not answer within %s; do not infer a preference", u.timeout)
+		u.finish(p.request.RequestID, userInputOutcome{status: "timeout", reason: fmt.Sprintf("The user did not answer within %s. Do not select an option or infer a preference on their behalf: %s", u.timeout, userInputLeaveUndone)})
+		return nil, fmt.Errorf("the user did not answer within %s; do not infer a preference: %s", u.timeout, userInputLeaveUndone)
 	case <-ctx.Done():
 		u.finish(p.request.RequestID, userInputOutcome{status: "cancelled", reason: "The run was cancelled before the user answered. Do not infer a preference."})
 		return nil, errors.New("the question was cancelled before the user answered; do not infer a preference")
@@ -224,7 +240,89 @@ func (u *WebUserInput) Answer(id string, revision int, answers map[string][]stri
 	if u.isAsync(id) {
 		return u.answerAsync(id, revision, answers)
 	}
+	if u.isMCP(id) {
+		// Recognized on a retry by its digest: the record keeps no answers.
+		return u.decideRequest(id, revision, userInputOutcome{status: "answered", answers: answers, digest: mcpAnswerDigest(answers)})
+	}
 	return u.decideRequest(id, revision, userInputOutcome{status: "answered", answers: answers})
+}
+
+func (u *WebUserInput) answerDSH(id string, revision int, answers map[string][]string) (bool, error) {
+	return u.decideRequest(id, revision, userInputOutcome{status: "answered", answers: answers, digest: mcpAnswerDigest(answers), dshAdmin: true})
+}
+
+// Decline settles an MCP server's request with the person's explicit no
+// (mcp_elicit.go). A question of the model's has no such answer.
+func (u *WebUserInput) Decline(id string, revision int) (bool, error) {
+	return u.decideRequest(id, revision, userInputOutcome{status: "declined"})
+}
+
+// isMCP reports whether id is an MCP server's request still waiting, or one
+// settled since this process began.
+func (u *WebUserInput) isMCP(id string) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if p, ok := u.pending[id]; ok {
+		return p.request.Source != nil
+	}
+	return u.completed[id].outcome.digest != ""
+}
+
+// SourceOf is the server behind a waiting request, nil for the model's own
+// question or one that is not waiting.
+func (u *WebUserInput) SourceOf(id string) *MCPInputSource {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if p, ok := u.pending[id]; ok && p.request.Source != nil {
+		source := *p.request.Source
+		return &source
+	}
+	return nil
+}
+
+// AskMCP shows an MCP server's request for input and waits for the person:
+// the form answered (typed as the form says), declined, put aside, or not
+// answered in time. A run that stops takes the request with it.
+func (u *WebUserInput) AskMCP(ctx context.Context, ask mcpInputAsk) mcpInputAnswer {
+	select {
+	case u.serial <- struct{}{}:
+		defer func() { <-u.serial }()
+	case <-ctx.Done():
+		return mcpInputAnswer{status: "cancelled"}
+	}
+	if ctx.Err() != nil {
+		return mcpInputAnswer{status: "cancelled"}
+	}
+	u.mu.Lock()
+	if u.closed {
+		u.mu.Unlock()
+		return mcpInputAnswer{status: "cancelled"}
+	}
+	u.n++
+	source := ask.source
+	p := &pendingUserInput{
+		request: PendingUserInput{
+			RequestID: fmt.Sprintf("q%s_%d", u.epoch, u.n), CallID: ask.callID, RunID: ask.runID, Revision: 1,
+			Questions: []tools.UserInputQuestion{}, Deadline: time.Now().Add(u.timeout).UnixMilli(),
+			Source: &source, Fields: ask.fields, URL: ask.url,
+		},
+		decide: make(chan userInputOutcome, 1),
+	}
+	u.pending[p.request.RequestID] = p
+	u.mu.Unlock()
+	u.hub.Publish(Event{Type: EvUserInputRequest, UserInput: clonePendingUserInputPtr(p.request)})
+	timer := time.NewTimer(u.timeout)
+	defer timer.Stop()
+	select {
+	case outcome := <-p.decide:
+		return mcpInputAnswer{status: outcome.status, content: outcome.content}
+	case <-timer.C:
+		u.finish(p.request.RequestID, userInputOutcome{status: "timeout"})
+		return mcpInputAnswer{status: "timeout"}
+	case <-ctx.Done():
+		u.finish(p.request.RequestID, userInputOutcome{status: "cancelled"})
+		return mcpInputAnswer{status: "cancelled"}
+	}
 }
 
 func (u *WebUserInput) isAsync(id string) bool {
@@ -305,10 +403,19 @@ func (u *WebUserInput) Cancel(id string, revision int) (bool, error) {
 	if u.isAsync(id) {
 		return u.cancelAsync(id, revision)
 	}
-	return u.decideRequest(id, revision, userInputOutcome{
-		status: "cancelled", reason: "The user chose not to answer these questions. Do not infer a preference or treat this as approval for another tool.",
-	})
+	return u.decideRequest(id, revision, userInputOutcome{status: "cancelled", reason: userInputDeclined})
 }
+
+// userInputDeclined is what a waiting call returns when the person puts its
+// questions aside, and userInputUnanswered ends the one that timed out. Both
+// say what to do instead of guessing: told only not to infer a preference, the
+// model often went on "on a clearly stated assumption" (the wait-false wording)
+// and made the very change it had asked about (hard-ask-v3, 2026-11-15). An
+// optional question (wait false) has its own text: work already went on there.
+const (
+	userInputDeclined    = "The user chose not to answer these questions. Do not infer a preference or treat this as approval for another tool: " + userInputLeaveUndone
+	userInputLeaveUndone = "leave undone what depended on the answer and say what you still need."
+)
 
 func (u *WebUserInput) cancelAsync(id string, revision int) (bool, error) {
 	const reason = "The user chose not to answer these questions. Do not infer a preference or treat this as approval for another tool."
@@ -370,16 +477,45 @@ func (u *WebUserInput) decideRequest(id string, revision int, outcome userInputO
 		u.mu.Unlock()
 		return false, ErrUserInputRevision
 	}
-	if outcome.status == "answered" {
-		normalized, err := normalizeUserInputAnswers(p.request.Questions, outcome.answers)
+	if outcome.status == "declined" && p.request.Source == nil {
+		u.mu.Unlock()
+		return false, ErrUserInputNotDeclinable
+	}
+	if outcome.status == "answered" && p.request.Source != nil {
+		if (p.request.Source.Kind == "dsh") != outcome.dshAdmin {
+			u.mu.Unlock()
+			return false, errDSHAdmin
+		}
+		content, err := normalizeMCPAnswers(p.request.Fields, outcome.answers)
 		if err != nil {
 			u.mu.Unlock()
 			return false, err
 		}
+		outcome = userInputOutcome{status: "answered", content: content, digest: outcome.digest}
+	} else if outcome.status == "answered" {
+		answers, edited, hasEdit := outcome.answers, "", false
+		if p.request.Plan != nil {
+			// A plan's card may send its text as the person edited it (plan.go).
+			var err error
+			if answers, edited, hasEdit, err = splitPlanText(answers); err != nil {
+				u.mu.Unlock()
+				return false, err
+			}
+		}
+		normalized, err := normalizeUserInputAnswers(p.request.Questions, answers)
+		if err != nil {
+			u.mu.Unlock()
+			return false, err
+		}
+		if hasEdit {
+			normalized[planTextID] = []string{edited}
+		}
 		outcome.answers = normalized
 	}
 	delete(u.pending, id)
-	u.rememberLocked(id, resolvedUserInput{revision: revision, outcome: outcome})
+	remembered := outcome
+	remembered.content = nil
+	u.rememberLocked(id, resolvedUserInput{revision: revision, outcome: remembered})
 	u.mu.Unlock()
 	u.hub.Publish(Event{Type: EvUserInputResolved, Resolution: &UserInputResolution{RequestID: id, Status: outcome.status, Reason: outcome.reason}})
 	p.decide <- outcome
@@ -464,8 +600,12 @@ func (u *WebUserInput) Close() {
 }
 
 func sameUserInputOutcome(a, b userInputOutcome) bool {
-	if a.status != b.status || a.reason != b.reason {
+	if a.status != b.status || a.reason != b.reason || a.digest != b.digest {
 		return false
+	}
+	if a.digest != "" {
+		// A server's form: the digest is all the record keeps of the answers.
+		return true
 	}
 	left, leftErr := json.Marshal(a.answers)
 	right, rightErr := json.Marshal(b.answers)
@@ -478,6 +618,20 @@ func clonePendingUserInputPtr(request PendingUserInput) *PendingUserInput {
 	for i, q := range request.Questions {
 		q.Options = append([]tools.UserInputOption(nil), q.Options...)
 		clone.Questions[i] = q
+	}
+	if request.Source != nil {
+		source := *request.Source
+		clone.Source = &source
+	}
+	if request.Fields != nil {
+		clone.Fields = make([]MCPInputField, len(request.Fields))
+		for i, f := range request.Fields {
+			f.Options = append([]MCPInputOption(nil), f.Options...)
+			if d, ok := f.Default.([]string); ok {
+				f.Default = append([]string(nil), d...)
+			}
+			clone.Fields[i] = f
+		}
 	}
 	return &clone
 }

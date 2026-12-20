@@ -14,11 +14,19 @@
 
 Early harness design inspired by [Pi](https://github.com/earendil-works/pi) (formerly `badlogic/pi-mono`). [设计来源与演进](docs/harness-design.md)。
 
-[Quick start / 快速开始](#quick-start) · [功能详情](#能力总览) · [文档](docs/README.md)
+[Quick start / 快速开始](#quick-start) · [AwesomeDive for Windows](https://github.com/kobaw23214/AwesomeDive) · [功能详情](#能力总览) · [文档](docs/README.md)
 
 <div align="center">
   <img src="docs/images/chat-workspace-live.png" width="880" alt="pogo 对话工作台">
 </div>
+
+## Windows desktop agent · Windows 桌面助手
+
+[**AwesomeDive**](https://github.com/kobaw23214/AwesomeDive) brings voice and text control to Windows 11. Use it on its own with your vision model, or [pair a PC with Pogo](connect/README.md) to let a workspace agent inspect the screen and act with your permission.
+
+[AwesomeDive 中文介绍](https://github.com/kobaw23214/AwesomeDive/blob/main/README.zh-CN.md) · [下载 Windows 客户端](https://github.com/kobaw23214/AwesomeDive/releases/latest) · [配对指南](connect/README.md)
+
+用语音交代任务，中途可以插问、补充位置或改口。客户端支持独立运行。连接 Pogo 后，可以在私聊中选择已配对的电脑，查看实时画面并发起桌面任务。连接前请移开隐私内容。
 
 ## 三个上手场景
 
@@ -38,7 +46,7 @@ UI translations are bundled locally, including Studio, chat, settings, built-in 
 
 ## 快速开始
 
-先运行本地 Web 工作台；浏览器、在线 Office 编辑和运行型 Skill 的额外依赖见下表。Electron 桌面端仍为实验性入口。
+先运行本地 Web 工作台；浏览器、在线 Office 编辑和运行型 Skill 的额外依赖见下表。
 
 **1. Clone and build / 克隆并构建。** 需要 Git、Go **1.26.5 或更新版本**。以下命令针对 GitHub 上的独立仓库布局：
 
@@ -105,6 +113,8 @@ Docker 部署从 [Compose 示例](compose.yml)和[浏览器运行时说明](brow
 
 | 能力 | 一句话 |
 |---|---|
+| [Windows 桌面操作](connect/README.md) | 配对 AwesomeDive，在私聊中选择电脑、预览实时画面、用语音或文字操作 |
+| [工具插件](plugin-runtime/README.md) | 独立运行容器，按 Agent 配置权限，支持在线安装和离线迁移 |
 | [操作真实浏览器](#1-操作真实浏览器) | 每会话私有 Chromium,人与 Agent 同看一页,先审批后动手 |
 | [编辑真实 Office 文档](#2-编辑真实-office-文档) | 在线 ONLYOFFICE 画布 + 两段式解析,没读到回执不许写 |
 | [对话即富文档](#3-对话即富文档) | Mermaid / ECharts / 数学公式 / 数据表 / 内嵌 HTML 页面与图片,流式渲染 |
@@ -138,7 +148,6 @@ Docker 部署从 [Compose 示例](compose.yml)和[浏览器运行时说明](brow
 | [MCP 双向](#11-集成与形态) | 每个 Agent 一个对外 MCP 端点,白名单发布工具 |
 | [REST API 与 CLI](#11-集成与形态) | 262 条路由 + SSE;JSONL 事件流与 Web 同契约 |
 | [媒体中继](#11-集成与形态) | 单端口复用 HTTP + TURN,内网穿透看浏览器画面 |
-| [桌面端(实验性)](#11-集成与形态) | 桌面即浏览器执行器;现阶段不完善,见节内说明 |
 
 ## 1. 操作真实浏览器
 
@@ -242,14 +251,14 @@ Docker 部署从 [Compose 示例](compose.yml)和[浏览器运行时说明](brow
 每个 capability 注册为**该会话的普通工具**,由 `pogo-skill-runner` 在 bubblewrap 沙箱短命执行:请求/响应双向 JSON Schema 门,超时/输出/内存/进程硬限,调用入监控。
 
 <div align="center">
-  <img src="docs/images/skill-capabilities.png" width="880" alt="Skill 能力组:agent-workflows/background-tasks/browser-use/office">
+  <img src="docs/images/skill-capabilities.png" width="880" alt="Skill 能力组:agent-workflows/browser-use/office">
 </div>
 
 ## 7. 后台 Bash 与后台任务
 
-- **后台 shell**:`run_in_background` 立即返回任务 ID,按字节偏移续读输出,回执持久化、重启可恢复
+- **后台 shell**:`run_in_background` 立即返回任务 ID,当前会话的「后台任务」面板显示状态与输出，完成后自动回报；服务重启后可查看记录
 - **后台子代理**:explore 默认后台,结果以通知送达并合并唤醒
-- **宿主级任务**:cron/哨兵两类持久任务,不依赖会话存活;**创建默认暂停,启用需用户授权**
+- **宿主调度**：已有 cron 计划和哨兵按各自的持久定义执行
 - **持久终端**:每会话 pty,关标签只是 detach,重连回放 backlog
 
 <div align="center">
@@ -299,7 +308,6 @@ Docker 部署从 [Compose 示例](compose.yml)和[浏览器运行时说明](brow
 - **REST API 与 CLI**:覆盖会话/Agent 内部工作流/工具审批/调度/观测,带 SSE 事件流;CLI `-p -mode json` 输出 JSONL 事件流,与 Web 前端**同一份 wire 契约**——可被外部程序编排驱动
 - **观测**:OTLP 导出兼容 `OTEL_*` 标准变量;W3C traceparent 贯穿 MCP 调用链;skill 观测按 discovery/load/execute 分阶段,多进程共享 SQLite 租约安全
 - **媒体中继**:主 web 端口同时服务 HTTP 与 TURN/TCP,一次性凭据精确到端口白名单——内网穿透实时观看容器内浏览器画面,无需公网 worker
-- **桌面端(实验性)**:Electron 桌面即浏览器执行器——站点以真实 Chromium 呈现,Agent 的 CDP 直接附着同一页面,人机共用。**现阶段不完善:仅 macOS、ad-hoc 签名未公证,Windows/Linux 未验收,请勿作生产依赖**
 - **附件与变更**:五类分组门禁在门口拒绝不明类型;预览覆盖图片/PDF/音视频/xlsx 表格到 Office 编辑;无 git 的工作区也有首触基线变更视图(会话/工作区双 scope diff)
 
 ## 安全设计

@@ -20,6 +20,7 @@ const catalog = (skills = [first, second]): SkillLibraryCatalog => ({ skills, to
 const doc: SkillDocumentContent = { content: "# 原说明", revision: "rev-a", editable: true, truncated: false };
 interface Controller {
   skills: Ref<PlatformSkill[]>;
+  filterOptions: Ref<{ value: string; label: string }[]>;
   selected: Ref<PlatformSkill | null>; detailOpen: Ref<boolean>; instructions: Ref<SkillDocumentContent | null>; action: Ref<string | null>;
   packageBrowser: Ref<{ confirmLeave(): Promise<boolean> } | null>;
   reload(): Promise<void>; show(skill: PlatformSkill): Promise<void>; create(skill: PlatformSkill): Promise<void>; askAction(kind: string, skill: PlatformSkill): Promise<void>;
@@ -39,6 +40,11 @@ beforeEach(() => {
 });
 afterEach(() => { for (const cleanup of host.cleanup.splice(0)) cleanup(); for (const scope of scopes.splice(0)) scope.stop(); vi.unstubAllGlobals(); setLocale("zh-CN"); });
 describe("managed Skill detail parent leave guards", () => {
+  it("offers only all, builtin and uploaded source filters", async () => {
+    const { c } = await mount();
+    expect(c.filterOptions.value.map(option => option.value)).toEqual(["all", "builtin", "uploaded"]);
+    expect(c.filterOptions.value.some(option => option.label.includes("unavailable"))).toBe(false);
+  });
   it("re-sorts Skill names with the active language without translating user-defined names", async () => {
     const values = ["Zulu", "中", "Alice"].map((name, index) => ({ ...first, id: `skill-${index}`, name }));
     host.library.mockResolvedValueOnce(catalog(values));
@@ -54,7 +60,7 @@ describe("managed Skill detail parent leave guards", () => {
   it("routes drawer close, Skill switch, Agent creation, management actions and Studio navigation through the editor guard", async () => {
     const { c, emit } = await mount(); await c.show(first); const guard = vi.fn(async () => false); c.packageBrowser.value = { confirmLeave: guard };
     const done = vi.fn(); await c.closeDetail(done); await c.show(second); await c.create(first); await c.askAction("delete", first);
-    expect(done).not.toHaveBeenCalled(); expect(c.selected.value?.id).toBe(first.id); expect(c.detailOpen.value).toBe(true); expect(c.action.value).toBeNull(); expect(emit).not.toHaveBeenCalled(); expect(host.content).toHaveBeenCalledTimes(1);
+    expect(done).not.toHaveBeenCalled(); expect(c.selected.value?.id).toBe(first.id); expect(c.detailOpen.value).toBe(true); expect(c.action.value).toBeNull(); expect(emit.mock.calls.filter(([name]) => name !== "summary")).toEqual([]); expect(host.content).toHaveBeenCalledTimes(1);
     expect(await host.guards[0]!()).toBe(false);
     guard.mockResolvedValue(true); await c.closeDetail(done); expect(done).toHaveBeenCalledOnce();
   });

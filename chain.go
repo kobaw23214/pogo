@@ -3,10 +3,10 @@ package main
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/yosukeno/pogo/agent"
 	"github.com/yosukeno/pogo/llm"
+	"github.com/yosukeno/pogo/review"
 	"github.com/yosukeno/pogo/tools"
 )
 
@@ -82,7 +82,9 @@ func chainContinues(reason agent.EndReason, runN, maxRuns int) bool {
 // evaluatorMaxTurns caps the evaluator's reading. Verdicts are cheap — a
 // handoff and a handful of files — and a runaway reader burns budget for
 // nothing, which is the same argument DefaultMaxTurns makes for workers.
-const evaluatorMaxTurns = 15
+// The number, the verdict protocol and the fresh read-only agent are shared
+// with the web app's reviewer (package review).
+const evaluatorMaxTurns = review.MaxTurns
 
 // evaluatorSystemPrompt is the whole briefing. The pogo preamble would tell
 // it to read files before changing them; this one changes nothing, and the
@@ -133,19 +135,7 @@ Fix what the findings name, then update .pogo/handoff.md. If a finding is wrong 
 // the caller falls back to the run's own result: a failed evaluator must never
 // make the outcome worse than having no evaluator.
 func parseVerdict(answer string) (pass bool, findings string, err error) {
-	line, rest, _ := strings.Cut(strings.TrimSpace(answer), "\n")
-	switch strings.TrimSpace(line) {
-	case "PASS":
-		return true, "", nil
-	case "NEEDS_WORK":
-		findings = strings.TrimSpace(rest)
-		if findings == "" {
-			return false, "", fmt.Errorf("NEEDS_WORK without findings")
-		}
-		return false, findings, nil
-	default:
-		return false, "", fmt.Errorf("no verdict in the answer's first line")
-	}
+	return review.ParseVerdict(answer)
 }
 
 // evaluateRun asks a fresh read-only agent whether the task is done. It shares
@@ -157,18 +147,11 @@ func evaluateRun(ctx context.Context, client llm.Client, cwd, original string, b
 	if len(budgets) > 0 {
 		outputBudget = budgets[0]
 	}
-	a := agent.New(agent.Config{
+	answer, _ := review.Ask(ctx, review.Config{
 		Client:           client,
 		Registry:         tools.New(tools.Options{Cwd: cwd, ReadOnly: true}),
-		SystemPrompt:     evaluatorSystemPrompt(cwd),
-		MaxTurns:         evaluatorMaxTurns,
+		Cwd:              cwd,
 		ToolOutputBudget: outputBudget,
-	})
-	var answer string
-	for e := range a.Run(ctx, evaluationTask(original)) {
-		if e.Kind == agent.EventMessage {
-			answer = e.Message.Text()
-		}
-	}
+	}, evaluatorSystemPrompt(cwd), evaluationTask(original))
 	return parseVerdict(answer)
 }

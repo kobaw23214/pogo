@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/yosukeno/pogo/inputref"
 	"github.com/yosukeno/pogo/llm"
 )
 
@@ -27,6 +28,55 @@ func starterAssetReply(t *testing.T, response *http.Response) starterAssetResult
 		t.Fatal(err)
 	}
 	return result
+}
+
+// Saving starter cards answers a conversation that is not the caller's as a
+// missing one. Who may change the cards used to be asked first, so someone
+// else's conversation with an Agent got 404 (from guardStudioSessions) while
+// their plain conversation and an id that is no conversation got 403: a way
+// to tell which ids are other people's conversations with an Agent.
+func TestStarterAssetsAnswerAnotherAccountsConversationAsMissing(t *testing.T) {
+	h, teamBot := newRoomHarness(t, scriptedTurns(textTurn("ok")))
+	var aliceBot struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(h.expect(aliceToken, http.MethodPost, "/api/manage/agents", studioBody(studioAgentBody("Alice Bot", "helps alice.", "ready")), http.StatusCreated), &aliceBot); err != nil {
+		t.Fatal(err)
+	}
+	open := func(bearer, agentID string) string {
+		t.Helper()
+		var out struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(h.expect(bearer, http.MethodPost, "/api/apps/"+agentID+"/sessions", "", http.StatusCreated), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out.ID
+	}
+	cards := studioBody(starterAssetInput{InputLayout: "inline", Parts: []inputref.Part{{Type: "text", Text: "Summarize this week"}}})
+	save := func(sid string) (int, string) {
+		t.Helper()
+		resp := h.doAs(aliceToken, http.MethodPost, "/api/sessions/"+sid+"/starter-assets", cards)
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(body)
+	}
+	if code, body := save(open(aliceToken, aliceBot.ID)); code != http.StatusOK {
+		t.Fatalf("alice saving her own Agent's starter cards: %d %s", code, body)
+	}
+	missingCode, missing := save(randomID(16))
+	if missingCode != http.StatusNotFound {
+		t.Errorf("an id that is no conversation: %d %s, want 404", missingCode, missing)
+	}
+	for _, other := range []struct{ name, sid string }{
+		{"bob's conversation with alice's Agent", open(bobToken, aliceBot.ID)},
+		{"bob's conversation with another Agent", open(bobToken, teamBot)},
+		{"bob's plain conversation", h.createAs(bobToken)},
+	} {
+		if code, body := save(other.sid); code != missingCode || body != missing {
+			t.Errorf("%s: %d %s, want what a missing conversation gets (%d %s)", other.name, code, body, missingCode, missing)
+		}
+	}
 }
 
 func TestStarterAssetsSurviveSourceDeletionAndKeepOrderedParts(t *testing.T) {

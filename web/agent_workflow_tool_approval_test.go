@@ -47,7 +47,7 @@ func (c *awApprovalClient) Stream(_ context.Context, _ string, history []llm.Mes
 	case 1:
 		response = toolTurn("write", `{"path":"mode-proof.txt","content":"isolated workflow review-mode check"}`)
 	case 2:
-		response = toolTurn("bash", `{"command":"printf 'workflow-review-mode-check'"}`)
+		response = toolTurn("bash", `{"command":"printf 'workflow-review-mode-check' | tee /dev/null"}`)
 	default:
 		return textTurn("The isolated write and Bash calls have completed."), nil
 	}

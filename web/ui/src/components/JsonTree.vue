@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { vTip } from "@/components/base/tip";
 // A dependency-free recursive JSON tree for log payloads. Design notes come
 // from the vue-json-pretty issue trail: toggling one node must not re-render
 // the whole tree (each node owns its open state), collapsed containers show
@@ -61,7 +62,7 @@ const depth = computed(() => props.deep);
   <div class="jt" :class="`jt-${type}`">
     <span v-if="label" class="jt-key">{{ label }}: </span>
     <template v-if="!isContainer">
-      <span class="jt-val" :class="{ 'jt-long': longValue }" :title="longValue ? '' : undefined"
+      <span class="jt-val" :class="{ 'jt-long': longValue }" v-tip="longValue ? '' : undefined"
             @click="longValue && (expandedValue = !expandedValue)">{{ scalar }}</span>
     </template>
     <template v-else>
@@ -82,7 +83,7 @@ const depth = computed(() => props.deep);
 <style scoped>
 .jt {
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
-  font-size: 12px;
+  font-size: 0.75rem;
   line-height: 1.6;
   white-space: pre-wrap;
   word-break: break-all;
@@ -103,7 +104,7 @@ const depth = computed(() => props.deep);
 }
 .jt-arrow {
   display: inline-block;
-  transition: transform 0.12s ease;
+  transition: transform var(--pg-dur-fast) var(--pg-ease);
   color: var(--el-text-color-secondary, #909399);
   margin-right: 4px;
 }
@@ -114,20 +115,21 @@ const depth = computed(() => props.deep);
   color: var(--el-text-color-secondary, #909399);
 }
 .jt-key {
-  color: var(--el-color-primary, #58a6ff);
+  color: var(--pg-accent-text);
 }
 .jt-val {
   color: var(--el-text-color-primary, #e6edf3);
 }
+/* The code block's own colours, so a value reads on a light skin as on a dark one. */
 .jt-string .jt-val {
-  color: #7ee787;
+  color: var(--pg-syn-string);
 }
 .jt-number .jt-val {
-  color: #d2a8ff;
+  color: var(--pg-syn-number);
 }
 .jt-boolean .jt-val,
 .jt-null .jt-val {
-  color: #ffa657;
+  color: var(--pg-syn-keyword);
 }
 .jt-long {
   cursor: pointer;

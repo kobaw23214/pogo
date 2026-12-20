@@ -4,7 +4,7 @@ import { parse } from "@vue/compiler-sfc";
 import ts from "typescript";
 import * as Vue from "vue";
 import { createRenderer, defineComponent, h, nextTick, type App, type Component } from "vue";
-import WebsiteDurationInput from "./WebsiteDurationInput.vue";
+import { vTip } from "./base/tip";
 
 export interface HostNode {
   tag: string; text: string; props: Record<string, unknown>; children: HostNode[]; parent: HostNode | null; value: unknown; type: string;
@@ -12,12 +12,17 @@ export interface HostNode {
   addEventListener(name: string, handler: (event: unknown) => void): void;
   removeEventListener(name: string, handler: (event: unknown) => void): void;
   getRootNode(): HostNode;
+  /** What a directive writes with setAttribute lands in props, like a patched prop does. */
+  setAttribute(name: string, value: string): void;
+  removeAttribute(name: string): void;
 }
 function node(tag: string, text = ""): HostNode {
   const n: HostNode = { tag, text, props: {}, children: [], parent: null, value: "", type: "", events: {},
     addEventListener(name, handler) { (n.events[name] ||= []).push(handler); },
     removeEventListener(name, handler) { n.events[name] = (n.events[name] || []).filter(h => h !== handler); },
     getRootNode() { let root = n; while (root.parent) root = root.parent; return root; },
+    setAttribute(name, value) { n.props[name] = value; },
+    removeAttribute(name) { delete n.props[name]; },
   }; return n;
 }
 const renderer = createRenderer<HostNode, HostNode>({
@@ -40,13 +45,15 @@ const Select = defineComponent({ props: ["modelValue", "disabled"], emits: ["upd
 const Option = defineComponent({ props: ["value", "label"], setup: p => () => h("option", { value: p.value }, p.label) });
 const Button = defineComponent({ props: ["disabled", "loading", "type"], setup: (p, { attrs, slots }) => () => h("button", { ...attrs, disabled: p.disabled, "data-loading": p.loading }, slots.default?.()) });
 const Popover = defineComponent({ props: ["visible"], setup: (p, { slots }) => () => p.visible ? h("section", { "data-test-popover": true }, slots.default?.()) : null });
-const ClientDuration = clientComponent(WebsiteDurationInput, "./WebsiteDurationInput.vue");
-export function mountComponent(component: Component, file: string, props: Record<string, unknown> = {}): { app: App; root: HostNode; exposed(): Record<string, unknown> | null } {
+export function mountComponent(component: Component, file: string, props: Record<string, unknown> = {}, configure?: (app: App) => void): { app: App; root: HostNode; exposed(): Record<string, unknown> | null } {
   const client = clientComponent(component, file), root = node("root");
   let exposed: Record<string, unknown> | null = null;
   const app = renderer.createApp({ render: () => h(client, { ...props, ref: (value: unknown) => { exposed = value as Record<string, unknown> | null; } }) });
   app.provide(Vue.ssrContextKey, { modules: new Set() });
-  app.component("el-input-number", InputNumber); app.component("el-select", Select); app.component("el-option", Option); app.component("el-button", Button); app.component("el-popover", Popover); app.component("WebsiteDurationInput", ClientDuration);
+  app.component("el-input-number", InputNumber); app.component("el-select", Select); app.component("el-option", Option); app.component("el-button", Button); app.component("el-popover", Popover);
+  // The template is compiled here without the script's bindings, so v-tip is found by name, like the components above.
+  app.directive("tip", vTip);
+  configure?.(app);
   app.mount(root); return { app, root, exposed: () => exposed };
 }
 export const flat = (n: HostNode): HostNode[] => [n, ...n.children.flatMap(flat)];

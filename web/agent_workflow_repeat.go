@@ -20,7 +20,6 @@ import (
 	af "github.com/yosukeno/pogo/agentworkflow"
 	"github.com/yosukeno/pogo/identity"
 	"github.com/yosukeno/pogo/llm"
-	"github.com/yosukeno/pogo/mcpobserve"
 	"github.com/yosukeno/pogo/session"
 )
 
@@ -33,9 +32,36 @@ const (
 
 var errAWRepeatLimit = errors.New("迭代记录或聚合结果超过限制，请减少项数或精简数据")
 
-func awRepeatArtifactID(parentID string, index int) string {
-	sum := sha256.Sum256([]byte(parentID + ":" + strconv.Itoa(index)))
+// An item's snapshot and folder are named by its step, its index and, after
+// the step was resumed (af.StepRun.Resumed), by that attempt: an iteration that
+// starts again from its first item never meets the snapshots (written once)
+// or the files of the attempt before, which stay with that attempt's item
+// conversations. The first attempt keeps the names it always had.
+func awRepeatArtifactID(parentID string, resumed, index int) string {
+	key := parentID + ":" + strconv.Itoa(index)
+	if resumed > 0 {
+		key += ":resumed-" + strconv.Itoa(resumed)
+	}
+	sum := sha256.Sum256([]byte(key))
 	return "ri_" + hex.EncodeToString(sum[:12])
+}
+
+func awRepeatItemDir(run af.Run, parentID string, index int) string {
+	name := strconv.Itoa(index)
+	if resumed := awRepeatResumed(run, parentID); resumed > 0 {
+		name += "-resumed-" + strconv.Itoa(resumed)
+	}
+	return filepath.Join(run.Workspace, "nodes", parentID, "items", name)
+}
+
+// awRepeatResumed is the attempt the step's items belong to.
+func awRepeatResumed(run af.Run, parentID string) int {
+	for _, st := range run.Steps {
+		if st.StepID == parentID {
+			return st.Resumed
+		}
+	}
+	return 0
 }
 
 func awRepeatArtifactRelativePath(parentID string, index int, path string) string {
@@ -56,7 +82,7 @@ func (m *Manager) awMaterializeRepeatArtifacts(owner *identity.Scope, run af.Run
 			if !af.ValidID(receipt.StepID) || item.Index < 0 || item.Index >= af.MaxRepeatItems || !af.SafePath(item.Artifact) || !af.ValidHash(item.ArtifactSHA256) {
 				return errors.New("前序迭代产物身份无效")
 			}
-			data, err := m.awReadArtifact(run.ID, awRepeatArtifactID(receipt.StepID, item.Index))
+			data, err := m.awReadArtifact(run.ID, awRepeatArtifactID(receipt.StepID, receipt.Resumed, item.Index))
 			if err != nil || awResourceHash(data) != item.ArtifactSHA256 {
 				return errors.New("前序迭代产物快照不可用或校验失败")
 			}
@@ -79,26 +105,25 @@ func awRepeatTerminal(status string) bool {
 	return status == af.Completed || status == af.Failed || status == af.Cancelled || status == af.Interrupted || status == af.Skipped
 }
 
-func awRepeatStopStatus(ctx context.Context, runtime *taskRunRuntime) string {
-	if runtime.ctx != nil && runtime.ctx.Err() != nil {
-		return af.Interrupted
-	}
-	if ctx.Err() != nil {
-		return af.Cancelled
-	}
-	return af.Failed
-}
-
 func awRepeatPermissionStatus(ctx context.Context, runtime *taskRunRuntime) string {
 	if ctx.Err() != nil {
-		return awRepeatStopStatus(ctx, runtime)
+		status, _ := awExecutionStopped(ctx, runtime)
+		return status
 	}
 	return af.Interrupted
 }
 
 func (r *taskRunRuntime) awRepeatCheck(ctx context.Context, run af.Run, snap awExecutionSnapshot) error {
-	if err := ctx.Err(); err != nil {
-		return err
+	if ctx.Err() != nil {
+		_, message := awExecutionStopped(ctx, r)
+		return errors.New(message)
+	}
+	db, e := r.database(false)
+	if e != nil || db == nil {
+		return errors.New("任务存储暂不可用")
+	}
+	if e = r.m.eventRunAllowed(db, snap.Owner, run.ID, true); e != nil {
+		return e
 	}
 	r.m.mu.Lock()
 	valid := r.m.scheduleOwnerValid
@@ -107,8 +132,8 @@ func (r *taskRunRuntime) awRepeatCheck(ctx context.Context, run af.Run, snap awE
 	if valid == nil || !valid(snap.Owner) || !ok || current.Status != "ready" || !r.m.studioNativeSelected(current, "agent_workflow_run") {
 		return errors.New("当前账号、Agent或内部工作流执行权限已撤销")
 	}
-	if r.m.agentWorkflowFingerprint(current, snap.Owner) != run.AgentFingerprint {
-		return errors.New("Agent能力配置已变化，未继续处理下一项")
+	if err := r.m.checkAgentWorkflowFingerprint(current, snap.Owner, &run); err != nil {
+		return err
 	}
 	return r.m.checkAgentWorkflowResources(ctx, snap.Owner, current, run)
 }
@@ -374,7 +399,7 @@ func (r *taskRunRuntime) awExecuteRepeat(parent context.Context, run af.Run, ind
 		return st, af.Interrupted, st.Summary
 	}
 	if parent.Err() != nil && failure == "" {
-		failure, message = awRepeatStopStatus(parent, r), "本次迭代已停止"
+		failure, message = awExecutionStopped(parent, r)
 	}
 	for i := range st.Repeat.Items {
 		if st.Repeat.Items[i].Status == af.Queued {
@@ -468,6 +493,9 @@ func awRepeatBoundLogs(item af.RepeatItem) af.RepeatItem {
 
 func (r *taskRunRuntime) awExecuteRepeatItem(ctx context.Context, run af.Run, parentID string, index int, body af.Step, item af.RepeatItem, snap awExecutionSnapshot, publish func(af.RepeatItem) error) af.RepeatItem {
 	fail := func(status, message string) af.RepeatItem {
+		if ctx.Err() != nil {
+			status, message = awExecutionStopped(ctx, r)
+		}
 		item.Status, item.Error, item.Summary, item.FinishedAt = status, message, message, time.Now().UnixMilli()
 		return item
 	}
@@ -506,7 +534,7 @@ func (r *taskRunRuntime) awExecuteRepeatItem(ctx context.Context, run af.Run, pa
 }
 
 func (r *taskRunRuntime) awRepeatAgentSession(run af.Run, snap awExecutionSnapshot, parentID string, index int) (*Session, error) {
-	dir := filepath.Join(run.Workspace, "nodes", parentID, "items", strconv.Itoa(index))
+	dir := awRepeatItemDir(run, parentID, index)
 	relative, err := r.m.awRelative(snap.Owner, dir)
 	if err != nil {
 		return nil, err
@@ -572,7 +600,7 @@ func (r *taskRunRuntime) awExecuteRepeatAgent(ctx context.Context, run af.Run, p
 	}
 	release, err := awAcquireExecutionSlot(ctx)
 	if err != nil {
-		return fail(awRepeatStopStatus(ctx, r), "迭代项启动前已停止")
+		return fail(awExecutionStopped(ctx, r))
 	}
 	defer release()
 	if err = r.awRepeatCheck(ctx, run, snap); err != nil {
@@ -631,8 +659,7 @@ func (r *taskRunRuntime) awExecuteRepeatAgent(ctx context.Context, run af.Run, p
 	}
 	var active *activeRun
 	var bindError error
-	sess.agent.SetTurnLimitOverride(32)
-	_, err = sess.startOrderedInput(prompt, nil, nil, "", "", mcpobserve.Metadata{TaskID: run.ID}, "", func(ar *activeRun) {
+	_, err = r.startWorkflowAgentStep(ctx, run, snap, sess, prompt, func(ar *activeRun) {
 		active = ar
 		ar.observe = observe
 		item.ActiveRunID = ar.id
@@ -657,10 +684,15 @@ func (r *taskRunRuntime) awExecuteRepeatAgent(ctx context.Context, run af.Run, p
 	case <-ctx.Done():
 		active.cancel()
 		<-active.done
-		return fail(awRepeatStopStatus(ctx, r), "迭代项已停止；已产生的影响不会自动撤销")
+	}
+	if ctx.Err() != nil {
+		return fail(awExecutionStopped(ctx, r))
 	}
 	if !receipt.ended || active.persistErr != nil {
 		return fail(af.Interrupted, "迭代项缺少持久完成记录，未自动重跑")
+	}
+	if stop := active.workflowRecoveryStop; stop != nil {
+		return fail(stop.status, stop.err.Error())
 	}
 	if receipt.endReason != string(agent.EndCompleted) || receipt.err != "" {
 		text := receipt.err
@@ -674,7 +706,7 @@ func (r *taskRunRuntime) awExecuteRepeatAgent(ctx context.Context, run af.Run, p
 		if e != nil || len(data) == 0 {
 			return fail(af.Failed, "迭代项要求的产物未实际生成")
 		}
-		if e = r.m.awSaveArtifact(run.ID, awRepeatArtifactID(parentID, index), data); e != nil {
+		if e = r.m.awSaveArtifact(run.ID, awRepeatArtifactID(parentID, awRepeatResumed(run, parentID), index), data); e != nil {
 			return fail(af.Interrupted, "迭代产物快照无法保存，结果待核查")
 		}
 		item.Artifact, item.ArtifactSHA256 = body.OutputFile, awResourceHash(data)

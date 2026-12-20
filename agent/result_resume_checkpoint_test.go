@@ -37,7 +37,7 @@ func newDurableCheckpointFixture(t *testing.T, budgetOnly bool) durableCheckpoin
 	registry := tools.New(options)
 	cfg := Config{Client: &summariser{reply: "Prior work is complete; continue inspecting the saved observation."}, Registry: registry,
 		Citations: true, MaxTurns: 1, ToolExecution: tools.Sequential, ToolOutputBudget: ToolOutputBudgetConfig{PerResultTokens: 512, BatchTokens: 2048}}
-	a := New(cfg)
+	a := newWithEvidence(cfg)
 	body, tool := `{"rows":[{"id":"a1","amount":3,"status":"failed"},{"id":"b2","amount":7,"status":"ok"}]}`, "mcp_audit_records"
 	var detail any = tools.MCPDetails{Server: "audit", Tool: "records"}
 	observation := tools.Result{Text: body, Details: detail, Payload: &tools.ResultPayload{Text: body, Structured: json.RawMessage(body)}}
@@ -116,7 +116,7 @@ func restartDurableCheckpointForTest(t *testing.T, fixture durableCheckpointFixt
 	}
 	config := fixture.config
 	config.Client, config.Registry = &fakeClient{}, tools.New(fixture.options)
-	a := New(config)
+	a := newWithEvidence(config)
 	a.SetMessages(store.Messages(""))
 	return a, store
 }
@@ -232,7 +232,7 @@ func TestDurableCompactionCheckpointRestoresRawAndDerivedSourcesAcrossRepeatedCo
 	otherOptions.ResultScope += ":another-session"
 	otherConfig := f.config
 	otherConfig.Registry = tools.New(otherOptions)
-	other := New(otherConfig)
+	other := newWithEvidence(otherConfig)
 	other.SetMessages(second.Messages()) // Metadata cannot grant another scope's bytes.
 	otherReader, _ := other.registry.Get(tools.ToolResultReadName)
 	if _, err := otherReader.Execute(context.Background(), readArgs); err == nil {

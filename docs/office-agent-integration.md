@@ -212,7 +212,7 @@ Word 默认用读取回执引用作为前置条件。宿主从已完成且成功
 | Pogo 主界面与确定性 Agent 链路 | 24/24 执行链与重开检查，另 3/3 真实 UI 检查：首次 Excel 无预读撤销/重做、未保存退出保护、Agent 保存后清除旧提示。同一个带旧缓存的 Chrome 加载新版本后通过，没有清理用户浏览器缓存。 |
 | 保存文件内容 | 37/37：检查实际写回的 DOCX/XLSX、人工输入、Agent 修改、样式和公式缓存；Excel 金额 360→600、跨表汇总 820→1060 保存后重开仍成立。`light` 配置允许白色字体被表示为 indexed 65，保留一项跨主题显示边界，不宣称任意复杂文档完全保真。 |
 
-前端冻结记录见工作区 `.localagent/checks/office-main-ui-20261013/`。最终主界面证据见 [执行链记录](../../.localagent/checks/office-integration-20261013/accepted/verification/main-integration.json)、[额外 UI 检查](../../.localagent/checks/office-integration-20261013/accepted/verification/main-ui-extra.json) 和 [保存文件核对](../../.localagent/checks/office-integration-20261013/accepted/verification/exports-check.json)。这三个结果来自同一份最终代码，23 个被检验的源文件前后 hash 一致。
+前端冻结记录见工作区 `.localagent/checks/office-main-ui-20261013/`。最终主界面证据见 执行链记录、额外 UI 检查 和 保存文件核对。这三个结果来自同一份最终代码，23 个被检验的源文件前后 hash 一致。
 
 上述执行链记录使用确定性模型，不评价外部模型质量。浏览器程序化真实输入也不等于用户物理中文输入法或生产负载下的性能验收。当前代码未部署到正式 Docker。
 
@@ -230,7 +230,7 @@ Word 默认用读取回执引用作为前置条件。宿主从已完成且成功
 | 严格模型执行验收 | **167/170，未全通过**。Word 重做后的读取一次猜错 session ID；Excel 初次读取两次将 operation 放进 args，均被拒绝，模型随后纠正。错误与会话一致性失败保留，内容正确不等于零错误调用。 |
 | 修改后再插入人工内容 | 另在 Word 新 session 测试：模型修改后通过真实画布追加人工句子，再要求安全撤销。模型读取新句子，识别整体历史限制，未执行历史操作、反向替换或保存，前后全文及磁盘未变。该结果不代表已实现选择性 Agent 撤销。 |
 
-本轮前端 49 项、Go `tools` / `web` / `office-model-check` 测试通过。记录见 [内容保护核对](../../.localagent/checks/office-real-model-20261013/run2/verification/content-preservation.json)、[严格验收](../../.localagent/checks/office-real-model-20261013/run2/verification/real-model-acceptance.json) 和 [交错输入保护](../../.localagent/checks/office-real-model-20261013/run2/verification/interleaved-input-guard.json)。26 项运行产品与测试宿主源码 hash 保持一致；验收器只修正唯一子串替换、`C2:C2` 单格范围的等价性误报，[修订记录](../../.localagent/checks/office-real-model-20261013/run2/verification/verifier-revision.json) 保留原报告与原 hash，不隐藏模型错误。
+本轮前端 49 项、Go `tools` / `web` / `office-model-check` 测试通过。记录见 内容保护核对、严格验收 和 交错输入保护。26 项运行产品与测试宿主源码 hash 保持一致；验收器只修正唯一子串替换、`C2:C2` 单格范围的等价性误报，修订记录 保留原报告与原 hash，不隐藏模型错误。
 
 仍需提高真实模型工具调用与解释的稳定性。交错输入测试中，模型未危险执行，但末尾建议“先删除人工句子再让我撤销”未经验证且不安全：删除本身也进入原生历史，不能作为跳过人工历史的办法。这份记录只证明受控样本中的内容保护与保存结果，不保证任意复杂文档、并发输入、全部模型或生产负载下均可靠。
 
@@ -240,7 +240,7 @@ Word 默认用读取回执引用作为前置条件。宿主从已完成且成功
 
 正式 `19777` 仍由既有服务占用，因此新造检查服务使用 `19931`；客户端的 2461 次 Office HTTP 请求和 12 条 WebSocket 全部经过这一个来源，没有直连 Office adapter 或引擎。Service Worker 只覆盖固定 runtime 的编辑资源。运行前后产品及测试宿主源码 hash 一致，公开网络记录移除了查询凭证与桥 capability。新造服务和浏览器上下文已经关闭，没有更新正式 Docker。
 
-实际 DOCX/XLSX 检查在既有 `light` 配置下 **37/37 通过**；严格样式编码检查 **36/37**，保留 Excel A1 白色字体 RGB `FFFFFF` 被引擎归一化为 indexed `65` 的既有边界，不宣称任意跨主题样式编码完全不变。记录见 [单入口验收汇总](../../.localagent/checks/office-single-port-20261013/verification/summary.json)、[真实编辑流程与网络审计](../../.localagent/checks/office-single-port-20261013/run5/verification/live-editor.json)、[保存文件检查](../../.localagent/checks/office-single-port-20261013/run5/verification/exports-check-light.json) 和 [严格样式检查](../../.localagent/checks/office-single-port-20261013/run5/verification/exports-check.json)。
+实际 DOCX/XLSX 检查在既有 `light` 配置下 **37/37 通过**；严格样式编码检查 **36/37**，保留 Excel A1 白色字体 RGB `FFFFFF` 被引擎归一化为 indexed `65` 的既有边界，不宣称任意跨主题样式编码完全不变。记录见 单入口验收汇总、真实编辑流程与网络审计、保存文件检查 和 严格样式检查。
 
 ### 当前访问来源与 SSH 转发验证：2026-10-14
 
@@ -248,7 +248,7 @@ Word 默认用读取回执引用作为前置条件。宿主从已完成且成功
 
 两组共 **70/70 编辑器检查、36/36 保存文件检查通过**：Word / Excel 人工输入、受控修改、原生撤销/重做、保存、短断网、干净服务重启恢复，以及未保存画布保留。实际 OOXML 读回确认人工标记、公式和计算值保留，共享公式按工作簿语义展开核对；沿用既有 `light` 样式编码边界，不宣称任意复杂文件完全保真。
 
-**5835 次 HTTP 请求、18 条 WebSocket 全部使用 localhost:8080**，没有浏览器请求访问旧服务器 IP 或内部服务端口。导出地址使用当前入口，后台剥离固定网关路径后仅访问内部 Office，文件下载和回调仍使用配置的内部 Pogo 地址。浏览器没有页面 JavaScript 错误；有意重启产生的旧 bridge 404 已按恢复流程处理。产品源码 hash 与通过流程的版本一致。本轮未调用外部模型，未更新正式 Docker，所有本轮创建的测试进程与浏览器上下文已关闭。证据见 [访问来源隔离验证](../../.localagent/checks/office-tunnel-20261014/verification.json)。
+**5835 次 HTTP 请求、18 条 WebSocket 全部使用 localhost:8080**，没有浏览器请求访问旧服务器 IP 或内部服务端口。导出地址使用当前入口，后台剥离固定网关路径后仅访问内部 Office，文件下载和回调仍使用配置的内部 Pogo 地址。浏览器没有页面 JavaScript 错误；有意重启产生的旧 bridge 404 已按恢复流程处理。产品源码 hash 与通过流程的版本一致。本轮未调用外部模型，未更新正式 Docker，所有本轮创建的测试进程与浏览器上下文已关闭。证据见 访问来源隔离验证。
 
 ### Office 连续使用与恢复验证：2026-10-14
 
@@ -258,4 +258,4 @@ Word 默认用读取回执引用作为前置条件。宿主从已完成且成功
 
 同一聊天的 32 并发冷加载、未发布实例清理、闲置退役屏障、删除/关闭构建竞态及人工未保存保护已通过 Go 回归与竞态检查。完整 `web / tools / agent` 回归通过，最后确认字段改动后的 Office 回归及恢复竞态检查再次通过；前端 **133 项测试**与类型检查、插件和 runtime **29 项测试**通过。
 
-本轮使用确定性模型验证生产 Agent 执行链路，没有重新验收外部模型的自主判断。**2055 次 HTTP 请求、7 条 WebSocket 均通过隔离 Pogo Web 入口**，未更新 Docker、未修改用户文档；所有新建测试服务和浏览器上下文已关闭。产品源码 hash 已冻结，证据见 [连续使用与恢复验证](../../.localagent/checks/office-recovery-20261014/verification.json)。
+本轮使用确定性模型验证生产 Agent 执行链路，没有重新验收外部模型的自主判断。**2055 次 HTTP 请求、7 条 WebSocket 均通过隔离 Pogo Web 入口**，未更新 Docker、未修改用户文档；所有新建测试服务和浏览器上下文已关闭。产品源码 hash 已冻结，证据见 连续使用与恢复验证。

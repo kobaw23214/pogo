@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { continuesLine, packLines, recentTailLines, revealStep, splitClauses } from "./textTail";
+import { continuesLine, packLines, recentTailLines, revealStep, splitClauses, thinkingPreviewLines } from "./textTail";
 
 describe("splitClauses", () => {
   it("splits at CJK terminals and commas, keeping punctuation attached", () => {
@@ -130,5 +130,18 @@ describe("recentTailLines", () => {
   it("uses a compatible custom window size and safe defaults for invalid dimensions", () => {
     expect(recentTailLines("one\ntwo\nthree", 72, 2).map(row => row.text)).toEqual(["two", "three"]);
     expect(recentTailLines("short", Number.NaN, 0)).toEqual([{ key: 0, text: "short" }]);
+  });
+});
+
+describe("thinking preview rows", () => {
+  it("previews three rows on an ordinary window and fewer on a short one", () => {
+    expect(thinkingPreviewLines(900)).toBe(3);
+    expect(thinkingPreviewLines(640)).toBe(3);
+    expect(thinkingPreviewLines(639)).toBe(2);
+    expect(thinkingPreviewLines(480)).toBe(2);
+    expect(thinkingPreviewLines(479)).toBe(1);
+    // No window (server rendering) is not a short one; a broken size is.
+    expect(thinkingPreviewLines(Infinity)).toBe(3);
+    expect(thinkingPreviewLines(Number.NaN)).toBe(1);
   });
 });

@@ -59,7 +59,7 @@ describe("asynchronous user input lifecycle", () => {
     expect(pending).toContain("问题已发出，可在方便时回答");
     expect(pending).not.toContain("未提供选择");
     const settled = await renderToString(createSSRApp({ render: () => h(UserInputResult, { args: { questions: request.questions }, result: { call_id: request.call_id, text: "accepted", details: answered } }) }).use(i18n));
-    expect(settled).toContain("你的回答");
+    expect(settled).toContain("你的选择");
     expect(settled).toContain("A");
   });
 });

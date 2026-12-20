@@ -24,6 +24,12 @@ function render(props: { requests?: PendingUserInput[]; pending?: Record<string,
 }
 
 describe("structured user input", () => {
+  it("offers the blocking question first when an older optional question is still open", async () => {
+    const optional = { ...request, request_id: "optional", async: true, questions: [{ ...questions[0]!, question: "以后想用哪种语言？" }] };
+    const html = await render({ requests: [optional, request] });
+    expect(html).toContain("选择哪种 &lt;em&gt;实现&lt;/em&gt;？");
+    expect(html).not.toContain("以后想用哪种语言");
+  });
   it("renders safe native controls with descriptions and a custom answer", async () => {
     const html = await render();
     expect(html).toContain('data-testid="user-input-bar"');
@@ -32,19 +38,24 @@ describe("structured user input", () => {
     expect(html).toContain("保留现有结构，逐步替换");
     expect(html).toContain("选择哪种 &lt;em&gt;实现&lt;/em&gt;？");
     expect(html).not.toContain("<em>实现</em>");
-    expect(html).toContain("自定义回答");
+    expect(html).toContain(">其他<");
+    // Board 16: a circle for a single answer, the number key at the end of each row.
+    expect(html).toMatch(/<kbd class="key" aria-hidden="true"[^>]*>1<\/kbd>/);
+    expect(html).toContain('aria-keyshortcuts="1"');
     expect(html).toContain("1 / 2");
     expect(html).toContain("question-scroll");
-    expect(html).toContain("不代表批准执行");
+    expect(html).toContain("不代表允许执行");
   });
 
   it("renders multi-select and keeps failed submissions retryable", async () => {
     const html = await render({ requests: [{ ...request, questions: [questions[1]] }], errors: { "q-one": "网络失败，请重试" } });
     expect(html).toContain('type="checkbox"');
     expect(html).toContain("可多选");
+    // A box, not a circle: the options group says the answers are several.
+    expect(html).toMatch(/class="[^"]*\bmulti\b[^"]*"[^>]*role="group"/);
     expect(html).toContain('role="alert"');
     expect(html).toContain("网络失败，请重试");
-    expect(html).toContain("提交回答</button>");
+    expect(html).toMatch(/提交\s*<kbd class="enter"/);
   });
 
   it("disables the whole current form while submitting", async () => {
@@ -68,7 +79,7 @@ describe("structured user input", () => {
     const html = await renderToString(createSSRApp({ render: () => h(UserInputResult, { args: { questions: [questions[0]] }, result: {
       call_id: "call-one", text: "tool output", details: { questions: [questions[0]], answers: { approach: ["局部扩展"] } },
     } }) }).use(i18n));
-    expect(html).toContain("你的回答");
+    expect(html).toContain("你的选择");
     expect(html).toContain("局部扩展");
     expect(html).toContain("选择哪种 &lt;em&gt;实现&lt;/em&gt;？");
     expect(html).not.toContain("tool output");

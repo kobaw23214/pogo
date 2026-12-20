@@ -45,12 +45,23 @@ type Agent struct {
 	schemas      []llm.ToolSchema
 	systemPrompt string
 	// runtimePrompt reads trusted, live session facts for each model request.
-	runtimePrompt         func() string
-	runtimePromptSnapshot string
+	// The system prompt carries them as they were when the agent was built
+	// (stateBaseline); later changes reach the model as state notes in the
+	// request's view. See runtime_prompt.go.
+	runtimePrompt func() string
+	stateBaseline string
+	// stateNotes are the reports of the session state placed in each request's
+	// view, oldest first, anchored by position in messages.
+	stateNotes []stateNote
+	// clock is time.Now unless a test sets it; the state notes read the day
+	// from it.
+	clock func() time.Time
 	// systemPromptParts labels systemPrompt for the overhead breakdown. Always
 	// a validated description of systemPrompt (see labeledSystemPrompt), set
 	// together with it.
 	systemPromptParts []PromptPart
+	// toolPrompts are sent only while their tool is declared (ToolPrompt).
+	toolPrompts []ToolPrompt
 	// maxTurns is atomic because SetMaxTurns may be called by the web
 	// settings path while a Run is between turns. The run loop reads it
 	// per turn, never caches it across one.
@@ -73,6 +84,8 @@ type Agent struct {
 	toolConcurrency       int
 	toolOutputBudget      ToolOutputBudgetConfig
 	toolResultViews       map[toolResultPosition]cachedToolResultView
+	retiredSkillBlocks    map[*llm.Block]string
+	legacyBashHeaders     map[*llm.Block]string
 	resultLeaseRefresh    time.Time
 	lastToolBudgetPlan    toolResultBudgetPlan
 	lastToolBudgetMessage int
@@ -82,9 +95,21 @@ type Agent struct {
 	// Zero means unbounded, which is right when there is no gate.
 	reviewBudget time.Duration
 
-	// stagnationThreshold is how many identical tool results in a row count as stagnation.
-	// Zero means disabled.
+	// stagnationThreshold is the stop-loss for identical rounds in a row
+	// (stagnation.go). Zero means disabled.
 	stagnationThreshold int
+
+	// toolFailureLimit is the stop-loss for one tool failing call after call
+	// (toolfailure.go). Zero means disabled.
+	toolFailureLimit int
+
+	// verifyFinish turns on the completion audit at the finish (verifyfinish.go).
+	verifyFinish bool
+	// inputWaiting is the host's word that a message from the user waits
+	// behind this run; nil where the host has no such queue.
+	inputWaiting func() bool
+	// finishReview is the host's reviewer, nil when there is none (finishreview.go).
+	finishReview FinishReviewer
 
 	// budgets are run-level limits. Zero means unbounded.
 	tokenBudget         int64
@@ -146,6 +171,9 @@ type Agent struct {
 	// Together the two give promptTokens a measured baseline plus an estimated
 	// increment, instead of an estimate of the whole history.
 	measuredThrough int
+	// sent is the latest request of the run in flight, kept where a reader
+	// on another goroutine may have it (aside.go).
+	sent lastSent
 
 	// contextEdit is the clearing policy; a zero Trigger disables it.
 	contextEdit ContextEditConfig
@@ -155,8 +183,35 @@ type Agent struct {
 	// driver's, between runs (see autocompact.go).
 	compactCfg CompactConfig
 
+	// experiments are the trial behaviours switched on for this agent
+	// (experiments.go). The zero value is the default in every respect.
+	experiments Experiments
+	// cwd is Config.Cwd, and nested is which subdirectory instruction files
+	// the conversation has been given (nested_instructions.go).
+	cwd string
+	// Trusted roots identify retained memory reads even while its listing is
+	// paused or empty. They do not grant file access.
+	memoryRoots []string
+	nested      nestedInstructions
+	// summaryCall says how the last compaction's summary was asked for; set by
+	// summariseWithInstructions and read by the compaction that called it.
+	summaryCall summaryCall
+
 	// imageResolver comes from Config.ImageResolver; see there.
 	imageResolver func(ref string) (dataURL string, ok bool)
+	// imageBudget bounds the images a request carries as pixels, and
+	// imagesRetired is the set it has already turned into text. Carried between
+	// requests so a retired image stays retired: see resolveImages. Reset with
+	// the history, which is what its keys index. Single-writer, like cleared.
+	imageBudget   ImageBudgetConfig
+	imagesRetired map[imageKey]bool
+	// imagesSent is what the most recent request did with each image that is
+	// not retired: true for pixels, false for text. It lets the estimates made
+	// before the next request count images without reading them again.
+	imagesSent map[imageKey]bool
+	// lastImageRetirement is the batch the most recent resolveImages retired,
+	// nil when it retired none; requestImages reports it and clears it.
+	lastImageRetirement *ImageRetirement
 	// cleared is the set of tool-result call ids already blanked in the prompt.
 	// Carried between turns so a cleared result stays cleared — see editContext on
 	// why anything else flaps the prompt prefix. Single-writer, like the counters.
@@ -171,9 +226,13 @@ type Agent struct {
 	// closing reminder (see todofinish.go). Reset at the top of every run, and
 	// written only by the run goroutine, like the counters above.
 	todoReminded bool
-	// officeFinish tracks only this run's confirmed live Office changes, using
-	// typed host receipts rather than document text or human-only dirty state.
-	officeFinish *officeFinishState
+	// finishChecks are the checks at the finish of a run, the host's among
+	// them, in order; hostFinish are the host's, for what they are told as a
+	// run goes (finishchecks.go).
+	finishChecks []finishCheck
+	hostFinish   []FinishCheck
+	// toolsStarting is Config.ToolsStarting.
+	toolsStarting func(ids []string)
 
 	// sources is the citation registry, nil when Config.Citations is off — the
 	// zero value costs nothing: no stamp, no header, no validation. Next is
@@ -198,14 +257,20 @@ type Config struct {
 	Client       llm.Client
 	Registry     *tools.Registry
 	SystemPrompt string
-	// RuntimePrompt supplements the configured prompt without rebuilding the
-	// agent or freezing mutable access policy into conversation history.
+	// RuntimePrompt supplies session facts that change while the conversation
+	// goes on. The system prompt carries them as they are when the agent is
+	// built and is never rebuilt for them; a later change is sent as a state
+	// note at the tail of the request's view, and is never written into the
+	// conversation history (runtime_prompt.go).
 	RuntimePrompt func() string
 	// SystemPromptParts optionally labels SystemPrompt for the itemized
 	// overhead breakdown. Ignored unless the parts concatenate to exactly
 	// SystemPrompt; see SystemPromptParts.
 	SystemPromptParts []PromptPart
-	MaxTurns          int
+	// ToolPrompts are parts of the prompt that concern one tool each. They are
+	// not in SystemPrompt: each is appended only while its tool is declared.
+	ToolPrompts []ToolPrompt
+	MaxTurns    int
 	// SoftTurns turns the run up to MaxTurns into a series of checkpoints: every
 	// this many turns the model is told where it stands and either finishes or
 	// says what is left (see softcap.go). Zero disables it, and New applies no
@@ -230,9 +295,47 @@ type Config struct {
 	// Only meaningful alongside a Gate; see reviewBudgetSpent.
 	ReviewBudget time.Duration
 
-	// StagnationThreshold is how many identical tool results in a row count as stagnation.
-	// Default is 3, meaning three identical results trigger a stop.
+	// StagnationThreshold is how many identical rounds in a row (the same calls,
+	// arguments and results) earn the model a notice that it is repeating
+	// itself; twice as many end the run as stagnation. A repeat whose result
+	// differs does not count. Zero disables it. See stagnation.go.
 	StagnationThreshold int
+
+	// VerifyFinish turns on the completion audit: one reminder, at the moment
+	// the model tries to finish, when this run changed files with write or edit
+	// and no command has succeeded since. See verifyfinish.go.
+	VerifyFinish bool
+
+	// InputWaiting, when set, reports that the host is holding a message from
+	// the user for after this run. The loop sees what is steered into a run and
+	// not what waits behind it; a host with such a queue says so here, and the
+	// completion audit is not sent while someone is waiting. Nil means no queue.
+	InputWaiting func() bool
+
+	// FinishReview, when set, is asked to review this run's changes before the
+	// run ends: at most MaxFinishReviews rounds, and only when the run changed
+	// files. Nil, the default, means no reviewer. See finishreview.go.
+	FinishReview FinishReviewer
+
+	// ToolsStarting, when set, is called on the run's own goroutine just before
+	// a batch of tool calls is reviewed and run, with the calls' ids. A host
+	// that must know after a crash whether a tool was in the middle of running
+	// writes it down here: the transcript cannot tell it, because a turn that
+	// asked for tools reaches it only together with their results
+	// (TurnPersister), so a crash mid-batch leaves no trace of the batch there.
+	ToolsStarting func(ids []string)
+
+	// FinishChecks are checks the host adds to the finish of every run, each
+	// in the place its Order gives it among the built-in ones (finishchecks.go).
+	// The reminder for an unsaved Office document is one: a host whose
+	// conversations edit them registers OfficeFinishCheck.
+	FinishChecks []FinishCheck
+
+	// ToolFailureLimit is how many failed calls in a row of one tool, whatever
+	// their arguments, earn the model a notice to stop retrying it; twice as many
+	// end the run as stagnation. A command that ran and exited non-zero does not
+	// count. Zero disables it. See toolfailure.go.
+	ToolFailureLimit int
 
 	// TokenBudget is the maximum total tokens (input+output) allowed for this run.
 	// Zero means unbounded. Reaching this limit is treated as failure.
@@ -269,6 +372,10 @@ type Config struct {
 	// caller sees no behaviour change. The loop itself never reads it.
 	Compact CompactConfig
 
+	// Experiments switches on trial behaviours by name (experiments.go). The
+	// zero value changes nothing.
+	Experiments Experiments
+
 	// ImageResolver turns an image reference into a data URL at request time.
 	// Nil means image blocks ride the prompt unresolved — which is also the
 	// correct signal, because convert.go then substitutes each block's
@@ -276,6 +383,11 @@ type Config struct {
 	// a session that switches to a vision-capable model mid-conversation starts
 	// sending pixels without any history rewrite.
 	ImageResolver func(ref string) (dataURL string, ok bool)
+	// ImageBudget bounds how many of those images, and how many bytes of them,
+	// one request sends as pixels; older ones are sent as a note that keeps
+	// their name. The zero value applies the defaults (see ImageBudgetConfig),
+	// so only a caller that wants no bound has to say so.
+	ImageBudget ImageBudgetConfig
 
 	// Citations turns on source citation: every finished tool call is stamped
 	// with a source label, the tool_result text entering the conversation gets a
@@ -294,6 +406,10 @@ type Config struct {
 	// and locators to relative paths. Empty leaves paths exactly as the tool
 	// reported them.
 	Cwd string
+	// MemoryRoots identifies trusted memory directories for prompt accounting,
+	// including historical reads after its catalog was paused or emptied.
+	// It grants no additional filesystem access.
+	MemoryRoots []string
 }
 
 func New(c Config) *Agent {
@@ -321,6 +437,7 @@ func New(c Config) *Agent {
 		systemPrompt:          c.SystemPrompt,
 		runtimePrompt:         c.RuntimePrompt,
 		systemPromptParts:     labeledSystemPrompt(c.SystemPrompt, c.SystemPromptParts),
+		toolPrompts:           append([]ToolPrompt(nil), c.ToolPrompts...),
 		softTurns:             c.SoftTurns,
 		continuation:          c.Continuation.normalized(),
 		gate:                  c.Gate,
@@ -331,6 +448,13 @@ func New(c Config) *Agent {
 		lastToolBudgetMessage: -1,
 		reviewBudget:          c.ReviewBudget,
 		stagnationThreshold:   c.StagnationThreshold,
+		toolFailureLimit:      c.ToolFailureLimit,
+		verifyFinish:          c.VerifyFinish,
+		inputWaiting:          c.InputWaiting,
+		finishReview:          c.FinishReview,
+		finishChecks:          orderFinishChecks(c.FinishChecks),
+		hostFinish:            append([]FinishCheck(nil), c.FinishChecks...),
+		toolsStarting:         c.ToolsStarting,
 		tokenBudget:           c.TokenBudget,
 		costBudget:            c.CostBudget,
 		price:                 c.Price,
@@ -338,11 +462,15 @@ func New(c Config) *Agent {
 		answerReviewTimeout:   c.AnswerReviewTimeout,
 		contextEdit:           c.ContextEdit,
 		compactCfg:            c.Compact,
+		experiments:           c.Experiments,
+		cwd:                   c.Cwd,
+		memoryRoots:           append([]string(nil), c.MemoryRoots...),
 		imageResolver:         c.ImageResolver,
+		imageBudget:           c.ImageBudget,
 	}
-	if c.RuntimePrompt != nil {
-		agent.runtimePromptSnapshot = strings.TrimSpace(c.RuntimePrompt())
-	}
+	// Before the fixed cost below, which counts it: the baseline is part of the
+	// system prompt every request carries.
+	agent.stateBaseline = agent.sessionState()
 	agent.maxTurns.Store(int64(c.MaxTurns))
 	if c.Citations {
 		agent.sources = newSourceStore(c.Cwd)
@@ -481,8 +609,8 @@ func (a *Agent) Timing() Timing { return a.timing.summary() }
 // 0.83 for Chinese-heavy text, because both tokenizers were trained on Chinese and a
 // two-character word costing six bytes is often one token. So four bytes per token is
 // the conservative side on these providers, not the dangerous one — but it is still
-// part estimate, which is why the trigger keeps a fifth of the window in hand rather
-// than sitting on the ceiling. See ParseContextEdit.
+// part estimate, which is why the reduction thresholds keep headroom below the
+// limit. See ParseContextEdit and ParseCompactSpec.
 func (a *Agent) promptTokens() int64 {
 	if a.contextEdit.Trigger <= 0 && a.compactCfg.Threshold <= 0 && a.toolOutputBudget.Disabled {
 		return 0
@@ -491,6 +619,12 @@ func (a *Agent) promptTokens() int64 {
 	// like with like when adding new observations or tightening cached views.
 	view := a.cachedToolPrompt(a.messages)
 	view, _ = editContext(view, a.activeContextEditConfig(), a.cleared, 0)
+	// Images are counted the way the next request is expected to send them, so
+	// this figure and lastPromptEstimate — taken from the request itself — are
+	// in the same terms.
+	view = a.imageEstimateView(view)
+	// And the state notes the request carries, for the same reason.
+	view = a.withStateNotes(view)
 	estimate := toolBudgetAdd(max(int64(0), llm.EstimateTokensFor(a.client, view)), max(int64(0), a.fixedCostTokens))
 	if a.lastInput > 0 && a.measuredThrough > 0 && a.measuredThrough <= len(a.messages) {
 		if estimate >= a.lastPromptEstimate {
@@ -545,6 +679,7 @@ func (a *Agent) forceClear() ([]llm.Message, bool) {
 		Keep:         1,
 		ClearAtLeast: 1,
 		ExcludeTools: a.contextEdit.ExcludeTools,
+		images:       a.clearedImageCost(),
 	}
 	prompt, edit := editContext(a.cachedToolPrompt(a.messages), cfg, a.cleared, math.MaxInt64)
 	if edit.cleared == nil || len(edit.cleared) <= before {
@@ -582,6 +717,11 @@ func (a *Agent) OverheadTokens() int64 {
 // whatever the previous one last measured.
 func (a *Agent) SetMessages(m []llm.Message) {
 	a.messages = m
+	a.retiredSkillBlocks = retiredBackgroundSkillBlocks(m)
+	a.legacyBashHeaders = legacyBashCiteHeaders(m)
+	a.resetNestedInstructions()
+	// The state notes were anchored by position in the history just replaced.
+	a.resetStateNotes()
 	// The tool view is a function of the history (loaded Skills, selected MCP
 	// tools), so it follows the history it now describes — and the fixed-cost
 	// figure an interface reads before the next run is the one that run sends.
@@ -590,6 +730,7 @@ func (a *Agent) SetMessages(m []llm.Message) {
 	a.lastInput, a.measuredThrough = 0, 0
 	a.lastPromptEstimate = 0
 	a.toolResultViews = nil
+	a.imagesRetired, a.imagesSent = nil, nil
 	a.resultLeaseRefresh = time.Time{}
 	a.lastToolBudgetMessage = -1
 	a.lastToolBudgetPlan = toolResultBudgetPlan{Headroom: -1}
@@ -613,6 +754,10 @@ func (a *Agent) SetClient(c llm.Client) {
 	a.client = c
 	a.resetToolReadRecovery()
 	a.lastInput, a.measuredThrough, a.lastPromptEstimate = 0, 0, 0
+	// Whether the new model sees images is learned from its first request.
+	// What is already retired stays retired: those are positions in the
+	// history, which did not change.
+	a.imagesSent = nil
 }
 
 // SetPrice re-points the rate a cost budget is measured against, which a model
@@ -638,10 +783,10 @@ func (a *Agent) CostBudget() float64 { return a.costBudget }
 func (a *Agent) Price() *llm.Price { return a.price }
 
 // SetContextEdit re-points the clearing policy, which a model switch has to do:
-// "auto" is a fraction of the model's window, and the catalogue spans 262K to 1M.
-// Left alone, moving from a 262K model to a 1M one would keep clearing at a fifth of
-// the new window for no reason, and moving the other way would keep a trigger the new
-// window cannot reach.
+// "auto" follows the working window, and that is per model — never larger
+// than the model's own window, and configurable in its catalogue entry. Left alone,
+// moving to a model with a smaller window would keep a trigger the new window cannot
+// reach.
 //
 // Same rule as SetClient: between runs only, on the goroutine that owns the agent.
 // The already-cleared set is deliberately kept — those results are gone from the
@@ -653,9 +798,9 @@ func (a *Agent) SetContextEdit(cfg ContextEditConfig) { a.contextEdit = cfg }
 // goroutine that owns the agent.
 //
 // It exists for the interfaces rather than for the loop. A gauge drawn against fixed
-// percentages of the window went permanently amber once the trigger moved to four
-// fifths, because clearing holds occupancy just below it — so the thing a warning
-// colour has to be measured against is this, not a constant.
+// percentages of the window is wrong wherever the trigger sits, because clearing
+// holds occupancy just below it — so the thing a warning colour has to be measured
+// against is this, not a constant.
 func (a *Agent) ContextEditTrigger() int64 { return a.contextEdit.Trigger }
 
 // estimateToolSchemaSize and estimateParameterSize are deleted rather than kept
@@ -723,57 +868,11 @@ func (a *Agent) takePending() []llm.Message {
 	return out
 }
 
-// resolveImages returns msgs with every image block either carrying its data
-// URL or left for convert.go's description fallback. It copies only the
-// messages it actually rewrites, and returns msgs itself when there is nothing
-// to do — the common conversation pays nothing for this feature existing.
-func (a *Agent) resolveImages(msgs []llm.Message) []llm.Message {
-	if a.imageResolver == nil {
-		return msgs
-	}
-	var out []llm.Message
-	for i, m := range msgs {
-		has := false
-		for _, b := range m.Content {
-			if b.Type == llm.BlockImage || len(b.Images) > 0 {
-				has = true
-				break
-			}
-		}
-		if !has {
-			continue
-		}
-		if out == nil {
-			out = append([]llm.Message(nil), msgs...)
-		}
-		nm := m
-		nm.Content = append([]llm.Block(nil), m.Content...)
-		for j := range nm.Content {
-			if len(nm.Content[j].Images) > 0 {
-				nm.Content[j].Images = append([]llm.Block(nil), nm.Content[j].Images...)
-				for k := range nm.Content[j].Images {
-					im := &nm.Content[j].Images[k]
-					im.DataURL = ""
-					if im.Type == llm.BlockImage {
-						if url, ok := a.imageResolver(im.ImageRef); ok {
-							im.DataURL = url
-						}
-					}
-				}
-			}
-			if nm.Content[j].Type != llm.BlockImage {
-				continue
-			}
-			if url, ok := a.imageResolver(nm.Content[j].ImageRef); ok {
-				nm.Content[j].DataURL = url
-			}
-		}
-		out[i] = nm
-	}
-	if out == nil {
-		return msgs
-	}
-	return out
+// someoneWaiting reports a message from the user that the host is holding for
+// after this run (Config.InputWaiting). What is steered into the run is not
+// this: that is hasPending, and the loop takes it before any reminder.
+func (a *Agent) someoneWaiting() bool {
+	return a.inputWaiting != nil && a.inputWaiting()
 }
 
 func (a *Agent) hasPending() bool {
@@ -842,6 +941,41 @@ func (a *Agent) RunMessageWithSteering(ctx context.Context, first llm.Message, s
 // RunMessageWithPending is the same run entrypoint with durable receipt fields
 // preserved for input accepted while the driver prepared a run.
 func (a *Agent) RunMessageWithPending(ctx context.Context, first llm.Message, pending []llm.Message) <-chan Event {
+	return a.RunMessageWithModelRecovery(ctx, first, pending, nil)
+}
+
+// ModelRecovery runs synchronously on the loop goroutine after the client
+// exhausts its HTTP 429 retries. It may wait, or replace the active model
+// and call setTools to update its declarations before the next request.
+// setTools is only valid during this call. Returning false leaves the
+// original error in place; an error from recovery explains why it stopped.
+type ModelRecovery func(ctx context.Context, turn int, setTools func(model string, seesImages bool)) (retry bool, err error)
+
+// The loop owns the agent during recovery. A setter retained by a host cannot
+// change declarations after control has returned to the loop.
+func (a *Agent) recoverModelRequest(ctx context.Context, turn int, recovery ModelRecovery) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	open := true
+	defer func() {
+		a.mu.Lock()
+		open = false
+		a.mu.Unlock()
+	}()
+	return recovery(ctx, turn, func(model string, seesImages bool) {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if open {
+			a.setDelegationParentModel(model)
+			a.setBrowserModelVision(seesImages)
+		}
+	})
+}
+
+// RunMessageWithModelRecovery retains one turn and its tool history across
+// recovery. A nil recovery uses the usual provider error handling.
+func (a *Agent) RunMessageWithModelRecovery(ctx context.Context, first llm.Message, pending []llm.Message, recovery ModelRecovery) <-chan Event {
 	a.mu.Lock()
 	a.running = true
 	for _, m := range pending {
@@ -853,14 +987,58 @@ func (a *Agent) RunMessageWithPending(ctx context.Context, first llm.Message, pe
 	out := make(chan Event)
 	go func() {
 		defer close(out)
-		a.runMessage(ctx, first, out)
+		a.runMessage(ctx, first, out, recovery)
 	}()
 	return out
 }
 
-func (a *Agent) runMessage(ctx context.Context, first llm.Message, out chan<- Event) {
+func (a *Agent) runMessage(ctx context.Context, first llm.Message, out chan<- Event, recovery ModelRecovery) {
+	// The run's guard: a panic on this goroutine ends this run and nothing
+	// else (panicguard.go). Set up before anything can panic, which is why
+	// the way out it uses is declared here and assigned further down.
+	var (
+		finish func(Event)
+		// ending is set when finish begins and ended when its event is on the
+		// stream: after that there is nothing left for a guard to do.
+		ending, ended bool
+		// streamed is how many of the conversation's messages had been put on
+		// the stream when the latest reply was.
+		streamed int
+		// firstIn is set once the message that starts the run is in the
+		// conversation.
+		firstIn bool
+	)
+	defer func() {
+		r := recover()
+		if r == nil {
+			return
+		}
+		reportPanic("the agent loop", r)
+		if !firstIn {
+			// A driver saves the opening message before it starts the run and
+			// counts on finding it in the conversation afterwards. A panic
+			// ahead of that line must not leave the two one message apart.
+			a.messages = append(a.messages, first)
+		}
+		if !ended {
+			a.endAfterPanic(ctx, out, ending, streamed, finish)
+		}
+	}()
+	modelCtx := ctx
+	if recovery != nil {
+		// Only a wait on this step's own model blocks the whole step. A
+		// tool's auxiliary request can overlap other tools that are working.
+		ctx = llm.WithRateLimitWaitObserver(ctx, nil)
+	}
 	a.resetToolReadRecovery()
+	// The session state is brought up to date here and nowhere else in the
+	// run: at the boundary, in front of the message that starts it
+	// (runtime_prompt.go).
+	a.refreshRuntimePrompt()
+	var inputContext requestInputContext
+	inputContext.accept(ctx, &first, len(a.messages))
 	a.messages = append(a.messages, first)
+	firstIn = true
 
 	// Every run starts from the view its history implies: tools the
 	// conversation selected earlier stay declared (the same list the previous
@@ -873,30 +1051,39 @@ func (a *Agent) runMessage(ctx context.Context, first llm.Message, out chan<- Ev
 	// Initialize tracking for this run
 	a.runStartTime = time.Now()
 	a.todoReminded = false
-	a.officeFinish = &officeFinishState{}
+	a.beginFinishChecks()
 	a.citeRetried = false
-	var citationReads []string
-	var citationFallback *llm.Message
-	var quoteFallback *llm.Message
-	var coveragePending bool
-	var coverageAnswer *llm.Message
-	var quoteRetried bool
-	var lastQuoteCheck *EvidenceQuoteCheck
-	var lastQuoteRepair *EvidenceQuoteRepairStatus
-	evidence := newEvidenceLedger(a)
-	var stagnationHistory []string
-	var repeatedMCPReads mcpReadRepeats
-	mcpReportReviewed := false
+	// run is what this run keeps for the checks at its finish, and for the
+	// rewrites and checkpoints they lead to (finishchecks.go).
+	run := &finishRun{evidence: newEvidenceLedger(a), citationAsked: []string{first.Text()}}
+	var repeating repeatedRounds
+	var failing toolFailures
 	protocolRetried := false
+	// emptyReminded is the one notice a run gets for an empty reply; the next
+	// empty reply ends it (emptyreply.go).
+	emptyReminded := false
+	// Replies in a row the provider cut off before they were usable; any other
+	// reply resets it. See cutoff.go.
+	cutoffsInARow := 0
+	// interruption is the transport failure behind the most recent reply whose
+	// stream broke mid-way, for the error of a run that ends on one.
+	var interruption error
+	// bgWait is the run's watch on the commands it started in the background,
+	// which shapes the guard on each request (backgroundturn.go).
+	var bgWait backgroundWait
 	continuation := outputContinuation{limit: a.continuation.MaxAttempts}
 
 	// finish is the single exit: it closes the run to steering and reports
 	// anything accepted but not delivered, so no terminal path can drop a message
 	// without saying so.
-	finish := func(e Event) {
-		coverage := evidence.Snapshot()
+	finish = func(e Event) {
+		ending = true
+		// The run's requests are over, and with them the copy kept for a
+		// question beside it.
+		a.forgetSent()
+		coverage := run.evidence.Snapshot()
 		e.EvidenceCoverage = &coverage
-		e.QuoteCheck, e.QuoteRepair = lastQuoteCheck, lastQuoteRepair
+		e.QuoteCheck, e.QuoteRepair = run.lastQuoteCheck, run.lastQuoteRepair
 		for _, m := range a.stopRunning() {
 			// Durable messages remain visible in the driver's inbox, rather than
 			// returning a second copy to its legacy text-only composer.
@@ -908,6 +1095,7 @@ func (a *Agent) runMessage(ctx context.Context, first llm.Message, out chan<- Ev
 		// limit, budget, stagnation, transport error — can forget it.
 		e.Timing = a.timing.summary()
 		a.emitFinal(out, e)
+		ended = true
 	}
 
 	a.emit(ctx, out, Event{Kind: EventAgentStart})
@@ -923,7 +1111,7 @@ func (a *Agent) runMessage(ctx context.Context, first llm.Message, out chan<- Ev
 		}
 		// Check budgets
 		if reason, detail := a.checkBudgets(); reason != "" {
-			if citationFallback != nil || quoteFallback != nil || coveragePending {
+			if run.citationFallback != nil || run.quoteFallback != nil || run.coveragePending {
 				// The task already produced a complete answer. An optional citation
 				// rewrite must not turn that answer into a budget failure.
 				finish(Event{Kind: EventAgentEnd, EndReason: endReasonForStop(stop), StopReason: stop, Usage: a.usage})
@@ -937,7 +1125,7 @@ func (a *Agent) runMessage(ctx context.Context, first llm.Message, out chan<- Ev
 		}
 
 		if limit := int(a.effectiveTurnLimit()); limit >= 0 && turn > limit {
-			if coveragePending {
+			if run.coveragePending {
 				finish(Event{Kind: EventAgentEnd, EndReason: endReasonForStop(stop), StopReason: stop, Usage: a.usage})
 				return
 			}
@@ -952,24 +1140,37 @@ func (a *Agent) runMessage(ctx context.Context, first llm.Message, out chan<- Ev
 		// continues. It lands before steering so that when both arrive at the
 		// same boundary, the human's words are the fresher ones.
 		if notice, ok := a.softCheckpoint(turn); ok {
-			a.messages = append(a.messages, llm.UserText(notice))
-			a.emit(ctx, out, Event{Kind: EventSteer, Text: notice})
+			a.notify(ctx, out, notice)
 		}
 
+		announced := false
+	computerBoundary:
+		requestParent := modelCtx
+		var edits []llm.Message
+		var finishComputer func(bool) bool
+		if live, ok := tools.ActiveComputer(ctx).(tools.LiveComputer); ok {
+			requestParent, edits, finishComputer = live.StartComputerTurn(modelCtx)
+		}
 		// Steering lands here: after the previous turn's tool results, before the
 		// next model call. Any earlier and it would come between a tool_use and its
 		// tool_result, which the API rejects.
-		for _, m := range a.takePending() {
+		for _, m := range append(a.takePending(), edits...) {
 			// Fresh human steering starts a new evidence scope. Old reads stay
 			// citable but cannot force citations into an unrelated follow-up.
-			citationReads = nil
-			citationFallback = nil
-			quoteFallback = nil
-			coveragePending = false
-			coverageAnswer = nil
-			lastQuoteCheck, lastQuoteRepair = nil, nil
-			evidence = newEvidenceLedger(a)
+			run.citationReads = nil
+			run.citationMaterial = citationMaterial{}
+			run.citationAsked = append(run.citationAsked, m.Text())
+			run.citationFallback = nil
+			run.quoteFallback = nil
+			run.coveragePending = false
+			run.coverageAnswer = nil
+			run.standing = nil
+			run.todoStood = todoStanding{}
+			run.lastQuoteCheck, run.lastQuoteRepair = nil, nil
+			run.evidence = newEvidenceLedger(a)
+			inputContext.accept(ctx, &m, len(a.messages))
 			a.messages = append(a.messages, m)
+			bgWait.heard(m)
 			e := Event{Kind: EventSteer, Text: m.Text(), Message: m}
 			if m.InboxID != "" {
 				e.SteerAck = make(chan error, 1)
@@ -983,11 +1184,12 @@ func (a *Agent) runMessage(ctx context.Context, first llm.Message, out chan<- Ev
 			}
 		}
 
+	prepareRequest:
+		a.refreshRunMCP(ctx)
 		// A Skill read or invoked since the last request declares its bound tools
 		// on this one (skillview.go). Before context editing and the turn-start
 		// event, so both see the fixed cost this request actually carries.
 		a.refreshSkillToolView()
-		a.refreshRuntimePrompt()
 
 		// Context editing runs here: after steering has landed, immediately before the
 		// request is built, on the history exactly as it will be sent. a.messages is
@@ -1004,14 +1206,17 @@ func (a *Agent) runMessage(ctx context.Context, first llm.Message, out chan<- Ev
 		// LastInput will report on.
 		a.clearedTokens = budgetStats.FreedTokens + edit.ClearedTokens + edit.ClearedArgTokens
 
-		turnStart := Event{Kind: EventTurnStart, Turn: turn}
-		if budgetStats.Batches > 0 && !a.toolOutputBudget.Disabled {
-			turnStart.ToolOutputBudget = &budgetStats
+		if !announced {
+			turnStart := Event{Kind: EventTurnStart, Turn: turn}
+			if budgetStats.Batches > 0 && !a.toolOutputBudget.Disabled {
+				turnStart.ToolOutputBudget = &budgetStats
+			}
+			if edit.Cleared() {
+				turnStart.ContextEdit = &edit
+			}
+			a.emit(ctx, out, turnStart)
+			announced = true
 		}
-		if edit.Cleared() {
-			turnStart.ContextEdit = &edit
-		}
-		a.emit(ctx, out, turnStart)
 
 		// Recorded before the call so promptTokens knows which messages the count it
 		// is about to receive covers.
@@ -1021,15 +1226,28 @@ func (a *Agent) runMessage(ctx context.Context, first llm.Message, out chan<- Ev
 		// pixels to a model that sees them and description text to one that does
 		// not. A view is built rather than mutating a.messages so the transcript
 		// keeps the reference form.
+		prompt = speakerView(inputContext.apply(prompt))
+		prompt = a.requestImages(ctx, out, prompt)
+		// Last, so that every stage before it sees the view message for message
+		// with the history: the state notes are the one thing in a request that
+		// is not in the conversation (runtime_prompt.go).
+		prompt = a.withStateNotes(prompt)
 		sentHistoryEstimate := llm.EstimateTokensFor(a.client, prompt)
-		prompt = a.resolveImages(prompt)
 
-		repairingCitation := citationFallback != nil
-		repairingQuote := quoteFallback != nil
+		repairingCitation := run.citationFallback != nil
+		repairingQuote := run.quoteFallback != nil
 		repairingFinal := repairingCitation || repairingQuote
 		var quoteRepair *EvidenceQuoteRepairStatus
 		var citationRepair *CitationRepairStatus
-		schemas := a.schemas
+		computer := tools.ActiveComputer(ctx)
+		liveDesktop := false
+		var controlFailure error
+		if driver, ok := computer.(tools.ComputerController); ok {
+			state := driver.ComputerState()
+			liveDesktop = state.Realtime
+			controlFailure = computerControlFailure(state)
+		}
+		schemas := computerSchemas(a.schemas, computer != nil)
 		if repairingFinal {
 			schemas = nil
 		}
@@ -1038,7 +1256,7 @@ func (a *Agent) runMessage(ctx context.Context, first llm.Message, out chan<- Ev
 			sentFixedCost -= a.toolSchemaTokens
 		}
 		sentPromptEstimate := sentHistoryEstimate + sentFixedCost
-		callCtx := ctx
+		callCtx := requestParent
 		cancelReview := func() {}
 		var reviewStatus *AnswerReviewStatus
 		var reviewStarted time.Time
@@ -1051,19 +1269,19 @@ func (a *Agent) runMessage(ctx context.Context, first llm.Message, out chan<- Ev
 			}
 			reviewStatus = &AnswerReviewStatus{Kind: kind, State: "running", Turn: turn, StartedAt: reviewStarted.UnixMilli()}
 			a.emit(ctx, out, Event{Kind: EventAnswerReview, AnswerReview: reviewStatus.Clone()})
-			callCtx, cancelReview = context.WithTimeout(ctx, a.answerReviewTimeout)
+			callCtx, cancelReview = context.WithTimeout(requestParent, a.answerReviewTimeout)
 		}
 		// The optional checkpoint has now reached a real request. If it asks
 		// for further tools, their subsequent work obeys the normal budgets.
-		coveragePending = false
-		a.refreshRuntimePrompt()
-		sentFixedCost = a.fixedCostTokens
-		if repairingFinal {
-			sentFixedCost -= a.toolSchemaTokens
-		}
-		sentPromptEstimate = sentHistoryEstimate + sentFixedCost
-		a.measuredThrough = len(a.messages)
-		resp, err := a.client.Stream(callCtx, a.modelSystemPrompt(), prompt, schemas, func(d llm.Delta) {
+		run.coveragePending = false
+		system := a.modelSystemPrompt()
+		// A question asked beside the run is answered from this same request
+		// (aside.go).
+		a.noteSent(system, prompt, schemas)
+		// Watched as it streams (backgroundturn.go, llm/guard.go).
+		guard := bgWait.guard(repairingFinal)
+		callCtx = llm.WithStreamGuard(callCtx, guard)
+		resp, err := a.streamTurn(callCtx, system, prompt, schemas, func(d llm.Delta) {
 			// Only proposed prose/tool calls stay buffered until review. Actual
 			// reasoning is visible while it arrives and retained on any fallback.
 			if repairingFinal {
@@ -1073,7 +1291,7 @@ func (a *Agent) runMessage(ctx context.Context, first llm.Message, out chan<- Ev
 				}
 				return
 			}
-			if coverageAnswer != nil && d.Kind == llm.DeltaText {
+			if run.coverageAnswer != nil && d.Kind == llm.DeltaText {
 				return
 			}
 			switch d.Kind {
@@ -1115,34 +1333,42 @@ func (a *Agent) runMessage(ctx context.Context, first llm.Message, out chan<- Ev
 			// the next turn's turn_start carries the larger figure in both front ends.
 			if !repairingFinal && llm.IsContextOverflow(err) {
 				if retryPrompt, ok := a.forceClear(); ok {
-					a.refreshRuntimePrompt()
 					sentFixedCost = a.fixedCostTokens
-					sentPromptEstimate = llm.EstimateTokensFor(a.client, retryPrompt) + sentFixedCost
-					prompt = a.resolveImages(retryPrompt)
+					prompt = a.withStateNotes(a.requestImages(ctx, out, speakerView(inputContext.apply(retryPrompt))))
+					sentPromptEstimate = llm.EstimateTokensFor(a.client, prompt) + sentFixedCost
 					a.measuredThrough = len(a.messages)
 					// nil observer: the first attempt streamed nothing (an overflow is
 					// rejected before generation), but a consumer that had already been
 					// handed fragments must not receive a second copy of them.
-					resp, err = a.client.Stream(ctx, a.modelSystemPrompt(), prompt, a.schemas, nil)
+					resp, err = a.streamTurn(llm.WithStreamGuard(requestParent, guard), a.modelSystemPrompt(), prompt, schemas, nil)
 				}
 			}
+		}
+		// Even a provider ignoring cancellation cannot commit stale text or
+		// actions. Reuse the open turn, retaining exactly one turn-start event.
+		if finishComputer != nil && !finishComputer(err == nil && len(resp.Message.ToolCalls()) == 0 && resp.StopReason == llm.StopEndTurn) {
+			if ctx.Err() != nil {
+				finish(Event{Kind: EventAgentEnd, EndReason: EndAborted, StopReason: llm.StopAborted, Usage: a.usage})
+				return
+			}
+			goto computerBoundary
 		}
 		// Record the bounded prompt that this successful request actually used,
 		// including the retry prompt after context overflow. Host-only full pages
 		// and failed requests never count as delivered evidence.
 		if err == nil && resp.StopReason != llm.StopAborted {
-			evidence.ObservePrompt(prompt)
+			run.evidence.ObservePrompt(prompt)
 		}
-		if err == nil && coverageAnswer != nil && len(resp.Message.ToolCalls()) == 0 &&
+		if err == nil && run.coverageAnswer != nil && len(resp.Message.ToolCalls()) == 0 &&
 			(resp.StopReason == llm.StopEndTurn || resp.StopReason == llm.StopMaxTokens) {
 			if resp.StopReason == llm.StopMaxTokens {
-				resp.Message = *coverageAnswer
-				evidence.RejectCheckpointAnswer("checkpoint_output_incomplete")
-			} else if !evidenceCheckpointFormatMatches(coverageAnswer.Text(), resp.Message.Text()) {
-				resp.Message = *coverageAnswer
-				evidence.RejectCheckpointAnswer("checkpoint_structured_format_changed")
+				resp.Message = *run.coverageAnswer
+				run.evidence.RejectCheckpointAnswer("checkpoint_output_incomplete")
+			} else if !evidenceCheckpointFormatMatches(run.coverageAnswer.Text(), resp.Message.Text()) {
+				resp.Message = *run.coverageAnswer
+				run.evidence.RejectCheckpointAnswer("checkpoint_structured_format_changed")
 			}
-			coverageAnswer = nil
+			run.coverageAnswer = nil
 		}
 		if repairingQuote {
 			quoteRepair = &EvidenceQuoteRepairStatus{Attempted: true}
@@ -1153,11 +1379,11 @@ func (a *Agent) runMessage(ctx context.Context, first llm.Message, out chan<- Ev
 				len(resp.Message.ToolCalls()) != 0 || strings.TrimSpace(resp.Message.Text()) == "" {
 				failure = "rewrite_failed"
 			} else {
-				failure = EvidenceQuoteRewriteFailure(quoteFallback.Text(), resp.Message.Text(), evidence)
+				failure = EvidenceQuoteRewriteFailure(run.quoteFallback.Text(), resp.Message.Text(), run.evidence)
 			}
 			if failure != "" {
 				quoteRepair.Reason = failure
-				resp.Message = *quoteFallback
+				resp.Message = *run.quoteFallback
 				resp.StopReason = llm.StopEndTurn
 				if ctx.Err() != nil {
 					resp.StopReason = llm.StopAborted
@@ -1166,18 +1392,18 @@ func (a *Agent) runMessage(ctx context.Context, first llm.Message, out chan<- Ev
 			} else {
 				quoteRepair.Accepted = true
 			}
-			lastQuoteRepair = quoteRepair
-			quoteFallback = nil
+			run.lastQuoteRepair = quoteRepair
+			run.quoteFallback = nil
 		}
 		if repairingCitation {
 			citationRepair = &CitationRepairStatus{Attempted: true}
-			structuredFailure := structuredCitationRewriteFailure(citationFallback.Text(), resp.Message.Text(), a.sources)
+			structuredFailure := structuredCitationRewriteFailure(run.citationFallback.Text(), resp.Message.Text(), a.sources)
 			// Tool declarations being absent is not an execution boundary by
 			// itself. Reject every tool request before persistence and dispatch,
 			// including a provider that ignores the text-only correction request.
 			if ctx.Err() != nil {
 				citationRepair.Reason = "cancelled"
-				resp.Message = *citationFallback
+				resp.Message = *run.citationFallback
 				resp.StopReason = llm.StopAborted
 				resp.ProtocolIssue = nil
 				err = nil
@@ -1187,20 +1413,20 @@ func (a *Agent) runMessage(ctx context.Context, first llm.Message, out chan<- Ev
 				citationRewriteAcknowledgement(resp.Message.Text()) ||
 				structuredFailure == "" && (len(ValidateCitations(resp.Message.Text(), a.sources)) > 0 || len(FindPageMarkers(resp.Message.Text())) > 0) {
 				citationRepair.Reason = "rewrite_failed"
-				resp.Message = *citationFallback
+				resp.Message = *run.citationFallback
 				resp.StopReason = llm.StopEndTurn
 				resp.ProtocolIssue = nil
 				err = nil
 			} else if structuredFailure != "" {
 				citationRepair.Reason = structuredFailure
-				resp.Message = *citationFallback
+				resp.Message = *run.citationFallback
 				resp.StopReason = llm.StopEndTurn
 				resp.ProtocolIssue = nil
 				err = nil
 			} else {
 				citationRepair.Accepted = true
 			}
-			citationFallback = nil
+			run.citationFallback = nil
 		}
 		if reviewStatus != nil {
 			status := reviewStatus.Clone()
@@ -1232,6 +1458,27 @@ func (a *Agent) runMessage(ctx context.Context, first llm.Message, out chan<- Ev
 			a.emit(ctx, out, Event{Kind: EventAnswerReview, AnswerReview: status})
 		}
 		if err != nil {
+			// A stream that broke after the reply had started is the exception to
+			// what follows: nothing of that reply was committed, so it becomes a
+			// cut-off and the model is asked again (cutoff.go). The rewrites above
+			// have already replaced their own failures with the answer they held.
+			resp, interruption, err = interruptedReply(resp, err)
+		}
+		if err != nil && computer == nil && recovery != nil && llm.IsExhaustedRateLimit(err) {
+			// Rebuild only this rejected model request. Previous tool results,
+			// the turn's timeline entry, and pending steering keep their places.
+			retry, recoveryErr := a.recoverModelRequest(modelCtx, turn, recovery)
+			if ctx.Err() != nil {
+				finish(Event{Kind: EventAgentEnd, EndReason: EndAborted, StopReason: llm.StopAborted, Usage: a.usage})
+				return
+			}
+			if recoveryErr != nil {
+				err = recoveryErr
+			} else if retry {
+				goto prepareRequest
+			}
+		}
+		if err != nil {
 			// A transport failure is the one thing the loop cannot hand back to
 			// the model, so it ends the run.
 			//
@@ -1248,6 +1495,9 @@ func (a *Agent) runMessage(ctx context.Context, first llm.Message, out chan<- Ev
 			if errors.As(err, &protocolIssue) {
 				reason = EndToolProtocol
 			}
+			if errors.Is(err, errComputerDecision) {
+				reason = EndComputerDecision
+			}
 			finish(Event{
 				Kind: EventAgentEnd, EndReason: reason,
 				StopReason: llm.StopError, Usage: a.usage, Err: err,
@@ -1255,7 +1505,73 @@ func (a *Agent) runMessage(ctx context.Context, first llm.Message, out chan<- Ev
 			return
 		}
 
+		if _, cut := cutoffs[resp.StopReason]; cut {
+			// Recorded without its effects, before anything else reads it: no
+			// citation reservation, no tool review, nothing persisted that acts.
+			resp.Message = keepReasoning(resp.Message)
+		}
+		if resp.Cut != nil {
+			// Cut by the guard: the record says so, and a reply cut before
+			// the provider reported its usage is counted as estimated.
+			resp.Message.Cut = resp.Cut.Kind
+			resp.Usage = cutUsage(resp, sentPromptEstimate)
+		}
+		// Nothing to add is an answer too. The model had answered, a reminder
+		// sent the loop round again, and it came back with nothing: no tool call
+		// since, nothing new from the user. The answer it gave stands, and is
+		// restored as this turn's reply the way a rewrite that fails restores
+		// its fallback above, so the run ends on the answer for everyone who
+		// reads its last reply, instead of ending as an empty one.
+		//
+		// After the task-list reminder the answer stands whatever comes back:
+		// alone when nothing has changed since, a line saying so included, and
+		// followed by what the model did in addition when something has
+		// (todoStanding). Settled first, on the reply as the model gave it.
+		settled := false
+		if resp.ProtocolIssue == nil && resp.StopReason == llm.StopEndTurn && len(resp.Message.ToolCalls()) == 0 {
+			if whole, ok := run.todoStood.settle(a.messages, resp.Message); ok {
+				resp.Message, settled = whole, true
+			}
+		}
+		if !settled && run.standing != nil && resp.ProtocolIssue == nil && resp.StopReason == llm.StopEndTurn && emptyReply(resp.Message) {
+			resp.Message = *run.standing
+		}
+		// A near miss of the anchor format that names a label this session
+		// produced becomes the anchor before anything reads the reply as
+		// recorded: the checks below, the transcript, every page
+		// (citecheck_restated.go).
+		if a.sources != nil && resp.ProtocolIssue == nil {
+			resp.Message = normalizeMessageCitations(resp.Message, a.sources)
+		}
+		// A prose answer that restates material its run read and cites none of
+		// it is said so on the message itself, before it is recorded, so the
+		// note persists with the answer, with how many places restate it. It
+		// is a note, not a retry: see the citation check below.
+		if !liveDesktop && !repairingFinal && a.sources != nil && resp.ProtocolIssue == nil &&
+			resp.StopReason == llm.StopEndTurn && len(resp.Message.ToolCalls()) == 0 {
+			if text := resp.Message.Text(); answerLacksCitations(text, run.citationReads, a.sources) {
+				if places := citationRestatedPlaces(text, run.citationMaterial, run.citationAsked); places > 0 {
+					noted := time.Now().UnixMilli()
+					resp.Message.AnswerReview = &AnswerReviewStatus{
+						Kind: "citation", State: AnswerReviewMissing, Places: places, Turn: turn, StartedAt: noted, FinishedAt: noted,
+					}
+				}
+			}
+		}
+		// The call's own latency and usage ride on the message it produced, so
+		// they reach the transcript and every interface with it.
+		// A dedicated vision call has its own model and private prompt. Do
+		// not attribute it to the parent or fingerprint the wrong history.
+		if computer == nil || resp.Message.Call == nil {
+			resp.Message.Call = llm.NewCallStats(a.client.Model(), resp.Timing, resp.Usage)
+			a.stampPrefix(resp.Message.Call, schemas, prompt)
+		}
+		executionCalls := resp.Message.ToolCalls()
+		if computer != nil {
+			resp.Message = safeComputerMessage(resp.Message)
+		}
 		a.messages = append(a.messages, resp.Message)
+		bgWait.replied(resp.Message)
 		if a.sources != nil {
 			a.sources.reserveCitations(resp.Message.Text())
 		}
@@ -1278,13 +1594,13 @@ func (a *Agent) runMessage(ctx context.Context, first llm.Message, out chan<- Ev
 		}
 
 		if resp.StopReason == llm.StopEndTurn && len(resp.Message.ToolCalls()) == 0 {
-			check := CheckEvidenceQuotes(resp.Message.Text(), evidence)
-			lastQuoteCheck = nil
+			check := CheckEvidenceQuotes(resp.Message.Text(), run.evidence)
+			run.lastQuoteCheck = nil
 			if check.OptedIn {
-				lastQuoteCheck = &check
+				run.lastQuoteCheck = &check
 				event.QuoteCheck = &check
 			}
-			coverage := evidence.Snapshot()
+			coverage := run.evidence.Snapshot()
 			event.EvidenceCoverage = &coverage
 		}
 
@@ -1298,11 +1614,59 @@ func (a *Agent) runMessage(ctx context.Context, first llm.Message, out chan<- Ev
 		}
 
 		a.emit(ctx, out, event)
+		// For the run's guard: the reply is on the stream (panicguard.go).
+		streamed = len(a.messages)
 		stop = resp.StopReason
 
 		if stop == llm.StopAborted {
 			break
 		}
+		if kind, cut := cutoffs[stop]; cut {
+			cutoffsInARow++
+			// Only an interruption has an error behind it; the provider's own
+			// verdicts must not inherit one from an earlier reply in the streak.
+			var cause error
+			if stop == llm.StopInterrupted {
+				cause = interruption
+			}
+			if cutoffsInARow > maxCutoffRetries {
+				finish(Event{Kind: EventAgentEnd, EndReason: kind.end, StopReason: stop, Usage: a.usage,
+					Err: cutoffError(cutoffsInARow, kind, cause)})
+				return
+			}
+			notice := kind.notice
+			if stop == llm.StopRepetition && resp.Cut != nil {
+				notice = hostRepetitionNotice
+			}
+			a.notify(ctx, out, notice)
+			var wait time.Duration
+			if kind.backoff {
+				wait = cutoffBackoff(cutoffsInARow)
+			}
+			// Said before the wait, not after it: the half reply has just vanished
+			// from the screen, and this is what explains the pause that follows.
+			retry := llm.RetryInfo{Kind: kind.retry, Attempt: cutoffsInARow, Max: maxCutoffRetries, Delay: wait, Reason: kind.why}
+			if cause != nil {
+				retry.Reason = cause.Error()
+			}
+			a.emit(ctx, out, Event{Kind: EventRetry, Retry: &retry})
+			if kind.backoff {
+				by, err := llm.Wait(ctx, wait)
+				if err != nil {
+					stop = llm.StopAborted
+					break
+				}
+				if by != "" {
+					// Cut short at someone's request (llm.RetryNow): the same
+					// retry, now, and said so before it is made.
+					skipped := retry
+					skipped.Delay, skipped.SkippedBy = 0, by
+					a.emit(ctx, out, Event{Kind: EventRetry, Retry: &skipped})
+				}
+			}
+			continue
+		}
+		cutoffsInARow = 0
 		if issue := resp.ProtocolIssue; issue != nil {
 			// The client guarantees an issue response contains no executable
 			// calls. One correction per run, under the existing turn budgets.
@@ -1310,8 +1674,7 @@ func (a *Agent) runMessage(ctx context.Context, first llm.Message, out chan<- Ev
 				(stop == llm.StopEndTurn || stop == llm.StopToolUse) {
 				protocolRetried = true
 				notice := issue.Error()
-				a.messages = append(a.messages, llm.UserText(notice))
-				a.emit(ctx, out, Event{Kind: EventSteer, Text: notice})
+				a.notify(ctx, out, notice)
 				continue
 			}
 			finish(Event{Kind: EventAgentEnd, EndReason: EndToolProtocol,
@@ -1319,14 +1682,26 @@ func (a *Agent) runMessage(ctx context.Context, first llm.Message, out chan<- Ev
 			return
 		}
 
-		calls := resp.Message.ToolCalls()
+		calls := executionCalls
 		if len(calls) == 0 {
+			// The local stop report was delivered. It does not establish
+			// successful completion of the user's desktop goal.
+			if controlFailure != nil && stop == llm.StopEndTurn {
+				finish(Event{Kind: EventAgentEnd, EndReason: EndComputerControl, StopReason: stop, Usage: a.usage, Err: controlFailure})
+				return
+			}
 			// The model is finished — unless the user queued something while it
 			// was finishing. Breaking with a message still in the queue would
 			// swallow it, and it is exactly the message someone typed because they
 			// saw where the answer was heading.
 			if a.hasPending() {
 				continue
+			}
+			// A reply the guard ended (backgroundturn.go) is the run's answer:
+			// none of the reminders below sends it round again, which would
+			// hand the model back the turn it was told to end.
+			if resp.Cut != nil && stop == llm.StopEndTurn {
+				break
 			}
 			if stop == llm.StopMaxTokens && continuation.limit > 0 && !repairingFinal {
 				if again, terminal := a.continueOutput(ctx, turn, &continuation, out); again {
@@ -1337,90 +1712,46 @@ func (a *Agent) runMessage(ctx context.Context, first llm.Message, out chan<- Ev
 				}
 				break
 			}
-			if stop == llm.StopEndTurn && a.hasTurnCapacity(turn+1) {
-				if notice, ok := a.officeFinish.notice(); ok {
-					a.messages = append(a.messages, llm.UserText(notice))
-					a.emit(ctx, out, Event{Kind: EventSteer, Text: notice})
+			// An empty reply is not an answer: ask once, then end the run under
+			// its own reason instead of reporting it completed (emptyreply.go).
+			// Before the reminders below, which all assume there is an answer to
+			// improve on.
+			if stop == llm.StopEndTurn && emptyReply(resp.Message) {
+				if !emptyReminded && a.hasTurnCapacity(turn+1) {
+					emptyReminded = true
+					a.notify(ctx, out, emptyReplyNotice)
 					continue
 				}
+				err := errEmptyReplyAgain
+				if !emptyReminded {
+					err = errEmptyReplyLast
+				}
+				finish(Event{Kind: EventAgentEnd, EndReason: EndEmptyReply, StopReason: stop, Usage: a.usage, Err: err})
+				return
 			}
-			// Last call for the task list. The model has just decided it is
-			// finished; if its own list says otherwise, this is the only moment
-			// anyone can still ask it which of the remaining items are done,
-			// dropped or stuck. Once per run — see todofinish.go.
-			if notice, ok := a.todoFinishNotice(); ok {
-				a.todoReminded = true
-				a.messages = append(a.messages, llm.UserText(notice))
-				a.emit(ctx, out, Event{Kind: EventSteer, Text: notice})
+			// This is an answer. If a reminder below sends the loop round again
+			// and the model has nothing to add, it is the one that stands.
+			if stop == llm.StopEndTurn {
+				answer := resp.Message
+				run.standing = &answer
+			}
+			// Before the run ends on this answer, the checks at the finish
+			// (finishchecks.go) may send the loop round once more: one per
+			// attempt to finish, in their fixed order.
+			attempt := finishAttempt{ctx: ctx, out: out, first: first, turn: turn, stop: stop,
+				answer: resp.Message, repairing: repairingFinal, run: run}
+			// A desktop finish closes the one-use decision context.
+			// General document/citation checks cannot reopen that scope.
+			step := finishPass
+			if !liveDesktop {
+				step = a.runFinishChecks(&attempt)
+			}
+			if step == finishAgain {
 				continue
 			}
-			// A partial page is not a body-wide proof. This checkpoint is about
-			// observed delivery, not a natural-language verdict: the model may
-			// read a necessary next page or retain a suitably limited conclusion.
-			if stop == llm.StopEndTurn && !repairingFinal && a.hasTurnCapacity(turn+1) &&
-				(parseCitationJSONObject(resp.Message.Text()) != nil || citationReviewableProse(resp.Message.Text())) {
-				if reason, _ := a.checkBudgets(); reason == "" {
-					if notice, ok := evidence.CoverageNotice(); ok {
-						coveragePending = true
-						if parseCitationJSONObject(resp.Message.Text()) != nil {
-							complete := resp.Message
-							coverageAnswer = &complete
-						}
-						a.messages = append(a.messages, llm.UserText(notice))
-						a.emit(ctx, out, Event{Kind: EventSteer, Text: notice})
-						continue
-					}
-				}
-			}
-			// Only the declared JSON evidence[].quote contract opts into a
-			// literal check. One text-only repair may change quotations, while
-			// every other value remains protected by the rewrite validator.
-			if !quoteRetried && !repairingFinal && stop == llm.StopEndTurn && a.hasTurnCapacity(turn+1) {
-				check := CheckEvidenceQuotes(resp.Message.Text(), evidence)
-				if notice := EvidenceQuoteRepairNotice(check); notice != "" {
-					quoteRetried = true
-					fallback := resp.Message
-					quoteFallback = &fallback
-					a.messages = append(a.messages, llm.UserText(notice))
-					a.emit(ctx, out, Event{Kind: EventSteer, Text: notice})
-					continue
-				}
-			}
-			// Invalid anchors, bare page markers and wholly missing attribution
-			// share one bounded, text-only rewrite. A label's existence is not a
-			// judgment that it supports the claim: that remains the model's review.
-			if a.sources != nil && !a.citeRetried && stop == llm.StopEndTurn && a.hasTurnCapacity(turn+1) {
-				text := resp.Message.Text()
-				invalid := ValidateCitations(text, a.sources)
-				markers := FindPageMarkers(text)
-				missing := missingCitationNotice(text, citationReads, a.sources)
-				if len(invalid) > 0 || len(markers) > 0 || missing != "" {
-					a.citeRetried = true
-					fallback := resp.Message
-					citationFallback = &fallback
-					var parts []string
-					if len(invalid) > 0 {
-						parts = append(parts, citeSteerNotice(invalid))
-					}
-					if len(markers) > 0 {
-						parts = append(parts, pageMarkerSteerNotice(markers))
-					}
-					if missing != "" {
-						parts = append(parts, missing)
-					}
-					notice := strings.Join(parts, " ") + structuredCitationNotice(text, citationReads) + citationRewriteOnlyNotice
-					a.messages = append(a.messages, llm.UserText(notice))
-					a.emit(ctx, out, Event{Kind: EventSteer, Text: notice})
-					continue
-				}
-			}
-			if a.sources != nil && !mcpReportReviewed && !repairingFinal {
-				if notice := repeatedMCPReads.reviewNotice(resp.Message.Text()); notice != "" {
-					mcpReportReviewed = true
-					a.messages = append(a.messages, llm.UserText(notice))
-					a.emit(ctx, out, Event{Kind: EventSteer, Text: notice})
-					continue
-				}
+			if step == finishAbort {
+				stop = llm.StopAborted
+				break
 			}
 			if !a.finishIfNoPending() {
 				continue
@@ -1428,7 +1759,14 @@ func (a *Agent) runMessage(ctx context.Context, first llm.Message, out chan<- Ev
 			break
 		}
 
-		evidence.Register(calls)
+		run.evidence.Register(calls)
+		// The work goes on, so whatever was said before it is no longer the
+		// last word: going quiet after this is an empty reply like any other.
+		// The answer the task-list reminder found keeps its own record of
+		// that (todoStanding): it stays, and the reply after the work is added
+		// to it.
+		run.standing = nil
+		run.todoStood.work(calls)
 
 		// Every tool_result for one assistant message must ride in a single user
 		// message, in the same order as the tool_use blocks. Pre-allocating and
@@ -1447,10 +1785,20 @@ func (a *Agent) runMessage(ctx context.Context, first llm.Message, out chan<- Ev
 		// on Usage), and adding to them from a batch goroutine would be a race that
 		// -race would catch and a reader would not.
 		delegated := make([]llm.Usage, len(calls))
+		// The host is told before any of the batch is reviewed or run, on this
+		// goroutine, so that what it writes down is on disk before a tool starts.
+		if a.toolsStarting != nil {
+			ids := make([]string, len(calls))
+			for i, c := range calls {
+				ids[i] = c.ID
+			}
+			a.toolsStarting(ids)
+		}
 		// One approval budget for the whole batch, not per segment: it exists to
 		// bound how long one assistant message can leave a run waiting on a person,
 		// and that question does not reset because the batch changed shape.
 		started := time.Now()
+		a.refreshRunMCP(ctx)
 		for _, seg := range a.segments(calls) {
 			if !seg.parallel {
 				// Review and execution interleave on purpose. It is the better
@@ -1464,6 +1812,11 @@ func (a *Agent) runMessage(ctx context.Context, first llm.Message, out chan<- Ev
 				// would trade a wait for a wrong answer.
 				for i := seg.from; i < seg.to; i++ {
 					results[i] = a.runToolCall(ctx, i, a.review(ctx, calls[i], turn, stop), &delegated[i], out)
+					// A sequential configuration tool may have just saved a
+					// change. Review the next call against the new policy.
+					if i+1 < len(calls) {
+						a.refreshRunMCP(ctx)
+					}
 				}
 				continue
 			}
@@ -1519,7 +1872,11 @@ func (a *Agent) runMessage(ctx context.Context, first llm.Message, out chan<- Ev
 		// Original results below remain unchanged for persistence and UI ranges.
 		a.cacheToolBatch(ctx, calls, results, len(a.messages), a.promptTokens())
 		a.messages = append(a.messages, llm.Message{Role: llm.RoleUser, Content: results})
-		citationReads = append(citationReads, a.citationReadLabels(calls, a.citationResultViews(results, len(a.messages)-1))...)
+		bgWait.started(results)
+		views := a.citationResultViews(results, len(a.messages)-1)
+		read := a.citationReadLabels(calls, views)
+		run.citationReads = append(run.citationReads, read...)
+		run.citationMaterial.add(views, read, a.sources)
 		// The turn is now complete on disk terms: the assistant message and its
 		// results can persist together, never one without the other.
 		a.emit(ctx, out, Event{Kind: EventToolResults, Message: a.messages[len(a.messages)-1]})
@@ -1540,17 +1897,27 @@ func (a *Agent) runMessage(ctx context.Context, first llm.Message, out chan<- Ev
 			break
 		}
 
-		// Check for stagnation after tool results
-		if a.stagnationThreshold > 0 && len(results) > 0 {
-			// Compute hash of this turn's calls and their results
-			resultHash := a.hashToolResults(calls, results)
-			stagnationHistory = append(stagnationHistory, resultHash)
+		// What this batch changed and whether anything was run after it, for the
+		// completion audit at the finish (verifyfinish.go).
+		if a.verifyFinish {
+			run.verify.observe(calls, results)
+		}
+		if a.finishReview != nil {
+			run.reviewed.observe(calls, results)
+		}
 
-			// Check if we're stagnating
-			if stagnant, reason := a.detectStagnation(stagnationHistory); stagnant {
+		// The same round again and again, calls, arguments and results all
+		// identical: tell the model it is repeating itself, and end the run if it
+		// goes on (stagnation.go). The notice is delivered below, after the
+		// abort check, so that an aborted run is not handed one.
+		var repeated string
+		if a.stagnationThreshold > 0 && len(results) > 0 {
+			var stagnant string
+			repeated, stagnant = repeating.observe(a.stagnationThreshold, a.hashToolResults(calls, results))
+			if stagnant != "" {
 				finish(Event{
 					Kind: EventAgentEnd, EndReason: EndStagnation, Usage: a.usage,
-					Err: fmt.Errorf("stagnation detected: %s", reason),
+					Err: fmt.Errorf("stagnation detected: %s", stagnant),
 				})
 				return
 			}
@@ -1560,9 +1927,24 @@ func (a *Agent) runMessage(ctx context.Context, first llm.Message, out chan<- Ev
 			stop = llm.StopAborted
 			break
 		}
-		if notice := repeatedMCPReads.notice(a, calls, results); notice != "" {
-			a.messages = append(a.messages, llm.UserText(notice))
-			a.emit(ctx, out, Event{Kind: EventSteer, Text: notice})
+		// One tool failing call after call, whatever its arguments: tell the model
+		// to stop retrying it, and end the run if it does not (toolfailure.go).
+		notice, failed := failing.observe(a.toolFailureLimit, calls, results)
+		if failed != "" {
+			finish(Event{
+				Kind: EventAgentEnd, EndReason: EndStagnation, Usage: a.usage,
+				Err: fmt.Errorf("stopped retrying a failing tool: %s", failed),
+			})
+			return
+		}
+		if repeated != "" {
+			a.notify(ctx, out, repeated)
+		}
+		if notice != "" {
+			a.notify(ctx, out, notice)
+		}
+		if notice := run.repeatedMCPReads.notice(a, calls, results); notice != "" {
+			a.notify(ctx, out, notice)
 		}
 	}
 
@@ -1676,9 +2058,10 @@ func (a *Agent) runBatchParallel(
 // the calls still queued should be refused unreviewed.
 //
 // Reviewing one call at a time makes the waits additive, and each one can run to
-// the gate's own timeout. Eight unanswered calls at five minutes apiece outlast a
-// thirty-minute run, and then the run's own deadline kills everything: every
-// call comes back "aborted", the turn is lost, and nothing explains why.
+// the gate's own timeout. Left alone, a batch nobody answers waits its way to the
+// run's ceiling — eight calls at five minutes apiece outlasted the thirty-minute
+// run this was written for — and then the ceiling kills everything: every call
+// comes back "aborted", the turn is lost, and nothing explains why.
 //
 // Spending the budget instead refuses the remainder with a reason the model can
 // act on and leaves the run alive. The bound is the budget plus at most one gate
@@ -1713,6 +2096,11 @@ type reviewedCall struct {
 	isError bool
 	// A host recovery receipt is not another observation of the saved data.
 	recoverySuppressed bool
+	// missing marks a call to a tool this conversation does not have, and
+	// missingDetails is its receipt for the interfaces (tools.MissingTool).
+	// Nothing ran, so the call observed nothing and is no source to cite.
+	missing        bool
+	missingDetails tools.MissingToolDetails
 }
 
 // review decides whether and how a call will run, without emitting anything and
@@ -1745,7 +2133,14 @@ func (a *Agent) review(ctx context.Context, call llm.Block, turn int, stop llm.S
 	if ctx.Err() != nil {
 		return settle("Operation aborted")
 	}
+	scoped := tools.ActiveComputer(ctx) != nil
+	if scoped != (call.Name == tools.ComputerName) {
+		return settle("Tool is unavailable in this run. Computer access requires an explicit user selection and is isolated from other tools.")
+	}
 	if issue := llm.ToolInputJSONError(rv.args); issue != "" || call.InputInvalid {
+		if scoped {
+			return settle("Invalid computer arguments")
+		}
 		if issue == "" {
 			issue = "arguments were recorded as invalid JSON"
 		}
@@ -1756,7 +2151,12 @@ func (a *Agent) review(ctx context.Context, call llm.Block, turn int, stop llm.S
 
 	tool, ok := a.registry.Get(call.Name)
 	if !ok {
-		return settle(fmt.Sprintf("Tool %q not found", call.Name))
+		// Why this conversation has no such tool and what does the job here
+		// instead; a retired one says what replaced it (tools/missing_tool.go).
+		text, receipt := a.registry.MissingTool(call.Name)
+		rv = settle(text)
+		rv.missing, rv.missingDetails = true, receipt
+		return rv
 	}
 	rv.tool = tool
 
@@ -1764,14 +2164,21 @@ func (a *Agent) review(ctx context.Context, call llm.Block, turn int, stop llm.S
 	// whatever the human says, and asking someone to approve it wastes the one
 	// thing the gate is spending: their attention.
 	if err := tools.ValidateArgs(tool, rv.args); err != nil {
+		if scoped {
+			return settle("Invalid computer arguments; use the declared schema")
+		}
 		return settle(fmt.Sprintf("Tool %q was not executed: %s", call.Name, err))
 	}
 
 	// A gate that needs to tell the UI a call is awaiting approval does so through
 	// its own channel; the loop only consumes the verdict.
 	if a.gate != nil {
+		reviewArgs := rv.args
+		if scoped {
+			reviewArgs = computerSummary(reviewArgs)
+		}
 		d := a.gate.Review(ctx, GateRequest{
-			CallID: call.ID, ToolName: call.Name, Args: rv.args, Turn: turn,
+			CallID: call.ID, ToolName: call.Name, Args: reviewArgs, Turn: turn,
 		})
 		if !d.Allow {
 			reason := d.Reason
@@ -1819,12 +2226,38 @@ func delegatedUsage(details any) llm.Usage {
 	return llm.Usage{Input: d.InputTok, Output: d.OutTok}
 }
 
-func (a *Agent) runToolCall(ctx context.Context, batchIndex int, rv reviewedCall, delegated *llm.Usage, out chan<- Event) llm.Block {
+func (a *Agent) runToolCall(ctx context.Context, batchIndex int, rv reviewedCall, delegated *llm.Usage, out chan<- Event) (block llm.Block) {
+	// The call comes back with a result whatever happens around the tool: a
+	// panic in what the loop does with a tool's output must not leave a
+	// tool_use unanswered, and on a parallel batch this is a goroutine the
+	// run's own guard cannot reach (panicguard.go). The tool itself is
+	// guarded closer in, in execute.
+	var started time.Time
+	toolEnded := false
+	defer func() {
+		r := recover()
+		if r == nil {
+			return
+		}
+		reportPanic("the handling of tool "+rv.call.Name, r)
+		text := toolPanicText(rv.call.Name)
+		if !toolEnded {
+			a.emit(ctx, out, Event{Kind: EventToolEnd, ToolCallID: rv.call.ID, ToolName: rv.call.Name, ToolOutput: text, IsError: true})
+		}
+		block = llm.Block{Type: llm.BlockToolResult, ToolUseID: rv.call.ID, Text: text, IsError: true}
+		if !started.IsZero() {
+			block.DurationMS = time.Since(started).Milliseconds()
+		}
+	}()
+	publicArgs := rv.args
+	if tools.ActiveComputer(ctx) != nil {
+		publicArgs = computerSummary(rv.args)
+	}
 	a.emit(ctx, out, Event{
 		Kind: EventToolStart, ToolCallID: rv.call.ID,
-		ToolName: rv.call.Name, ToolArgs: string(rv.args),
+		ToolName: rv.call.Name, ToolArgs: string(publicArgs),
 	})
-	started := time.Now()
+	started = time.Now()
 
 	output, isError := rv.output, rv.isError
 	sourceOutput := output
@@ -1834,16 +2267,23 @@ func (a *Agent) runToolCall(ctx context.Context, batchIndex int, rv reviewedCall
 	var details any
 	var images []llm.Block
 	var resultID string
+	// emptyHint is the tool's own sentence for a result with nothing in it
+	// (tools.Result.Empty); see emptyResultNote below.
+	var emptyHint string
 
 	switch {
 	case rv.settled:
+		if rv.missing {
+			// The receipt the page words as a skipped step, not a failure.
+			details = rv.missingDetails
+		}
 	case ctx.Err() != nil:
 		// Reviewing the batch may have taken a while — a whole gate timeout, in the
 		// worst case. Work nobody is waiting for should not be started.
 		output, isError = "Operation aborted", true
 	default:
 		res, err := a.execute(ctx, rv, out)
-		a.officeFinish.note(res.OfficeCompletion)
+		a.finishToolResult(rv.call.Name, res)
 		sourceOutput = res.Text
 		if res.Payload != nil {
 			sourceOutput = res.Payload.Text
@@ -1854,6 +2294,7 @@ func (a *Agent) runToolCall(ctx context.Context, batchIndex int, rv reviewedCall
 		res = a.registry.PrepareResult(ctx, rv.call.Name, res, err)
 		resultID = res.ResultID
 		details = res.Details
+		emptyHint = res.Empty
 		for _, im := range res.Images {
 			if im.Type == llm.BlockImage && im.ImageRef != "" {
 				// Keep only reference metadata supplied by the trusted tool.
@@ -1884,7 +2325,9 @@ func (a *Agent) runToolCall(ctx context.Context, batchIndex int, rv reviewedCall
 	// to "did that run". Process state and account bookmark metadata are
 	// exempt; see SourceStore.Next.
 	var src *Source
-	if a.sources != nil && !rv.recoverySuppressed {
+	// A call to a tool the conversation does not have observed nothing: it is
+	// no source, and the page's 来源 list does not count it (12-04).
+	if a.sources != nil && !rv.recoverySuppressed && !rv.missing {
 		if sourceOutput == "" {
 			sourceOutput = output
 		}
@@ -1898,7 +2341,7 @@ func (a *Agent) runToolCall(ctx context.Context, batchIndex int, rv reviewedCall
 				sourceDetails = nil
 			}
 		}
-		src = a.sources.Next(rv.call.Name, sourceDetails, rv.call.ID, sourceOutput, rv.args)
+		src = a.sources.Next(rv.call.Name, sourceDetails, rv.call.ID, sourceOutput, publicArgs)
 		a.sources.bindResult(resultID, src)
 		a.noteResultCatalogSource(resultID, src)
 	}
@@ -1910,16 +2353,38 @@ func (a *Agent) runToolCall(ctx context.Context, batchIndex int, rv reviewedCall
 		blockText = fmt.Sprintf("[cite:%s | %s | %s]\n%s",
 			src.Label, rv.call.Name, citeSummary(details, src), output)
 	}
+	// A result with nothing in it is still an answer, and the model is given
+	// one: a sentence saying what the nothing was. It rides beside the text
+	// rather than in it (llm.Block.EmptyNote): nothing was read, so there is
+	// nothing here to cite, to count as evidence or to show as the tool's
+	// output, and the request sends the sentence where the text would have
+	// been (llm.ToolResultContent). A blank tool message is refused outright by
+	// some providers, which used to end the run on a read of an empty file.
+	var emptyNote string
+	if strings.TrimSpace(blockText) == "" {
+		emptyNote = emptyResultNote(rv.call.Name, emptyHint, isError, len(images) > 0)
+	}
+	// On trial: the instruction files of the directories this call reached,
+	// in the model's copy only, like the header (nested_instructions.go).
+	if !isError && !rv.settled {
+		if nested := a.nestedInstructionsFor(rv.call, rv.args); nested != "" {
+			// Something follows the result, so the sentence has to stand
+			// where the result would have: in the text, ahead of it.
+			blockText, emptyNote = emptyNote+blockText+nested, ""
+		}
+	}
 
 	a.emit(ctx, out, Event{
 		Kind: EventToolEnd, ToolCallID: rv.call.ID, ToolName: rv.call.Name,
 		ToolOutput: output, ToolDetails: details, IsError: isError, Source: src,
 	})
+	toolEnded = true
 	return llm.Block{
 		Type:      llm.BlockToolResult,
 		ToolUseID: rv.call.ID,
 		ResultID:  resultID,
 		Text:      blockText,
+		EmptyNote: emptyNote,
 		IsError:   isError,
 		Images:    images,
 		Details:   marshalDetails(details),
@@ -1928,6 +2393,24 @@ func (a *Agent) runToolCall(ctx context.Context, batchIndex int, rv reviewedCall
 		// card read it to say how long the call took.
 		DurationMS: time.Since(started).Milliseconds(),
 	}
+}
+
+// emptyResultNote is the sentence the model is given for a tool result that
+// has no text: the tool's own when it gave one (an empty file, a range of
+// blank lines), and otherwise what can be said without knowing the tool —
+// that it ran and had nothing to return, that it failed without saying why,
+// or that what it returned is a picture. Each names the tool, because several
+// results arrive together and a bare "no output" does not say whose.
+func emptyResultNote(tool, hint string, failed, pictures bool) string {
+	switch {
+	case strings.TrimSpace(hint) != "":
+		return hint
+	case failed:
+		return fmt.Sprintf("[%s failed and gave no reason.]", tool)
+	case pictures:
+		return fmt.Sprintf("[%s returned no text; what it shows follows as an image.]", tool)
+	}
+	return fmt.Sprintf("[%s returned no output.]", tool)
 }
 
 // execute runs the tool, forwarding output as it appears when the tool can
@@ -1941,7 +2424,17 @@ func (a *Agent) runToolCall(ctx context.Context, batchIndex int, rv reviewedCall
 // stopped reading — the right trade for output that is only ever a preview. The
 // settled output rides on tool_end, so a consumer that missed every fragment
 // still ends up correct.
-func (a *Agent) execute(ctx context.Context, rv reviewedCall, out chan<- Event) (tools.Result, error) {
+//
+// A panic in the tool is this call's failure and no more than that
+// (panicguard.go): it comes back as the error of a tool that failed, which the
+// loop already hands to the model.
+func (a *Agent) execute(ctx context.Context, rv reviewedCall, out chan<- Event) (res tools.Result, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			reportPanic("tool "+rv.call.Name, r)
+			res, err = tools.Result{}, errors.New(toolPanicText(rv.call.Name))
+		}
+	}()
 	// Stamp this call's provider-side id onto the observation metadata, so an
 	// MCP tool wrapper down the line can name which llm tool call it served.
 	// WithMetadata derives a fresh context per call — the shared run context is
@@ -2052,34 +2545,6 @@ func (a *Agent) hashToolResults(calls, results []llm.Block) string {
 		fmt.Fprintf(h, "%s|%s|%s|%v|", c.Name, c.Input, StripCiteHeader(r.Text), r.IsError)
 	}
 	return fmt.Sprintf("%x", h.Sum(nil))
-}
-
-// detectStagnation checks if the agent is stuck in a loop by looking at
-// recent tool result hashes. It returns true if the same result pattern
-// repeats threshold times consecutively.
-func (a *Agent) detectStagnation(history []string) (stagnant bool, reason string) {
-	if len(history) < a.stagnationThreshold {
-		return false, ""
-	}
-
-	// Check if the last N results are identical
-	lastHash := history[len(history)-1]
-	consecutiveCount := 0
-
-	// Count backwards from the most recent result
-	for i := len(history) - 1; i >= 0; i-- {
-		if history[i] == lastHash {
-			consecutiveCount++
-			if consecutiveCount >= a.stagnationThreshold {
-				return true, fmt.Sprintf("%d identical tool results in a row", consecutiveCount)
-			}
-		} else {
-			// Pattern broken
-			break
-		}
-	}
-
-	return false, ""
 }
 
 // checkBudgets verifies that token, cost, and time budgets haven't been exceeded.

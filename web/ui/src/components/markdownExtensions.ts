@@ -25,6 +25,11 @@ export interface MarkdownExtensionLabels {
   backToText: LocalizedText;
   headingLink: LocalizedText;
   footnote: LocalizedText;
+  calloutNote: LocalizedText;
+  calloutTip: LocalizedText;
+  calloutImportant: LocalizedText;
+  calloutWarning: LocalizedText;
+  calloutCaution: LocalizedText;
 }
 type ResolvedMarkdownExtensionLabels = Record<keyof MarkdownExtensionLabels, string>;
 function text(value: LocalizedText): string { return typeof value === "function" ? value() : value; }
@@ -36,7 +41,21 @@ const defaultLabels: MarkdownExtensionLabels = {
   backToText: "Back to content",
   headingLink: "Link to this heading",
   footnote: "Footnote",
+  calloutNote: "Note",
+  calloutTip: "Tip",
+  calloutImportant: "Important",
+  calloutWarning: "Warning",
+  calloutCaution: "Caution",
 };
+
+// Board 35: authored SVG only, on a 24-unit grid with one shared stroke.
+const callouts = {
+  note: { label: "calloutNote", icon: '<circle cx="12" cy="12" r="8"/><path d="M12 11v5.5"/><path d="M12 7.8v.4"/>' },
+  tip: { label: "calloutTip", icon: '<path d="M9.5 18h5M10.5 21h3"/><path d="M8.5 14.5a6 6 0 1 1 7 0c-.6.5-1 1.2-1 2h-5c0-.8-.4-1.5-1-2z"/>' },
+  important: { label: "calloutImportant", icon: '<path d="M7 4.5h10A2.5 2.5 0 0 1 19.5 7v6.5A2.5 2.5 0 0 1 17 16h-5l-4 3.5V16H7a2.5 2.5 0 0 1-2.5-2.5V7A2.5 2.5 0 0 1 7 4.5z"/><path d="M12 7.5v3.8"/><path d="M12 13.4v.2"/>' },
+  warning: { label: "calloutWarning", icon: '<path d="M12 4.5l8.5 15h-17z"/><path d="M12 10v4.5"/><path d="M12 17.2v.3"/>' },
+  caution: { label: "calloutCaution", icon: '<path d="M8.4 3.5h7.2l4.9 4.9v7.2l-4.9 4.9H8.4l-4.9-4.9V8.4z"/><path d="M12 8v4.6"/><path d="M12 15.8v.2"/>' },
+} as const;
 
 function envFootnotes(env: ExtensionEnv, create = true): FootnoteState | undefined {
   if (!env.footnotes && create) {
@@ -203,15 +222,29 @@ function enhanceDocument(state: StateCore, labels: ResolvedMarkdownExtensionLabe
     if (container.type === "blockquote_open") {
       const match = inline.content.match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\][ \t]*(?:\n|$)/i);
       if (!match) continue;
-      const kind = match[1].toLowerCase();
+      const kind = match[1].toLowerCase() as keyof typeof callouts;
+      const callout = callouts[kind];
       container.attrJoin("class", `callout callout-${kind}`);
-      inline.content = inline.content.slice(match[0].length);
-      if (inline.children?.[0]?.type === "text") {
-        inline.children[0].content = inline.children[0].content.slice(match[0].length);
+      inline.content = inline.content.slice(match[0].length).trimStart();
+      const children = inline.children ?? [];
+      if (children[0]?.type === "text") {
+        children[0].content = children[0].content.slice(match[0].length);
       }
-      const title = new MarkdownIt.Token("html_inline", "", 0);
-      title.content = `<span class="callout-title">${match[1].toUpperCase()}</span>`;
-      inline.children = [title, ...(inline.children ?? [])];
+      // The marker's newline is a separate token, including with breaks: true.
+      // Drop only the leading whitespace so later body line breaks stay intact.
+      while (children.length) {
+        const first = children[0];
+        if (first.type === "text") {
+          first.content = first.content.trimStart();
+          if (first.content) break;
+        } else if (first.type !== "softbreak" && first.type !== "hardbreak") {
+          break;
+        }
+        children.shift();
+      }
+      const label = new MarkdownIt.Token("html_inline", "", 0);
+      label.content = `<span class="callout-label"><svg class="callout-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${callout.icon}</svg>${state.md.utils.escapeHtml(labels[callout.label])}</span> `;
+      inline.children = [label, ...children];
     }
   }
 

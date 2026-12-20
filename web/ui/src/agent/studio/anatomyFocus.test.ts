@@ -3,7 +3,7 @@ import { anatomyFocusContent, type CapabilityKey } from "../../components/studio
 
 describe("anatomy focus content", () => {
   it("covers every capability fold exactly once", () => {
-    const keys: CapabilityKey[] = ["agent", "model", "skill", "mcp"];
+    const keys: CapabilityKey[] = ["agent", "model", "skill", "mcp", "dsh"];
     expect(Object.keys(anatomyFocusContent).sort()).toEqual([...keys].sort());
   });
 

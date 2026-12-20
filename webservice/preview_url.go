@@ -41,6 +41,17 @@ func validManagedPreviewURL(u *url.URL) bool {
 		u.RawPath == "" && u.RawQuery == "" && !u.ForceQuery && u.Fragment == ""
 }
 
+// browserOrigin is a gateway's word on where the native browser reaches it, as
+// long as it is a bare http(s) origin; anything else is no word at all.
+func browserOrigin(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.Opaque != "" ||
+		u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || len(raw) > 256 || u.String() != raw {
+		return ""
+	}
+	return raw
+}
+
 func containsPathPreview(path string) bool {
 	if !strings.HasPrefix(path, PathPreviewPrefix) {
 		return false

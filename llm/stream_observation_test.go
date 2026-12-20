@@ -68,7 +68,7 @@ func TestCancelledModelStreamRetainsObservedUsageWithoutPartialMessage(t *testin
 	client := &OpenAIClient{}
 	stream := "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hidden\"}}],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":2}}\n\n" +
 		"data: {\"choices\":[{\"delta\":{\"content\":\"never parsed\"}}]}\n\n"
-	out, err := client.readStream(ctx, strings.NewReader(stream), func(Delta) { cancel() }, time.Now())
+	out, err := client.readStream(ctx, strings.NewReader(stream), func(Delta) { cancel() }, time.Now(), nil)
 	if err != nil || out.StopReason != StopAborted || len(out.Message.Content) != 0 || out.Usage.Input != 9 || out.Usage.Output != 2 {
 		t.Fatalf("cancelled response lost observations: out=%+v err=%v", out, err)
 	}

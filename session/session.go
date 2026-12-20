@@ -19,22 +19,27 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/yosukeno/pogo/internal/workspacepaths"
 	"github.com/yosukeno/pogo/llm"
 )
 
 type Record struct {
 	ID         string       `json:"id"`
 	ParentID   string       `json:"parentId,omitempty"`
-	Type       string       `json:"type"` // "meta" | "message" | "stats" | "fork" | "compaction"
+	Type       string       `json:"type"` // "meta" | "message" | "stats" | "fork" | "compaction" | "undo"
 	Time       int64        `json:"time"`
 	Message    *llm.Message `json:"message,omitempty"`
 	Meta       *Meta        `json:"meta,omitempty"`
 	Stats      *Stats       `json:"stats,omitempty"`
 	Compaction *Compaction  `json:"compaction,omitempty"`
+	TurnReview *TurnReview  `json:"turn_review,omitempty"`
+	Undo       *TurnUndo    `json:"undo,omitempty"`
 	// Batch members stay ordinary records so existing exports remain readable.
 	// A reader commits them only when all contiguous members are present.
 	BatchID    string `json:"batchId,omitempty"`
@@ -69,6 +74,44 @@ type Meta struct {
 	// taking the last non-nil.
 	Pinned *bool   `json:"pinned,omitempty"`
 	Title  *string `json:"title,omitempty"`
+	// Archived is a sidebar edit too, merged the same way: a conversation that
+	// is done, put away out of the sidebar's list and found again under its
+	// archive or by search. Nothing else about it changes.
+	Archived *bool `json:"archived,omitempty"`
+	// ApprovalMode, in a meta record appended after creation, is the approval
+	// mode chosen for the conversation (web: strict, standard or auto). The
+	// last one written is the conversation's (LastApprovalMode): the mode is
+	// session state that must outlive an idle eviction and a restart.
+	ApprovalMode string `json:"approval_mode,omitempty"`
+	// ExternalInput, in a meta record appended after creation, says that the
+	// conversation has read content from outside it: a web page, a search
+	// result, a page in the browser, an MCP server's answer (web:
+	// external_input.go). Written once, the first time it happens, and never
+	// taken back: what was read stays in the conversation. It is here because
+	// what the conversation is asked about afterwards depends on it, and that
+	// must outlive an idle eviction and a restart.
+	ExternalInput bool `json:"external_input,omitempty"`
+	// Room marks a group conversation, in a meta record written when the room
+	// is created. A room belongs to several people and its members' chat is
+	// kept beside the transcript, so a transcript without messages is not an
+	// abandoned one: the startup sweep (CleanEmpty) keeps it.
+	Room string `json:"room,omitempty"`
+	// Recap, in a meta record appended after a run, is the one line written
+	// about what happened while nobody was watching (web: recap.go). The last
+	// record that carries one is the conversation's (LastRecap), and one with
+	// an empty Text takes it back: it has been read, or a later run made it
+	// out of date. It is here rather than in memory because the conversation
+	// it describes is, by definition, one nobody has open — the kind an idle
+	// eviction drops — and the line is for when they come back.
+	Recap *Recap `json:"recap,omitempty"`
+}
+
+// Recap is Meta.Recap: the line, the assistant message it ends on, and when
+// the run it describes ended (unix ms).
+type Recap struct {
+	Text      string `json:"text"`
+	MessageID string `json:"message_id,omitempty"`
+	EndedAt   int64  `json:"ended_at,omitempty"`
 }
 
 type SentinelIdentity struct {
@@ -101,6 +144,9 @@ func CreateAgentWorkflowWebConversation(dir, cwd, model string, identity AgentWo
 
 // Stats records per-turn performance metrics.
 type Stats struct {
+	// DiveTiming is a per-run measurement. It may be present even when the
+	// provider returned no usage or the run ended without an assistant reply.
+	DiveTiming *DiveTiming `json:"dive_timing,omitempty"`
 	// DelegationRunID makes a background child's incremental charge idempotent.
 	// It is committed in the same fsynced record as the usage, not a separate
 	// receipt file whose crash window could lose or double-count spending.
@@ -165,6 +211,23 @@ type ApprovalStats struct {
 // Store appends records to one JSONL file.
 type Store struct {
 	path string
+	// unconfirmed are calls that were waiting for the user's confirmation
+	// when the last process ended, and stoppedAtConfirmation whether any was
+	// (waiting.go).
+	unconfirmed           map[string]bool
+	stoppedAtConfirmation bool
+	// interrupted is a run that was going when the last process ended
+	// (running.go).
+	interrupted bool
+	// running is the file running.go keeps beside the transcript for the run
+	// that is going, and toolsInterrupted says whether, when the last process
+	// ended, it had tool calls going whose results never reached the
+	// transcript. runMu guards the file and these fields: the loop writes the
+	// tool calls down from its own goroutine (AddToolsRunning), outside the
+	// lock that guards the rest of the store.
+	runMu            sync.Mutex
+	running          runningFile
+	toolsInterrupted bool
 	// head is the id of the last written record, i.e. the current leaf.
 	head    string
 	records []Record
@@ -370,7 +433,9 @@ func readRecords(reader io.Reader, path string) (*Store, error) {
 		s.head = s.records[len(s.records)-1].ID
 	}
 	s.repairChain()
-	_, interrupted := recoverToolResults(s.rawTimedMessages(""))
+	s.loadWaiting()
+	s.loadRunning()
+	_, interrupted := recoverToolResults(s.rawTimedMessages(""), s.unconfirmed)
 	if interrupted > 0 {
 		s.diags = append(s.diags, fmt.Sprintf("recovered %d interrupted tool call(s) with unknown outcome; tools were not rerun", interrupted))
 	}
@@ -452,6 +517,51 @@ func (s *Store) Diagnostics() []string { return s.diags }
 // Meta is the metadata recorded when the session was created. Nil for a file
 // with no readable meta record.
 func (s *Store) Meta() *Meta { return s.meta }
+
+// LastRecap is the recap the latest meta record that says anything about one
+// left standing: nil when none did, or when the latest took it back.
+func (s *Store) LastRecap() *Recap {
+	for i := len(s.records) - 1; i >= 0; i-- {
+		if r := s.records[i]; r.Type == "meta" && r.Meta != nil && r.Meta.Recap != nil {
+			if r.Meta.Recap.Text == "" {
+				return nil
+			}
+			recap := *r.Meta.Recap
+			return &recap
+		}
+	}
+	return nil
+}
+
+// LastApprovalMode is the approval mode the latest meta record chose and when
+// it was written; "" and 0 when none did.
+func (s *Store) LastApprovalMode() (string, int64) {
+	for i := len(s.records) - 1; i >= 0; i-- {
+		if r := s.records[i]; r.Type == "meta" && r.Meta != nil && r.Meta.ApprovalMode != "" {
+			return r.Meta.ApprovalMode, r.Time
+		}
+	}
+	return "", 0
+}
+
+// ExternalInput reports whether a meta record says the conversation has read
+// content from outside it (Meta.ExternalInput).
+func (s *Store) ExternalInput() bool {
+	for i := len(s.records) - 1; i >= 0; i-- {
+		if r := s.records[i]; r.Type == "meta" && r.Meta != nil && r.Meta.ExternalInput {
+			return true
+		}
+	}
+	return false
+}
+
+// CreatedAt is when the conversation's first record was written (unix ms).
+func (s *Store) CreatedAt() int64 {
+	if len(s.records) == 0 {
+		return 0
+	}
+	return s.records[0].Time
+}
 
 func joinInts(ns []int) string {
 	parts := make([]string, len(ns))
@@ -556,6 +666,8 @@ func (s *Store) AppendAll(ms []llm.Message) error {
 type Timed struct {
 	Message llm.Message
 	Time    int64
+	// Display-only. Never copy this into the model's message or content.
+	DiveTiming *DiveTiming `json:"-"`
 }
 
 // Messages replays the branch ending at leaf. An empty leaf means the head.
@@ -577,15 +689,35 @@ func (s *Store) BranchRecords(leaf string) []Record { return s.chain(leaf) }
 
 // TimedMessages is Messages with each record's timestamp attached.
 func (s *Store) TimedMessages(leaf string) []Timed {
-	out, _ := recoverToolResults(s.rawTimedMessages(leaf))
+	out, _ := recoverToolResults(s.rawTimedMessages(leaf), s.unconfirmed)
 	return out
 }
 
 func (s *Store) rawTimedMessages(leaf string) []Timed {
 	var out []Timed
+	var timings map[string]*DiveTiming
 	for _, r := range s.chain(leaf) {
 		if r.Type == "message" && r.Message != nil {
 			out = append(out, Timed{Message: *r.Message, Time: r.Time})
+		}
+		if r.Type == "stats" && r.Stats != nil && r.Stats.DiveTiming != nil {
+			if timings == nil {
+				timings = make(map[string]*DiveTiming)
+			}
+			d := r.Stats.DiveTiming
+			timings[d.RunID] = d
+		}
+	}
+	// Resolve only this branch's measurements. The initiating message is
+	// present even when the run failed before its first assistant message.
+	for i := range out {
+		if len(timings) == 0 {
+			break
+		}
+		m := &out[i].Message
+		if d := timings[m.RunID]; d != nil && m.RunID != "" && m.Role == llm.RoleUser && !m.Steering && visible(m) && !IsNotice(*m) {
+			out[i].DiveTiming = d.Clone()
+			delete(timings, m.RunID)
 		}
 	}
 	return out
@@ -778,7 +910,7 @@ func (s *Store) ExchangeMessages(k int) ([]Timed, bool) {
 		if r.Type != "message" || r.Message == nil {
 			continue
 		}
-		if r.Message.Role == llm.RoleUser && visible(r.Message) && !r.Message.Steering && !IsHarnessNotice(r.Message.Text()) {
+		if r.Message.Role == llm.RoleUser && visible(r.Message) && !r.Message.Steering && !IsNotice(*r.Message) {
 			break
 		}
 		out = append(out, Timed{Message: *r.Message, Time: r.Time})
@@ -829,6 +961,10 @@ var harnessNotices = []string{"<task-notification>", "[pogo] "}
 
 // IsHarnessNotice reports whether a user message's text was injected by the
 // harness rather than typed: real text, but not a send.
+//
+// It goes by the text alone, which is all some callers have. With the message
+// in hand, ask IsNotice: a person can send text that begins like a notice,
+// and the message says whether one did.
 func IsHarnessNotice(text string) bool {
 	for _, p := range harnessNotices {
 		if strings.HasPrefix(text, p) {
@@ -836,6 +972,48 @@ func IsHarnessNotice(text string) bool {
 		}
 	}
 	return false
+}
+
+// loopNoticePrefix is how every notice the agent loop writes about its own run
+// begins (agent.NoticePrefix, which this package cannot import).
+const loopNoticePrefix = "[pogo] "
+
+// IsNotice reports whether a user-role message is the harness's rather than a
+// person's send: a notice of the loop's, or what the host delivered wrapped as
+// a task notification.
+//
+// The message's own word comes first (llm.Message.Origin): the loop marks its
+// notices, and the host marks what a person sent, so a person's message that
+// begins "[pogo] " — a notice pasted back with a question about it — is a
+// person's message. Only a message that says neither is judged by how its
+// text begins: every transcript from before the mark existed, and whatever
+// the host delivers without classifying.
+func IsNotice(m llm.Message) bool {
+	switch m.Origin {
+	case llm.OriginLoop:
+		return true
+	case llm.OriginPerson:
+		return false
+	}
+	return IsHarnessNotice(m.Text())
+}
+
+// IsLoopNotice is IsNotice for the loop's own notices alone: what it told the
+// model about its run, and not a background task's report, which wakes the
+// conversation and begins a turn of its own.
+//
+// Unmarked, a notice is text that begins with the mark, exactly: the loop
+// writes nothing in front of it, so text with anything before it — a blank
+// line included — is somebody quoting one. That keeps every loop notice a
+// notice by IsNotice's reading too.
+func IsLoopNotice(m llm.Message) bool {
+	switch m.Origin {
+	case llm.OriginLoop:
+		return true
+	case llm.OriginPerson:
+		return false
+	}
+	return strings.HasPrefix(m.Text(), loopNoticePrefix)
 }
 
 func (s *Store) append(r Record) error {
@@ -1002,9 +1180,12 @@ type Info struct {
 	Title string `json:"title"`
 	// Pinned sessions sort above the rest in List. Set by a later meta record;
 	// see Meta.Pinned.
-	Pinned bool   `json:"pinned,omitempty"`
-	Cwd    string `json:"cwd,omitempty"`
-	Model  string `json:"model,omitempty"`
+	Pinned bool `json:"pinned,omitempty"`
+	// Archived sessions are left out of the sidebar's list and shown under
+	// its archive. Set by a later meta record; see Meta.Archived.
+	Archived bool   `json:"archived,omitempty"`
+	Cwd      string `json:"cwd,omitempty"`
+	Model    string `json:"model,omitempty"`
 	// Skills were in effect when the session was created. Exposed because they
 	// change how the session behaves without appearing in any message, so a
 	// listing that omits them cannot explain why two sessions differ.
@@ -1060,6 +1241,12 @@ func AttachmentTitle(m llm.Message) string {
 // It does not rewrite message text: observations remain complete for the model
 // and history, while their wrapper/metadata never become sidebar title prose.
 // Old transcripts without a layout keep their original title derivation.
+//
+// The words come first: attachments the composer showed above the text (any
+// layout but "inline") are named after the words, so a sidebar row that can
+// show only its first few characters says what was asked, not which files came
+// with it. In the inline layout an attachment is part of the sentence and keeps
+// its place; a message of attachments only is named by them.
 func UserInputTitle(m llm.Message) string {
 	hasShortcut := false
 	for _, block := range m.Content {
@@ -1071,18 +1258,26 @@ func UserInputTitle(m llm.Message) string {
 		}
 		return AttachmentTitle(m)
 	}
-	var title strings.Builder
+	var title, ahead strings.Builder
+	// said: anything other than attachments is in the title yet. Inline
+	// attachments are words of the sentence.
+	said := m.InputLayout == "inline"
 	for index := 0; index < len(m.Content); index++ {
 		block := m.Content[index]
 		switch block.Type {
 		case llm.BlockText:
+			said = said || block.InputShortcut != nil || block.InputMCP != nil || block.InputOffice != nil || block.InputElement || strings.TrimSpace(block.Text) != ""
 			if block.InputShortcut != nil {
 				title.WriteString("〔" + block.InputShortcut.Title + "〕")
 				index += min(max(block.InputShortcut.BlockCount, 0), len(m.Content)-index-1)
 				continue
 			}
-			if block.InputMCP != nil {
-				title.WriteString("〔MCP: " + block.InputMCP.Server + "/" + block.InputMCP.Name + "〕")
+			if ref := block.InputMCP; ref != nil {
+				if ref.PluginID != "" && ref.Name == "" {
+					title.WriteString("〔DSH: " + ref.PluginID + "〕")
+				} else {
+					title.WriteString("〔MCP: " + ref.Server + "/" + ref.Name + "〕")
+				}
 				continue
 			}
 			if block.InputOffice != nil {
@@ -1113,18 +1308,32 @@ func UserInputTitle(m llm.Message) string {
 				name = ref
 			}
 			if name != "" {
-				title.WriteString("〔" + filepath.Base(strings.ReplaceAll(name, "\\", "/")) + "〕")
+				chip := "〔" + filepath.Base(strings.ReplaceAll(name, "\\", "/")) + "〕"
+				if said {
+					title.WriteString(chip)
+				} else {
+					ahead.WriteString(chip)
+				}
 			}
 		}
 	}
-	return title.String()
+	if ahead.Len() == 0 {
+		return title.String()
+	}
+	if !said {
+		return ahead.String()
+	}
+	return strings.TrimRight(title.String(), " \t\r\n") + ahead.String()
 }
 
 // firstLayerName reduces "uploads/<root>/<...>/file" to "<root>" and
 // "uploads/file" to "file": the layer the composer showed as chips. A blank
 // or malformed ref falls back to the block's own name.
 func firstLayerName(ref, name string) string {
-	rel := strings.TrimPrefix(strings.ReplaceAll(ref, "\\", "/"), "uploads/")
+	rel := strings.ReplaceAll(ref, "\\", "/")
+	if suffix, ok := workspacepaths.SplitUpload(rel); ok {
+		rel = suffix
+	}
 	seg := strings.Split(rel, "/")
 	if len(seg) >= 2 && seg[0] != "" {
 		return seg[0]
@@ -1176,9 +1385,9 @@ func List(dir string) ([]Info, error) {
 // summary is what a summarising walk produces: the sidebar Info plus the
 // session's searchable text. The text rides along because the index wants
 // both from one pass, and a second walker recomputing what the first already
-// walked is a second place for the two to disagree. texts is the same content
-// before concatenation — one entry per message, same chronological window —
-// so search can quote a match back to the message it lives in.
+// walked is a second place for the two to disagree. texts holds the very same
+// message fragments in quote priority order. Each anchor must belong to one
+// continuous stretch of one original message.
 type summary struct {
 	info  Info
 	text  string
@@ -1211,7 +1420,7 @@ func summariseRecords(path string, records []Record, tip string, parent map[stri
 	var texts []string // newest→oldest; reversed once the walk is done
 	customTitle := ""
 	derivedTitle := ""
-	pinnedSet := false
+	pinnedSet, archivedSet := false, false
 	for id := tip; id != ""; {
 		i, ok := pos[id]
 		if !ok {
@@ -1234,6 +1443,9 @@ func summariseRecords(path string, records []Record, tip string, parent map[stri
 			if r.Meta.Pinned != nil && !pinnedSet {
 				info.Pinned, pinnedSet = *r.Meta.Pinned, true
 			}
+			if r.Meta.Archived != nil && !archivedSet {
+				info.Archived, archivedSet = *r.Meta.Archived, true
+			}
 			if r.Meta.Title != nil && customTitle == "" {
 				customTitle = *r.Meta.Title
 			}
@@ -1246,8 +1458,10 @@ func summariseRecords(path string, records []Record, tip string, parent map[stri
 				// ride one user message (visible() filters those, the same
 				// rule the rewind ordinals and the timeline apply), and
 				// background tasks and the todo-finish reminder mark their
-				// notices. None of it is a send.
-				if IsHarnessNotice(text) || !visible(r.Message) {
+				// notices. None of it is a send. What a person sent is one
+				// whatever it begins with: the message says whose it is
+				// (IsNotice), and only an unmarked one is read by its text.
+				if IsNotice(*r.Message) || !visible(r.Message) {
 					break
 				}
 				info.Messages++
@@ -1277,36 +1491,15 @@ func summariseRecords(path string, records []Record, tip string, parent map[stri
 		info.Title = Title(derivedTitle)
 	}
 
-	// Chronological order, so the index's text is stable across rebuilds
-	// regardless of which direction the walk happened to run in. The cap
-	// applies to the same window in both forms: a text that never reached the
-	// concatenation never reaches the segments either.
-	s := summary{info: info}
-	var b strings.Builder
-	for i := len(texts) - 1; i >= 0; i-- {
-		if b.Len() >= maxIndexTextRunes {
-			break
-		}
-		if b.Len() > 0 {
-			b.WriteByte('\n')
-		}
-		b.WriteString(texts[i])
-		s.texts = append(s.texts, texts[i])
+	slices.Reverse(texts)
+	parts, clipped := indexWindow(texts, maxIndexTextRunes)
+	text := strings.Join(parts, "\n")
+	if clipped {
+		// Multiple earlier mentions must not crowd a recent correction out
+		// of the four quotes returned for an overlong conversation.
+		slices.Reverse(parts)
 	}
-	s.text = truncateRunes(b.String(), maxIndexTextRunes)
-	return s
-}
-
-// truncateRunes cuts s to at most n runes without splitting one.
-func truncateRunes(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	r := []rune(s)
-	if len(r) <= n {
-		return s
-	}
-	return string(r[:n])
+	return summary{info: info, text: text, texts: parts}
 }
 
 // emptyGrace is how long a message-less session must have sat before
@@ -1322,9 +1515,11 @@ const emptyGrace = time.Minute
 // startup keeps the listing to sessions that actually happened.
 //
 // Removal is deliberately conservative, because the file is the only copy:
-// a pinned session stays (someone marked it on purpose), a file with an
-// unreadable line stays (damage cannot prove emptiness), and a file younger
-// than emptyGrace stays (its first message may be on its way).
+// a pinned session stays (someone marked it on purpose), a group
+// conversation stays (it is several people's, and its chat lives beside the
+// transcript), a file with an unreadable line stays (damage cannot prove
+// emptiness), and a file younger than emptyGrace stays (its first message
+// may be on its way).
 func CleanEmpty(dir string) (int, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -1377,6 +1572,8 @@ func provablyEmpty(path string) (empty, pinned bool, err error) {
 		}
 		switch {
 		case r.Type == "message" && r.Message != nil:
+			return false, false, nil
+		case r.Type == "meta" && r.Meta != nil && r.Meta.Room != "":
 			return false, false, nil
 		case r.Type == "meta" && r.Meta != nil && r.Meta.Pinned != nil:
 			pinned = *r.Meta.Pinned

@@ -628,7 +628,7 @@ func runOne(parent context.Context, opt options, resolved config.Resolved, f fix
 	measured := &measuredClient{inner: inner, log: log, runID: report.ID, knownAll: true, logs: scenario.logs, grouped: scenario.grouped}
 	current := agent.New(agent.Config{
 		Client: measured, Registry: registry, SystemPrompt: scenario.system, MaxTurns: 12, TokenBudget: 60000, TimeBudget: 180 * time.Second,
-		Cwd: workdir, Citations: true, ToolExecution: tools.Sequential,
+		Cwd: workdir, Citations: true, ToolExecution: tools.Sequential, FinishChecks: agent.EvidenceFinishChecks(),
 		ToolOutputBudget: agent.ToolOutputBudgetConfig{ContextWindow: resolved.ContextWindow, MaxOutputTokens: resolved.MaxTokens, PerResultTokens: opt.PerResult, BatchTokens: opt.Batch, Disabled: mode == "off"},
 	})
 	log.emit(map[string]any{"type": "run_start", "run_id": report.ID, "mode": mode, "model": resolved.Model, "system_sha256": report.SystemSHA256, "task_sha256": report.TaskSHA256})

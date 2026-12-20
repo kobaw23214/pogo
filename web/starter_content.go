@@ -40,7 +40,7 @@ func starterInputFallback(parts []MessageInputPart) string {
 		case "skill":
 			out.WriteString("【/skill:" + part.Name + "】")
 		case "mcp":
-			out.WriteString("【" + skills.MCPInputText(part.Server, part.Name) + "】")
+			out.WriteString("【" + skills.MCPPartText(part) + "】")
 		case "office":
 			out.WriteString("【Office选区：" + part.Office.Title + "】")
 		case "shortcut":

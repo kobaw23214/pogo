@@ -74,9 +74,6 @@ type Watch struct{ Backend WatchBackend }
 type WatchTest struct{ Backend WatchBackend }
 type WatchDecide struct{ Backend WatchBackend }
 
-func NewWatchTools(backend WatchBackend) []Tool {
-	return []Tool{&Watch{Backend: backend}, &WatchTest{Backend: backend}, &WatchDecide{Backend: backend}}
-}
 func (*Watch) Name() string                       { return WatchName }
 func (*WatchTest) Name() string                   { return WatchTestName }
 func (*WatchDecide) Name() string                 { return WatchDecideName }
@@ -87,15 +84,10 @@ func (*Watch) IsReadOnly() bool                   { return false }
 func (*WatchTest) IsReadOnly() bool               { return false }
 func (*WatchDecide) IsReadOnly() bool             { return false }
 
-func (*Watch) Description() string {
-	return `Compatibility entry for generic script sentinels. When background_task is available, prefer that unified tool's prepare/check/create/list/status/pause/resume/retry/remove workflow; this entry uses the same host runner and retained data, not another scheduler. Existing watch-only grants remain usable here. Manage generic script sentinels owned by this Agent: prepare, create, list, status, pause, resume, retry or remove. For Python, first call prepare with script_path (a .py entry in its own directory) and mode (poll or stream). It installs the versioned pogo_watch.py protocol helper and creates a guarded starter only if the entry is absent; existing entry files are never overwritten, and a modified SDK is rejected. Follow its returned API guide, edit only the business entry and dependencies, and use Watcher.emit/events:[] checkpoint instead of hand-writing stdin/stdout frames, hashes or ACK loops. The helper is protocol code, not an external-source adapter or a permission grant. Source connection, authentication, filtering and source event/version keys remain your script's job. Connect the authorized source before a stream checkpoint; source EOF/errors may exit so this same host runner restarts with the last accepted cursor. Stable event keys use the host's durable deduplication; do not build an unbounded seen list. A restored cursor means continuation, not a fresh baseline: use source identities/cursor semantics to assess every subsequent record, never discard the first post-restart item merely by its position.
-prepare does not test, register or enable anything. Obtain a valid frame from background_task action=check, source=sentinel when available, otherwise the separately granted watch_test, before claiming protocol readiness; then create paused unless the user has authorized persistent activation. Use network=true in tests and creation when the source requires network, under host permission. poll checks once at each interval; stream stays running. Empty events means no model call. A quiet stream can flush an events:[] checkpoint on startup or cursor changes and await the accepted ACK; an authorized test event is another option. A silent source or test timeout is not successful protocol validation, and a first-frame test is not proof of all business conditions or the whole ACK loop. Creation itself does not certify validation.
-Python, shell and executable bundles share the same Pogo v1 runner and immutable sealed registration. Other-language scripts may implement v1 directly: stdin boot {v:1,kind:"boot",mode,workspace,state,cursor}, stdout single-line {v:1,id,events:[{key,summary,data}],state,cursor}. poll emits exactly one frame and exits0; stream waits for stdin {v:1,kind:"accepted",id} after each frame. stdout is protocol only, stderr is logs. A frame id identifies the complete immutable payload: events, state or cursor changes require a new id, including an event-to-quiet transition for the same observation. Use a canonical JSON content hash of events, state and cursor (excluding the frame id); the event key instead identifies a stable source event/version for deduplication. Replaying the identical frame keeps its id.
-Enabling/resuming authorizes saved observation and future automatic Agent runs after this chat until paused/removed or its saved host deadline. Use expires_at or stop_after_seconds when the user limits lifetime; timeout_seconds limits one poll, not task lifetime. After successful creation and necessary short verification, the creation request is complete: tell the user the saved task ID/cadence/deadline and continue other explicit work or end this turn. Do not sleep, poll status, wait for all future cycles, or keep a foreground TODO in progress merely to await the background deadline. Registration does not prove source collection or future business processing has succeeded. A script cannot grant itself permissions. Workspace and script bundle are readonly. Network grants the full network namespace, not a host allowlist. resume restarts collection only; retry explicitly continues or re-executes interrupted work after checking possible effects. Interrupted work is never blindly replayed. Inspect status for collection health, queues and durable decisions; received is not processed.`
-}
-func (*WatchTest) Description() string {
-	return "Compatibility entry for a short isolated sentinel script trial. When background_task is available, prefer action=check, source=sentinel through that unified tool. This really executes the source script and may contact an authorized external source; it is not a static or read-only validation. Run a short isolated sentinel script check, using either this Agent's saved watch_id or script_path, mode and args. It does not register or enable a watcher, advance its durable cursor, or wake an Agent. The same filesystem/network restrictions apply; a successful test verifies a valid frame, not long-running reliability or the complete ACK loop. timeout_seconds is at most 30. Scripts read one stdin boot line (v=1, kind=boot, mode, workspace, state, cursor), then output single-line JSON {v:1,id:stable_frame_id,events:[{key:stable_event_version,summary:text,data:optional_json}],state:optional_json,cursor:optional_json}. poll outputs one frame and exits0; stream waits for stdin {v:1,kind:accepted,id} after each frame, and this test stops at the first valid frame. For a quiet source, emit and flush an events:[] checkpoint on startup or cursor changes and await the ACK, or use an explicitly authorized test event. The frame id identifies the complete immutable payload: events, state or cursor changes require a different frame id, including an event-to-quiet transition for the same source observation. A canonical JSON content hash of events, state and cursor (excluding the frame id) is one option. The event key instead identifies a stable source event/version for deduplication. Empty events is quiet; no frame before timeout means validation did not complete, not that the test passed. Only claim protocol verification or readiness after this test returns a valid frame. stdout is protocol only, stderr logs."
-}
+// Watch and WatchTest describe legacy records. The conversation registry
+// supplies only WatchDecide, and only for a host-delivered sentinel event.
+func (*Watch) Description() string     { return "Legacy sentinel management." }
+func (*WatchTest) Description() string { return "Legacy sentinel script check." }
 func (*WatchDecide) Description() string {
 	return "Record a durable decision for the current sentinel event batch only. Use ignore when no follow-up is needed, report after completing the investigation, or defer with defer_seconds to retain pending work for later. A report is saved inside Pogo; it does not send an external message. This tool cannot choose another batch or Agent. Investigate within this bounded run before deciding; never mark work completed merely because it was started. Distinguish source observations, independently inspected evidence and inferences. Never claim a comparison or action succeeded when it was denied, unperformed, or the compared field was absent from the inspected result."
 }
@@ -379,35 +371,6 @@ func watchResult(action string, value any) (Result, error) {
 		return Result{}, e
 	}
 	details := map[string]any{"type": "watch", "action": action, "result": value}
-	if action == "create" || action == "resume" {
-		var parsed struct {
-			Spec struct {
-				ID        string `json:"id"`
-				Enabled   bool   `json:"enabled"`
-				ExpiresAt int64  `json:"expires_at"`
-			} `json:"spec"`
-		}
-		if json.Unmarshal(b, &parsed) == nil && parsed.Spec.ID != "" {
-			handoff := map[string]any{"registered": true, "enabled": parsed.Spec.Enabled, "task_id": "sentinel:" + parsed.Spec.ID, "verification": "registration_only", "expires_at": parsed.Spec.ExpiresAt}
-			notice := "后台任务已持久注册；当前创建委托已完成。请汇报任务ID、运行/暂停状态和宿主截止时间，然后继续用户其他明确请求或结束本轮。不要sleep、轮询状态或等待整个后台周期；后台运行不应占用前台Todo。此回执不证明首轮采集或业务处理已成功。"
-			if !parsed.Spec.Enabled {
-				notice = "后台任务已持久注册但保持暂停，尚未开始运行。当前创建委托已完成；汇报状态后继续其他明确请求或结束本轮，不要sleep或等待后台周期。此回执只确认注册。"
-			}
-			if parsed.Spec.ExpiresAt > 0 {
-				deadline := time.UnixMilli(parsed.Spec.ExpiresAt).UTC().Format(time.RFC3339Nano)
-				handoff["expires_at_utc"] = deadline
-				notice += " 宿主保存的绝对截止时间（UTC/RFC3339）：" + deadline + "。直接引用此值，不要重新推算截止时间。"
-			}
-			prefix, _ := json.Marshal(struct {
-				Notice  string `json:"notice"`
-				Handoff any    `json:"background_handoff"`
-			}{notice, handoff})
-			// Keep the original Watch shape for clients while putting the brief
-			// handoff ahead of a potentially long specification/result budget.
-			b = append(prefix[:len(prefix)-1], append([]byte(","), bytes.TrimSpace(b)[1:]...)...)
-			details["background_handoff"] = handoff
-		}
-	}
 	return Result{Text: string(b), Details: details}, nil
 }
 func (t *Watch) Execute(ctx context.Context, raw json.RawMessage) (Result, error) {

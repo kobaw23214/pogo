@@ -54,12 +54,12 @@ const tokens = computed<Token[]>(() => {
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
   border: 1px solid var(--el-border-color);
-  border-radius: 8px;
+  border-radius: var(--pg-radius-control);
   background: var(--el-fill-color-light);
   color: var(--el-text-color-regular);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  font: 12px/1.6 var(--pg-mono);
+  font: 0.75rem/1.6 var(--pg-mono);
 }
 .result-content:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: 2px; }
 .result-content.error {
@@ -67,7 +67,7 @@ const tokens = computed<Token[]>(() => {
   border-color: var(--el-color-danger-light-5);
   border-left: 2px solid var(--el-color-danger);
   background: var(--el-color-danger-light-9);
-  color: var(--el-color-danger);
+  color: var(--pg-danger-text);
 }
 .string { color: var(--pg-syn-string); }
 .number { color: var(--pg-syn-number); }

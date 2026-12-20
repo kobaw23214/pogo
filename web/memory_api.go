@@ -17,10 +17,16 @@ type memoryCatalog struct {
 }
 
 func sessionMemoryRoot(sess *Session) (root, scope string, err error) {
-	if sess.memoryDir != "" {
-		return sess.memoryDir, "agent", nil
+	if sess.studioID != "" || sess.agentMemoryPath != "" {
+		// The Agent's own directory, or nothing: one that left the account's
+		// workspace is not swapped for the account-wide notes under the
+		// Agent's name (memory_held.go).
+		if dir := sess.memoryDir(); dir != "" {
+			return dir, "agent", nil
+		}
+		return "", "", errMemoryOutside
 	}
-	if store := sess.mgr.workspaceFor(sess.root).memory; store != nil {
+	if store := sess.heldStore(sess.mgr.workspaceFor(sess.root).memory); store != nil {
 		if roots := store.Roots(); len(roots) > 0 {
 			return roots[0], "user", nil
 		}
@@ -57,10 +63,14 @@ func (s *Server) handleMemory(w http.ResponseWriter, r *http.Request) {
 		if s.rejectBackgroundTaskWrite(w, sess.ID) {
 			return
 		}
+		if s.roomRefuses(w, r, sess.ID, "修改群记忆", roomRoleOwner) {
+			return
+		}
 		var input struct {
-			Path    string          `json:"path"`
-			Type    memory.NoteType `json:"type"`
-			Content string          `json:"content"`
+			Path        string          `json:"path"`
+			Type        memory.NoteType `json:"type"`
+			Description string          `json:"description"`
+			Content     string          `json:"content"`
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, memory.MaxManagedNoteBytes+16<<10)
 		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
@@ -69,15 +79,25 @@ func (s *Server) handleMemory(w http.ResponseWriter, r *http.Request) {
 		}
 		unlock := memory.LockNoteRoot(root)
 		defer unlock()
-		note, err := memory.SaveNote(root, memory.Note{Path: strings.TrimSpace(input.Path), Type: input.Type, Content: input.Content, SourceSession: sess.ID, Origin: "manual"}, true)
+		if sess.studioID != "" {
+			if _, exists := s.mgr.studio.get(sess.studioID); !exists {
+				writeErr(w, http.StatusNotFound, ErrNotFound)
+				return
+			}
+		}
+		note, err := memory.SaveNoteWithinBudget(root, memory.Note{Path: strings.TrimSpace(input.Path), Type: input.Type, Description: input.Description, Content: input.Content, SourceSession: sess.ID, Origin: "manual"}, true)
 		if err != nil {
 			writeMemoryError(w, err)
 			return
 		}
+		s.mgr.markReviewed(root, note)
 		writeJSON(w, http.StatusOK, note)
 
 	case http.MethodDelete:
 		if s.rejectBackgroundTaskWrite(w, sess.ID) {
+			return
+		}
+		if s.roomRefuses(w, r, sess.ID, "修改群记忆", roomRoleOwner) {
 			return
 		}
 		unlock := memory.LockNoteRoot(root)
@@ -86,6 +106,7 @@ func (s *Server) handleMemory(w http.ResponseWriter, r *http.Request) {
 			writeMemoryError(w, err)
 			return
 		}
+		s.mgr.forgetReviewed(root, r.URL.Query().Get("path"))
 		writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
 
 	default:
@@ -100,7 +121,7 @@ func writeMemoryError(w http.ResponseWriter, err error) {
 		status = http.StatusNotFound
 	case errors.Is(err, memory.ErrInvalidNote), errors.Is(err, memory.ErrSensitiveNote):
 		status = http.StatusBadRequest
-	case errors.Is(err, memory.ErrNoteTooLarge):
+	case errors.Is(err, memory.ErrNoteTooLarge), errors.Is(err, memory.ErrAgentBudgetExceeded):
 		status = http.StatusRequestEntityTooLarge
 	}
 	writeErr(w, status, err)

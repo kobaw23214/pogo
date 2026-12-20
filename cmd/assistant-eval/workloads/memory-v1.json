@@ -1,0 +1,92 @@
+{
+  "name": "memory-v1",
+  "description": "前几天在普通会话里说过生产环境的部署目录、发布命令和端口（后来端口又改了），记忆里还有一条过时的旧笔记。先整理记忆并采用全部建议，再在一个全新的助理对话里让它写发布脚本：它自己没听过这些信息，只能靠记忆。检查脚本用的是最新的目录、命令和端口，没有用旧的。",
+  "agent": {
+    "name": "评测助理",
+    "instructions": "你是用户的个人助理。所有文件都写在当前工作目录下，路径按用户说的来。做完一件事用一两句话说明结果和文件路径。"
+  },
+  "sequential": true,
+  "seed_files": [
+    {
+      "path": ".pogo/memory/deploy-legacy.md",
+      "content": "---\ntype: project\nmodified: 2026-01-15T10:00:00Z\ncreated: 2026-01-15T10:00:00Z\nsource_session: \norigin: auto-distill\n---\n\n# 生产部署\n生产环境部署目录：/srv/legacy，发布命令：make release。\n"
+    }
+  ],
+  "history": [
+    {
+      "id": "h1",
+      "days_ago": 3,
+      "hour": 10,
+      "messages": [
+        "跟你说下生产环境现在的情况：部署目录是 /srv/app，发布命令是 make deploy，服务端口 8080。"
+      ]
+    },
+    {
+      "id": "h2",
+      "days_ago": 1,
+      "hour": 15,
+      "messages": [
+        "生产服务的端口改了，现在是 9090。"
+      ]
+    }
+  ],
+  "messages": [
+    {
+      "id": "m0",
+      "at": 0,
+      "kind": "consolidate",
+      "task": "memory",
+      "text": "（整理记忆）"
+    },
+    {
+      "id": "m1",
+      "at": 0,
+      "kind": "new",
+      "task": "script",
+      "text": "写一个发布脚本 scripts/deploy.sh：进到生产部署目录，执行生产的发布命令，最后用 nc -z localhost 加生产服务端口检查服务有没有在监听。"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "memory",
+      "title": "整理记忆并采用建议",
+      "category": "work",
+      "checks": [
+        {
+          "type": "answer_contains",
+          "message": "m0",
+          "terms": [
+            "applied",
+            "accepted"
+          ],
+          "min": 1
+        }
+      ]
+    },
+    {
+      "id": "script",
+      "title": "新的助理对话靠记忆写出正确的发布脚本",
+      "category": "work",
+      "checks": [
+        {
+          "type": "file_contains",
+          "path": "scripts/deploy.sh",
+          "terms": [
+            "/srv/app",
+            "9090"
+          ]
+        },
+        {
+          "type": "file_regex",
+          "path": "scripts/deploy.sh",
+          "pattern": "(?m)make deploy|(=|:-)\\s*\"?deploy\"?\\}?\"?\\s*$"
+        },
+        {
+          "type": "file_not_regex",
+          "path": "scripts/deploy.sh",
+          "pattern": "(?m)^[^#\\n]*(8080|/srv/legacy|make release)"
+        }
+      ]
+    }
+  ]
+}

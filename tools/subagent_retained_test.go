@@ -30,6 +30,28 @@ func retainedTool(t *testing.T, root, parent, owner string) *Subagent {
 	return &Subagent{Store: store, Cwd: root, Model: "fixture-model", ExplicitSkills: true}
 }
 
+func TestRetainedSubagentLiveHeaderUsesParentBinding(t *testing.T) {
+	var run childRun
+	var header struct {
+		Type    string `json:"type"`
+		Session string `json:"session"`
+		AgentID string `json:"agent_id"`
+		Model   string `json:"model"`
+	}
+	spec := childSpec{agentID: "retained-a", resume: "/parent/child.jsonl"}
+	run.read(strings.NewReader(`{"type":"session","agent_id":"other","session":"wrong","model":"fixture"}`), func(p Partial) {
+		if err := json.Unmarshal(p.Frame, &header); err != nil {
+			t.Fatal(err)
+		}
+	}, spec)
+	if header.Type != "session" || header.Session != spec.resume || header.AgentID != spec.agentID || header.Model != "fixture" {
+		t.Fatalf("missing or untrusted retained header: %+v", header)
+	}
+	if run.session != "wrong" {
+		t.Fatal("the actual reported session must remain available for validation")
+	}
+}
+
 func retainedCall(t *testing.T, s *Subagent, a subagentArgs) (Result, error) {
 	t.Helper()
 	b, err := json.Marshal(a)
@@ -370,11 +392,31 @@ func TestRetainedSubagentRealProcessContinuesContextAndUsage(t *testing.T) {
 	}
 	done := make(chan outcome, 1)
 	raw, _ := json.Marshal(subagentArgs{Action: "continue", AgentID: d1.AgentID, Task: "wait-for-cancel", Wait: true})
-	go func() { res, err := s2.Execute(ctx, raw); done <- outcome{res, err} }()
+	header := make(chan SubagentInfo, 1)
+	go func() {
+		res, err := s2.ExecuteStreaming(ctx, raw, func(p Partial) {
+			var live SubagentInfo
+			if json.Unmarshal(p.Frame, &live) == nil && live.Session != "" {
+				select {
+				case header <- live:
+				default:
+				}
+			}
+		})
+		done <- outcome{res, err}
+	}()
 	select {
 	case <-cancelEntered:
 	case <-time.After(10 * time.Second):
 		t.Fatal("real child did not reach cancellation point")
+	}
+	select {
+	case live := <-header:
+		if live.AgentID != d1.AgentID || live.Session != d1.Session {
+			t.Fatalf("wrong live retained binding: %+v", live)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("running child did not publish its retained binding before completion")
 	}
 	if _, err := retainedCall(t, s2, subagentArgs{Action: "continue", AgentID: d1.AgentID, Task: "overlap", Wait: true}); !errors.Is(err, errSubagentContextBusy) {
 		t.Fatalf("overlapping actual run: %v", err)

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { LIMITS, judgeModel, releasePrompt, runReleaseAcceptance, selectModel } from './native-only-release-model.mjs';
@@ -23,6 +23,7 @@ function modelEvents({ wrongAnswer = false, excessUsage = false } = {}) {
   events.push({ type: 'run_end', run_id: 'run-owned', end_reason: 'completed', usage });
   return events.map((event, i) => ({ seq: i + 1, ...event }));
 }
+const testDeleteKey = 'fe'.repeat(32);
 function fakeTransport({ duplicateWrites = false, wrongAnswer = false, excessUsage = false, missingApproval = false, cleanupFails = false, contaminated = false } = {}) {
   const requests = [];
   let stream, modelStarted = false, decision;
@@ -30,7 +31,14 @@ function fakeTransport({ duplicateWrites = false, wrongAnswer = false, excessUsa
   const record = () => ({ id: 'wr-owned', workflow_id: 'wf-owned', status: decision && !missingApproval ? 'completed' : 'working', nodes: { release_gate: { status: decision && !missingApproval ? 'success' : 'waiting_human', human: { actions: ['approve', 'reject'], ...(decision ? { action: 'approve', values: decision.fields } : {}) } } } });
   const fetch = async (url, options = {}) => {
     const parsed = new URL(url), route = parsed.pathname, method = options.method ?? 'GET', body = options.body ? JSON.parse(options.body) : undefined;
-    requests.push({ host: parsed.host, route, method, body, headers: options.headers });
+    const headers = options.headers ?? {};
+    const appAuth = headers.Authorization === 'Bearer private-app-token' && headers['X-Pogo-Release'] === 'private-release-token';
+    const hasAppHeaders = Boolean(headers.Authorization || headers['X-Pogo-Release'] || headers.Cookie);
+    const deletingAgent = method === 'DELETE' && route === '/api/manage/agents/ag-owned';
+    if (deletingAgent) {
+      if (body?.credential !== testDeleteKey || Object.keys(body).length !== 1 || options.redirect !== 'error') return ok({}, 403);
+    } else if (body?.credential !== undefined) throw new Error('Unexpected credential on unrelated route');
+    requests.push({ host: parsed.host, route, method, body: deletingAgent ? undefined : body, appAuth, hasAppHeaders });
     if (parsed.host === '127.0.0.1:19888') return ok(modelStarted || contaminated ? { ...oracle, ...(duplicateWrites && modelStarted ? { write_attempts: 2, writes: [oracle.writes[0], oracle.writes[0]] } : {}) } : { marker, write_attempts: 0, writes: [] });
     if (route === '/api/models') return ok({ models: [{ id: 'glm-5.3', provider: 'glm', configured: true }], default: 'glm-5.3' });
     if (route === '/api/manage/capabilities') return ok({ skills: [{ name: 'browser-use', builtin: true, id: 'builtin-browser' }] });
@@ -61,6 +69,15 @@ function fakeTransport({ duplicateWrites = false, wrongAnswer = false, excessUsa
 async function exercise(t, options, overrides = {}) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'native-release-test-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
+  const oldFile = process.env.POGO_AGENT_DELETE_KEY_FILE;
+  t.after(() => {
+    if (oldFile === undefined) delete process.env.POGO_AGENT_DELETE_KEY_FILE;
+    else process.env.POGO_AGENT_DELETE_KEY_FILE = oldFile;
+  });
+  const file = path.join(dir, 'agent-delete.key');
+  await writeFile(file, testDeleteKey + '\n', { mode: 0o600 });
+  if (options?.missingDeleteKey || overrides.workflowOnly) delete process.env.POGO_AGENT_DELETE_KEY_FILE;
+  else process.env.POGO_AGENT_DELETE_KEY_FILE = file;
   const transport = fakeTransport(options);
   const config = { output: path.join(dir, 'evidence'), appURL: 'http://127.0.0.1:19777', fixtureURL, oracleURL: 'http://127.0.0.1:19888/private-oracle', token: 'private-app-token', releaseToken: 'private-release-token', oracleHeaders: { 'X-Oracle-Token': 'private-oracle-token' }, fetch: transport.fetch, sleep: () => new Promise(resolve => setImmediate(resolve)), ...overrides };
   const report = await runReleaseAcceptance(config);
@@ -106,9 +123,17 @@ test('actual API path stays owned, uses one model request and one approval, reda
   assert.deepEqual(requests.filter(item => item.method === 'DELETE').map(item => item.route).sort(), ['/api/manage/agents/ag-owned', '/api/manage/workflows/wf-owned', '/api/sessions/s-owned']);
   assert.equal(report.workflow.model_calls, 0);
   assert.equal(report.cleanup.retained_run_history.run_id, 'wr-owned');
-  for (const secret of ['private-app-token', 'private-release-token', 'private-oracle-token']) assert.ok(!saved.includes(secret));
-  assert.ok(requests.filter(item => item.host.endsWith(':19777')).every(item => item.headers.Authorization === 'Bearer private-app-token' && item.headers['X-Pogo-Release'] === 'private-release-token'));
-  assert.ok(requests.filter(item => item.host.endsWith(':19888')).every(item => !item.headers.Authorization && !item.headers['X-Pogo-Release']));
+  for (const secret of ['private-app-token', 'private-release-token', 'private-oracle-token']) assert.ok(!saved.includes(secret) && !JSON.stringify(requests).includes(secret));
+  assert.ok(requests.filter(item => item.host.endsWith(':19777')).every(item => item.appAuth));
+  assert.ok(requests.filter(item => item.host.endsWith(':19888')).every(item => !item.hasAppHeaders));
+});
+test('cookie-based Agent cleanup requires a dedicated key before creating resources and keeps it out of evidence', async t => {
+  const cookieOnly = { token: undefined, cookie: 'private-app-cookie' };
+  await assert.rejects(exercise(t, { missingDeleteKey: true }, { ...cookieOnly, password: 'private-app-password' }), /POGO_AGENT_DELETE_KEY_FILE/);
+  await assert.rejects(exercise(t, { missingDeleteKey: true }), /POGO_AGENT_DELETE_KEY_FILE/);
+  const { report, requests, saved } = await exercise(t, {}, cookieOnly);
+  assert.equal(report.cleanup.agent_deleted, true);
+  for (const secret of ['private-app-cookie', testDeleteKey]) assert.ok(!saved.includes(secret) && !JSON.stringify(requests).includes(secret));
 });
 test('duplicate fixture writes cannot pass even when model claims success', async t => {
   const { report, requests } = await exercise(t, { duplicateWrites: true });

@@ -8,12 +8,7 @@ import (
 // Keep an explicit retirement response for older clients. Ownership is checked
 // before revealing route state; this never creates or contacts a browser worker.
 func (s *Server) handleBrowserAuth(w http.ResponseWriter, r *http.Request) {
-	sess, ok := s.session(w, r)
-	if !ok {
-		return
-	}
-	if !s.mgr.browserAllowed(sess.owner) {
-		writeBrowserDeviceNotBound(w, http.StatusForbidden)
+	if _, ok := s.session(w, r); !ok {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
@@ -112,12 +112,17 @@ test('controller addresses are loopback-only and CLI defaults to smoke on separa
   assert.throws(() => parseCLI(['/tmp/new', '--seed', 'abc'], {}));
 });
 
+const testDeleteKey = 'fe'.repeat(32);
 function fakeTransport({ badTool = false, cleanupFails = false } = {}) {
   const requests = [], streams = new Map(); let sid = 0, active, lastReport;
   const ok = (body, status = 200) => new Response(status === 204 ? null : JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
   const api = async (url, options = {}) => {
     const parsed = new URL(url), route = parsed.pathname, method = options.method ?? 'GET', body = options.body ? JSON.parse(options.body) : undefined;
-    requests.push({ host: parsed.host, route, method, body });
+    const deletingAgent = route === '/api/manage/agents/a1' && method === 'DELETE';
+    if (deletingAgent) {
+      if (body?.credential !== testDeleteKey || Object.keys(body).length !== 1 || options.redirect !== 'error') return ok({}, 403);
+    } else if (body?.credential !== undefined) throw new Error('Unexpected credential on unrelated route');
+    requests.push({ host: parsed.host, route, method, body: route.endsWith('/messages') ? body : undefined });
     if (route === '/api/login') return new Response('{}', { headers: { 'Set-Cookie': 'session=private-cookie; HttpOnly' } });
     if (route === '/api/manage/capabilities') return ok({ skills: [{ id: 'builtin-browser', name: 'browser-use', builtin: true }] });
     if (route === '/api/manage/agents' && method === 'POST') return ok({ id: 'a1' });
@@ -154,6 +159,14 @@ function fakeTransport({ badTool = false, cleanupFails = false } = {}) {
 async function exercise(t, mode, transportOptions) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'studio-v2-test-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
+  const oldFile = process.env.POGO_AGENT_DELETE_KEY_FILE;
+  t.after(() => {
+    if (oldFile === undefined) delete process.env.POGO_AGENT_DELETE_KEY_FILE;
+    else process.env.POGO_AGENT_DELETE_KEY_FILE = oldFile;
+  });
+  const file = path.join(dir, 'agent-delete.key');
+  await writeFile(file, testDeleteKey + '\n', { mode: 0o600 });
+  process.env.POGO_AGENT_DELETE_KEY_FILE = file;
   const transport = fakeTransport(transportOptions);
   const config = { mode, output: path.join(dir, 'fresh'), appURL: 'http://127.0.0.1:19779', recorderURL: 'http://127.0.0.1:19780', password: 'private-password', recorderToken: 'private-controller-token', fetch: transport.fetch };
   const report = await runAcceptance(config);
@@ -166,6 +179,9 @@ test('no-model wiring follows owned App mapping, controller preparation, native 
   assert.equal(requests.some(item => item.route.endsWith('/messages')), false);
   assert.equal(requests.filter(item => item.route === '/runs/execute').length, 2);
   assert.equal(requests.filter(item => item.method === 'DELETE' && item.route.startsWith('/api/sessions/')).length, 2);
+  assert.equal(report.agent_deleted, true);
+  assert.ok(!saved.includes(testDeleteKey) && !JSON.stringify(requests).includes(testDeleteKey));
+  assert.ok(!saved.includes('private-password') && !JSON.stringify(requests).includes('private-password'));
   assert.equal(saved.includes('private-cookie'), false); assert.equal(saved.includes('private-lease'), false);
 });
 

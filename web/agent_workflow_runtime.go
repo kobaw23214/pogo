@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -17,7 +18,6 @@ import (
 	"github.com/yosukeno/pogo/agent"
 	af "github.com/yosukeno/pogo/agentworkflow"
 	"github.com/yosukeno/pogo/identity"
-	"github.com/yosukeno/pogo/mcpobserve"
 	"github.com/yosukeno/pogo/session"
 	"github.com/yosukeno/pogo/taskqueue"
 	"github.com/yosukeno/pogo/tools"
@@ -34,8 +34,9 @@ func awWorkflowToolApprovalMode(d af.Definition) Mode {
 }
 
 type awExecutionSnapshot struct {
-	Agent studioAgent     `json:"agent"`
-	Owner *identity.Scope `json:"owner,omitempty"`
+	Agent        studioAgent         `json:"agent"`
+	Owner        *identity.Scope     `json:"owner,omitempty"`
+	Capabilities *awCapabilityHashes `json:"capabilities,omitempty"`
 }
 type agentWorkflowToolBackend struct {
 	m                        *Manager
@@ -49,6 +50,22 @@ func (m *Manager) agentWorkflowToolBackend(s *Session) tools.AgentWorkflowBacken
 	}
 	return &agentWorkflowToolBackend{m, s, s.studioID, sessionResultOwnerKey(s.owner), s.cwd}
 }
+
+// awHideResumeFrom keeps "continue from where it stopped" out of what the
+// model reads: it is the person's, in the panel, and the model's tool has no
+// such action (af.Run.ResumeFrom).
+func awHideResumeFrom(value map[string]any) {
+	if run, ok := value["run"].(af.Run); ok {
+		run.ResumeFrom = ""
+		value["run"] = run
+	}
+	if runs, ok := value["runs"].([]af.Run); ok {
+		for i := range runs {
+			runs[i].ResumeFrom = ""
+		}
+	}
+}
+
 func (b *agentWorkflowToolBackend) AgentWorkflowCall(ctx context.Context, group string, raw json.RawMessage) (json.RawMessage, error) {
 	b.s.mu.Lock()
 	bound := !b.s.closing && b.s.studioID == b.aid && b.s.cwd == b.workspace && sessionResultOwnerKey(b.s.owner) == b.ownerKey
@@ -67,6 +84,7 @@ func (b *agentWorkflowToolBackend) AgentWorkflowCall(ctx context.Context, group 
 	if err != nil {
 		return nil, err
 	}
+	awHideResumeFrom(value)
 	return json.Marshal(value)
 }
 func (m *Manager) agentWorkflowMarker(id string) *session.AgentWorkflowIdentity {
@@ -105,7 +123,9 @@ func (m *Manager) agentWorkflowSessionOwned(id string, marker *session.AgentWork
 	}
 	if run.Definition.Graph != nil || run.Resources != nil || awHasCode(run.Definition) {
 		for _, st := range run.Steps {
-			if st.SessionID == id {
+			// A conversation a resume kept for a node to go on in, or of an
+			// earlier attempt, is still the run's (taskqueue.Store.AWResume).
+			if st.SessionID == id || st.ResumeSessionID == id || slices.Contains(st.EarlierSessionIDs, id) {
 				return true
 			}
 			if st.Repeat != nil {
@@ -129,9 +149,37 @@ func (r *taskRunRuntime) executeAgentWorkflow(ctx context.Context, db *taskqueue
 	if json.Unmarshal(run.AgentSnapshot, &snap) != nil || snap.Agent.ID != run.AgentID || sessionResultOwnerKey(snap.Owner) != run.OwnerID {
 		return taskqueue.Outcome{Status: taskqueue.Failed, Error: "内部流程身份快照无效"}
 	}
+	// Recheck while a long model, tool or confirmation step is in flight.
+	// Ordinary workflows do not start an Events watcher.
+	if _, originErr := db.MCPEventRunOrigin(run.ID); originErr == nil {
+		var stop context.CancelCauseFunc
+		ctx, stop = context.WithCancelCause(ctx)
+		defer stop(nil)
+		rid, scope := run.ID, snap.Owner
+		go func(watch context.Context) {
+			t := time.NewTicker(time.Second)
+			defer t.Stop()
+			for {
+				select {
+				case <-watch.Done():
+					return
+				case <-t.C:
+					if r.m.eventRunAllowed(db, scope, rid, true) != nil {
+						stop(errAWEventRevoked)
+						return
+					}
+				}
+			}
+		}(ctx)
+	} else if !errors.Is(originErr, taskqueue.ErrNotFound) {
+		return taskqueue.Outcome{Status: taskqueue.Interrupted, Error: "无法校验内部工作流来源"}
+	}
+	defer r.m.assistantWorkChanged(snap.Owner, run.AgentID, run.SourceSessionID)
 	if run.NodeTest != nil {
 		return r.executeAgentWorkflowNodeTest(ctx, db, execution, run, snap)
 	}
+	ctx, cancel := newAWExecutionBudget(ctx, r.m.workflowTimeLimit())
+	defer cancel()
 	if run.Definition.Graph != nil {
 		return r.executeAgentWorkflowGraph(ctx, db, execution, run, snap)
 	}
@@ -143,17 +191,24 @@ func (r *taskRunRuntime) executeAgentWorkflow(ctx context.Context, db *taskqueue
 		return e
 	}
 	settle := func(status, message string) taskqueue.Outcome {
+		if ctx.Err() != nil {
+			status, message = awExecutionStopped(ctx, r)
+		}
 		run.Status, run.Error = status, message
 		if run.CurrentStep < len(run.Steps) && run.Steps[run.CurrentStep].Status == af.Running {
 			run.Steps[run.CurrentStep].Status = status
+			run.Steps[run.CurrentStep].Summary = message
 			run.Steps[run.CurrentStep].FinishedAt = time.Now().UnixMilli()
 		}
 		if e := save(); e != nil {
 			return taskqueue.Outcome{Status: taskqueue.Interrupted, SessionID: run.ExecutionSessionID, Error: "运行状态保存失败，请核查；未自动重跑"}
 		}
-		return taskqueue.Outcome{Status: run.Status, SessionID: run.ExecutionSessionID, Summary: run.Summary, Error: run.Error}
+		return awExecutionOutcome(ctx, run)
 	}
 	check := func() error {
+		if e := r.m.eventRunAllowed(db, snap.Owner, run.ID, true); e != nil {
+			return e
+		}
 		r.m.mu.Lock()
 		valid := r.m.scheduleOwnerValid
 		r.m.mu.Unlock()
@@ -164,10 +219,20 @@ func (r *taskRunRuntime) executeAgentWorkflow(ctx context.Context, db *taskqueue
 		if !ok || current.Status != "ready" || !r.m.studioNativeSelected(current, "agent_workflow_run") {
 			return errors.New("所属 Agent 或执行授权已撤销")
 		}
-		if r.m.agentWorkflowFingerprint(current, snap.Owner) != run.AgentFingerprint {
-			return errors.New("Agent 模型、指令或能力配置已变化，请重新校验并发起新运行")
+		if err := r.m.checkAgentWorkflowFingerprint(current, snap.Owner, &run); err != nil {
+			return err
 		}
 		return r.m.checkAgentWorkflowResources(ctx, snap.Owner, current, run)
+	}
+	// gone stops at a conversation the current step was to go on in and that
+	// can no longer be opened. The step says so (af.StepRun.SessionGone):
+	// going on from here would stop here again, so the run is offered only
+	// a run from the first node.
+	gone := func(message string) taskqueue.Outcome {
+		if run.CurrentStep < len(run.Steps) {
+			run.Steps[run.CurrentStep].SessionGone = true
+		}
+		return settle(af.Interrupted, message)
 	}
 	if err = check(); err != nil {
 		return settle(af.Interrupted, err.Error())
@@ -175,8 +240,6 @@ func (r *taskRunRuntime) executeAgentWorkflow(ctx context.Context, db *taskqueue
 	if run.CancelRequested {
 		return settle(af.Cancelled, "本次运行已取消")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
-	defer cancel()
 	run.Status = af.Running
 	if err = save(); err != nil {
 		return taskqueue.Outcome{Status: taskqueue.Interrupted, Error: err.Error()}
@@ -207,10 +270,10 @@ func (r *taskRunRuntime) executeAgentWorkflow(ctx context.Context, db *taskqueue
 	} else if run.ExecutionSessionID != "" {
 		sess, err = r.m.Get(run.ExecutionSessionID)
 		if err != nil {
-			return settle(af.Interrupted, "原执行会话不可用，未重新执行已完成步骤")
+			return gone("原执行会话不可用，未重新执行已完成步骤")
 		}
 		if !r.m.agentWorkflowSessionOwned(sess.ID, r.m.agentWorkflowMarker(sess.ID)) {
-			return settle(af.Interrupted, "执行会话归属校验失败")
+			return gone("执行会话归属校验失败")
 		}
 	}
 	if sess != nil {
@@ -218,10 +281,7 @@ func (r *taskRunRuntime) executeAgentWorkflow(ctx context.Context, db *taskqueue
 	}
 	for run.CurrentStep < len(run.Definition.Steps) {
 		if err = ctx.Err(); err != nil {
-			if r.ctx.Err() != nil {
-				return settle(af.Interrupted, "服务停止，执行结果待核查；未自动重跑")
-			}
-			return settle(af.Cancelled, "执行已停止，已产生的影响不会自动撤销")
+			return settle(awExecutionStopped(ctx, r))
 		}
 		if err = check(); err != nil {
 			return settle(af.Interrupted, err.Error())
@@ -305,7 +365,7 @@ func (r *taskRunRuntime) executeAgentWorkflow(ctx context.Context, db *taskqueue
 				var e error
 				sess, e = r.m.Get(st.SessionID)
 				if e != nil || !r.m.agentWorkflowSessionOwned(st.SessionID, r.m.agentWorkflowMarker(st.SessionID)) {
-					return settle(af.Interrupted, "节点执行会话不可用")
+					return gone("节点执行会话不可用")
 				}
 			}
 		}
@@ -388,8 +448,7 @@ func (r *taskRunRuntime) executeAgentWorkflow(ctx context.Context, db *taskqueue
 		}
 		prompt += resourcePrompt
 		var active *activeRun
-		sess.agent.SetTurnLimitOverride(32)
-		_, err = sess.startOrderedInput(prompt, nil, nil, "", "", mcpobserve.Metadata{TaskID: run.ID}, "", func(ar *activeRun) { active = ar; ar.observe = receipt.observe })
+		_, err = r.startWorkflowAgentStep(ctx, run, snap, sess, prompt, func(ar *activeRun) { active = ar; ar.observe = receipt.observe })
 		if err != nil {
 			return settle(af.Failed, err.Error())
 		}
@@ -407,13 +466,15 @@ func (r *taskRunRuntime) executeAgentWorkflow(ctx context.Context, db *taskqueue
 		case <-ctx.Done():
 			active.cancel()
 			<-active.done
-			if r.ctx.Err() != nil {
-				return settle(af.Interrupted, "服务停止，工具结果待核查；未自动重跑")
-			}
-			return settle(af.Cancelled, "本次执行已停止")
+		}
+		if ctx.Err() != nil {
+			return settle(awExecutionStopped(ctx, r))
 		}
 		if !receipt.ended || active.persistErr != nil {
 			return settle(af.Interrupted, "步骤缺少持久完成记录，结果待核查")
+		}
+		if stop := active.workflowRecoveryStop; stop != nil {
+			return settle(stop.status, stop.err.Error())
 		}
 		if receipt.endReason != string(agent.EndCompleted) || receipt.err != "" {
 			message := receipt.err
@@ -422,9 +483,10 @@ func (r *taskRunRuntime) executeAgentWorkflow(ctx context.Context, db *taskqueue
 			}
 			return settle(af.Failed, message)
 		}
-		run.Steps[i].Status = af.Completed
-		run.Steps[i].Summary = receipt.summary
-		run.Steps[i].FinishedAt = time.Now().UnixMilli()
+		// The step completes with the file it was to write and that file's
+		// snapshot, not before: until then it is still running, so when
+		// either is missing settle records the step as the run ends, and
+		// going on from where it stopped comes back to this step.
 		if step.OutputFile != "" {
 			artifactDirectory := run.Workspace
 			if nodeScoped {
@@ -441,6 +503,9 @@ func (r *taskRunRuntime) executeAgentWorkflow(ctx context.Context, db *taskqueue
 			run.Steps[i].ArtifactSHA256 = hex.EncodeToString(sum[:])
 			run.Steps[i].Artifact = step.OutputFile
 		}
+		run.Steps[i].Status = af.Completed
+		run.Steps[i].Summary = receipt.summary
+		run.Steps[i].FinishedAt = time.Now().UnixMilli()
 		run.Summary = receipt.summary
 		run.CurrentStep++
 		if err = save(); err != nil {
@@ -452,7 +517,30 @@ func (r *taskRunRuntime) executeAgentWorkflow(ctx context.Context, db *taskqueue
 
 // Runtime identity excludes credentials; changes to selected guidance/catalogs
 // invalidate continuation rather than silently widening a sealed execution.
-func (m *Manager) agentWorkflowFingerprint(a studioAgent, owner *identity.Scope) string {
+type workflowFingerprintInputs struct {
+	Agent   string
+	Skills  map[string]string
+	MCP     []awFingerprintCatalog
+	Plugins map[string]string `json:",omitempty"`
+}
+
+// Preserve the exact JSON key order of the original map-based fingerprints.
+type awFingerprintCatalog struct {
+	Instructions string            `json:"instructions"`
+	Name         string            `json:"name"`
+	Protocol     string            `json:"protocol"`
+	Server       string            `json:"server"`
+	Tools        map[string]string `json:"tools"`
+	Version      string            `json:"version"`
+}
+
+func (inputs workflowFingerprintInputs) digest() string {
+	raw, _ := json.Marshal(inputs)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+func (m *Manager) workflowFingerprintInputs(a studioAgent, owner *identity.Scope) workflowFingerprintInputs {
 	subset, only := m.studioSelection(a)
 	if subset == nil {
 		subset = m.Skills()
@@ -466,26 +554,56 @@ func (m *Manager) agentWorkflowFingerprint(a studioAgent, owner *identity.Scope)
 			hashes[sk.Name] = "unavailable"
 			continue
 		}
-		sum := sha256.Sum256(data)
-		hashes[sk.Name] = hex.EncodeToString(sum[:])
+		hashes[sk.Name] = awResourceHash(data)
 	}
-	catalogs := []map[string]any{}
+	catalogs := []awFingerprintCatalog{}
 	for _, c := range m.MCPCatalogs(owner, only) {
 		tooldefs := map[string]string{}
 		for _, t := range c.Tools {
 			tooldefs[t.Name()] = t.DefinitionFingerprint()
 		}
-		catalogs = append(catalogs, map[string]any{"name": c.Status.Name, "protocol": c.Status.ProtocolVersion, "server": c.Status.ServerName, "version": c.Status.ServerVersion, "instructions": c.Status.Instructions, "tools": tooldefs})
+		catalogs = append(catalogs, awFingerprintCatalog{
+			Name: c.Status.Name, Protocol: c.Status.ProtocolVersion, Server: c.Status.ServerName,
+			Version: c.Status.ServerVersion, Instructions: c.Status.Instructions, Tools: tooldefs,
+		})
 	}
-	sort.Slice(catalogs, func(i, j int) bool { return catalogs[i]["name"].(string) < catalogs[j]["name"].(string) })
-	raw, _ := json.Marshal(struct {
-		Agent  string
-		Skills map[string]string
-		MCP    any
-	}{awFingerprint(a), hashes, catalogs})
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:])
+	sort.Slice(catalogs, func(i, j int) bool { return catalogs[i].Name < catalogs[j].Name })
+	inputs := workflowFingerprintInputs{Agent: awFingerprint(a), Skills: hashes, MCP: catalogs}
+	for _, entry := range m.plugins.granted(a.ID) {
+		if inputs.Plugins == nil {
+			inputs.Plugins = map[string]string{}
+		}
+		// granted excludes credentials. Every change to config, content or
+		// permissions increments Revision, including remove-and-reinstall.
+		data, _ := json.Marshal(entry)
+		inputs.Plugins[entry.ID] = awResourceHash(data)
+	}
+	return inputs
 }
+
+func (m *Manager) agentWorkflowFingerprint(a studioAgent, owner *identity.Scope) string {
+	return m.workflowFingerprintInputs(a, owner).digest()
+}
+
+func (m *Manager) matchesAgentWorkflowFingerprint(a studioAgent, owner *identity.Scope, want string) bool {
+	return m.workflowSealMatches(a, m.workflowFingerprintInputs(a, owner), want)
+}
+
+func (m *Manager) workflowSealMatches(a studioAgent, inputs workflowFingerprintInputs, want string) bool {
+	if inputs.digest() == want {
+		return true
+	}
+	// The two shipped revisions of this chat-only Skill used the same seal.
+	// Only replay that slot for an old selection. A user-defined namesake
+	// and every other document, tool selection and MCP fingerprint stay exact.
+	if _, present := inputs.Skills["background-tasks"]; present || !m.includedRetiredBackgroundSkill(a) {
+		return false
+	}
+	inputs.Skills["background-tasks"] = "daf5989f9aa7e3a4d503a8220bd8f3f2c874acc38da80a1e1563066848339119"
+	defer delete(inputs.Skills, "background-tasks")
+	return inputs.digest() == want
+}
+
 func (s *Session) sealedAgentWorkflow() (bool, error) {
 	marker := s.mgr.agentWorkflowMarker(s.ID)
 	if marker == nil {
@@ -499,18 +617,14 @@ func (s *Session) sealedAgentWorkflow() (bool, error) {
 	if err != nil {
 		return true, err
 	}
+	if err = s.mgr.eventRunAllowed(db, s.owner, run.ID, true); err != nil {
+		return true, err
+	}
 	a, ok := s.mgr.studio.get(marker.AgentID)
-	if !ok || a.Status != "ready" || s.mgr.agentWorkflowFingerprint(a, s.owner) != run.AgentFingerprint {
+	if !ok || a.Status != "ready" {
 		return true, errors.New("内部流程已封存的 Agent 配置发生变化，请重新校验")
 	}
-	return true, nil
-}
-
-func (m *Manager) backgroundBackendForConversation(s *Session) tools.BackgroundTaskBackend {
-	if m.agentWorkflowMarker(s.ID) != nil {
-		return nil
-	}
-	return m.backgroundTaskBackend(s)
+	return true, s.mgr.checkAgentWorkflowFingerprint(a, s.owner, &run)
 }
 
 // V1 has one bounded executor. Detached delegates or collectors could outlive

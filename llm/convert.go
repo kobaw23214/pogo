@@ -3,6 +3,8 @@ package llm
 import (
 	"encoding/json"
 	"fmt"
+	"path"
+	"strings"
 )
 
 // toWireMessages flattens neutral messages into the OpenAI shape. The two shapes
@@ -62,7 +64,7 @@ func toWireMessagesWithReasoning(systemPrompt string, history []Message, preserv
 				results = append(results, wireMessage{
 					Role:       "tool",
 					ToolCallID: b.ToolUseID,
-					Content:    b.Text,
+					Content:    ToolResultContent(b),
 				})
 				for _, im := range b.Images {
 					if im.Type != BlockImage {
@@ -72,7 +74,7 @@ func toWireMessagesWithReasoning(systemPrompt string, history []Message, preserv
 					if im.DataURL != "" {
 						observations = append(observations, wireContentPart{Type: "image_url", ImageURL: &wireImageURL{URL: im.DataURL}})
 					} else {
-						observations[len(observations)-1].Text += imageFallbackText(im)
+						observations[len(observations)-1].Text += ImageStandIn(im)
 					}
 				}
 			case BlockImage:
@@ -87,7 +89,7 @@ func toWireMessagesWithReasoning(systemPrompt string, history []Message, preserv
 						ImageURL: &wireImageURL{URL: b.DataURL},
 					})
 				} else {
-					appendText(imageFallbackText(b))
+					appendText(ImageStandIn(b))
 				}
 			case BlockFile:
 				// Never bytes: the note names the workspace path, and the read
@@ -138,6 +140,59 @@ func toWireMessagesWithReasoning(systemPrompt string, history []Message, preserv
 	return out
 }
 
+// EmptyToolResult is what a request carries for a tool result that has no
+// text and no sentence of its own (Block.EmptyNote): a conversation saved
+// before there were such sentences, or a result that reached the history by
+// a path that did not write one.
+const EmptyToolResult = "[The tool returned no output.]"
+
+// EmptyToolResultWithImage is the same for a result whose images are all it
+// has: they go out in the message after the batch's results (see below), so
+// "no output" would be untrue.
+const EmptyToolResultWithImage = "[The tool returned no text; what it shows follows as an image.]"
+
+// ToolResultContent is the content a request carries for a tool result: its
+// text, or, when that is blank, the sentence that says so.
+//
+// A tool message must not go out blank. The chat-completions schema requires
+// its content, and the providers differ only in how they refuse one that is
+// missing or empty: DeepSeek rejects the request, and since the message stays
+// in the history, every later request of the conversation with it. Reading an
+// empty file was enough (an __init__.py, a .gitkeep). And a blank result is no
+// answer for the model either, which cannot tell "there was nothing" from
+// "the call went wrong".
+//
+// Blank includes text that is only white space, for the same two reasons.
+// Text with anything in it is sent exactly as it is.
+//
+// Exported for whoever else puts a tool result in front of a model (the
+// summariser's transcript) or measures what a request sends.
+func ToolResultContent(b Block) string {
+	if strings.TrimSpace(b.Text) != "" {
+		return b.Text
+	}
+	if strings.TrimSpace(b.EmptyNote) != "" {
+		return b.EmptyNote
+	}
+	for _, im := range b.Images {
+		if im.Type == BlockImage {
+			return EmptyToolResultWithImage
+		}
+	}
+	return EmptyToolResult
+}
+
+// ImageStandIn is the text a request carries where an image block has no
+// pixels: the block's own note when whoever built the request left the pixels
+// out on purpose (Block.ImageNote), and otherwise the generic stand-in below.
+// Exported so that a size estimate counts the same bytes the request sends.
+func ImageStandIn(b Block) string {
+	if b.ImageNote != "" {
+		return b.ImageNote + "\n"
+	}
+	return imageFallbackText(b)
+}
+
 // imageFallbackText is what a model with no vision receives in place of an
 // image: a named handle the conversation can keep referring to, plus whatever
 // the vision model said about it. The path is included so analyze_image calls
@@ -146,6 +201,9 @@ func imageFallbackText(b Block) string {
 	name := b.ImageName
 	if name == "" {
 		name = b.ImageRef
+	}
+	if b.ImageRef != "" && b.ImageRef != name {
+		name += fmt.Sprintf("（当前会话相对路径 %q）", b.ImageRef)
 	}
 	if b.ImageAlt == "" {
 		return fmt.Sprintf("[图片已附加 %s：无可用描述，可调用 analyze_image 工具查看]\n", name)
@@ -161,9 +219,25 @@ func fileFallbackText(b Block) string {
 	if b.FileSize > 0 {
 		size = fmt.Sprintf("，%s", humanBytes(b.FileSize))
 	}
-	return fmt.Sprintf("[附件已上传至工作区 %s（%s%s）。文本类可用 read 工具直接读取；pdf/docx/xlsx 用 docs 技能解析]\n",
-		b.FilePath, fileKindName(b.FileKind), size)
+	// ZIPs (including legacy uploads) are stored as binary files. Their
+	// members have virtual paths, not attachment IDs of their own.
+	if strings.EqualFold(path.Ext(b.FilePath), ".zip") {
+		id := ""
+		if b.AttachmentID != "" {
+			id = fmt.Sprintf("，压缩包 attachment_id=%q", b.AttachmentID)
+		}
+		return fmt.Sprintf("[附件 %q（ZIP 压缩包%s%s）。%s上传时未自动解压。若已提供相应工具，可用 ls 查看压缩包目录，用 read 按包内路径读取文本。保留每层 .zip，按实际条目名逐层追加路径，勿猜测解压目录。]\n",
+			b.FilePath, size, id, attachmentPathHint)
+	}
+	how := "文本用 read 的 path 参数直接传入上述路径"
+	if b.AttachmentID != "" {
+		how = fmt.Sprintf("文本优先用 read(attachment_id=%q)，也可原样传入 path", b.AttachmentID)
+	}
+	return fmt.Sprintf("[附件 %q（%s%s）。%s%s。文档按已启用的解析工具处理]\n",
+		b.FilePath, fileKindName(b.FileKind), size, attachmentPathHint, how)
 }
+
+const attachmentPathHint = "以当前会话工作目录为基准，原样使用上述相对路径，勿拼成绝对路径。"
 
 func fileKindName(kind string) string {
 	switch kind {

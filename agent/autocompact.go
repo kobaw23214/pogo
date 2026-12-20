@@ -24,12 +24,29 @@ type CompactConfig struct {
 // CompactReserveFloor is the smallest headroom "-compact auto" keeps between
 // the compaction threshold and the model's window.
 //
-// It has to cover the same three things the clearing margin does (see
-// ParseContextEdit): the reply the model is about to write, the error in an
+// It has to cover the reply the model is about to write, the error in an
 // estimate that is only part measured, and the growth of the run that starts
 // after the check. 16384 is the value pi ships for the same role, and pi's
 // check runs at the same place this one does — before the next user prompt.
 const CompactReserveFloor = 16_384
+
+// CompactReserveCap bounds headroom: one reply plus the next run's growth is an
+// absolute budget, not a fixed share of a growing model window. Claude Code
+// compacts around 967K on 1M (about 33K spare); Codex uses 90%. Pogo checks only
+// between runs, so it allows 64K rather than 33K. forceClear handles in-run overflow.
+const CompactReserveCap = 65_536
+
+// autoCompactThreshold is shared by both automatic reductions, even when the
+// session's actual -compact setting is manual or explicit. Zero means manual.
+func autoCompactThreshold(modelWindow, workingWindow int) int64 {
+	w := int64(WorkingWindow(modelWindow, workingWindow))
+	limit := int64(modelWindow)
+	if limit <= 0 {
+		limit = w
+	}
+	reserve := max(int64(CompactReserveFloor), min(limit/10, int64(CompactReserveCap)))
+	return max(int64(0), min(max(w*9/10, w-CompactReserveCap), limit-reserve))
+}
 
 // CompactKeepRecent is the verbatim tail the automatic paths keep through a
 // compaction (CompactKeep). 20000 is the value pi and omp ship as their
@@ -42,34 +59,28 @@ const CompactReserveFloor = 16_384
 // to measure.
 const CompactKeepRecent int64 = 20_000
 
-// ParseCompactSpec resolves the -compact flag against the model's window.
+// ParseCompactSpec resolves the -compact flag against the working window:
+// modelWindow is what the catalogue declares for the model (zero when it
+// declares nothing) and workingWindow what the model's entry configures (zero
+// for the default). See WorkingWindow.
 //
-// "" and "off" are the default: compaction stays manual. "auto" keeps a reserve
-// of max(CompactReserveFloor, a twentieth of the window), which on a 200K
-// window arms at ~92% and on a 1M window at ~98% — later than the SOTA crowd's
-// 80-84%, for a reason specific to this harness: clearing already runs
-// automatically at four fifths, so by the time compaction is even reachable the
-// prompt is mostly conversation rather than tool output, and the thing a lower
-// threshold would buy — reclaiming tool output — is clearing's job, done
-// reversibly. "auto:N%" and "auto:N" (a token count) override for the people
-// who read the reports arguing for earlier compaction (context rot degrades
-// quality well before the window fills).
+// "" and "off" keep compaction manual. "auto" uses
+// C = min(max(9W/10, W-CompactReserveCap), L-R(L)), where
+// R(L) = max(CompactReserveFloor, min(L/10, CompactReserveCap)). L is the model's
+// declared limit, or W when unknown. This lets large windows fill with history
+// while retaining bounded headroom; 200K still compacts at 180K, 128K at 111,616.
+// Clearing is the cheaper, reversible first stage below C (ParseContextEdit).
 //
-// Like ParseContextEdit, a model with no known window resolves "auto" to off
-// rather than guessing: compaction stays manual, the session still runs.
-func ParseCompactSpec(spec string, window int) (CompactConfig, error) {
+// "auto:N%" remains a percentage of W; "auto:N" is an absolute token count.
+// A nonpositive C resolves to manual. Below twice the reserve floor, compaction
+// may precede clearing: fitting the reply takes priority on such tiny windows.
+func ParseCompactSpec(spec string, modelWindow, workingWindow int) (CompactConfig, error) {
+	w := int64(WorkingWindow(modelWindow, workingWindow))
 	switch spec {
 	case "", "off":
 		return CompactConfig{}, nil
 	case "auto":
-		if window <= 0 {
-			return CompactConfig{}, nil
-		}
-		reserve := int64(window) / 20
-		if reserve < CompactReserveFloor {
-			reserve = CompactReserveFloor
-		}
-		return CompactConfig{Threshold: int64(window) - reserve}, nil
+		return CompactConfig{Threshold: autoCompactThreshold(modelWindow, workingWindow)}, nil
 	}
 	rest, ok := strings.CutPrefix(spec, "auto:")
 	if !ok {
@@ -77,13 +88,10 @@ func ParseCompactSpec(spec string, window int) (CompactConfig, error) {
 			"-compact %q: want \"off\", \"auto\", \"auto:N%%\" or \"auto:N\" (a token count)", spec)
 	}
 	if pct, err := strconv.ParseInt(strings.TrimSuffix(rest, "%"), 10, 64); err == nil && strings.HasSuffix(rest, "%") {
-		if window <= 0 {
-			return CompactConfig{}, nil
-		}
 		if pct < 1 || pct > 99 {
 			return CompactConfig{}, fmt.Errorf("-compact %q: the percentage must be between 1 and 99", spec)
 		}
-		return CompactConfig{Threshold: int64(window) * pct / 100}, nil
+		return CompactConfig{Threshold: w * pct / 100}, nil
 	}
 	n, err := strconv.ParseInt(rest, 10, 64)
 	if err != nil || n < 1 {
@@ -95,7 +103,7 @@ func ParseCompactSpec(spec string, window int) (CompactConfig, error) {
 
 // SetCompact re-points the auto-compaction threshold, which a model switch has
 // to do for the same reason SetContextEdit exists: "auto" is a function of the
-// model's window and the catalogue spans 262K to 1M. Same rule as SetClient:
+// working window, and that is per model. Same rule as SetClient:
 // between runs only, on the goroutine that owns the agent.
 func (a *Agent) SetCompact(cfg CompactConfig) { a.compactCfg = cfg }
 
@@ -103,6 +111,18 @@ func (a *Agent) SetCompact(cfg CompactConfig) { a.compactCfg = cfg }
 // when compaction is manual. Safe to read from any goroutine for the same
 // reason ContextEditTrigger is: assigned between runs by the owning goroutine.
 func (a *Agent) CompactThreshold() int64 { return a.compactCfg.Threshold }
+
+// PromptTokens is the size ShouldCompact compares with the threshold: the whole
+// prompt as the next request would send it — system prompt, tool declarations
+// and conversation — part measured by the provider and part estimated (see
+// promptTokens). Zero when nothing is measuring. Between runs only, like
+// ShouldCompact.
+//
+// Exported for whoever reports a compaction. The sizes a compaction records
+// (CompactResult.BeforeTokens and AfterTokens) count the conversation alone, so
+// they can sit well under a threshold that was nonetheless crossed; this is the
+// figure that explains why it fired.
+func (a *Agent) PromptTokens() int64 { return a.promptTokens() }
 
 // ShouldCompact reports whether the conversation has crossed the auto-compaction
 // threshold. Between runs only — the estimate it reads (promptTokens) shares the

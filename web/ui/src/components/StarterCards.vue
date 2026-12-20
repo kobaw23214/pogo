@@ -1,14 +1,17 @@
 <script setup lang="ts">
+import { vTip } from "@/components/base/tip";
 import { computed, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { ElMessage } from "element-plus";
-import { Icon } from "@iconify/vue";
+import { Icon } from "@iconify/vue/offline";
 import StarterIconPicker from "./studio/StarterIconPicker.vue";
-import { Plus, Upload, Download, EditPen, Close, ArrowLeft, ArrowRight } from "@element-plus/icons-vue";
+import { ChevronLeft, ChevronRight, Close, Download, Edit, Plus, Upload } from "@/components/icons/lineIcons";
 import { api } from "@/api/client";
 import type { PanelInfo, StarterCard, Starters } from "@/api/types";
 import { starterSample } from "@/components/starterSample";
-import { starterIconFor as iconFor } from "@/components/starterIcons";
+import { openerIconName, starterIconFor } from "@/components/starterIcons";
+// An opening suggestion is not drawn with a mark that only says "AI" (starterIcons.ts).
+const iconFor = (name?: string) => starterIconFor(openerIconName(name));
 import InlineComposer from "@/components/InlineComposer.vue";
 import type { OfficeReferenceSnapshot } from "@/api/types";
 import OfficeReferenceDialog from "./OfficeReferenceDialog.vue";
@@ -25,7 +28,7 @@ import { cloneStarterDraft, prepareStableStarterDraft, starterCardComposerParts,
 //
 // The content is the deployment's (a skill's starters.json), never pogo's:
 // this component knows how to draw a card and nothing about what the cards say.
-// The editor is the override layer: hover a card for edit/delete, the toolbar
+// The editor is the override layer: each card offers edit/delete, the toolbar
 // adds / imports / samples — the browser pane's shortcut-card grammar. The
 // first save writes the user set (POGO_STARTERS_FILE), which then wins over
 // the skill's; `set` carries the followups through so editing cards never
@@ -52,9 +55,11 @@ const props = defineProps<{
   agentId?: string;
   // Kept for restricted deployments; omitted or 0 means no count cap.
   maxCards?: number;
+  query?: string;
+  disabled?: boolean;
 }>();
 
-const emit = defineEmits<{ pick: [StarterCard]; saved: [] }>();
+const emit = defineEmits<{ pick: [card: StarterCard, index?: number]; saved: []; resetDraft: [] }>();
 
 const { t } = useI18n();
 
@@ -74,24 +79,32 @@ watch(
 const saving = ref(false);
 
 // ── Pagination ───────────────────────────────────────────────────────────────
-// Nine per page — a 3×3 grid. Past that the cards stop being a glance, but a
-// set may legitimately keep growing, so it pages instead of scrolling:
+// Nine per page, with columns adapting to the container. Past that the cards
+// stop being a glance, but a set may keep growing, so it pages instead of scrolling:
 // arrows plus a page indicator. Falls back to the last valid page when the
 // set shrinks.
 const PAGE_SIZE = 9;
 const page = ref(1);
-const pageCount = computed(() => Math.max(1, Math.ceil(working.value.length / PAGE_SIZE)));
+// Keep the saved occurrence index through filtering and paging: duplicate
+// titles and prompts still refer to the right starter shortcut.
+const filteredCards = computed(() => {
+  const query = (props.query || "").trim().toLocaleLowerCase();
+  return working.value.map((card, index) => ({ card, index })).filter(({ card }) => !query
+    || [card.title, card.label, card.prompt, card.parts?.length ? composerDisplayText(starterCardComposerParts(card)) : ""].some(text => text?.toLocaleLowerCase().includes(query)));
+});
+const pageCount = computed(() => Math.max(1, Math.ceil(filteredCards.value.length / PAGE_SIZE)));
 const pagedCards = computed(() => {
   const from = (page.value - 1) * PAGE_SIZE;
-  return working.value.slice(from, from + PAGE_SIZE);
+  return filteredCards.value.slice(from, from + PAGE_SIZE);
 });
+watch(() => props.query, () => { page.value = 1; });
 watch(pageCount, (n) => {
   if (page.value > n) page.value = n;
 });
 
-// The loop index is page-local; saves and edits need the index in the whole
-// set, which is where the array actually lives.
-const globalIndex = (i: number) => (page.value - 1) * PAGE_SIZE + i;
+function pickCard(card: StarterCard, index: number) {
+  if (!props.disabled && !saving.value) emit("pick", card, index);
+}
 
 async function persistSet(cards: StarterCard[]) {
   if (props.onSave) await props.onSave(cards);
@@ -107,7 +120,7 @@ async function persistSet(cards: StarterCard[]) {
 }
 
 async function saveSet(cards: StarterCard[]): Promise<boolean> {
-  if (props.readOnly || saving.value) return false;
+  if (props.readOnly || props.disabled || saving.value) return false;
   saving.value = true;
   try {
     await persistSet(cards);
@@ -131,6 +144,7 @@ function removeCard(i: number) {
 const cardCap = computed(() => props.maxCards ? props.maxCards : Number.POSITIVE_INFINITY);
 
 const editing = ref(false);
+watch(editing, open => { if (!open) emit("resetDraft"); }, { flush: "sync" });
 const editIndex = ref(-1); // -1 = adding
 const form = ref({
   title: "",
@@ -151,7 +165,8 @@ function activateReference(part: ComposerPart) {
 }
 
 function openAdd(draft?: StarterDraft) {
-  if (props.readOnly || saving.value) return;
+  if (props.readOnly || props.disabled || saving.value || working.value.length >= cardCap.value) return;
+  if (!draft) emit("resetDraft");
   editIndex.value = -1;
   const detached = cloneStarterDraft(draft ?? { parts: [], inputLayout: "top" });
   form.value = { title: draft ? starterDraftTitle(detached) : "", label: "", icon: "", kind: "prompt", prompt: composerDisplayText(detached.parts), panel: "", ...detached };
@@ -160,7 +175,8 @@ function openAdd(draft?: StarterDraft) {
 }
 
 function openEdit(i: number) {
-  if (props.readOnly || saving.value) return;
+  if (props.readOnly || props.disabled || saving.value) return;
+  emit("resetDraft");
   const c = working.value[i];
   editIndex.value = i;
   form.value = {
@@ -177,6 +193,12 @@ function openEdit(i: number) {
   editing.value = true;
 }
 
+function cancelEdit() {
+  if (saving.value) return;
+  editing.value = false;
+}
+watch(() => props.readOnly, value => { if (value) editing.value = false; });
+
 const formError = computed(() => {
   const f = form.value;
   if (!f.title.trim()) return t("starterCards.errTitle");
@@ -188,7 +210,7 @@ const formError = computed(() => {
 });
 
 async function submitForm() {
-  if (props.readOnly || formError.value || saving.value) return;
+  if (props.readOnly || props.disabled || formError.value || saving.value) return;
   const f = form.value;
   const draft = cloneStarterDraft(f);
   saving.value = true;
@@ -206,7 +228,8 @@ async function submitForm() {
     if (index >= 0) next[index] = card;
     else next.push(card);
     await persistSet(next);
-    page.value = Math.floor((index >= 0 ? index : next.length - 1) / PAGE_SIZE) + 1;
+    const visibleIndex = filteredCards.value.findIndex(row => row.index === (index >= 0 ? index : next.length - 1));
+    page.value = Math.floor(Math.max(0, visibleIndex) / PAGE_SIZE) + 1;
     editing.value = false;
     ElMessage.success(t("starterCards.saved"));
     emit("saved");
@@ -301,7 +324,7 @@ function downloadSample() {
   downloadJSON(payload, "starters.sample.json");
 }
 
-defineExpose({ openAdd });
+defineExpose({ openAdd, editing, saving });
 </script>
 
 <template>
@@ -309,9 +332,9 @@ defineExpose({ openAdd });
     <p class="heading">
       {{ heading || fallback }}
     </p>
-    <div v-if="working.length" class="cards">
-      <div v-for="(c, i) in pagedCards" :key="`${c.title}-${i}`" class="card-wrap">
-        <button class="card" type="button" :title="[c.title, c.label].filter(Boolean).join('\n')" :disabled="saving" @click="emit('pick', c)">
+    <div v-if="filteredCards.length" class="cards">
+      <div v-for="{ card: c, index } in pagedCards" :key="index" class="card-wrap">
+        <button class="card" type="button" v-tip="[c.title, c.label].filter(Boolean).join('\n')" :disabled="saving || disabled" @click="pickCard(c, index)">
           <span class="card-icon-slot" aria-hidden="true"><Icon v-if="iconFor(c.icon)" class="card-icon" :icon="iconFor(c.icon)!" width="16" /></span>
           <span class="card-title">{{ c.title }}</span>
           <span v-if="c.label" class="card-label">{{ c.label }}</span>
@@ -319,61 +342,63 @@ defineExpose({ openAdd });
         <button
           v-if="!readOnly"
           class="fab edit"
-          :disabled="saving"
-          :title="t('starterCards.edit')"
+          type="button"
+          :disabled="saving || disabled"
+          v-tip="t('starterCards.edit')"
           :aria-label="`${t('starterCards.edit')}：${c.title}`"
-          @click.stop="openEdit(globalIndex(i))"
+          @click.stop="openEdit(index)"
         >
-          <el-icon><EditPen /></el-icon>
+          <el-icon><Edit /></el-icon>
         </button>
         <button
           v-if="!readOnly"
           class="fab del"
-          :disabled="saving"
-          :title="t('common.delete')"
+          type="button"
+          :disabled="saving || disabled"
+          v-tip="t('common.delete')"
           :aria-label="`${t('common.delete')}：${c.title}`"
-          @click.stop="removeCard(globalIndex(i))"
+          @click.stop="removeCard(index)"
         >
           <el-icon><Close /></el-icon>
         </button>
       </div>
     </div>
+    <p v-else-if="query?.trim() && working.length" class="none">{{ t('shortcutWorkspace.noMatch', { query: query.trim() }) }}</p>
     <p v-else-if="!readOnly" class="none">{{ t("starterCards.none") }}</p>
     <!-- The pager only exists when there is more than one page; a single page
          of nine or fewer is just the grid. -->
     <nav v-if="pageCount > 1" class="pager" data-testid="starter-pager" :aria-label="t('starterCards.pagination')">
-      <button type="button" class="page-btn" :disabled="page <= 1 || saving" :title="t('starterCards.prevPage')" :aria-label="t('starterCards.prevPage')" data-testid="starter-prev" @click="page--">
-        <el-icon><ArrowLeft /></el-icon>
+      <button type="button" class="page-btn" :disabled="page <= 1 || saving || disabled" v-tip="t('starterCards.prevPage')" :aria-label="t('starterCards.prevPage')" data-testid="starter-prev" @click="page--">
+        <el-icon><ChevronLeft /></el-icon>
       </button>
       <span class="page-of">{{ t("starterCards.pageOf", { cur: page, total: pageCount }) }}</span>
       <button
         class="page-btn"
         type="button"
-        :disabled="page >= pageCount || saving"
-        :title="t('starterCards.nextPage')"
+        :disabled="page >= pageCount || saving || disabled"
+        v-tip="t('starterCards.nextPage')"
         :aria-label="t('starterCards.nextPage')"
         data-testid="starter-next"
         @click="page++"
       >
-        <el-icon><ArrowRight /></el-icon>
+        <el-icon><ChevronRight /></el-icon>
       </button>
     </nav>
-    <!-- The browser home's bottom toolbar: add / import / sample are one layer
-         of action, centered under the grid, present with or without cards. -->
+    <!-- Shared by the shortcuts tab and dialog, above the heading and grid. -->
     <div v-if="!readOnly || showDownloads" class="toolbar">
-      <button v-if="!readOnly" class="tool" data-testid="starter-add" :disabled="saving || working.length >= cardCap" @click="openAdd()">
+      <button v-if="!readOnly" class="tool" data-testid="starter-add" :disabled="saving || disabled || working.length >= cardCap" @click="openAdd()">
         <el-icon><Plus /></el-icon>
         <span>{{ t("starterCards.add") }}</span>
       </button>
-      <button v-if="!readOnly" class="tool" data-testid="starter-import" :disabled="saving" @click="pickImport">
+      <button v-if="!readOnly" class="tool" data-testid="starter-import" :disabled="saving || disabled" @click="pickImport">
         <el-icon><Upload /></el-icon>
         <span>{{ t("starterCards.import") }}</span>
       </button>
-      <button class="tool" data-testid="starter-export" :disabled="saving || !working.length" @click="exportCards">
+      <button class="tool" data-testid="starter-export" :disabled="saving || disabled || !working.length" @click="exportCards">
         <el-icon><Download /></el-icon>
         <span>{{ t("starterCards.export") }}</span>
       </button>
-      <button class="tool" data-testid="starter-sample" @click="downloadSample">
+      <button class="tool" data-testid="starter-sample" :disabled="disabled" @click="downloadSample">
         <el-icon><Download /></el-icon>
         <span>{{ t("starterCards.sample") }}</span>
       </button>
@@ -393,13 +418,13 @@ defineExpose({ openAdd });
       :title="editIndex >= 0 ? t('starterCards.editTitle') : t('starterCards.add')"
       width="min(820px, calc(100vw - 32px))"
       append-to-body
-      class="sc-edit-dialog"
-      data-testid="starter-edit-dialog"
       :close-on-click-modal="!saving"
       :close-on-press-escape="!saving"
       :show-close="!saving"
+      class="sc-edit-dialog"
+      data-testid="starter-edit-dialog"
     >
-      <el-form class="starter-edit-form" label-position="top" :disabled="saving" @submit.prevent>
+      <el-form class="starter-edit-form" label-position="top" :disabled="saving || disabled || readOnly" @submit.prevent>
         <el-form-item class="starter-title-field" :label="t('starterCards.fTitle')" :error="formError && !form.title.trim() ? formError : ''">
           <el-input v-model="form.title" maxlength="40" data-testid="starter-form-title" :placeholder="t('starterCards.fTitlePh')" />
         </el-form-item>
@@ -410,7 +435,7 @@ defineExpose({ openAdd });
           <InlineComposer
             v-model="form.parts"
             class="starter-prompt-editor"
-            :disabled="saving"
+            :disabled="saving || disabled || readOnly"
             :submit-on-enter="false"
             data-testid="starter-form-prompt"
             :placeholder="t('starterCards.fPromptPh')"
@@ -420,7 +445,7 @@ defineExpose({ openAdd });
           <p v-if="form.parts.some(part => part.type !== 'text')" class="prompt-hint">{{ t("starterCards.referenceHint") }}</p>
         </el-form-item>
         <el-form-item class="starter-icon-field" :label="t('starterCards.fIcon')">
-          <StarterIconPicker v-model="form.icon" module="starters" :label="t('starterCards.fIcon')" :disabled="saving" />
+          <StarterIconPicker v-model="form.icon" module="starters" :label="t('starterCards.fIcon')" :disabled="saving || disabled || readOnly" />
         </el-form-item>
         <el-form-item v-if="panels?.length || form.kind === 'panel'" class="starter-kind-field" :label="t('starterCards.fKind')">
           <el-radio-group v-model="form.kind">
@@ -447,8 +472,8 @@ defineExpose({ openAdd });
       </el-form>
       <template #footer>
         <p v-if="saveError" role="alert" class="save-error" data-testid="starter-save-error">{{ saveError }}</p>
-        <el-button :disabled="saving" @click="editing = false">{{ t("common.cancel") }}</el-button>
-        <el-button type="primary" :disabled="!!formError || saving" :loading="saving" data-testid="starter-form-save" @click="submitForm">
+        <el-button :disabled="saving" @click="cancelEdit">{{ t("common.cancel") }}</el-button>
+        <el-button type="primary" :disabled="!!formError || saving || disabled || readOnly" :loading="saving" data-testid="starter-form-save" @click="submitForm">
           {{ t("common.save") }}
         </el-button>
       </template>
@@ -459,11 +484,14 @@ defineExpose({ openAdd });
 
 <style scoped lang="scss">
 .starters {
+  container-name: starter-cards;
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
   align-items: center;
+  min-width: 0;
   gap: 18px;
-  padding: 56px 16px 8px;
+  padding: 0 0 4px;
 }
 
 /* Match the dialog's other fields: a select that stayed inline-width beside
@@ -472,27 +500,23 @@ defineExpose({ openAdd });
   width: 100%;
 }
 
-/* The one line of type in this UI allowed to be large. It is the only screen with
-   no content of its own to compete with, and a 15px sentence floating in an empty
-   column reads as a placeholder rather than a welcome. */
 .heading {
+  align-self: flex-start;
   margin: 0;
-  font-size: 21px;
-  font-weight: 600;
+  font-size: var(--pg-font-aux);
+  font-weight: 400;
+  line-height: 1.6;
   letter-spacing: -0.2px;
-  color: var(--el-text-color-primary);
-  text-align: center;
+  color: var(--el-text-color-secondary);
+  text-align: left;
 }
 
-/* Three fixed columns: a page is a 3×3 grid, and a column count that
-   reflowed with the conversation width would make "nine per page" a soft
-   promise. */
+/* Nine cards per page at every width; the shared container sets the columns. */
 .cards {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
   width: 100%;
-  max-width: 680px;
 }
 
 .card-wrap {
@@ -514,14 +538,11 @@ defineExpose({ openAdd });
   padding: 14px;
   text-align: left;
   border: 1px solid var(--el-border-color-light);
-  border-radius: 12px;
+  border-radius: var(--pg-radius-card);
   background: var(--el-bg-color);
   cursor: pointer;
   transition:
-    border-color 0.15s ease,
-    background 0.15s ease,
-    box-shadow 0.15s ease,
-    transform 0.15s ease;
+    border-color var(--pg-dur-fast) var(--pg-ease), background var(--pg-dur-fast) var(--pg-ease), box-shadow var(--pg-dur-fast) var(--pg-ease), transform var(--pg-dur-fast) var(--pg-ease);
 
   /* Lifts rather than only tinting: these are the only cards in the app that are
      entirely a click target, and the movement is what says so. */
@@ -534,13 +555,18 @@ defineExpose({ openAdd });
   &:active {
     transform: translateY(0);
   }
+
+  &:focus-visible {
+    outline: 2px solid var(--el-color-primary);
+    outline-offset: -2px;
+  }
 }
 
 .card-icon-slot {
   display: flex;
   align-items: center;
   height: 18px;
-  color: var(--el-color-primary);
+  color: var(--pg-accent-text);
 }
 
 .card-title {
@@ -552,24 +578,24 @@ defineExpose({ openAdd });
   max-height: 57px;
   overflow: hidden;
   overflow-wrap: anywhere;
-  font-size: 13px;
+  font-size: 0.8125rem;
   font-weight: 550;
-  line-height: 19px;
+  line-height: 1.1875rem;
   color: var(--el-text-color-primary);
 }
 
 .card-label {
   min-width: 0;
+  overflow-wrap: anywhere;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 11px;
-  line-height: 16px;
+  font-size: var(--pg-font-note);
+  line-height: 1rem;
   color: var(--el-text-color-secondary);
 }
 
-/* Shortcut cards' corner-circle grammar: 18px rounds that appear on hover, edit
-   at the top-left, delete at the top-right. */
+/* Keep edit and delete visible on every card, including without a pointer. */
 .fab {
   position: absolute;
   top: -7px;
@@ -582,28 +608,21 @@ defineExpose({ openAdd });
   border-radius: 50%;
   background: var(--el-bg-color);
   color: var(--el-text-color-secondary);
-  font-size: 11px;
+  font-size: var(--pg-font-note);
   cursor: pointer;
-  opacity: 0;
   box-shadow: var(--el-box-shadow-lighter);
-  transition: opacity var(--pg-transition);
   padding: 0;
 
   &:hover {
-    color: #fff;
+    color: var(--el-bg-color);
   }
-}
-
-.card-wrap:hover .fab,
-.card-wrap:focus-within .fab {
-  opacity: 1;
 }
 
 .fab.edit {
   left: -7px;
 
   &:hover {
-    background: var(--el-color-primary);
+    background: var(--pg-accent-text);
   }
 }
 
@@ -611,17 +630,23 @@ defineExpose({ openAdd });
   right: -7px;
 
   &:hover {
-    background: var(--el-color-danger);
+    background: var(--pg-danger-text);
   }
 }
 
 .none {
   margin: 0;
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--el-text-color-placeholder);
 }
 
 .pager {
+  order: -1;
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  margin-top: -8px;
+  box-shadow: 0 2px 5px rgb(0 0 0 / 4%);
   display: flex;
   align-items: center;
   gap: 10px;
@@ -629,7 +654,7 @@ defineExpose({ openAdd });
   justify-content: center;
   flex: 0 0 auto;
   padding: 8px 0;
-  border-radius: 8px;
+  border-radius: var(--pg-radius-control);
   background: var(--el-bg-color-overlay);
 }
 
@@ -640,10 +665,10 @@ defineExpose({ openAdd });
   width: 32px;
   height: 32px;
   border: 1px solid var(--el-border-color-lighter);
-  border-radius: 7px;
+  border-radius: var(--pg-radius-control);
   background: var(--el-bg-color);
   color: var(--el-text-color-secondary);
-  font-size: 13px;
+  font-size: 0.8125rem;
   cursor: pointer;
   padding: 0;
   transition:
@@ -651,7 +676,7 @@ defineExpose({ openAdd });
     border-color var(--pg-transition);
 
   &:hover:not(:disabled) {
-    color: var(--el-color-primary);
+    color: var(--pg-accent-text);
     border-color: var(--el-color-primary);
   }
 
@@ -662,16 +687,18 @@ defineExpose({ openAdd });
 }
 
 .page-of {
-  font-size: 11.5px;
+  font-size: var(--pg-font-note);
   color: var(--el-text-color-secondary);
   font-variant-numeric: tabular-nums;
 }
 
 .toolbar {
+  order: -2;
   display: flex;
   align-items: center;
-  justify-content: center;
-  gap: 12px;
+  width: 100%;
+  justify-content: flex-start;
+  gap: 8px;
   flex-wrap: wrap;
 }
 
@@ -679,20 +706,21 @@ defineExpose({ openAdd });
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 14px;
+  min-height: 34px;
+  padding: 6px 12px;
   border: 1px dashed var(--el-border-color);
-  border-radius: 8px;
+  border-radius: var(--pg-radius-control);
   background: transparent;
   color: var(--el-text-color-secondary);
   font: inherit;
-  font-size: 12px;
+  font-size: 0.75rem;
   cursor: pointer;
   transition:
     color var(--pg-transition),
     border-color var(--pg-transition);
 
   &:hover:not(:disabled) {
-    color: var(--el-color-primary);
+    color: var(--pg-accent-text);
     border-color: var(--el-color-primary);
   }
 
@@ -702,29 +730,44 @@ defineExpose({ openAdd });
   }
 }
 
+[data-testid="starter-add"] {
+  border-style: solid;
+  border-color: var(--pg-accent-line);
+  background: var(--el-color-primary-light-9);
+  color: var(--pg-accent-text);
+}
+
+@container starter-cards (max-width: 720px) {
+  .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@container starter-cards (max-width: 440px) {
+  .cards { grid-template-columns: minmax(0, 1fr); }
+}
+
 .busy {
-  font-size: 11px;
+  font-size: var(--pg-font-note);
   color: var(--el-text-color-secondary);
 }
 
 .starter-prompt-editor {
   padding: 14px 16px;
   border: 1px solid var(--el-border-color);
-  border-radius: 10px;
+  border-radius: var(--pg-radius-card);
   background: var(--el-fill-color-blank);
 
   :deep(.inline-composer-document) {
     min-height: 220px;
     max-height: min(42dvh, 400px);
-    font-size: 14px;
+    font-size: 0.875rem;
     line-height: 1.8;
   }
 
   &:focus-within { border-color: var(--el-color-primary); }
 }
-.prompt-hint, .save-error { margin: 6px 0 0; font-size: 12px; line-height: 1.6; }
+.prompt-hint, .save-error { margin: 6px 0 0; font-size: 0.75rem; line-height: 1.6; }
 .prompt-hint { color: var(--el-text-color-secondary); }
-.save-error { margin: 0 0 8px; text-align: left; overflow-wrap: anywhere; color: var(--el-color-danger); }
+.save-error { margin: 0 0 8px; text-align: left; overflow-wrap: anywhere; color: var(--pg-danger-text); }
 </style>
 
 <style lang="scss">
@@ -737,10 +780,10 @@ defineExpose({ openAdd });
   display: flex;
   flex-direction: column;
   padding: 24px;
-  border-radius: 16px;
+  border-radius: var(--pg-radius-bubble);
 
   .el-dialog__header { margin-right: 24px; padding-bottom: 20px; }
-  .el-dialog__title { font-size: 19px; font-weight: 600; }
+  .el-dialog__title { font-size: 1.1875rem; font-weight: 600; }
   .el-dialog__body { min-height: 0; overflow-y: auto; padding: 0 2px; }
   .el-dialog__footer {
     flex: 0 0 auto;
@@ -780,7 +823,7 @@ defineExpose({ openAdd });
     width: 34px;
     height: 34px;
     border: 1px solid var(--el-border-color-lighter);
-    border-radius: 8px;
+    border-radius: var(--pg-radius-control);
     background: var(--el-fill-color-blank);
     color: var(--el-text-color-secondary);
     cursor: pointer;
@@ -791,12 +834,12 @@ defineExpose({ openAdd });
       background var(--pg-transition);
 
     &:hover {
-      color: var(--el-color-primary);
+      color: var(--pg-accent-text);
       border-color: var(--el-color-primary-light-5);
     }
 
     &.on {
-      color: var(--el-color-primary);
+      color: var(--pg-accent-text);
       border-color: var(--el-color-primary);
       background: var(--el-color-primary-light-9);
     }
@@ -828,7 +871,7 @@ defineExpose({ openAdd });
     margin-top: 12px;
     max-height: calc(100dvh - 24px);
     padding: 18px;
-    border-radius: 13px;
+    border-radius: var(--pg-radius-card);
 
     .starter-edit-form { grid-template-columns: minmax(0, 1fr); }
     .el-form-item { margin-bottom: 16px; }

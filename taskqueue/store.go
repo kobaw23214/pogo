@@ -123,6 +123,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS taskqueue_one_running_per_task ON taskqueue_ru
 	if err := initAgentWorkflowLayoutSchema(db); err != nil {
 		return fail(err)
 	}
+	if err := initMCPEventSchema(db); err != nil {
+		return fail(err)
+	}
+	if err := initAgentWorkflowStartModes(db); err != nil {
+		return fail(err)
+	}
 	return &Store{db: db}, nil
 }
 
@@ -529,9 +535,105 @@ func (s *Store) Finish(id string, revision int64, out Outcome) (Run, error) {
 // Recover requires the host's exclusive controller lease. Unknown active work
 // becomes interrupted, never queued. Neither this method nor Open retries it.
 func (s *Store) Recover() error {
-	_, err := s.db.Exec(`UPDATE taskqueue_runs SET status='interrupted',revision=revision+1,finished_at=max(?,started_at),
- error='controller restarted before a terminal outcome was recorded',end_reason='controller_restart',finished_from_revision=0 WHERE status='running' AND revision<?`, now(), int64(math.MaxInt64))
+	_, err := s.RecoverRuns()
 	return err
+}
+
+// EndControllerRestart is the end reason Recover gives work that was going
+// when the controller's process ended without recording its outcome: a crash,
+// not a stop (a stop records its own outcome).
+const EndControllerRestart = "controller_restart"
+
+// TriggerRestart is the trigger of the one automatic continuation a run
+// interrupted that way may have (ContinueAfterRestart).
+const TriggerRestart = "restart"
+
+// RecoverRuns is Recover, and returns the runs it interrupted, as they now are.
+func (s *Store) RecoverRuns() ([]Run, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query("SELECT id FROM taskqueue_runs WHERE status='running' AND revision<?", int64(math.MaxInt64))
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`UPDATE taskqueue_runs SET status='interrupted',revision=revision+1,finished_at=max(?,started_at),
+ error='controller restarted before a terminal outcome was recorded',end_reason=?,finished_from_revision=0 WHERE status='running' AND revision<?`, now(), EndControllerRestart, int64(math.MaxInt64)); err != nil {
+		return nil, err
+	}
+	var recovered []Run
+	for _, id := range ids {
+		r, err := get(tx, id)
+		if err != nil {
+			return nil, err
+		}
+		recovered = append(recovered, r.Run)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return recovered, nil
+}
+
+// ContinueAfterRestart admits the one automatic continuation of a run that a
+// crash interrupted (EndControllerRestart): a new run of the same task with
+// TriggerRestart and the payload given, which says where to go on from. A run
+// that is itself such a continuation gets none, so a crash that repeats does
+// not repeat the work with it. Like Retry, the old outcome stays, and a
+// repeated request returns the run already admitted.
+func (s *Store) ContinueAfterRestart(id string, revision int64, payload json.RawMessage) (Run, error) {
+	if err := validID(id); err != nil {
+		return Run{}, err
+	}
+	if revision <= 0 {
+		return Run{}, ErrConflict
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Run{}, err
+	}
+	defer tx.Rollback()
+	r, err := get(tx, id)
+	if err != nil {
+		return Run{}, err
+	}
+	if r.Revision != revision || r.Status != Interrupted || r.EndReason != EndControllerRestart ||
+		r.Trigger == TriggerRestart || r.Attempt >= math.MaxInt32 {
+		return Run{}, ErrConflict
+	}
+	req := r.Request
+	req.Trigger, req.TriggerID, req.RetryOf = TriggerRestart, fmt.Sprintf("restart:%s:%d", r.ID, revision), r.ID
+	req.Payload = bytes.Clone(payload)
+	old, err := decodeRow(tx.QueryRow("SELECT "+columns+" FROM taskqueue_runs WHERE task_id=? AND trigger_id=?", req.TaskID, req.TriggerID))
+	if err == nil {
+		return old.Run, nil
+	}
+	if err != ErrNotFound {
+		return Run{}, err
+	}
+	req.DueAt = now()
+	child, err := insert(tx, req, r.Attempt+1)
+	if err != nil {
+		return Run{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Run{}, err
+	}
+	return child.Run, nil
 }
 
 // Cancel never claims an active worker has stopped. Its execution revision is

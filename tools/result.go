@@ -16,6 +16,20 @@ type Result struct {
 	// Text is the tool output that enters the conversation. It is subject to the
 	// truncation limits in truncate.go.
 	Text string
+	// Empty is what the model is told when Text is blank: one sentence, in
+	// square brackets like a tool's other notes, saying what the nothing was
+	// ("[The file is empty: 0 bytes.]"). The tool knows; whoever reads a
+	// blank result can only guess between "there was nothing" and "something
+	// went wrong".
+	//
+	// It is not put in Text, because an empty result is not something that
+	// was read: Text is what is stored, cited and counted as evidence. The
+	// loop carries the sentence beside the result (llm.Block.EmptyNote) and
+	// the request sends it where the text would have been. A tool that
+	// leaves this unset gets the loop's general sentence, so setting it is
+	// for saying something better than "returned no output". Ignored when
+	// Text has anything in it.
+	Empty string
 	// Payload is the unabridged observation, before any legacy text preview.
 	// Only trusted tool implementations set it; Details is never used as an
 	// executable payload. The registry persists it before choosing a model view.
@@ -82,6 +96,10 @@ type ReadFileDetails struct {
 	Truncated   bool   `json:"truncated,omitempty"`
 	TruncatedBy string `json:"truncated_by,omitempty"`
 	Error       string `json:"error,omitempty"`
+	// Directory marks a path that named a directory: its section lists the
+	// entries, as ls would, and Entries counts those shown. See Read.readDirectory.
+	Directory bool `json:"directory,omitempty"`
+	Entries   int  `json:"entries,omitempty"`
 
 	// BodyOffset and BodyLength locate this file's content inside Result.Text, as
 	// a byte range excluding the `==> path <==` header and the truncation note.
@@ -115,6 +133,15 @@ type LsDetails struct {
 	Total        int    `json:"total,omitempty"`
 	Truncated    bool   `json:"truncated,omitempty"`
 	EntryLimited bool   `json:"entry_limited,omitempty"`
+}
+
+// ReadDirectoryDetails accompanies a read whose path named a directory. What the
+// model got is the listing ls would give, so the details are ls's, marked with
+// Directory. That shape is what tells an interface to draw entries rather than a
+// file: ReadDetails is told apart by total_lines, this by entries.
+type ReadDirectoryDetails struct {
+	LsDetails
+	Directory bool `json:"directory"`
 }
 
 // FindDetails accompanies the find tool. Scanned is reported because "no
@@ -168,27 +195,29 @@ func capDetailsDiff(display, unified string) (string, string, bool) {
 // TooBig reports that Diff and Patch were dropped for exceeding maxDetailsDiff
 // (same "too_big" convention as the workspace-diff endpoint in web/workspace.go).
 type WriteDetails struct {
-	Path    string `json:"path"`
-	Bytes   int    `json:"bytes"`
-	Created bool   `json:"created"`
-	Diff    string `json:"diff,omitempty"`
-	Patch   string `json:"patch,omitempty"`
-	Added   int    `json:"added,omitempty"`
-	Removed int    `json:"removed,omitempty"`
-	TooBig  bool   `json:"too_big,omitempty"`
+	BeforeBlob, AfterBlob string `json:"-"`
+	Path                  string `json:"path"`
+	Bytes                 int    `json:"bytes"`
+	Created               bool   `json:"created"`
+	Diff                  string `json:"diff,omitempty"`
+	Patch                 string `json:"patch,omitempty"`
+	Added                 int    `json:"added,omitempty"`
+	Removed               int    `json:"removed,omitempty"`
+	TooBig                bool   `json:"too_big,omitempty"`
 }
 
 // EditDetails accompanies the edit tool. This is the payload the Web UI's diff
 // view is built around. TooBig has the same meaning as on WriteDetails.
 type EditDetails struct {
-	Path             string `json:"path"`
-	Edits            int    `json:"edits"`
-	Diff             string `json:"diff"`
-	Patch            string `json:"patch"`
-	FirstChangedLine int    `json:"first_changed_line,omitempty"`
-	Added            int    `json:"added"`
-	Removed          int    `json:"removed"`
-	TooBig           bool   `json:"too_big,omitempty"`
+	BeforeBlob, AfterBlob string `json:"-"`
+	Path                  string `json:"path"`
+	Edits                 int    `json:"edits"`
+	Diff                  string `json:"diff"`
+	Patch                 string `json:"patch"`
+	FirstChangedLine      int    `json:"first_changed_line,omitempty"`
+	Added                 int    `json:"added"`
+	Removed               int    `json:"removed"`
+	TooBig                bool   `json:"too_big,omitempty"`
 }
 
 // TodoDetails accompanies the todo tool: the list as structure, so an interface
@@ -226,11 +255,24 @@ type BashDetails struct {
 	Sandboxed bool `json:"sandboxed,omitempty"`
 }
 
-// A running receipt has no exit code. Preserve the historical integer field
+// DispatchStatus identifies a background acknowledgement before an exit code exists.
+func (d BashDetails) DispatchStatus() string {
+	if d.Background {
+		switch d.Status {
+		case "queued", "running":
+			return d.Status
+		case "":
+			return "dispatched"
+		}
+	}
+	return ""
+}
+
+// A pending receipt has no exit code. Preserve the historical integer field
 // for completed commands while avoiding a fabricated zero exit in async ACKs.
 func (d BashDetails) MarshalJSON() ([]byte, error) {
 	type plain BashDetails
-	if d.Background && d.Status == "running" {
+	if d.DispatchStatus() != "" {
 		return json.Marshal(struct {
 			plain
 			ExitCode *int `json:"exit_code,omitempty"`

@@ -41,6 +41,18 @@ describe("Studio entry readiness", () => {
     expect(state.loading.value).toBe(false);
   });
 
+  it("does not replace a settled empty view with the entry skeleton during a switch", () => {
+    const selected = ref<string | null>(null), displayed = ref<string | null>(null);
+    const resolving = ref(false), switching = ref(false), scope = effectScope();
+    scopes.push(scope);
+    const state = scope.run(() => createStudioEntryState({ enabled: true, selected, displayed, resolving, switching }))!;
+    state.finishWithoutSession();
+    expect(state.loading.value).toBe(false);
+
+    switching.value = true;
+    expect(state.loading.value).toBe(false);
+  });
+
   it("reveals a deliberate local draft but never overrides a pending snapshot", () => {
     const { state, selected, displayed } = mount();
     selected.value = "session-a";

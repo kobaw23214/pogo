@@ -43,7 +43,14 @@ func TestNetworkClientsThroughSandboxedBash(t *testing.T) {
 	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
 	command := "set -eu; test -z \"${POGO_NETWORK_CLIENTS_CANARY_API_KEY:-}\"; " +
 		"test ! -e " + quote(filepath.Join(store, "private-canary")) + "; " +
-		"for client in curl wget ssh scp sftp psql mysql mariadb clickhouse-client lftp ping ip nc dig traceroute openssl; do command -v \"$client\" >/dev/null; done; " +
+		"for client in curl wget ssh sshpass scp sftp psql mysql mariadb clickhouse-client lftp ping ip nc dig traceroute openssl; do command -v \"$client\" >/dev/null; done; " +
+		// Check that the sandbox can allocate the wrapper's PTY. ssh -V
+		// exits locally without a server connection or a password.
+		"sshpass -f /dev/null ssh -V >/dev/null 2>&1; " +
+		// Verify the archive tools as the sandbox user, including UTF-8 paths.
+		"mkdir '资料 目录'; printf '测试内容' > '资料 目录/文件.txt'; " +
+		"zip -qr '测试包.zip' '资料 目录'; unzip -tqq '测试包.zip'; unzip -q '测试包.zip' -d restored; " +
+		"test \"$(cat 'restored/资料 目录/文件.txt')\" = '测试内容'; " +
 		// The compat wrapper must answer --version on any CPU the image lands
 		// on: natively where the official binary runs, with fallback wording
 		// where it cannot.

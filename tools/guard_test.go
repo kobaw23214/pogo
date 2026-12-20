@@ -200,8 +200,11 @@ func TestChildRegistryHasNoSubagentAndAGuardedBash(t *testing.T) {
 	if _, ok := child.Get("subagent"); ok {
 		t.Error("a child registry has the subagent tool; nesting must be structurally bounded")
 	}
-	if n := len(child.All()); n != 8 {
-		t.Errorf("child has %d tools, want the 8 built-ins including stored-result reading", n)
+	if n := len(child.All()); n != 9 {
+		t.Errorf("child has %d tools, want the 9 built-ins including shell discovery", n)
+	}
+	if describe, ok := child.Get(ShellDescribeName); !ok || !describe.(*ShellDescribe).IsReadOnly() {
+		t.Error("a child with guarded Bash must have read-only shell discovery")
 	}
 	bash, ok := child.Get("bash")
 	if !ok {
@@ -215,8 +218,8 @@ func TestChildRegistryHasNoSubagentAndAGuardedBash(t *testing.T) {
 	if _, ok := parent.Get("subagent"); !ok {
 		t.Error("a parent registry is missing the subagent tool")
 	}
-	if n := len(parent.All()); n != 9 {
-		t.Errorf("parent has %d tools, want 9", n)
+	if n := len(parent.All()); n != 10 {
+		t.Errorf("parent has %d tools, want 10", n)
 	}
 	pb, _ := parent.Get("bash")
 	if pb.(*Bash).Guard != nil {

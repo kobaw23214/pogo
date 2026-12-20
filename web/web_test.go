@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -181,7 +182,7 @@ func TestTruncatedLogFallsBackToASnapshot(t *testing.T) {
 // numbers must not be confused.
 func TestContextTokensTrackTheLatestTurnNotTheTotal(t *testing.T) {
 	h := NewHub()
-	h.SetRunInfo("k3", "kimi", 1_048_576)
+	h.SetRunInfo("k3", "kimi", 1_048_576, 272_000)
 	h.Publish(Event{Type: EvRunStart, RunID: "r1"})
 
 	// Three turns of a growing conversation.
@@ -204,6 +205,9 @@ func TestContextTokensTrackTheLatestTurnNotTheTotal(t *testing.T) {
 	}
 	if snap.Run.ContextWindow != 1_048_576 {
 		t.Errorf("context_window = %d, want the catalog value", snap.Run.ContextWindow)
+	}
+	if snap.Run.WorkingWindow != 272_000 {
+		t.Errorf("working_window = %d, want the configured budget", snap.Run.WorkingWindow)
 	}
 }
 
@@ -477,7 +481,7 @@ func TestGateTimeoutDeniesWithAbsoluteDeadline(t *testing.T) {
 	if d.Allow {
 		t.Fatal("an unanswered gate must fail closed")
 	}
-	if !strings.Contains(d.Reason, "did not approve") {
+	if !strings.Contains(d.Reason, "Nobody was there to confirm this call") {
 		t.Errorf("reason = %q, want something the model can act on", d.Reason)
 	}
 
@@ -611,9 +615,12 @@ func TestRunSurvivesTheConnectionThatStartedIt(t *testing.T) {
 
 func TestPendingGateSurvivesReconnectAndLoopContinuesAfterTimeout(t *testing.T) {
 	h := newHarness(t, scriptedTurns(
-		toolTurn("bash", `{"command":"echo nope"}`),
+		toolTurn("bash", `{"command":"echo nope | tee /dev/null"}`),
 		textTurn("I could not run that"),
-	), func(c *Config) { c.GateTimeout = 900 * time.Millisecond })
+	), func(c *Config) {
+		// Cards expire only where nobody is in the conversation (WebGate.Attend).
+		c.GateTimeout, c.Unattended = 900*time.Millisecond, true
+	})
 
 	sid := h.createSession()
 	s1 := h.start(sid, "run it")
@@ -660,7 +667,9 @@ func TestPendingGateSurvivesReconnectAndLoopContinuesAfterTimeout(t *testing.T) 
 
 func TestApprovalLetsTheCallThrough(t *testing.T) {
 	h := newHarness(t, scriptedTurns(
-		toolTurn("bash", `{"command":"echo approved"}`),
+		// Piped into tee so the default mode asks: a command that only reads
+		// runs without a card (policy.go, SetReadScope).
+		toolTurn("bash", `{"command":"echo approved | tee /dev/null"}`),
 		textTurn("done"),
 	))
 	sid := h.createSession()
@@ -680,7 +689,7 @@ func TestApprovalLetsTheCallThrough(t *testing.T) {
 
 func TestRewrittenArgumentsAreWhatRuns(t *testing.T) {
 	h := newHarness(t, scriptedTurns(
-		toolTurn("bash", `{"command":"echo original"}`),
+		toolTurn("bash", `{"command":"echo original | tee /dev/null"}`),
 		textTurn("done"),
 	))
 	sid := h.createSession()
@@ -727,9 +736,11 @@ func TestCancelReachesTheChildProcess(t *testing.T) {
 	if end.StopReason != string(llm.StopAborted) {
 		t.Errorf("stop_reason = %q, want aborted", end.StopReason)
 	}
-	if h.session(sid).Active() {
-		t.Error("session still reports an active run")
-	}
+	// The session must not be left holding the run. run_end is published
+	// before the run is released (what consume does on that event comes in
+	// between), so looking the instant the event arrives is a race that a
+	// busy machine loses now and then; the session is given time to settle.
+	waitIdle(t, h, sid)
 }
 
 func TestSecondRunIsRejected(t *testing.T) {
@@ -1261,9 +1272,14 @@ type harness struct {
 func installTestCatalog(t *testing.T) {
 	t.Helper()
 	savedM, savedP := config.Catalog(), config.Providers()
+	// The default too: one a test before this one saved through the Models
+	// page would otherwise still be named here (an account's assistant runs
+	// on it).
+	savedDefault := config.SetDefaultModelForTest("")
 	t.Cleanup(func() {
 		config.SetCatalogForTest(savedM)
 		config.SetProvidersForTest(savedP)
+		config.SetDefaultModelForTest(savedDefault)
 	})
 	config.SetCatalogForTest([]config.Model{
 		{ID: "k3", Provider: "kimi", ContextWindow: 200_000},
@@ -1317,7 +1333,7 @@ func newHarness(t *testing.T, respond func(int) (llm.Response, error), tweaks ..
 	h.mgr = mgr
 	t.Cleanup(mgr.Close)
 
-	srv, err := NewServer(mgr, ServerOptions{Token: h.token})
+	srv, err := NewServer(mgr, ServerOptions{Token: h.token, AgentDeleteKeySHA256: testAgentDeleteDigest})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2612,10 +2628,9 @@ func TestCompactRecordsItsOwnCostAndKeepsTheOldBranchesCost(t *testing.T) {
 }
 
 // The gauge colours its warning bands against the clearing trigger, not against
-// fractions of the window, so the trigger has to reach the client. With the trigger
-// at four fifths of the window, clearing holds occupancy just below it — a gauge
-// using fixed percentages would sit permanently in its warning colour and stop
-// carrying information.
+// fractions of the window, so the trigger has to reach the client. Clearing holds
+// occupancy just below the trigger wherever it sits — a gauge using fixed
+// percentages of the window would be in the wrong colour most of the time.
 func TestSnapshotCarriesTheClearTrigger(t *testing.T) {
 	h := newHarness(t, scriptedTurns(textTurn("hi")))
 	sid := h.createSession()
@@ -2624,53 +2639,62 @@ func TestSnapshotCarriesTheClearTrigger(t *testing.T) {
 	if snap.ClearTrigger <= 0 {
 		t.Fatalf("ClearTrigger = %d, want the resolved trigger for this session's model", snap.ClearTrigger)
 	}
-	// It is a fraction of the window rather than a constant, so it has to be below the
-	// ceiling and above half — the two things the number is chosen to be.
+	// The snapshot carries the same working budget and trigger as the parsers.
 	window := snap.Run.ContextWindow
 	if window <= 0 {
 		t.Fatalf("snapshot has no context window to check the trigger against")
 	}
-	if snap.ClearTrigger >= int64(window) {
-		t.Errorf("trigger %d is not below the window %d", snap.ClearTrigger, window)
+	w := agent.WorkingWindow(window, 0)
+	edit, err := agent.ParseContextEdit("auto", window, 0)
+	if err != nil || snap.ClearTrigger != edit.Trigger {
+		t.Errorf("trigger %d, want %d for a %d model (%v)", snap.ClearTrigger, edit.Trigger, window, err)
 	}
-	if snap.ClearTrigger <= int64(window)/2 {
-		t.Errorf("trigger %d is at or below half the window %d", snap.ClearTrigger, window)
+	if snap.Run.WorkingWindow != w {
+		t.Errorf("working_window %d, want %d", snap.Run.WorkingWindow, w)
 	}
 }
 
-// "auto" is a fraction of the *current* model's window, so switching models moves the
-// trigger — and the browser has to hear about it, or it keeps colouring against a
-// threshold the session no longer uses.
+// "auto" follows the *current* model's working window, so switching models
+// moves the trigger — and the browser has to hear about it, or it keeps colouring
+// against a threshold the session no longer uses.
+//
+// The second model is installed here rather than looked for in the catalogue. The
+// harness ships one model, so a test that searched for another skipped itself; and
+// the two must differ in working window to exercise both trigger and meter changes.
 func TestClearTriggerFollowsAModelSwitch(t *testing.T) {
 	h := newHarness(t, scriptedTurns(textTurn("hi")))
+	config.SetCatalogForTest(append(slices.Clone(config.Catalog()),
+		config.Model{ID: "narrow", Provider: "kimi", ContextWindow: 64_000},
+		config.Model{ID: "roomy", Provider: "kimi", ContextWindow: 1_000_000, WorkingWindow: 272_000}))
 	sid := h.createSession()
 
 	before := h.session(sid).Hub().Snapshot()
-	var other string
-	for _, m := range config.Catalog() {
-		if m.ContextWindow > 0 && m.ContextWindow != before.Run.ContextWindow && config.Configured(m.Provider) {
-			other = m.ID
-			break
+	for _, tc := range []struct {
+		model  string
+		window int
+		want   int64
+	}{
+		{"narrow", 64_000, 32_000},    // its own window is the working window
+		{"roomy", 1_000_000, 136_000}, // the entry configures a larger one
+	} {
+		h.post("/api/sessions/"+sid+"/control",
+			fmt.Sprintf(`{"action":"set_model","model":%q}`, tc.model), http.StatusOK)
+
+		after := h.session(sid).Hub().Snapshot()
+		if after.Run.ContextWindow != tc.window {
+			t.Fatalf("%s: window %d, want %d; the switch did not take effect", tc.model, after.Run.ContextWindow, tc.window)
 		}
-	}
-	if other == "" {
-		t.Skip("the catalogue has no second configured model with a different window")
-	}
-
-	h.post("/api/sessions/"+sid+"/control",
-		fmt.Sprintf(`{"action":"set_model","model":%q}`, other), http.StatusOK)
-
-	after := h.session(sid).Hub().Snapshot()
-	if after.Run.ContextWindow == before.Run.ContextWindow {
-		t.Fatalf("the window did not change; the switch did not take effect")
-	}
-	if after.ClearTrigger == before.ClearTrigger {
-		t.Errorf("trigger stayed at %d across a window change (%d → %d)",
-			before.ClearTrigger, before.Run.ContextWindow, after.Run.ContextWindow)
-	}
-	if after.ClearTrigger >= int64(after.Run.ContextWindow) {
-		t.Errorf("trigger %d is not below the new window %d",
-			after.ClearTrigger, after.Run.ContextWindow)
+		wantWorking := tc.window
+		if tc.model == "roomy" {
+			wantWorking = 272_000
+		}
+		if after.Run.WorkingWindow != wantWorking {
+			t.Errorf("%s: working window %d, want %d", tc.model, after.Run.WorkingWindow, wantWorking)
+		}
+		if after.ClearTrigger != tc.want {
+			t.Errorf("%s: trigger %d, want %d (it was %d on the %d model)",
+				tc.model, after.ClearTrigger, tc.want, before.ClearTrigger, before.Run.ContextWindow)
+		}
 	}
 }
 

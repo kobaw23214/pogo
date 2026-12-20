@@ -1,0 +1,354 @@
+/* The parts the configuration pages are assembled from (ui-details 38): a
+   bordered panel with a head, rows of one thing each that open in place, the
+   form under an open row, a status with its dot, an underlined text button.
+
+   Plain classes rather than a component each: the Models and the MCP page
+   arrange them differently, and a row is a <button> on one and a <div> with a
+   switch in it on the other. Unscoped, prefixed cfg-. */
+
+.cfg-page {
+  /* The settings pane owns scrolling. A long form must keep its natural
+     height instead of shrinking its clipped panels to the visible pane. */
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  width: 100%;
+  max-width: 968px;
+  color: var(--el-text-color-primary);
+  font-size: var(--pg-font-ui);
+  line-height: var(--pg-line-ui);
+}
+
+/* ── the panel ── */
+.cfg-panel {
+  flex: 0 0 auto;
+  /* Rows inside draw their focus ring inwards, so the corners can clip. */
+  overflow: hidden;
+  border: 1px solid var(--el-border-color-light);
+  border-radius: var(--pg-radius-card);
+  background: var(--el-bg-color);
+}
+
+.cfg-panel__head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 56px;
+  padding: 0 20px;
+}
+
+.cfg-panel__head.is-sub {
+  min-height: 48px;
+  border-top: 1px solid var(--el-border-color-extra-light);
+}
+
+.cfg-panel__title {
+  margin: 0;
+  font-size: var(--pg-font-body);
+  font-weight: 600;
+  line-height: var(--pg-line-body);
+}
+
+.cfg-panel__head.is-sub .cfg-panel__title {
+  font-size: var(--pg-font-ui);
+  line-height: var(--pg-line-ui);
+}
+
+.cfg-panel__count {
+  color: var(--el-text-color-secondary);
+  font-size: var(--pg-font-aux);
+  line-height: var(--pg-line-aux);
+}
+
+.cfg-space {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+/* ── a row ── */
+.cfg-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 56px;
+  padding: 0 20px;
+  border: 0;
+  border-top: 1px solid var(--el-border-color-extra-light);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+
+button.cfg-row {
+  cursor: pointer;
+  transition: background-color var(--pg-dur-fast) var(--pg-ease);
+}
+
+button.cfg-row:hover {
+  background: var(--el-fill-color-extra-light);
+  transition-duration: 0s;
+}
+
+button.cfg-row:focus-visible {
+  outline-offset: -2px;
+}
+
+/* Board 38 draws the chevron in the row's ink, folded or open; its turn says which. */
+.cfg-row__chevron {
+  flex: none;
+  color: var(--el-text-color-primary);
+}
+
+.cfg-row[aria-expanded="true"] .cfg-row__chevron {
+  color: var(--el-text-color-primary);
+}
+
+.cfg-row__name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cfg-row__name.is-blank {
+  color: var(--el-text-color-secondary);
+  font-weight: 400;
+}
+
+.cfg-row__host {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--el-text-color-secondary);
+  font-family: var(--pg-mono);
+  font-size: var(--pg-font-code);
+  line-height: var(--pg-line-aux);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cfg-row__meta {
+  flex: none;
+  color: var(--el-text-color-secondary);
+  font-size: var(--pg-font-aux);
+  line-height: var(--pg-line-aux);
+}
+
+/* ── a status: a dot and a few words ── */
+.cfg-status {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 12px;
+  color: var(--el-text-color-secondary);
+  font-size: var(--pg-font-aux);
+  line-height: var(--pg-line-aux);
+}
+
+.cfg-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.cfg-status.is-ok,
+.cfg-verdict.is-ok {
+  color: var(--pg-success-text);
+}
+
+.cfg-status.is-warn,
+.cfg-verdict.is-warn {
+  color: var(--pg-warning-text);
+}
+
+.cfg-status.is-bad,
+.cfg-verdict.is-bad {
+  color: var(--pg-danger-text);
+}
+
+/* The dot is the signal colour itself; the words beside it are the darker
+   text tone that stays readable on every skin. */
+.cfg-status.is-bad .cfg-dot {
+  background: var(--el-color-danger);
+}
+
+/* ── the form under an open row ── */
+.cfg-body {
+  display: flex;
+  flex-direction: column;
+  padding: 16px 20px 20px 44px;
+  border-top: 1px solid var(--el-border-color-extra-light);
+  background: var(--el-fill-color-extra-light);
+}
+
+.cfg-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px 20px;
+}
+
+.cfg-grid + .cfg-grid {
+  margin-top: 16px;
+}
+
+.cfg-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+/* A verdict: a tick or a cross and one sentence, beside the button that asked. */
+.cfg-verdict {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--pg-font-aux);
+  line-height: var(--pg-line-aux);
+}
+
+.cfg-verdict > svg {
+  flex: none;
+}
+
+/* ── an underlined text button: the third level, inside a sentence or a row ── */
+.cfg-link {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: var(--pg-radius-tag);
+  background: transparent;
+  color: var(--el-text-color-regular);
+  font: inherit;
+  font-size: var(--pg-font-aux);
+  line-height: var(--pg-line-aux);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.cfg-link:hover {
+  color: var(--el-text-color-primary);
+}
+
+/* ── a fold inside the form: "Advanced" ── */
+.cfg-fold {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 37px;
+  margin-top: 16px;
+  padding: 0;
+  border: 0;
+  border-top: 1px solid var(--el-border-color-lighter);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+/* It answers the pointer as the other things in the form that can be pressed
+   do (.cfg-link): its note comes up a step. */
+.cfg-fold:hover .cfg-fold__note {
+  color: var(--el-text-color-regular);
+}
+
+.cfg-fold__name {
+  font-weight: 500;
+}
+
+.cfg-fold__note {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--el-text-color-secondary);
+  font-size: var(--pg-font-note);
+  line-height: var(--pg-line-note);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cfg-note {
+  margin: 0;
+  /* It may carry a file path, which has no place to break of its own. */
+  overflow-wrap: anywhere;
+  user-select: text;
+  color: var(--el-text-color-regular);
+  font-size: var(--pg-font-note);
+  line-height: var(--pg-line-note);
+}
+
+
+
+/* ── an empty panel ── */
+.cfg-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  /* Twenty at the sides, the panel's own inset: what an empty panel says
+     starts under its heading, not 4px to the right of it. */
+  padding: 24px 20px;
+  border-top: 1px solid var(--el-border-color-extra-light);
+}
+
+.cfg-empty__tile,
+.cfg-tile {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--pg-radius-control);
+  background: var(--el-fill-color-light);
+  color: var(--el-text-color-regular);
+}
+
+.cfg-empty__title {
+  margin: 12px 0 0;
+  font-size: var(--pg-font-ui);
+  font-weight: 600;
+  line-height: var(--pg-line-ui);
+}
+
+.cfg-empty__body {
+  max-width: 416px;
+  margin: 4px 0 0;
+  color: var(--el-text-color-regular);
+}
+
+.cfg-empty__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+@media (max-width: 860px) {
+  .cfg-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .cfg-body {
+    padding-left: 20px;
+  }
+
+  .cfg-row__host {
+    display: none;
+  }
+}

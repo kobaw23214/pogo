@@ -206,7 +206,9 @@ func (g *officeGateway) issue(w http.ResponseWriter, r *http.Request, d *officeD
 	if id.Local {
 		owner = officeCopyOwner(&id.Scope)
 	}
-	if !officeSameOwner(owner, d.owner) {
+	// The grant stays the account's even for a group conversation's document,
+	// so the same browser can keep its own documents open beside the room's.
+	if !officeSameOwner(owner, d.owner) && !(id.Local && g.server.officeRoomMember(id.Username, d)) {
 		return officeFail(403, "DOCUMENT_NOT_FOUND", "此文档不属于当前账号。")
 	}
 	kind, fingerprint := "anonymous", [32]byte{}
@@ -407,7 +409,25 @@ func (g *officeGateway) liveDocument(grant *officeGatewayGrant, key string) bool
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return !d.closed && d.role != nil && !d.role.revoked.Load() && d.key == key && d.browserOrigin == grant.origin && officeSameOwner(d.owner, grant.owner)
+	return !d.closed && d.role != nil && !d.role.revoked.Load() && d.key == key && d.browserOrigin == grant.origin &&
+		(officeSameOwner(d.owner, grant.owner) || g.server.officeRoomMember(grant.username, d))
+}
+
+// officeRoomMember reports whether an account works on a document as a member
+// of the group conversation the document belongs to. Membership is read each
+// time, so a member taken out of the room, or made a viewer, loses the editor
+// at once: the editor is how documents are changed, and a viewer changes
+// nothing.
+func (s *Server) officeRoomMember(username string, d *officeDocumentSession) bool {
+	if s.rooms == nil || username == "" || d.owner == nil || !d.owner.IsRoom() {
+		return false
+	}
+	rec, ok := s.rooms.bySessionID(d.conversationID)
+	if !ok || rec.scope() != *d.owner {
+		return false
+	}
+	role := rec.role(username)
+	return role != "" && role != roomRoleViewer
 }
 
 // Versioned assets are public editor code, but dynamic document/cache paths

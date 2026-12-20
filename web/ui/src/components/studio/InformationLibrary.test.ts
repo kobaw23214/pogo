@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { webcrypto } from "node:crypto";
-import { effectScope, nextTick, reactive, type Ref } from "vue";
+import { createRenderer, defineComponent, effectScope, h, nextTick, reactive, type Ref, type Component } from "vue";
+import * as Vue from "vue";
+import { compile } from "@vue/compiler-dom";
+import { parse } from "@vue/compiler-sfc";
+import { readFileSync } from "node:fs";
+import { ScriptTarget, transpileModule } from "typescript";
 import { InformationAPIError, type InformationEntry, type InformationTree } from "@/api/information";
 import type { ShortcutSnapshot } from "@/api/shortcuts";
 const host = vi.hoisted(() => ({ tree: vi.fn(), entry: vi.fn(), update: vi.fn(), create: vi.fn(), skills: vi.fn(), cleanups: [] as (() => void)[] }));
@@ -16,24 +21,84 @@ vi.mock("@/components/InformationEntryDialog.vue", () => ({ default: {} }));
 vi.mock("@/components/ConfirmDialog.vue", () => ({ default: {} }));
 import InformationLibrary from "./InformationLibrary.vue";
 interface Controller {
-  tree: Ref<InformationTree | null>; folder: Ref<string>; flat: Ref<boolean>; query: Ref<string>; selected: Ref<string>; expanded: Ref<string[]>; previewOpen: Ref<boolean>; previewTarget: Ref<InformationEntry | null>; full: Ref<InformationEntry | null>; detailError: Ref<string>; detailLoading: Ref<boolean>;
-  adopt(tree: InformationTree): void; selectItem(entry: InformationEntry): void; preview(entry: InformationEntry): void; reference(): void; loadDetail(): Promise<void>;
+  tree: Ref<InformationTree | null>; folder: Ref<string>; query: Ref<string>; selected: Ref<string>; expanded: Ref<string[]>; previewOpen: Ref<boolean>; previewTarget: Ref<InformationEntry | null>; full: Ref<InformationEntry | null>; detailError: Ref<string>; detailLoading: Ref<boolean>;
+  adopt(tree: InformationTree): void; adoptMutation(tree: InformationTree): void; selectItem(entry: InformationEntry): void; preview(entry: InformationEntry): void; reference(): void; loadDetail(): Promise<void>;
   busy: Ref<boolean>; loading: Ref<boolean>; moveDialog: Ref<boolean>; moveParent: Ref<string>; actionError: Ref<string>; moveCanSubmit: Ref<boolean>; confirm: Ref<{ ask: (options: unknown) => Promise<boolean> } | null>;
   askMove(entry: InformationEntry): void; move(): Promise<void>; closeMove(): Promise<void>; confirmLeave(): Promise<boolean>;
   editOpen: Ref<boolean>; editItem: Ref<ShortcutSnapshot>; openEditor(entry?: InformationEntry): Promise<void>; saveShortcut(item: ShortcutSnapshot): Promise<void>;
+  rows: Ref<{ entry: InformationEntry; summary: string; where: string; count: string; depth: number }[]>;
 }
 const scopes: ReturnType<typeof effectScope>[] = [];
 const item = (id: string, kind: InformationEntry["kind"] = "file", parent_id = "", version = 1): InformationEntry => ({ id, parent_id, name: id + (kind === "file" ? ".py" : ""), kind, version, created_at: "2026-10-18T00:00:00Z", updated_at: "2026-10-18T00:00:00Z" });
 const folder = item("folder", "folder"), child = item("child", "folder", "folder"), python = item("python", "file", "", 7), second = item("second");
 const tree = (scope_id = "scope-a"): InformationTree => ({ scope_id, revision: 1, can_write: true, entries: [folder, child, python, second] });
 async function flush() { for (let i = 0; i < 6; i++) await Promise.resolve(); await nextTick(); }
-function mount(picker = false) {
-  const props = reactive({ picker, filesOnly: false, disabled: false, active: false, agents: [] }); const emit = vi.fn(); const scope = effectScope(); scopes.push(scope);
+async function renderLibrary(c: Controller, props: Record<string, unknown>) {
+  // Render the actual list with Vue's client renderer, without a browser,
+  // ports or the unrelated dialogs. The host records elements and their text.
+  interface Node { tag: string; text: string; attrs: Record<string, unknown>; children: Node[]; parent: Node | null }
+  const node = (tag: string, text = ""): Node => ({ tag, text, attrs: {}, children: [], parent: null });
+  const renderer = createRenderer<Node, Node>({
+    createElement: tag => node(tag), createText: text => node("#text", text), createComment: () => node("#comment"),
+    setText: (el, text) => { el.text = text; }, setElementText: (el, text) => { el.text = text; el.children = []; },
+    parentNode: el => el.parent, nextSibling: el => el.parent?.children[el.parent.children.indexOf(el) + 1] || null,
+    patchProp: (el, key, _old, value) => { el.attrs[key] = value; }, setScopeId: (el, id) => { el.attrs[id] = ""; },
+    insert(el, parent, anchor = null) { el.parent = parent; const index = anchor ? parent.children.indexOf(anchor) : -1; if (index < 0) parent.children.push(el); else parent.children.splice(index, 0, el); },
+    remove(el) { if (el.parent) el.parent.children.splice(el.parent.children.indexOf(el), 1); },
+  });
+  const closed = defineComponent({ render: () => null });
+  const template = parse(readFileSync(new URL("./InformationLibrary.vue", import.meta.url), "utf8")).descriptor.template!.content;
+  const list = template.slice(template.indexOf('<ul ref="listEl"'), template.indexOf("</ul>") + 5);
+  const code = compile(list, { mode: "function", expressionPlugins: ["typescript"] }).code;
+  const render = new Function("Vue", transpileModule(code, { compilerOptions: { target: ScriptTarget.ES2020 } }).outputText)(Vue); render._rc = true;
+  const app = renderer.createApp({ render, setup: () => ({ ...c, ...props }) });
+  app.component("el-icon", defineComponent({ setup: (_, { slots }) => () => h("i", slots.default?.()) }));
+  app.component("PgMenu", closed); app.directive("tip", {});
+  for (const name of ["ArrowDown", "ArrowRight", "Folder", "FolderOpened", "Lightning", "Loading", "Check", "View", "Icon"]) app.component(name, (c as unknown as Record<string, Component>)[name]!);
+  const root = node("root"); app.mount(root);
+  const escape = (text: string) => text.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+  const html = (el: Node): string => el.tag === "#comment" ? "" : el.tag === "#text" ? escape(el.text) : `<${el.tag}${Object.entries(el.attrs).filter(([key, value]) => value != null && !key.startsWith("on")).map(([key, value]) => ` ${key}="${escape(String(value))}"`).join("")}>${escape(el.text)}${el.children.map(html).join("")}</${el.tag}>`;
+  const result = root.children.map(html).join(""); app.unmount(); return result;
+}
+// A picker mounted here chooses (the "从信息库添加" dialog) unless told it is the panel, where a click references.
+function mount(picker = false, choose = picker) {
+  const props = reactive({ picker, choose, filesOnly: false, disabled: false, active: false, agents: [] }); const emit = vi.fn(); const scope = effectScope(); scopes.push(scope);
   const controller = scope.run(() => (InformationLibrary as unknown as { setup(props: unknown, ctx: unknown): Controller }).setup(props, { emit, expose() {} }))!;
   controller.adopt(tree()); return { c: controller, props, emit };
 }
-beforeEach(() => { vi.stubGlobal("window", { addEventListener: vi.fn(), removeEventListener: vi.fn() }); vi.stubGlobal("crypto", { getRandomValues: webcrypto.getRandomValues.bind(webcrypto) }); vi.stubGlobal("localStorage", { getItem: vi.fn(() => null), setItem: vi.fn() }); host.tree.mockReset(); host.entry.mockReset().mockImplementation(async (id: string, version: number) => ({ ...tree().entries.find(entry => entry.id === id), version })); host.update.mockReset().mockResolvedValue({ ...tree(), revision: 2 }); host.create.mockReset().mockResolvedValue({ ...tree(), revision: 2 }); host.skills.mockReset().mockResolvedValue({ skills: [] }); });
+beforeEach(() => { vi.stubGlobal("window", { addEventListener: vi.fn(), removeEventListener: vi.fn() }); vi.stubGlobal("crypto", { getRandomValues: webcrypto.getRandomValues.bind(webcrypto) }); vi.stubGlobal("localStorage", { getItem: vi.fn(() => null), setItem: vi.fn() }); host.tree.mockReset().mockResolvedValue(tree()); host.entry.mockReset().mockImplementation(async (id: string, version: number) => ({ ...tree().entries.find(entry => entry.id === id), version })); host.update.mockReset().mockResolvedValue({ ...tree(), revision: 2 }); host.create.mockReset().mockResolvedValue({ ...tree(), revision: 2 }); host.skills.mockReset().mockResolvedValue({ skills: [] }); });
 afterEach(() => { for (const fn of host.cleanups.splice(0)) fn(); for (const scope of scopes.splice(0)) scope.stop(); vi.unstubAllGlobals(); });
+describe("Information library two-line rows", () => {
+  it.each([[false, false], [true, false], [true, true]])("shows excerpts in Studio/picker/choose (%s, %s) with line folders", async (picker, choose) => {
+    const { c, props } = mount(picker, choose);
+    const note = { ...python, name: "走查纪要.md", excerpt: "# 走查纪要" }, shortcut = { ...item("shortcut", "shortcut"), excerpt: "正文开头" };
+    c.adopt({ ...tree(), entries: [folder, note, shortcut] });
+    const html = await renderLibrary(c, props);
+    expect(html).toContain('data-testid="information-excerpt"'); expect(html).toContain("# 走查纪要</span>"); expect(html).toContain("正文开头</span>");
+    const folderRow = html.match(/<li[^>]*data-kind="folder"[^>]*>[\s\S]*?<\/li>/)?.[0];
+    expect(folderRow).toContain("<svg"); expect(folderRow).not.toContain("iconify"); expect(folderRow).not.toContain("information-excerpt");
+    expect(html).not.toContain('class="lib-size"');
+  });
+  it("puts the folder path before the excerpt in search results", async () => {
+    const { c, props } = mount(true, true);
+    c.adopt({ ...tree(), entries: [folder, { ...python, parent_id: folder.id, name: "纪要.md", excerpt: "# 走查纪要" }] }); c.query.value = "纪要";
+    const html = await renderLibrary(c, props);
+    expect(html).toMatch(/class="lib-where"[^>]*>folder · <\/span># 走查纪要/);
+  });
+  it("loads list-only excerpts after saving and ignores a late response after the scope changes", async () => {
+    const { c } = mount(); const updated = { ...tree(), revision: 2, entries: tree().entries.map(entry => ({ ...entry, excerpt: entry.kind === "file" ? "Saved excerpt" : undefined })) };
+    host.tree.mockResolvedValueOnce(updated); c.askMove(python); c.moveParent.value = child.id; await c.move(); await flush();
+    expect(c.rows.value.find(row => row.entry.id === python.id)?.summary).toBe("Saved excerpt");
+    let resolve!: (view: InformationTree) => void; host.tree.mockReturnValueOnce(new Promise<InformationTree>(done => { resolve = done; }));
+    c.askMove(second); c.moveParent.value = folder.id; await c.move(); c.adopt(tree("scope-b")); resolve(updated); await flush();
+    expect(c.tree.value?.scope_id).toBe("scope-b");
+  });
+  it("does not roll back a newer list when an earlier upload response arrives", async () => {
+    const { c } = mount(); c.adopt({ ...tree(), revision: 5 });
+    c.adoptMutation({ ...tree(), revision: 4 }); await flush();
+    expect(c.tree.value?.revision).toBe(5); expect(host.tree).not.toHaveBeenCalled();
+  });
+});
 describe("Information library preview and selection", () => {
   it("opens and saves a new shortcut on ordinary HTTP while preserving its folder and rich content", async () => {
     expect(globalThis.crypto).not.toHaveProperty("randomUUID");
@@ -49,9 +114,22 @@ describe("Information library preview and selection", () => {
     const { c } = mount(); c.selectItem(python); await flush();
     expect(c.selected.value).toBe(python.id); expect(c.previewOpen.value).toBe(true); expect(c.previewTarget.value).toMatchObject({ id: python.id, version: 7 }); expect(host.entry).not.toHaveBeenCalled();
   });
-  it("opens folders directly, clears search and flattening, and expands their ancestor path", () => {
-    const { c } = mount(); c.flat.value = true; c.query.value = "old search"; c.selected.value = python.id; c.selectItem(child);
-    expect(c.folder.value).toBe(child.id); expect(c.selected.value).toBe(""); expect(c.flat.value).toBe(false); expect(c.query.value).toBe(""); expect(c.expanded.value).toEqual([folder.id, child.id]); expect(c.previewOpen.value).toBe(false);
+  it("opens folders directly and clears the search and the selection", () => {
+    const { c } = mount(); c.query.value = "old search"; c.selected.value = python.id; c.selectItem(child);
+    expect(c.folder.value).toBe(child.id); expect(c.selected.value).toBe(""); expect(c.query.value).toBe(""); expect(c.previewOpen.value).toBe(false);
+  });
+  it("references a file from the panel with one click, once its exact version has been read", async () => {
+    const { c, emit } = mount(true, false); c.selectItem(python); expect(emit).not.toHaveBeenCalled(); await flush();
+    expect(host.entry).toHaveBeenCalledWith(python.id, 7, expect.any(AbortSignal)); expect(emit).toHaveBeenCalledTimes(1); expect(emit).toHaveBeenCalledWith("select", python); expect(emit.mock.calls[0][1]).not.toBe(c.full.value);
+    c.selectItem(python); expect(emit).toHaveBeenCalledTimes(2);
+  });
+  it("references only the last of two quick clicks in the panel", async () => {
+    const { c, emit } = mount(true, false); c.selectItem(python); c.selectItem(second); await flush();
+    expect(emit).toHaveBeenCalledTimes(1); expect(emit).toHaveBeenCalledWith("select", second);
+  });
+  it("opens folders in place in the panel instead of going into them", () => {
+    const { c, emit } = mount(true, false); c.selectItem(folder); expect(c.expanded.value).toEqual([folder.id]); expect(c.folder.value).toBe("");
+    c.selectItem(folder); expect(c.expanded.value).toEqual([]); expect(emit).not.toHaveBeenCalled();
   });
   it("keeps picker selection separate from preview, resolves the precise version, and emits a detached snapshot", async () => {
     const { c, emit } = mount(true); c.selectItem(python); await flush();

@@ -133,7 +133,9 @@ func TestAgentWorkflowCodeFailureRetryAndCancellation(t *testing.T) {
 	}
 	updated := awStartCodeTrial(t, h, a, d, source, map[string]string{}, "code-fixed-start")
 	awTestRun(t, h, aliceToken, a.ID, d.ID, updated.ID, af.Completed)
-	long := awCreateCodeDefinition(t, h, a, af.Definition{Name: "取消计算", Steps: []af.Step{awCodeStep("wait", "javascript", "async function main(inputs) { await new Promise(r => setTimeout(r, 15000)); return {value:1}; }", map[string]af.CodeBinding{}, map[string]af.ValueSchema{"value": {Type: "number"}})}}, "code-cancel-create")
+	// No timers in the sandbox (workflowcode/README.md); see the iteration
+	// cancellation test. Atomics.wait keeps the step running until cancelled.
+	long := awCreateCodeDefinition(t, h, a, af.Definition{Name: "取消计算", Steps: []af.Step{awCodeStep("wait", "javascript", "async function main(inputs) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15000); return {value:1}; }", map[string]af.CodeBinding{}, map[string]af.ValueSchema{"value": {Type: "number"}})}}, "code-cancel-create")
 	running := awStartCodeTrial(t, h, a, long, source, map[string]string{}, "code-cancel-start")
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {

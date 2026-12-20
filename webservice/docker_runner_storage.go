@@ -98,7 +98,7 @@ func (r *DockerRunner) storageRecords(owner string) ([]Record, error) {
 	}
 	var records []Record
 	for _, entry := range entries {
-		if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".launch.json") {
+		if !entry.Type().IsRegular() || !isLaunchFile(entry.Name()) {
 			continue
 		}
 		data, err := os.ReadFile(filepath.Join(r.opts.StateDir, entry.Name()))
@@ -113,7 +113,8 @@ func (r *DockerRunner) storageRecords(owner string) ([]Record, error) {
 			records = append(records, rec)
 		}
 	}
-	sort.Slice(records, func(i, j int) bool { return r.launchPath(records[i]) < r.launchPath(records[j]) })
+	container := func(rec Record) string { name, _, _, _, _ := r.names(rec); return name }
+	sort.Slice(records, func(i, j int) bool { return container(records[i]) < container(records[j]) })
 	return records, nil
 }
 
@@ -204,7 +205,7 @@ func (r *DockerRunner) measureTmp(ctx context.Context, rec Record) (runtimeStora
 	var created struct {
 		ID string `json:"Id"`
 	}
-	command := []string{r.supervisorPython(rec), "-I", "-c", pythonStorageMeter, runtimeMeterConfig()}
+	command := []string{r.supervisorPython(rec, c), "-I", "-c", pythonStorageMeter, runtimeMeterConfig()}
 	if err := r.request(ctx, "POST", "/containers/"+name+"/exec", map[string]any{"User": "0:0", "Cmd": command, "AttachStdout": true, "AttachStderr": true}, &created); err != nil {
 		return result, storageCheckError("runtime_exec_create", err)
 	}
@@ -303,7 +304,8 @@ func (r *DockerRunner) measureVolumes(ctx context.Context, anchor Record, mounts
 		// Stop installs this fence only after the generation's writer is
 		// confirmed absent. A stale scan may still contain its old workspace;
 		// account it as zero without mounting or recreating a deleted path.
-		if r.storageRetired[mount.name] {
+		// What is seen of data that is replaced is not used either.
+		if r.storageRetired[mount.name] || r.dataReplaced(mount.name) {
 			continue
 		}
 		indexes = append(indexes, i)
@@ -415,12 +417,20 @@ func (r *DockerRunner) measureOwnerLocked(ctx context.Context, records []Record)
 	defer stopCancellation()
 	dataNames := map[string]int{}
 	workNames := map[string]int{}
+	// What is not all measured now keeps its last usage: data that is replaced is
+	// there twice for a moment, and nothing can be asked of a container that is
+	// paused, which does not change anything either.
+	partly := map[string]bool{}
+	replacements := map[string]int{}
 	var mounts []storageMount
 	var running []Record
 	for _, rec := range records {
 		name, _, work, _, data := r.names(rec)
 		result.usage[name] = &StorageUsage{CheckedAt: time.Now().UTC()}
-		if _, seen := dataNames[data]; !seen {
+		if _, seen := dataNames[data]; seen {
+		} else if replacements[data] = r.dataReplacements(data); r.dataReplaced(data) {
+			partly[name] = true
+		} else {
 			if err := r.ownedResource(bounded, "/volumes/"+data, r.labels(rec, false)); err == nil {
 				dataNames[data] = len(mounts)
 				mounts = append(mounts, storageMount{data, fmt.Sprintf("/meter/%d", len(mounts)), r.labels(rec, false)})
@@ -436,7 +446,9 @@ func (r *DockerRunner) measureOwnerLocked(ctx context.Context, records []Record)
 				result.warnings[name] = storageCheckError("workspace_volume_inspect", err)
 			}
 			c, err := r.inspect(bounded, rec)
-			if err == nil && c.State.Running {
+			if err == nil && c.State.Paused {
+				partly[name] = true
+			} else if err == nil && c.State.Running && !c.State.Restarting {
 				running = append(running, rec)
 			} else if err != nil && !statusIs(err, 404) {
 				result.warnings[name] = storageCheckError("runtime_inspect", err)
@@ -497,6 +509,10 @@ func (r *DockerRunner) measureOwnerLocked(ctx context.Context, records []Record)
 	}
 	var ownerBytes int64
 	for data, index := range dataNames {
+		if r.dataReplacements(data) != replacements[data] {
+			delete(dataNames, data) // begun since: what was seen is not what it has
+			continue
+		}
 		values[index] = storageAdd(values[index], deletedBytes[data])
 		ownerBytes = storageAdd(ownerBytes, values[index])
 	}
@@ -505,6 +521,8 @@ func (r *DockerRunner) measureOwnerLocked(ctx context.Context, records []Record)
 		usage := result.usage[name]
 		if index, ok := dataNames[data]; ok {
 			usage.DataBytes = values[index]
+		} else if r.dataReplacements(data) != replacements[data] {
+			partly[name] = true
 		}
 		usage.OwnerDataBytes = ownerBytes
 		var workspaceBytes int64
@@ -517,7 +535,7 @@ func (r *DockerRunner) measureOwnerLocked(ctx context.Context, records []Record)
 			result.issues[name] = r.storageLimitIssue(usage, workspaceBytes)
 			result.blocked = true
 		}
-		if result.warnings[name] != nil {
+		if result.warnings[name] != nil || partly[name] {
 			delete(result.usage, name) // Keep that generation's last complete usage.
 			continue
 		}
@@ -573,6 +591,12 @@ func (r *DockerRunner) retireRuntimeStorage(ctx context.Context, volumes []strin
 	for _, name := range volumes {
 		r.storageRetired[name] = true
 	}
+	return r.awaitMetersLocked(ctx, volumes)
+}
+
+// awaitMetersLocked waits until nothing measures these any more. It lets go of the
+// lock.
+func (r *DockerRunner) awaitMetersLocked(ctx context.Context, volumes []string) error {
 	for {
 		busy := false
 		for _, name := range volumes {
@@ -724,6 +748,11 @@ func (r *DockerRunner) queueStorageStop(rec Record) {
 		defer func() { r.storageMu.Lock(); delete(r.storageStops, name); r.storageMu.Unlock() }()
 		ctx, cancel := context.WithTimeout(r.storageContext, 15*time.Second)
 		defer cancel()
+		unlock, err := r.lockData(ctx, r.dataBase(rec))
+		if err != nil {
+			return
+		}
+		defer unlock()
 		for !r.mu.TryLock() {
 			select {
 			case <-ctx.Done():
@@ -758,6 +787,16 @@ func (r *DockerRunner) queueStorageStop(rec Record) {
 }
 
 func (r *DockerRunner) cleanupOrphanStorageMeters(ctx context.Context, records []Record) error {
+	// The meters whose removal was not confirmed. The ones that a list made from
+	// here on does not have are gone, and hold no volume any more.
+	gone := map[string]bool{}
+	r.storageMu.Lock()
+	for name := range r.storageMeterVolumes {
+		if !r.storageMeters[name] {
+			gone[name] = true
+		}
+	}
+	r.storageMu.Unlock()
 	query, _ := json.Marshal(map[string][]string{"label": {managedLabel + "=true", "pogo.web.installation=" + r.opts.Installation, "pogo.web.role=storage-meter"}})
 	var items []struct {
 		Names  []string
@@ -766,6 +805,16 @@ func (r *DockerRunner) cleanupOrphanStorageMeters(ctx context.Context, records [
 	if err := r.request(ctx, "GET", "/containers/json?all=1&filters="+url.QueryEscape(string(query)), nil, &items); err != nil {
 		return err
 	}
+	for _, item := range items {
+		for _, name := range item.Names {
+			delete(gone, strings.TrimPrefix(name, "/"))
+		}
+	}
+	r.storageMu.Lock()
+	for name := range gone {
+		r.releaseStorageVolumesLocked(name)
+	}
+	r.storageMu.Unlock()
 	known := map[string]Record{}
 	for _, rec := range records {
 		known[r.storageMeterName(rec)] = rec

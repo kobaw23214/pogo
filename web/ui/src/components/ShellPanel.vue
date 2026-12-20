@@ -1,11 +1,13 @@
 <script setup lang="ts">
+import { vTip } from "@/components/base/tip";
 import { onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { Close } from "@element-plus/icons-vue";
-import { Icon } from "@iconify/vue";
+import { Close } from "@/components/icons/lineIcons";
+import { Icon } from "@iconify/vue/offline";
 import { terminalIcon } from "./fileIcons";
 import { token } from "@/api/client";
 import { cssVar, themeVersion } from "@/theme";
+import { terminalTheme } from "@/theme/terminal";
 import type { Terminal as XTerm } from "@xterm/xterm";
 import type { FitAddon as FitAddonT } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
@@ -39,19 +41,8 @@ let ro: ResizeObserver | undefined;
 let retryMs = 1000;
 let retryTimer: ReturnType<typeof setTimeout> | undefined;
 
-/**
- * The emulator's colours, resolved from the skin.
- *
- * Only the surface and the foreground: the 16 ANSI slots are left at xterm's own
- * defaults on purpose. Those are what a program's own colour codes mean, and a
- * skin repainting them would change what the shell said, not how the panel looks.
- */
 function termTheme() {
-  return {
-    background: cssVar("--pg-term-bg", "#1e1e1e"),
-    foreground: cssVar("--pg-term-fg", "#d6d7db"),
-    cursor: cssVar("--pg-term-fg", "#d6d7db"),
-  };
+  return terminalTheme(cssVar("--pg-term-bg", "#1e1e1e"), cssVar("--pg-term-fg", "#d6d7db"));
 }
 let disposed = false;
 let dead = false; // the shell exited; the next keystroke spawns a fresh one
@@ -72,9 +63,11 @@ async function ensureTerminal() {
   ]);
   if (disposed || !host.value) return;
   term = new Terminal({
-    fontSize: 12.5,
+    fontSize: 13,
     fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+    lineHeight: 1.35,
     cursorBlink: true,
+    minimumContrastRatio: 4.5,
     scrollback: 5000,
     // xterm paints onto a canvas, so it cannot read a CSS variable: the skin's
     // terminal surface has to be resolved to a real colour and handed over, and
@@ -201,10 +194,10 @@ onBeforeUnmount(() => {
     <header v-if="header" class="head">
       <span class="title">
         <Icon :icon="terminalIcon" width="14" />
-        Shell
+        {{ t("agentView.dock.shell") }}
       </span>
-      <span v-if="workspace" class="ws-root" :title="t('shellPanel.workspace', { ws: workspace })">/{{ workspace }}</span>
-      <button class="ghost" :title="t('common.close')" @click="emit('close')">
+      <span v-if="workspace" class="ws-root" v-tip="t('shellPanel.workspace', { ws: workspace })">{{ workspace.startsWith('/') ? workspace : `/${workspace}` }}</span>
+      <button class="ghost" type="button" :aria-label="t('common.close')" v-tip="t('common.close')" @click="emit('close')">
         <el-icon><Close /></el-icon>
       </button>
     </header>
@@ -215,6 +208,7 @@ onBeforeUnmount(() => {
 
 <style scoped lang="scss">
 .shell-panel {
+  container: shell-pane / inline-size;
   flex: 1 1 0;
   min-width: 0;
   min-height: 0;
@@ -229,21 +223,24 @@ onBeforeUnmount(() => {
 .head {
   display: flex;
   align-items: center;
-  gap: 4px;
-  padding: 8px 10px;
-  border-bottom: 1px solid var(--el-border-color-lighter);
-  background: var(--el-bg-color);
+  gap: 10px;
+  min-height: 42px;
+  box-sizing: border-box;
+  padding: 6px 12px;
+  border-bottom: 1px solid color-mix(in srgb, var(--pg-term-fg) 12%, transparent);
+  background: var(--pg-term-bg);
 }
 
 .title {
-  flex: 1;
+  flex: 0 0 auto;
+  margin-right: auto;
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding-left: 6px;
-  font-size: 12px;
+  white-space: nowrap;
+  font-size: 0.75rem;
   font-weight: 600;
-  color: var(--el-text-color-primary);
+  color: var(--pg-term-fg);
 }
 
 .ws-root {
@@ -251,30 +248,39 @@ onBeforeUnmount(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 11px;
+  font-size: var(--pg-font-note);
   font-family: ui-monospace, monospace;
-  color: var(--el-text-color-secondary);
+  color: color-mix(in srgb, var(--pg-term-fg) 70%, transparent);
 }
 
 .ghost {
   display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
   border: 0;
   background: transparent;
   padding: 4px;
   border-radius: 4px;
-  font-size: 14px;
-  color: var(--el-text-color-secondary);
+  font-size: 0.875rem;
+  color: color-mix(in srgb, var(--pg-term-fg) 70%, transparent);
   cursor: pointer;
 
   &:hover {
-    background: var(--el-fill-color);
+    background: color-mix(in srgb, var(--pg-term-fg) 12%, transparent);
   }
+
+  &:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: 2px; }
 }
 
 .term-host {
   flex: 1;
+  min-width: 0;
   min-height: 0;
-  padding: 4px 0 4px 8px;
+  padding: 12px 16px;
+  overflow: hidden;
 
   :deep(.xterm) {
     height: 100%;
@@ -287,8 +293,12 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   padding: 20px;
-  font-size: 12px;
-  color: var(--el-text-color-placeholder);
-  background: var(--el-bg-color);
+  font-size: 0.75rem;
+  color: color-mix(in srgb, var(--pg-term-fg) 65%, transparent);
+  background: var(--pg-term-bg);
+}
+
+@container shell-pane (max-width: 480px) {
+  .term-host { padding: 10px 8px; }
 }
 </style>

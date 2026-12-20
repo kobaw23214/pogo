@@ -29,6 +29,9 @@ type metadataProbeRequest struct {
 	Model   string            `json:"model"`
 	Headers map[string]string `json:"headers"`
 	Preset  string            `json:"preset"`
+	// SavedAs is the name the provider is saved under, when the form has
+	// renamed it: where its hidden values are restored from.
+	SavedAs string `json:"saved_as"`
 }
 
 // Keep these fixed endpoint rules aligned with the curl preview. In particular,
@@ -82,6 +85,12 @@ func (s *Server) handleProbeMetadata(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid JSON body: %w", err))
 		return
 	}
+	// The form sends a saved secret as its stand-in; the request needs the value.
+	var noBody map[string]any
+	if err := restoreProbeSecrets(body.Name, body.SavedAs, &body.Headers, &body.BaseURL, &noBody); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
 	method, target, payload, err := metadataProbeTarget(body)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -131,11 +140,17 @@ func (s *Server) handleProbeMetadata(w http.ResponseWriter, r *http.Request) {
 	// Even when Authorization is empty a custom header can carry credentials.
 	// Never follow a metadata redirect to another destination.
 	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	// What this request carried as credentials is taken out of whatever comes
+	// back about it (secretmask.go).
+	secrets := probeSecrets(key, body.Headers, body.BaseURL, nil)
 	start := time.Now()
 	response, err := client.Do(req)
 	result := map[string]any{"method": method, "url": target.String(), "elapsed_ms": time.Since(start).Milliseconds()}
 	if err != nil {
-		result["ok"], result["error"] = false, err.Error()
+		result["ok"], result["error"] = false, secrets.Apply(err.Error())
+		if kind := probeErrorKind(err); kind != "" {
+			result["error_kind"] = kind
+		}
 		writeJSON(w, http.StatusOK, result)
 		return
 	}
@@ -147,13 +162,13 @@ func (s *Server) handleProbeMetadata(w http.ResponseWriter, r *http.Request) {
 	}
 	result["ok"] = response.StatusCode >= 200 && response.StatusCode < 300 && readErr == nil
 	result["status"], result["status_text"] = response.StatusCode, response.Status
-	result["content_type"], result["body"] = response.Header.Get("Content-Type"), string(data)
+	result["content_type"], result["body"] = response.Header.Get("Content-Type"), secrets.Apply(string(data))
 	result["elapsed_ms"] = time.Since(start).Milliseconds()
 	if truncated || readErr != nil && len(data) > 0 {
 		result["truncated"] = true
 	}
 	if readErr != nil {
-		result["error"] = readErr.Error()
+		result["error"] = secrets.Apply(readErr.Error())
 	} else if response.StatusCode < 200 || response.StatusCode >= 300 {
 		result["error"] = response.Status
 	}

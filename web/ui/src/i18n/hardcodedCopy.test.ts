@@ -10,13 +10,23 @@ const dataFiles: Record<string, string> = {
   "../agent/citePreview.ts": "Chinese evidence stopwords used to match original sources",
   "../agent/hostStatusCopy.ts": "Exact host reason matching before translation",
   "../agent/hostWorkflowDiagnostic.ts": "Exact host hint matching before translation",
+  "../agent/workReport.ts": "Period words people type after /report, matched before translation",
+  "../agent/docUpdate.ts": "The host's words a document task's prompt is made of, read back by the server (web/schedule_doc_update.go)",
   "../components/starterSample.ts": "Authored prompts exported as a sample document",
 };
 const protocolStrings: Record<string, readonly string[]> = {
+  // Exact scoped task names accepted by the host, independent of display language.
+  "../agent/dive/windowCommands.ts": ["关闭所有文件夹窗口", "关闭所有窗口", "最小化所有文件夹窗口", "最小化所有窗口"],
+  // Exact unknown-receipt error from web/computer_operations.go, localized before display.
+  "../agent/computerFailure.ts": ["操作已发出，未能核实结果。本次任务已停止，不会重复执行。"],
   "../agent/composerParts.ts": ["[资料："],
   "../agent/orderedInput.ts": ["[资料："],
+  // The server's one name for every account's own assistant, matched before it is said in the reader's language.
+  "../agent/superAssistantName.ts": ["我的助理"],
   "../agent/shortcutStructure.ts": ["[Office选区：", "；版本 ", "；来源 信息库 ", "；保存版本 ", "；只读选取；资料快照 ", "；包含未保存编辑", "[资料："],
   "../agent/toolPresentation.ts": ["用户拒绝了这次调用"],
+  // tools/workspace_listing.go sends this delimiter for directory results in every locale.
+  "../components/tools/LsResult.vue": ["\n\n[工作区概览]"],
   "../components/SentinelSheet.vue": ["[Pogo 哨兵任务]"],
 };
 function scriptCopy(source: string, path: string): string[] {

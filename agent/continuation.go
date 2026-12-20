@@ -52,7 +52,6 @@ func (a *Agent) continueOutput(ctx context.Context, turn int, state *outputConti
 	}
 	state.used++
 	notice := fmt.Sprintf("[pogo] 上一段输出达到本次上限，正在补全剩余内容（%d/%d）。沿用已有结果，不要重做已完成的工具操作；直接完成下一项必要操作或给出完整答复。", state.used, state.limit)
-	a.messages = append(a.messages, llm.UserText(notice))
-	a.emit(ctx, out, Event{Kind: EventSteer, Text: notice})
+	a.notify(ctx, out, notice)
 	return true, nil
 }

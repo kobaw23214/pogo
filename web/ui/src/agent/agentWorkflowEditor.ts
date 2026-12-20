@@ -33,8 +33,9 @@ const normalizedStep = (s: AgentWorkflowStep) => ({ id: s.id, kind: s.kind, titl
 export const cloneWorkflowDefinition = (definition: AgentWorkflowDefinition): AgentWorkflowDefinition => JSON.parse(JSON.stringify(definition));
 /** Missing legacy fields remain absent on disk and mean the established standard mode. */
 export const workflowToolApprovalMode = (definition: AgentWorkflowDefinition): AgentWorkflowToolApprovalMode => definition.tool_approval_mode || 'standard';
+export const workflowStartMode = (definition: AgentWorkflowDefinition) => definition.start_mode ?? 'manual';
 export function workflowSemanticKey(definition: AgentWorkflowDefinition): string {
-  return JSON.stringify({ name: definition.name, description: definition.description || '', tool_approval_mode: workflowToolApprovalMode(definition), inputs: (definition.inputs || []).map(normalizedInput), steps: definition.steps.map(normalizedStep), graph: workflowGraphKey(definition.graph) });
+  return JSON.stringify({ name: definition.name, description: definition.description || '', start_mode: workflowStartMode(definition), tool_approval_mode: workflowToolApprovalMode(definition), inputs: (definition.inputs || []).map(normalizedInput), steps: definition.steps.map(normalizedStep), graph: workflowGraphKey(definition.graph) });
 }
 export function sameWorkflowContent(a: AgentWorkflowDefinition, b: AgentWorkflowDefinition): boolean { return workflowSemanticKey(a) === workflowSemanticKey(b); }
 /** A delayed save acknowledgement must never roll back a newer polled revision. */
@@ -67,6 +68,7 @@ export function workflowEditOperations(base: AgentWorkflowDefinition, draft: Age
   const metadata: WorkflowEditOperation = { op: 'set_metadata' };
   if (base.name !== draft.name) metadata.name = draft.name;
   if ((base.description || '') !== (draft.description || '')) metadata.description = draft.description || '';
+  if (workflowStartMode(base) !== workflowStartMode(draft)) metadata.start_mode = workflowStartMode(draft);
   if (workflowToolApprovalMode(base) !== workflowToolApprovalMode(draft)) metadata.tool_approval_mode = workflowToolApprovalMode(draft);
   if (!same((base.inputs || []).map(normalizedInput), (draft.inputs || []).map(normalizedInput))) metadata.inputs = draft.inputs || [];
   if (Object.keys(metadata).length > 1) operations.push(metadata);
@@ -97,6 +99,7 @@ export function workflowChanges(base: AgentWorkflowDefinition, next: AgentWorkfl
   for (const field of ['name', 'description'] as const) {
     if ((base[field] || '') !== (next[field] || '')) changes.push({ kind: 'changed', field, before: base[field] || '', after: next[field] || '' });
   }
+  if (workflowStartMode(base) !== workflowStartMode(next)) changes.push({ kind: 'changed', field: 'start_mode', before: workflowStartMode(base), after: workflowStartMode(next) });
   if (workflowToolApprovalMode(base) !== workflowToolApprovalMode(next)) changes.push({ kind: 'changed', field: 'tool_approval_mode', before: workflowToolApprovalMode(base), after: workflowToolApprovalMode(next) });
   if (!same((base.inputs || []).map(normalizedInput), (next.inputs || []).map(normalizedInput))) changes.push({ kind: 'changed', field: 'inputs', before: inputText(base.inputs), after: inputText(next.inputs) });
   if (workflowGraphKey(base.graph) !== workflowGraphKey(next.graph)) changes.push({ kind: 'changed', field: 'graph', before: workflowGraphKey(base.graph), after: workflowGraphKey(next.graph) });
@@ -132,6 +135,9 @@ export function mergeWorkflowEdits(base: AgentWorkflowDefinition, local: AgentWo
     if (theirs !== previous && ours !== theirs) conflicts.push(field);
     else merged[field] = ours;
   }
+  // Both start modes are scalar. Concurrent changes from the same base
+  // either select the same alternative or leave the remote selection intact.
+  if (workflowStartMode(local) !== workflowStartMode(base)) merged.start_mode = workflowStartMode(local);
   const previousMode = workflowToolApprovalMode(base), localMode = workflowToolApprovalMode(local), remoteMode = workflowToolApprovalMode(remote);
   if (localMode !== previousMode) {
     if (remoteMode !== previousMode && remoteMode !== localMode) conflicts.push('tool_approval_mode');

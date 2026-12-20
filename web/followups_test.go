@@ -1,12 +1,16 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/yosukeno/pogo/agent"
+	"github.com/yosukeno/pogo/config"
 	"github.com/yosukeno/pogo/llm"
 	"github.com/yosukeno/pogo/skills"
 )
@@ -451,5 +455,156 @@ func TestFollowupsSkippedWhenTheRunFails(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	if got := h.calls(); got != 1 {
 		t.Errorf("the model saw %d calls, want only the failed run's own", got)
+	}
+}
+
+// --- whose words ---------------------------------------------------------------
+
+// The loop's own notices sit in the transcript under the user's role. Rendered
+// for the follow-up generator and the memory distiller they used to read as
+// "user: [pogo] Your previous reply was cut off…": the loop's bookkeeping,
+// offered as something a person had said and might want remembered.
+func TestFollowupHistoryLeavesOutTheLoopsNotices(t *testing.T) {
+	notices := []string{
+		agent.NoticePrefix + "Your previous reply was cut off partway through by a connection failure.",
+		agent.NoticePrefix + "Your task list still has 2 item(s) in progress and 1 pending.",
+		agent.NoticePrefix + "Turn checkpoint: this run has used 10 turn(s).",
+	}
+	msgs := []llm.Message{
+		llm.UserText("帮我把周报里的销售额核对一遍"),
+		{Role: llm.RoleAssistant, Content: []llm.Block{{Type: llm.BlockText, Text: "核对到一半"}}},
+	}
+	for _, n := range notices {
+		msgs = append(msgs, llm.UserText(n), llm.Message{Role: llm.RoleAssistant, Content: []llm.Block{{Type: llm.BlockText, Text: "继续核对"}}})
+	}
+	msgs = append(msgs, llm.Message{Role: llm.RoleAssistant, Content: []llm.Block{{Type: llm.BlockText, Text: "核对完了，三处不一致。"}}})
+
+	out := renderFollowupHistory(msgs)
+	if strings.Contains(out, "[pogo]") || strings.Contains(out, "cut off") || strings.Contains(out, "Turn checkpoint") {
+		t.Fatalf("a loop notice reached the rendered history:\n%s", out)
+	}
+	// The notices do not use up the window either: eight messages back, past
+	// where the tail of six used to be cut, the user's request is still there.
+	for _, want := range []string{"user: 帮我把周报里的销售额核对一遍", "assistant: 核对完了，三处不一致。"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("rendered history is missing %q:\n%s", want, out)
+		}
+	}
+	if got := strings.Count(out, "user: "); got != 1 {
+		t.Fatalf("%d lines are attributed to the user, want the one they wrote:\n%s", got, out)
+	}
+
+	// A conversation in which only the loop spoke in the user's role has
+	// nothing the user said, and gets neither chips nor notes.
+	alone := []llm.Message{llm.UserText(notices[0]), {Role: llm.RoleAssistant, Content: []llm.Block{{Type: llm.BlockText, Text: "好的"}}}}
+	if reason := followupHistoryGate(alone); !strings.Contains(reason, "no user message") {
+		t.Fatalf("gate = %q for a conversation with only a loop notice in it", reason)
+	}
+}
+
+// What the host delivers and what the assistant hands over are kept — they
+// carry something worth reading — under their own names, not the user's.
+func TestFollowupHistoryNamesWhoSpoke(t *testing.T) {
+	msgs := []llm.Message{
+		{Role: llm.RoleUser, InboxID: "brief-7", Content: []llm.Block{{Type: llm.BlockText, Text: "整理第三季度的销售数据"}}},
+		{Role: llm.RoleAssistant, Content: []llm.Block{{Type: llm.BlockText, Text: "开始整理"}}},
+		llm.UserText(bgNotificationMarker + "后台任务已完成：导出了 3 个文件</task-notification>"),
+		llm.UserText("再加一列同比"),
+		{Role: llm.RoleAssistant, Content: []llm.Block{{Type: llm.BlockText, Text: "加好了"}}},
+	}
+	out := renderFollowupHistory(msgs)
+	for _, want := range []string{"brief: 整理第三季度的销售数据", "notice: " + bgNotificationMarker, "user: 再加一列同比"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("rendered history is missing %q:\n%s", want, out)
+		}
+	}
+	if got := strings.Count(out, "user: "); got != 1 {
+		t.Fatalf("%d lines are attributed to the user, want one:\n%s", got, out)
+	}
+}
+
+// The same classifier decides what the assistant may quote as the user's own
+// words when it records a preference, and what the periodic memory pass reads.
+func TestLoopNoticesAreNobodysWords(t *testing.T) {
+	notice := llm.UserText(agent.NoticePrefix + "Your previous reply was interrupted by an error on the model provider's side.")
+	if kind, _ := spokenBy(notice); kind != 'l' {
+		t.Fatalf("spokenBy = %q for a loop notice", kind)
+	}
+	if userTyped(notice) {
+		t.Fatal("a loop notice counts as something the user typed")
+	}
+	typed := llm.UserText("以后周报都用表格")
+	if kind, label := spokenBy(typed); kind != 'u' || label != "user: " || !userTyped(typed) {
+		t.Fatalf("spokenBy = %q %q for the user's own message", kind, label)
+	}
+	// Mentioning the marker is not being the marker.
+	quoted := llm.UserText("页面上出现了一行 [pogo] 开头的字，是什么意思？")
+	if kind, _ := spokenBy(quoted); kind != 'u' || !userTyped(quoted) {
+		t.Fatalf("a user message that mentions the marker was taken for a notice (%q)", kind)
+	}
+}
+
+// End to end: a reply is interrupted, the loop tells the model and asks again,
+// the run completes — and the generator that writes the follow-up chips is
+// shown the exchange without the loop's notice in it.
+func TestFollowupGeneratorIsNotShownTheInterruptionNotice(t *testing.T) {
+	client := &heldClient{each: func(_ context.Context, n int, _ func(llm.Delta)) (llm.Response, error) {
+		switch n {
+		case 1:
+			return llm.Response{}, &llm.StreamInterruptedError{Err: io.ErrUnexpectedEOF}
+		case 2:
+			return textTurn("这是一个木马。"), nil
+		}
+		return followupTurn(t), nil
+	}}
+	h := newHarness(t, scriptedTurns(textTurn("unused")), func(c *Config) {
+		c.Followups = true
+		c.NewClient = func(rc config.Resolved, _ func(llm.RetryInfo)) llm.Client {
+			client.model = rc.Model
+			return client
+		}
+	})
+	sid := h.createSession()
+	s := h.start(sid, "分析一下这个样本")
+	defer s.close()
+	s.wait(t, EvRunEnd)
+	s.wait(t, EvFollowups)
+
+	client.askedMu.Lock()
+	defer client.askedMu.Unlock()
+	if len(client.asked) != 3 {
+		t.Fatalf("the model was called %d times, want the broken reply, the answer and the generation", len(client.asked))
+	}
+	// The loop did tell the model — the second call ends on the notice…
+	retried := client.asked[1]
+	if last := retried[len(retried)-1].Text(); !strings.HasPrefix(last, agent.NoticePrefix) {
+		t.Fatalf("the re-asked call does not end on the loop's notice: %q", last)
+	}
+	// …and the generator was not shown it.
+	shown := client.asked[2][0].Text()
+	if strings.Contains(shown, "[pogo]") || strings.Contains(shown, "cut off") {
+		t.Fatalf("the follow-up generator was shown the loop's notice:\n%s", shown)
+	}
+	if !strings.Contains(shown, "user: 分析一下这个样本") || !strings.Contains(shown, "assistant: 这是一个木马。") {
+		t.Fatalf("the follow-up generator was not shown the exchange:\n%s", shown)
+	}
+}
+
+// The first suggestion is the composer's ghost text, sent as it is with one
+// key (docs/followups.md): the prompt ranks the suggestions and says what the
+// first one is, and keeps it from putting outside content, or what only the
+// user can know, into the user's mouth.
+func TestFollowupPromptRanksTheFirst(t *testing.T) {
+	for _, want := range []string{
+		"按可能性从高到低排列", "第一条必须是用户最可能直接发出的那一句", "输入框里的灰色提示",
+		"不能替用户确认或采信", "只有用户才知道的事", "第二条起按可能性递减，各条意图必须不同",
+		"不要追问被截掉的部分", "禁止\"它/这个/该样本\"等代词", "语言与助手最新回复一致",
+	} {
+		if !strings.Contains(followupSystemPrompt, want) {
+			t.Errorf("the prompt lacks %q", want)
+		}
+	}
+	if followupSystemPrompt == followupPromptBefore {
+		t.Error("the measured baseline is the current prompt")
 	}
 }

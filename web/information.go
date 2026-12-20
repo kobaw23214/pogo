@@ -416,8 +416,9 @@ func (s *Server) handleInformationImportShortcut(w http.ResponseWriter, r *http.
 		return
 	}
 	if in.SourceAgentID != "" {
-		a, visible := s.mgr.studio.get(in.SourceAgentID)
-		if !validAgentDirName(in.SourceAgentID) || !visible || a.Status != "ready" && !s.adminRequest(r) {
+		// Its starter cards are among what can be imported: an Agent the
+		// caller reaches, or their own, and no other (reachableOrOwnAgent).
+		if _, visible := s.reachableOrOwnAgent(r, in.SourceAgentID); !validAgentDirName(in.SourceAgentID) || !visible {
 			writeErr(w, 404, errors.New("Agent 不存在或不可访问"))
 			return
 		}
@@ -568,7 +569,7 @@ func (s *Server) handleInformationResolve(w http.ResponseWriter, r *http.Request
 		}
 	}
 	if len(fileParts) > 0 {
-		err = tools.WithFileMutationLock(filepath.Join(sess.cwd, "uploads", "information"), func() error {
+		err = tools.WithFileMutationLock(filepath.Join(sess.cwd, UploadsDir, "information"), func() error {
 			// These witnesses are read from the authenticated session's own stored
 			// messages/ledger. Unattributed old directories are never cache candidates.
 			refs, referencedWorkspace := sessionUploadRefs(sess.Path())

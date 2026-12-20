@@ -346,7 +346,7 @@ func (s *Store) awGraphRecover() error {
 		return err
 	}
 	defer tx.Rollback()
-	rows, err := tx.Query(`SELECT r.record FROM agent_workflow_runs r WHERE EXISTS(SELECT 1 FROM agent_workflow_executions e JOIN taskqueue_runs q ON q.id=e.execution_id WHERE e.run_id=r.id AND q.status='interrupted')`)
+	rows, err := tx.Query(awRunQuery + ` WHERE EXISTS(SELECT 1 FROM agent_workflow_executions e JOIN taskqueue_runs q ON q.id=e.execution_id WHERE e.run_id=r.id AND q.status='interrupted')`)
 	if err != nil {
 		return err
 	}

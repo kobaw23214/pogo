@@ -88,7 +88,15 @@ export function luminance(hex: string): number {
  * where staying in the family loses to being legible, since a solid accent button
  * can land anywhere on the lightness scale and the skin's ink was chosen against
  * the canvas, not against the accent.
+ *
+ * White wherever white reads at the text threshold (4.5:1) — on a near-black
+ * ink, and on a saturated mid-tone, where it is what a filled button is
+ * expected to carry — and near-black on a fill too light for that: a dark
+ * skin's pale ink, or its bright accent. This was a cut at 0.55 luminance,
+ * which no solid crossed while every solid was an ink; a pink at 0.40 would
+ * have been given a white label it reads at 2.3:1 under.
  */
 export function readable(background: string): string {
-  return luminance(background) > 0.55 ? "#141414" : "#ffffff";
+  const white = 1.05 / (luminance(background) + 0.05);
+  return white >= 4.5 ? "#ffffff" : "#141414";
 }

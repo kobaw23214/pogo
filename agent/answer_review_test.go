@@ -11,7 +11,11 @@ import (
 	"github.com/yosukeno/pogo/tools"
 )
 
-const answerReviewOriginal = "报告有 10 个提交。"
+// The original cites a label this session never produced: the one thing that
+// still sends an answer back (an answer with no citations at all is noted, not
+// rewritten — see citecheck_test.go). The rewrite cites the real one.
+const answerReviewOriginal = "报告有 10 个提交。 [1](#cite:S9)"
+const answerReviewRewritten = "报告有 10 个提交。 [1](#cite:S1)"
 const answerReviewThought = "正在核对已有来源。保留证据边界。"
 
 type answerReviewClient struct {
@@ -58,7 +62,7 @@ func (c *answerReviewClient) Stream(ctx context.Context, _ string, _ []llm.Messa
 		}
 		return llm.Response{Message: llm.Message{Role: llm.RoleAssistant, Content: []llm.Block{
 			{Type: llm.BlockThinking, Text: answerReviewThought},
-			{Type: llm.BlockText, Text: answerReviewOriginal + " [1](#cite:S1)"},
+			{Type: llm.BlockText, Text: answerReviewRewritten},
 		}}, StopReason: llm.StopEndTurn}, nil
 	default:
 		return llm.Response{}, fmt.Errorf("answer review repeated unexpectedly: %d calls", c.calls)
@@ -92,7 +96,7 @@ func nextAnswerReviewEvent(t *testing.T, events <-chan Event) Event {
 func TestAnswerReviewStreamsAllThinkingBeforeCommit(t *testing.T) {
 	release := make(chan struct{})
 	client := &answerReviewClient{release: release}
-	a := New(Config{Client: client, Registry: tools.NewRegistry(citationReadTool()), Citations: true})
+	a := newWithEvidence(Config{Client: client, Registry: tools.NewRegistry(citationReadTool()), Citations: true})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	stream := a.Run(ctx, "总结报告")
@@ -126,7 +130,7 @@ func TestAnswerReviewStreamsAllThinkingBeforeCommit(t *testing.T) {
 		t.Fatalf("review did not settle once: %+v", stages)
 	}
 	final := a.Messages()[len(a.Messages())-1]
-	if final.Text() != answerReviewOriginal+" [1](#cite:S1)" || answerReviewThinking(final) != answerReviewThought || final.AnswerReview == nil || final.AnswerReview.State != "completed" {
+	if final.Text() != answerReviewRewritten || answerReviewThinking(final) != answerReviewThought || final.AnswerReview == nil || final.AnswerReview.State != "completed" {
 		t.Fatalf("accepted answer lost thoughts or terminal status: %+v", final)
 	}
 	for _, event := range events {
@@ -139,7 +143,7 @@ func TestAnswerReviewStreamsAllThinkingBeforeCommit(t *testing.T) {
 func TestAnswerReviewRejectedToolsKeepOriginalAnswerAndReviewThinking(t *testing.T) {
 	client := &answerReviewClient{mode: "tool"}
 	write := &fakeTool{name: "write"}
-	a := New(Config{Client: client, Registry: tools.NewRegistry(citationReadTool(), write), Citations: true})
+	a := newWithEvidence(Config{Client: client, Registry: tools.NewRegistry(citationReadTool(), write), Citations: true})
 	events := citeRun(t, a, "总结报告")
 	final := a.Messages()[len(a.Messages())-1]
 	if final.Text() != answerReviewOriginal || answerReviewThinking(final) != answerReviewThought || len(write.callArgs()) != 0 || len(final.ToolCalls()) != 0 {
@@ -153,7 +157,7 @@ func TestAnswerReviewRejectedToolsKeepOriginalAnswerAndReviewThinking(t *testing
 
 func TestAnswerReviewShortTimeoutPreservesCompletedTaskAndStreamedThoughts(t *testing.T) {
 	client := &answerReviewClient{mode: "timeout"}
-	a := New(Config{Client: client, Registry: tools.NewRegistry(citationReadTool()), Citations: true, AnswerReviewTimeout: 20 * time.Millisecond})
+	a := newWithEvidence(Config{Client: client, Registry: tools.NewRegistry(citationReadTool()), Citations: true, AnswerReviewTimeout: 20 * time.Millisecond})
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	var events []Event
@@ -176,7 +180,7 @@ func TestAnswerReviewShortTimeoutPreservesCompletedTaskAndStreamedThoughts(t *te
 
 func TestAnswerReviewCancellationSettlesStatusAndKeepsPartialThoughts(t *testing.T) {
 	client := &answerReviewClient{mode: "cancel"}
-	a := New(Config{Client: client, Registry: tools.NewRegistry(citationReadTool()), Citations: true})
+	a := newWithEvidence(Config{Client: client, Registry: tools.NewRegistry(citationReadTool()), Citations: true})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	stream := a.Run(ctx, "总结报告")
@@ -214,7 +218,7 @@ func TestAnswerReviewQuoteRepairStreamsThinkingWithoutChangingOtherValues(t *tes
 			emit(llm.Delta{Kind: llm.DeltaText, Text: "尚未验证的引文草稿"})
 		}
 	}}}
-	a := New(Config{Client: client, Registry: registry, Citations: true})
+	a := newWithEvidence(Config{Client: client, Registry: registry, Citations: true})
 	a.SetMessages(history)
 	events := citeRun(t, a, "Return the observation with its verbatim evidence.")
 	stages := eventsOf(events, EventAnswerReview)

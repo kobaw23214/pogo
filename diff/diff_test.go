@@ -110,6 +110,21 @@ func TestStat(t *testing.T) {
 	}
 }
 
+func TestGitStatCountsLineTerminators(t *testing.T) {
+	for _, tc := range []struct {
+		old, new       string
+		added, removed int
+	}{
+		{"", "", 0, 0}, {"", "\n", 1, 0}, {"last", "last\n", 1, 1},
+		{"old\r\n", "new\r\n", 1, 1}, {"", "sample\r\n", 1, 0},
+	} {
+		added, removed := Stat(tc.old, tc.new)
+		if added != tc.added || removed != tc.removed {
+			t.Fatalf("%q → %q: +%d -%d", tc.old, tc.new, added, removed)
+		}
+	}
+}
+
 func TestDisplayReportsFirstChangedLine(t *testing.T) {
 	old := "a\nb\nc\nd\n"
 	newer := "a\nb\nX\nd\n"
@@ -168,6 +183,12 @@ func TestUnifiedPatchAppliesWithGit(t *testing.T) {
 		{"two distant changes", lines(1, 40, map[int]string{3: "X", 35: "Y"}), lines(1, 40, map[int]string{3: "XX", 35: "YY"})},
 		{"two adjacent changes", "a\nb\nc\nd\ne\n", "a\nB\nc\nD\ne\n"},
 		{"whole file", "a\nb\n", "x\ny\nz\n"},
+		{"final newline added", "a\nb", "a\nb\n"},
+		{"edited CRLF file", "a\r\nb\r\n", "a\r\nc\r\n"},
+		{"empty file gains first line", "", "x"},
+		{"last line removed", "y\n", ""},
+		{"final newline removed", "a\nb\n", "a\nb"},
+		{"last line has no terminator", "a\nb", "x\nb"},
 	}
 
 	for _, tc := range cases {
@@ -234,4 +255,27 @@ func equal(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+func TestDisplayMatchesCompleteLineStats(t *testing.T) {
+	for _, pair := range [][2]string{
+		{"", "\n"}, {"\n", ""}, {"one", "one\n"}, {"one\n", "one"},
+		{"one", "one\ntwo"}, {"a\n\nb\n", "a\n\n\nb\n"},
+		{"a\n-old\n+context\nc\n", "a\n+context\n\nnew\n"},
+	} {
+		text, _ := Display(pair[0], pair[1], DefaultContext)
+		added, removed := Stat(pair[0], pair[1])
+		var plus, minus int
+		for _, row := range strings.Split(text, "\n") {
+			switch {
+			case strings.HasPrefix(row, "+"):
+				plus++
+			case strings.HasPrefix(row, "-"):
+				minus++
+			}
+		}
+		if plus != added || minus != removed {
+			t.Fatalf("%q -> %q: stats +%d -%d, rendered %q", pair[0], pair[1], added, removed, text)
+		}
+	}
 }

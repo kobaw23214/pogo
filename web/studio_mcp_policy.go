@@ -5,8 +5,6 @@ import (
 	"maps"
 	"net/http"
 	"slices"
-
-	"github.com/yosukeno/pogo/tools"
 )
 
 // External server grants move at the same idle boundary as native tools and
@@ -128,12 +126,21 @@ func (s *Session) syncStudioMCPPolicy(startingInput string) (studioMCPSync, erro
 	}
 	policy := &studioMCPPolicy{MCPServers: cloneToolSelection(desired.MCPServers), Revision: desired.Revision}
 	only := mcpSelectionOnly(policy.MCPServers)
-	var projected []tools.Tool
-	var trusted []string
-	if pool != nil {
-		all, grants, _ := pool.SnapshotServers(only)
-		projected, trusted = dedupeMCP(all, grants, s.mcpReserved)
+	// A conversation with a role takes the servers as a list only
+	// (keepsRoleTools; see syncStudioSkillPolicy): the methods its composer
+	// offers to attach come from them (roleMCPInvocationMethods). No MCP tool
+	// is given to its model.
+	if s.isAssistantRouter() {
+		if err := s.mgr.studio.commitMCPPolicy(s.ID, desired.Revision, policy); err != nil {
+			return result, err
+		}
+		s.mcpOnly = only
+		s.hub.Publish(Event{Type: EvCapabilitiesChanged})
+		return studioMCPSync{Changed: true, Revision: desired.Revision, DesiredRevision: desired.Revision, MCPServers: mcpSelectionNames(policy.MCPServers, inherited)}, nil
 	}
+	all, grants := sessionMCPSnapshot(pool, only)
+	projected, trusted := dedupeMCP(all, grants, s.mcpReserved)
+	projected = s.plugins.project(s.mgr.plugins, projected, s.mcpReserved, trusted)
 	if err := s.agent.ReplaceMCPWithCommit(projected, func() error { return s.mgr.studio.commitMCPPolicy(s.ID, desired.Revision, policy) }); err != nil {
 		return result, err
 	}

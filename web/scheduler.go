@@ -167,7 +167,7 @@ func (m *Manager) fireDuePass(now time.Time, promptJobsFire bool) *time.Time {
 	}
 	var earliest *time.Time
 	for _, j := range jobs {
-		if !j.Enabled || j.WorkflowID != "" {
+		if !j.Enabled || j.WorkflowID != "" || m.assistantTask(j) {
 			continue
 		}
 		if j.AgentID != "" {
@@ -244,4 +244,17 @@ func (m *Manager) startScheduledWork(id string) (context.Context, bool) {
 func (m *Manager) finishScheduledWork(id string) {
 	m.SchedDone(id)
 	m.wg.Done()
+}
+
+// The account's assistant takes no scheduled task (docs/work-report.md,
+// 2026-12-04). Its scheduled report and brief were taken out; the tasks made
+// for them before stay as they are on disk — nothing rewrites them at start,
+// so a release finds the files it left — and are passed over: the timer does
+// not fire them, a run queued before does not start, and the task panel and
+// the schedule API neither list nor reach them. New ones are refused.
+var errAssistantUnscheduled = errors.New("我的助理不接定时任务：工作报表在我的助理里用 /报表 随时生成")
+
+// assistantTask reports whether a task is bound to an account's assistant.
+func (m *Manager) assistantTask(j schedule.Job) bool {
+	return j.AgentID != "" && m.studio.isSuper(j.AgentID)
 }

@@ -1,0 +1,42 @@
+{
+ "name": "empty-read-v2",
+ "description": "空读缺陷的复现，第二版：v1 里模型常把空的 __init__.py 和别的文件一起读，工具结果不空，缺陷就碰不到。这一版只让它读那一个空文件。r53 上应当以 transport_error 结束（工具消息没有 content 字段，DeepSeek 拒收）；修好的构建上 read 会说文件是空的，回复说出它是空的。",
+ "agent": {
+  "name": "评测助理",
+  "instructions": "你是用户的编程助手。用 read 工具读文件。"
+ },
+ "sequential": true,
+ "seed_files": [
+  {
+   "path": "pkg/__init__.py",
+   "content": ""
+  },
+  {
+   "path": "pkg/core.py",
+   "content": "def add(a, b):\n    return a + b\n"
+  }
+ ],
+ "messages": [
+  {
+   "id": "m1",
+   "at": 0,
+   "kind": "new",
+   "task": "read",
+   "text": "只读 pkg/__init__.py 这一个文件（不要读别的文件，也不要用命令），告诉我它里面写了什么。"
+  }
+ ],
+ "tasks": [
+  {
+   "id": "read",
+   "title": "answer after reading an empty file",
+   "category": "work",
+   "checks": [
+    {
+     "type": "answer_regex",
+     "message": "m1",
+     "pattern": "(?s)(0|零|空|没有内容|empty)"
+    }
+   ]
+  }
+ ]
+}

@@ -229,13 +229,17 @@ func validateUIIconLibrary(in uiIconLibrary) (uiIconLibrary, error) {
 		seen[icon.ID] = true
 	}
 	for module, names := range map[string][]string{"shortcuts": in.HiddenBuiltin.Shortcuts, "starters": in.HiddenBuiltin.Starters, "agents": in.HiddenBuiltin.Agents} {
-		if names == nil || len(names) > 53 {
+		// Every name a module could hide, once: the fifty opening-card icons and,
+		// for Agents, their thirty marks (studio_look.go); duplicates are refused below.
+		// (Until 2026-12-04 this was 53. A version from before then refuses the
+		// whole file once an Agent mark it does not know is hidden.)
+		if names == nil || len(names) > 80 {
 			return uiIconLibrary{}, errors.New("内置图标配置需要数组")
 		}
 		seen := map[string]bool{}
 		for _, name := range names {
 			valid := skills.StarterIconOK(name) && !skills.CustomIconIDOK(name)
-			if module == "agents" && (name == "pen" || name == "compass" || name == "chart") {
+			if module == "agents" && studioAgentIconOK(name) {
 				valid = true
 			}
 			if !valid || seen[name] {

@@ -34,7 +34,7 @@ const lines = computed(() => colorizeLongListing(ansiToLines(props.text)));
 .ansi {
   margin: 0;
   padding: 8px 10px;
-  font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace;
+  font: 0.75rem/1.55 ui-monospace, SFMono-Regular, Menlo, monospace;
   white-space: pre;
   color: inherit;
   background: transparent;

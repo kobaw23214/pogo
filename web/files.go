@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/yosukeno/pogo/internal/workspacepaths"
 	"github.com/yosukeno/pogo/tools"
 )
 
@@ -49,6 +50,7 @@ type fileEntry struct {
 	Dir     bool   `json:"dir"`
 	Size    int64  `json:"size"`
 	MtimeMS int64  `json:"mtime_ms"`
+	Hidden  bool   `json:"hidden,omitempty"`
 }
 
 // resolvePanelPath answers the path query parameter or rejects the request.
@@ -73,7 +75,11 @@ func (s *Server) panelRelativePath(r *http.Request, rel string) string {
 	// stripping, Resolve would answer <root>/users/<key>/users/<key>/… and
 	// every panel listing 404s. Strip the scope root's own cwd-relative
 	// prefix when the caller sent it; scope-relative paths pass through.
-	if scope, ok := s.ownerScope(r); ok {
+	scope, ok := s.ownerScope(r)
+	if rec, inRoom := s.roomAddressed(r); inRoom {
+		scope, ok = rec.scope(), true
+	}
+	if ok {
 		if userRel, isRoot := s.mgr.UserRootRel(scope); isRoot {
 			for _, p := range []string{userRel + "/", userRel} {
 				if rel == p {
@@ -95,7 +101,13 @@ func (s *Server) handleFiles(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	info, err := os.Stat(abs)
+	root := s.requestRoot(r)
+	files := s.requestFiles(r, root)
+	defer files.Close()
+	if err := s.backfillWorkflowDirectory(r, files, abs); err != nil {
+		fmt.Fprintf(os.Stderr, "pogo: restore workflow directory: %v\n", err)
+	}
+	info, err := files.Stat(abs)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		writeErr(w, http.StatusNotFound, err)
@@ -108,12 +120,20 @@ func (s *Server) handleFiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	dirents, err := os.ReadDir(abs)
+	dirents, err := files.ReadDir(abs)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
 
+	handle, err := os.OpenRoot(root)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	defer handle.Close()
+	legacy := workspacepaths.NewLegacyFilter(handle)
+	parent, _ := filepath.Rel(root, abs)
 	entries := make([]fileEntry, 0, min(len(dirents), maxListEntries))
 	truncated := false
 	for _, d := range dirents {
@@ -124,7 +144,22 @@ func (s *Server) handleFiles(w http.ResponseWriter, r *http.Request) {
 			truncated = true
 			break
 		}
-		e := fileEntry{Name: d.Name(), Dir: d.IsDir()}
+		name := filepath.ToSlash(filepath.Join(parent, d.Name()))
+		e := fileEntry{Name: d.Name(), Dir: d.IsDir(), Hidden: workspacepaths.IsSystemComponent(d.Name())}
+		if !e.Hidden {
+			if e.Dir {
+				e.Hidden, err = legacy.CoveredDir(name)
+			} else {
+				e.Hidden, err = legacy.Contains(name)
+			}
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err)
+				return
+			}
+		}
+		if d.IsDir() && d.Name() == awLegacyRunDirectory {
+			e.Hidden = s.legacyWorkflowFolder(r, root, filepath.Join(abs, d.Name()))
+		}
 		// Info follows symlinks: a link to a directory opens like one, same as
 		// the ls tool's marker. A failed stat just leaves zeroes — a broken
 		// link is still worth listing.
@@ -161,7 +196,9 @@ func (s *Server) handleFileContent(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	f, err := os.Open(abs)
+	files := s.requestFiles(r, s.requestRoot(r))
+	defer files.Close()
+	f, err := files.Open(abs)
 	if errors.Is(err, fs.ErrNotExist) {
 		writeErr(w, http.StatusNotFound, err)
 		return
@@ -307,16 +344,29 @@ func attachmentDisposition(name string) string {
 
 func (s *Server) handleFileIndex(w http.ResponseWriter, r *http.Request) {
 	root := s.requestRoot(r)
+	handle, err := os.OpenRoot(root)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	defer handle.Close()
+	legacy := workspacepaths.NewLegacyFilter(handle)
 	paths := make([]string, 0, 1024)
 	capped := false
 	// WalkDir does not follow symlinked directories, so the index cannot
 	// escape the root through links and cannot loop.
-	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil // unreadable corners are not worth failing the index over
 		}
+		if p != root && workspacepaths.IsSystemComponent(d.Name()) {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
 		if d.IsDir() {
-			if indexSkip[d.Name()] && p != root {
+			if p != root && (indexSkip[d.Name()] || d.Name() == awLegacyRunDirectory && s.legacyWorkflowFolder(r, root, p)) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -327,10 +377,21 @@ func (s *Server) handleFileIndex(w http.ResponseWriter, r *http.Request) {
 		}
 		rel, err := filepath.Rel(root, p)
 		if err == nil {
-			paths = append(paths, filepath.ToSlash(rel))
+			name := filepath.ToSlash(rel)
+			owned, err := legacy.Contains(name)
+			if err != nil {
+				return err
+			}
+			if !owned {
+				paths = append(paths, name)
+			}
 		}
 		return nil
 	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
 	sort.Strings(paths)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"paths":  paths,
@@ -350,12 +411,15 @@ func (s *Server) handleFileMkdir(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	abs, err := tools.Resolve(s.requestRoot(r), body.Path)
+	root := s.requestRoot(r)
+	abs, err := tools.Resolve(root, body.Path)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	switch err := os.Mkdir(abs, 0o755); {
+	files := s.requestFiles(r, root)
+	defer files.Close()
+	switch err := files.Mkdir(abs, 0o755); {
 	case err == nil:
 		writeJSON(w, http.StatusCreated, map[string]any{"path": filepath.ToSlash(body.Path)})
 	case errors.Is(err, fs.ErrExist):
@@ -390,19 +454,22 @@ func (s *Server) handleFileSave(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, errors.New("text contains NUL: this editor is for text files"))
 		return
 	}
-	abs, err := tools.Resolve(s.requestRoot(r), body.Path)
+	root := s.requestRoot(r)
+	abs, err := tools.Resolve(root, s.panelRelativePath(r, body.Path))
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	files := s.requestFiles(r, root)
+	defer files.Close()
 	_ = tools.WithFileMutationLock(abs, func() error {
-		s.saveFileContentLocked(w, r, abs, body)
+		s.saveFileContentLocked(w, r, files, abs, body)
 		return nil
 	})
 }
 
-func (s *Server) saveFileContentLocked(w http.ResponseWriter, r *http.Request, abs string, body fileSaveRequest) {
-	info, err := os.Stat(abs)
+func (s *Server) saveFileContentLocked(w http.ResponseWriter, r *http.Request, files *tools.Files, abs string, body fileSaveRequest) {
+	info, err := files.Stat(abs)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		writeErr(w, http.StatusNotFound, err)
@@ -417,7 +484,7 @@ func (s *Server) saveFileContentLocked(w http.ResponseWriter, r *http.Request, a
 
 	// One bounded read covers the binary sniff and the journal pre-image; past
 	// 2MB the journal marks the base as unkept, which is the honest answer.
-	current, err := readHead(abs, 2<<20)
+	current, err := readHead(files, abs, 2<<20)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -446,13 +513,13 @@ func (s *Server) saveFileContentLocked(w http.ResponseWriter, r *http.Request, a
 
 	// Atomic replace preserving the permission bits: a temp file in the same
 	// directory (so the same filesystem), then rename over the original.
-	tmp, err := os.CreateTemp(filepath.Dir(abs), "."+filepath.Base(abs)+".tmp-*")
+	tmpName := filepath.Join(filepath.Dir(abs), "."+filepath.Base(abs)+".tmp-"+randomID(12))
+	tmp, err := files.OpenFile(tmpName, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName) // no-op once the rename lands
+	defer files.Remove(tmpName) // no-op once the rename lands
 	if _, err := tmp.WriteString(body.Text); err != nil {
 		tmp.Close()
 		writeErr(w, http.StatusInternalServerError, err)
@@ -467,12 +534,12 @@ func (s *Server) saveFileContentLocked(w http.ResponseWriter, r *http.Request, a
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	if err := os.Rename(tmpName, abs); err != nil {
+	if err := files.Rename(tmpName, abs); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
 
-	newInfo, err := os.Stat(abs)
+	newInfo, err := files.Stat(abs)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -484,8 +551,8 @@ func (s *Server) saveFileContentLocked(w http.ResponseWriter, r *http.Request, a
 	})
 }
 
-func readHead(abs string, limit int64) ([]byte, error) {
-	f, err := os.Open(abs)
+func readHead(files *tools.Files, abs string, limit int64) ([]byte, error) {
+	f, err := files.Open(abs)
 	if err != nil {
 		return nil, err
 	}

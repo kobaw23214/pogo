@@ -15,8 +15,8 @@
 // upload the user removed from the composer before sending never became a
 // message block, yet its bytes are on disk and the session meant them — so
 // the upload endpoint keeps a per-session ledger under
-// uploads/.cache/sessions/, and the transcript's image/file blocks union in
-// to cover sessions written before the ledger existed (and imports).
+// .pogo/uploads/.cache/sessions/. Original uploads/ ledgers remain readable.
+// A historical file block without an upload ledger still opens by path.
 package web
 
 import (
@@ -28,28 +28,127 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
 
 	"github.com/yosukeno/pogo/information"
+	"github.com/yosukeno/pogo/internal/workspacepaths"
 	"github.com/yosukeno/pogo/llm"
 	"github.com/yosukeno/pogo/session"
 )
 
+// What the host keeps under uploads/.cache — each conversation's ledger, the
+// metadata and the picture descriptions kept by content hash — is read and
+// written through the working directory's own handle (os.Root), never by
+// path.
+//
+// The directory is in the workspace, where a command of the conversation's
+// own can leave a symbolic link under any of these names, and by path the
+// server followed it with its own permissions: a link under the ledger's name
+// had the file it points at replaced with a list of upload paths; one under a
+// cache entry's name had it replaced with a picture's metadata or
+// description, or read out as the description (the model was then given
+// another account's file, or the server's, as "what the picture shows");
+// with .cache itself a link, entries were made and swept in the directory it
+// points at. Through the handle a name that leads out of the working
+// directory is refused by the open itself, with no check that a command could
+// get in behind. On top of that a link under an entry's own name is not an
+// entry (readBeneath), and an entry is replaced by a new file renamed over
+// the name, never by opening what is under it (writeBeneath).
+
+// readBeneath reads the regular file name under root, at most limit bytes of
+// it. A link under the name is not a file of the host's keeping.
+func readBeneath(root *os.Root, name string, limit int64) ([]byte, error) {
+	info, err := root.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > limit {
+		return nil, fs.ErrInvalid
+	}
+	f, err := root.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fs.ErrInvalid
+	}
+	return data, nil
+}
+
+// writeBeneath puts data under name: written to a new file beside it, made
+// exclusively, and renamed over the name. Whatever is under the name — a
+// link included — is replaced, not opened.
+func writeBeneath(root *os.Root, name string, data []byte, perm os.FileMode) error {
+	if err := root.MkdirAll(path.Dir(name), 0o755); err != nil {
+		return err
+	}
+	tmp := name + ".tmp-" + randomID(16)
+	f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = root.Rename(tmp, name)
+	}
+	if err != nil {
+		_ = root.Remove(tmp)
+	}
+	return err
+}
+
+// readWorkspaceCache and writeWorkspaceCache are the two above for a caller
+// that has only the working directory's path.
+func readWorkspaceCache(cwd, name string, limit int64) ([]byte, error) {
+	root, err := os.OpenRoot(cwd)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return readBeneath(root, name, limit)
+}
+
+func writeWorkspaceCache(cwd, name string, data []byte) error {
+	root, err := os.OpenRoot(cwd)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return writeBeneath(root, name, data, 0o644)
+}
+
+// uploadCacheMaxBytes bounds one cache entry read back, and
+// uploadLedgerMaxBytes one ledger: far above any the host writes (a ledger of
+// that size lists well over a hundred thousand uploads), and not the size of
+// whatever was put under the name.
+const (
+	uploadCacheMaxBytes  = 1 << 20
+	uploadLedgerMaxBytes = 8 << 20
+)
+
 // pruneEmptyUploadDirs drops directory levels under uploads/ that a removal
 // just emptied — folder uploads leave a tree behind, and the tree should not
-// outlive its last file. The upward walk stops at the first level that still
-// holds anything (os.Remove on a non-empty dir fails), never removes
-// uploads/ itself, and stays inside it: a dir that is not under the root is
-// a bug somewhere else, not something to act on.
-func pruneEmptyUploadDirs(uploadsRoot, dir string) {
-	for dir != uploadsRoot && withinRoot(uploadsRoot, dir) {
-		if os.Remove(dir) != nil {
+// outlive its last file. dir is the slash path, from the working directory
+// root is open on, of the directory the removed file was in. The upward walk
+// stops at the first level that still holds anything (removing a non-empty
+// directory fails), never removes uploads/ itself, and stays inside it.
+func pruneEmptyUploadDirs(root *os.Root, dir string) {
+	for dir = path.Clean(dir); strings.HasPrefix(dir, UploadsDir+"/") || strings.HasPrefix(dir, legacyUploadsDir+"/"); dir = path.Dir(dir) {
+		if info, err := root.Lstat(dir); err != nil || !info.IsDir() || root.Remove(dir) != nil {
 			return
 		}
-		dir = filepath.Dir(dir)
 	}
 }
 
@@ -57,21 +156,31 @@ func pruneEmptyUploadDirs(uploadsRoot, dir string) {
 // one session can land concurrently, and the file has one writer at a time.
 var uploadLedgerMu sync.Mutex
 
-// uploadLedgerPath is one small JSON file per session: the deduped list of
-// the uploads/ paths it uploaded.
+// uploadLedgerName is one small JSON file per session: the deduped list of
+// the uploads/ paths it uploaded. A slash path from the working directory.
+func uploadLedgerName(sid string) string {
+	return path.Join(UploadsDir, attachCacheDir, "sessions", sid+".json")
+}
+
+// uploadLedgerPath is the same file as a path, for whoever only looks.
 func uploadLedgerPath(cwd, sid string) string {
-	return filepath.Join(cwd, UploadsDir, attachCacheDir, "sessions", sid+".json")
+	return filepath.Join(cwd, filepath.FromSlash(uploadLedgerName(sid)))
 }
 
 // noteSessionUpload records an upload in the session's ledger. Best-effort
 // like the metadata cache beside it: the transcript still covers every sent
 // attachment, so a lost ledger line only ever strands an unsent file.
 func noteSessionUpload(cwd, sid, rel string) {
+	root, err := os.OpenRoot(cwd)
+	if err != nil {
+		return
+	}
+	defer root.Close()
 	uploadLedgerMu.Lock()
 	defer uploadLedgerMu.Unlock()
-	p := uploadLedgerPath(cwd, sid)
+	name := uploadLedgerName(sid)
 	var list []string
-	if raw, err := os.ReadFile(p); err == nil {
+	if raw, err := readBeneath(root, name, uploadLedgerMaxBytes); err == nil {
 		_ = json.Unmarshal(raw, &list)
 	}
 	for _, have := range list {
@@ -79,18 +188,32 @@ func noteSessionUpload(cwd, sid, rel string) {
 			return
 		}
 	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return
-	}
 	if raw, err := json.Marshal(append(list, rel)); err == nil {
-		_ = os.WriteFile(p, raw, 0o644)
+		_ = writeBeneath(root, name, raw, 0o644)
 	}
 }
 
 // sessionUploadLedger reads the session's ledger; a missing or corrupt one
 // just means the transcript is the only witness.
 func sessionUploadLedger(cwd, sid string) []string {
-	raw, err := os.ReadFile(uploadLedgerPath(cwd, sid))
+	root, err := os.OpenRoot(cwd)
+	if err != nil {
+		return nil
+	}
+	defer root.Close()
+	return uploadLedgerIn(root, sid)
+}
+
+func uploadLedgerIn(root *os.Root, sid string) []string {
+	return append(readUploadLedger(root, uploadLedgerName(sid)), readUploadLedger(root, legacyUploadLedgerName(sid))...)
+}
+
+func legacyUploadLedgerName(sid string) string {
+	return path.Join(legacyUploadsDir, attachCacheDir, "sessions", sid+".json")
+}
+
+func readUploadLedger(root *os.Root, name string) []string {
+	raw, err := readBeneath(root, name, uploadLedgerMaxBytes)
 	if err != nil {
 		return nil
 	}
@@ -172,7 +295,7 @@ func sessionUploadRefs(path string) (refs []string, cwd string) {
 // isUploadRef reports a workspace-relative path inside uploads/ proper — the
 // cache beside the files is the store's own bookkeeping, never an attachment.
 func isUploadRef(rel string) bool {
-	rest, ok := strings.CutPrefix(rel, UploadsDir+"/")
+	rest, ok := workspacepaths.SplitUpload(rel)
 	return ok && rest != "" && rest != attachCacheDir && !strings.HasPrefix(rest, attachCacheDir+"/")
 }
 
@@ -253,10 +376,25 @@ func (m *Manager) gcSessionUploads(sid, cwd string, refs []string) {
 	if cwd == "" {
 		return
 	}
-	candidates := append([]string(nil), refs...)
-	candidates = append(candidates, sessionUploadLedger(cwd, sid)...)
+	// Everything below goes through the working directory's handle: a name
+	// that leads out of it through a link is not removed, and neither is
+	// anything where a link under uploads/ points.
+	root, err := os.OpenRoot(cwd)
+	if err != nil {
+		return
+	}
+	defer root.Close()
+	// The legacy directory can also contain ordinary project files attached by
+	// path. Only an upload ledger proves that this session owns one for cleanup.
+	legacyLedger := readUploadLedger(root, legacyUploadLedgerName(sid))
+	candidates := append(readUploadLedger(root, uploadLedgerName(sid)), legacyLedger...)
+	for _, rel := range refs {
+		if strings.HasPrefix(rel, UploadsDir+"/") {
+			candidates = append(candidates, rel)
+		}
+	}
 	referenced := uploadRefsElsewhere(m.cfg.SessionDir, sid, cwd, candidates)
-	removed := false
+	removed := map[string]bool{}
 	seen := map[string]bool{}
 	for _, rel := range candidates {
 		// Library materializations are workspace resources, not session-owned
@@ -269,21 +407,31 @@ func (m *Manager) gcSessionUploads(sid, cwd string, refs []string) {
 			continue
 		}
 		seen[rel] = true
-		abs, err := attachAbs(cwd, rel)
-		if err != nil {
+		// The ledger is a file in the workspace, so what it lists is whatever
+		// was written into it: only an upload goes, as only an upload is
+		// noted there.
+		name, err := attachRel(rel)
+		if err != nil || name != rel || !isUploadRef(name) {
 			continue
 		}
 		// Already-gone counts toward the sweep: the file is missing either
 		// way, and its cache entry is an orphan now.
-		if err := os.Remove(abs); err == nil || os.IsNotExist(err) {
-			removed = true
-			pruneEmptyUploadDirs(filepath.Join(cwd, UploadsDir), filepath.Dir(abs))
+		if err := root.Remove(name); err == nil || os.IsNotExist(err) {
+			dir := UploadsDir
+			if strings.HasPrefix(name, legacyUploadsDir+"/") {
+				dir = legacyUploadsDir
+			}
+			removed[dir] = true
+			pruneEmptyUploadDirs(root, path.Dir(name))
 		}
 	}
-	if removed {
-		sweepUploadCache(cwd)
+	for dir := range removed {
+		sweepUploadCacheIn(root, dir)
 	}
-	_ = os.Remove(uploadLedgerPath(cwd, sid))
+	_ = root.Remove(uploadLedgerName(sid))
+	if len(legacyLedger) > 0 {
+		_ = root.Remove(legacyUploadLedgerName(sid))
+	}
 }
 
 // A rewind no longer sweeps the uploads the abandoned branch referenced:
@@ -303,10 +451,18 @@ var uploadCacheName = regexp.MustCompile(`^[0-9a-f]{64}\.(json|txt)$`)
 // upload, descriptions at the next ask — so an orphan entry is the only kind
 // this may remove, and removing it can never break anything.
 func sweepUploadCache(cwd string) {
-	root := filepath.Join(cwd, UploadsDir)
-	cacheDir := filepath.Join(root, attachCacheDir)
+	root, err := os.OpenRoot(cwd)
+	if err != nil {
+		return
+	}
+	defer root.Close()
+	sweepUploadCacheIn(root, UploadsDir)
+}
+
+func sweepUploadCacheIn(root *os.Root, dir string) {
+	cacheDir := path.Join(dir, attachCacheDir)
 	live := map[string]bool{}
-	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+	_ = fs.WalkDir(root.FS(), dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
@@ -316,12 +472,19 @@ func sweepUploadCache(cwd string) {
 			}
 			return nil
 		}
-		if sum, err := hashFileContent(p); err == nil {
+		// Only a file that is there counts as content. A link is not hashed:
+		// that would read whatever it points at, and keeping or dropping a
+		// cache entry by it would say whether a file elsewhere has a given
+		// content. A pipe or a device is not opened at all.
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		if sum, err := hashFileBeneath(root, p); err == nil {
 			live[sum] = true
 		}
 		return nil
 	})
-	entries, err := os.ReadDir(cacheDir)
+	entries, err := fs.ReadDir(root.FS(), cacheDir)
 	if err != nil {
 		return
 	}
@@ -330,15 +493,15 @@ func sweepUploadCache(cwd string) {
 			continue
 		}
 		if !live[e.Name()[:64]] {
-			_ = os.Remove(filepath.Join(cacheDir, e.Name()))
+			_ = root.Remove(path.Join(cacheDir, e.Name()))
 		}
 	}
 }
 
-// hashFileContent is attachmentHash for an absolute path: the content key
-// the metadata and description caches share.
-func hashFileContent(abs string) (string, error) {
-	f, err := os.Open(abs)
+// hashFileBeneath is attachmentHash for a file under an open working
+// directory: the content key the metadata and description caches share.
+func hashFileBeneath(root *os.Root, name string) (string, error) {
+	f, err := root.Open(name)
 	if err != nil {
 		return "", err
 	}

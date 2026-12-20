@@ -27,12 +27,12 @@ func TestUICapabilitiesSection(t *testing.T) {
 }
 
 func TestUICapabilitiesManagedWebsiteEmbedUsesServiceIdentity(t *testing.T) {
-	for _, list := range [][]skills.Skill{nil, {{Name: "web-development"}}} {
-		section := uiCapabilitiesSection(list)
-		for _, want := range []string{"```web-preview", "exact service_id", "current conversation ownership", "title is optional display fallback, not a rename", "Never put a preview_url, browser_url, service_url, session_id or raw HTML", "never starts, restarts or renews", "public/shared copies do not load private websites"} {
-			if !strings.Contains(section, want) {
-				t.Errorf("managed website embed guidance is missing %q", want)
-			}
+	// The embed contract belongs to the web_service tool and travels with it,
+	// whichever Skills the Agent selected.
+	section := webServicePromptSection()
+	for _, want := range []string{"```web-preview", "exact service_id", "current conversation ownership", "title is optional display fallback, not a rename", "Never put a preview_url, browser_url, service_url, session_id or raw HTML", "never starts, restarts or renews", "public/shared copies do not load private websites"} {
+		if !strings.Contains(section, want) {
+			t.Errorf("managed website embed guidance is missing %q", want)
 		}
 	}
 }
@@ -76,12 +76,14 @@ func TestUICapabilitiesDevelopmentSkillIsOptionalGuidance(t *testing.T) {
 		if selected {
 			list = []skills.Skill{{Name: "web-development"}}
 		}
-		section := uiCapabilitiesSection(list)
-		if strings.Contains(section, "read the web-development skill") != selected {
+		always := uiCapabilitiesSection(list)
+		if strings.Contains(always, "read the web-development skill") != selected {
 			t.Fatalf("selected=%v: optional Skill discovery mismatches prompt", selected)
 		}
 		// Runtime facts remain available even when the routing Skill is omitted;
 		// discovery must not imply execution or production-release authority.
+		// A conversation that declares web_service receives both parts.
+		section := always + "\n" + webServicePromptSection()
 		for _, invariant := range []string{
 			"advertised standard-library Python or Node.js",
 			"start acceptance is not readiness",
@@ -125,5 +127,67 @@ func TestUICapabilitiesDevelopmentSkillIsOptionalGuidance(t *testing.T) {
 				t.Errorf("selected=%v: obsolete runtime claim %q", selected, obsolete)
 			}
 		}
+	}
+}
+
+// The rules of the web_service tool are not part of every conversation's
+// prompt. What stays is what a conversation without the tool needs: static
+// sites use HTML Preview, a backend needs the managed capability, and nothing
+// may stand in for it.
+func TestWebServiceRulesAreNotInTheAlwaysOnSection(t *testing.T) {
+	always := uiCapabilitiesSection([]skills.Skill{{Name: "web-development"}, {Name: "web-drawing"}})
+	for _, moved := range []string{
+		"advertised standard-library Python or Node.js",
+		"```web-preview",
+		"service_url opens the authenticated owner service card",
+		"preview-mode=path",
+		// How a managed website's own server serves images (2026-11-13).
+		"Development command networking and managed-app networking are separate capabilities",
+		"binary responses and correct MIME types",
+		"also needs image routes",
+		"the entry health check",
+		"before starting or restarting",
+	} {
+		if strings.Contains(always, moved) {
+			t.Errorf("the always-on section still carries a web_service rule: %q", moved)
+		}
+		if !strings.Contains(webServicePromptSection(), moved) {
+			t.Errorf("the web_service section lost %q", moved)
+		}
+	}
+	for _, kept := range []string{
+		"use this built-in HTML preview",
+		"only when it is actually listed among the available tools",
+		"do not substitute an unmanaged background server",
+		// The image rule stays as far as HTML Preview goes.
+		"project-local images",
+		"external image URLs are blocked by its CSP",
+		"download them into the project",
+		"Check actual image loading and pixels",
+		"Do not claim downloads are blocked without a real refusal",
+		"substitute SVG illustrations for requested photos",
+	} {
+		if !strings.Contains(always, kept) {
+			t.Errorf("the always-on section lost %q", kept)
+		}
+	}
+	if saved := len(webServicePromptSection()); saved < 2500 {
+		t.Errorf("the web_service section is %d bytes; the split was meant to move about 2.9 KB out of every prompt", saved)
+	}
+}
+
+// This section is sent with every request of every conversation, so its size
+// is a budget rather than an accident: 2,646 bytes with both routing Skills
+// when this was written (2026-11-12), after the web_service rules moved out.
+// Rules that concern one tool belong with that tool (agent.ToolPrompt), not
+// here; raise the ceiling only for something every conversation needs.
+//
+// 2026-11-13: 2,317 bytes, once what the image rule says about a managed
+// website's own server went with the web_service rules.
+func TestUICapabilitiesSectionStaysWithinItsBudget(t *testing.T) {
+	const ceiling = 2500
+	section := uiCapabilitiesSection([]skills.Skill{{Name: "web-development"}, {Name: "web-drawing"}})
+	if len(section) > ceiling {
+		t.Fatalf("the always-on UI section is %d bytes, over its %d-byte budget", len(section), ceiling)
 	}
 }

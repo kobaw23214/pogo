@@ -20,6 +20,38 @@ import (
 	"github.com/yosukeno/pogo/skills"
 )
 
+func TestWorkflowFingerprintRetiredBackgroundSkillMatchesOnlyItsOriginalSlot(t *testing.T) {
+	root := canonicalSkillPath(t.TempDir())
+	oldID := skillIDOf(skills.Skill{Name: "background-tasks", Source: "embedded", Path: filepath.Join(root, "background-tasks", "SKILL.md")})
+	h, _ := newStudioHarness(t, nil, func(c *Config) { c.SkillOptions.Embedded = []string{filepath.Join(root, "office")} })
+	m := h.mgr
+	for _, selected := range []*[]string{nil, bindingStrings(oldID), bindingStrings()} {
+		a := studioAgent{studioInput: studioInput{Skills: selected, Tools: bindingStrings("read")}}
+		before := m.workflowFingerprintInputs(a, nil)
+		before.Skills["background-tasks"] = "daf5989f9aa7e3a4d503a8220bd8f3f2c874acc38da80a1e1563066848339119"
+		seal := before.digest()
+		want := selected == nil || slices.Contains(*selected, oldID)
+		if got := m.matchesAgentWorkflowFingerprint(a, nil, seal); got != want {
+			t.Fatalf("selection %v: compatible=%t, want %t", selected, got, want)
+		}
+		a.Tools = bindingStrings("bash")
+		if m.matchesAgentWorkflowFingerprint(a, nil, seal) {
+			t.Fatal("adding an executable tool did not invalidate the old seal")
+		}
+	}
+	a := studioAgent{}
+	inputs := m.workflowFingerprintInputs(a, nil)
+	inputs.Skills["background-tasks"] = "daf5989f9aa7e3a4d503a8220bd8f3f2c874acc38da80a1e1563066848339119"
+	userDoc := filepath.Join(t.TempDir(), "SKILL.md")
+	if err := os.WriteFile(userDoc, []byte("user-defined guide"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m.SetSkills([]skills.Skill{{Name: "background-tasks", Source: "user", Path: userDoc}})
+	if m.matchesAgentWorkflowFingerprint(a, nil, inputs.digest()) {
+		t.Fatal("a custom skill was mistaken for the retired built-in")
+	}
+}
+
 type awResourceTestClient struct{ phase int }
 
 func (c *awResourceTestClient) Model() string { return "k3" }

@@ -23,9 +23,9 @@ func (contextWatchBackend) Decide(context.Context, json.RawMessage) (any, error)
 }
 
 func TestSentinelEventContextUpdatesModelSchemasOnlyBetweenRuns(t *testing.T) {
-	selection := []string{tools.WatchName, tools.WatchDecideName}
+	selection := []string{"read", tools.WatchName, tools.WatchDecideName}
 	registry := tools.New(tools.Options{Cwd: t.TempDir(), Enabled: &selection, Watches: contextWatchBackend{}})
-	a := New(Config{Registry: registry, SystemPrompt: "unchanged instructions", Citations: true})
+	a := newWithEvidence(Config{Registry: registry, SystemPrompt: "unchanged instructions", Citations: true})
 	a.SetMessages([]llm.Message{{Role: llm.RoleUser, Content: []llm.Block{{Type: llm.BlockText, Text: "unchanged history"}}}})
 	sources := a.sources
 	hasDecision := func() bool {
@@ -51,14 +51,17 @@ func TestSentinelEventContextUpdatesModelSchemasOnlyBetweenRuns(t *testing.T) {
 	if err := a.SetSentinelEvent(false); err != nil || hasDecision() || slices.Contains(a.NativeToolNames(), tools.WatchDecideName) {
 		t.Fatalf("finished event leaked into ordinary model schemas: %v", err)
 	}
-	if _, ok := a.registry.Get(tools.WatchName); !ok || a.sources != sources || a.systemPrompt != "unchanged instructions" || a.Messages()[0].Content[0].Text != "unchanged history" {
+	if _, ok := a.registry.Get(tools.WatchName); ok {
+		t.Fatal("legacy event exposed a retired registration tool")
+	}
+	if _, ok := a.registry.Get("read"); !ok || a.sources != sources || a.systemPrompt != "unchanged instructions" || a.Messages()[0].Content[0].Text != "unchanged history" {
 		t.Fatal("event context switch changed unrelated grants or conversation state")
 	}
 }
 
 func TestSentinelEventContextRejectsMissingHostWithoutChangingSchemas(t *testing.T) {
 	registry := tools.Default(t.TempDir())
-	a := New(Config{Registry: registry})
+	a := newWithEvidence(Config{Registry: registry})
 	if err := a.SetSentinelEvent(true); err == nil || a.registry != registry {
 		t.Fatal("missing host context was accepted or changed the registry")
 	}

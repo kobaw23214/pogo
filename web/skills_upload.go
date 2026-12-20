@@ -89,11 +89,7 @@ func (s *Server) handleSkillUpload(w http.ResponseWriter, r *http.Request) {
 		dir = skills.UserDir()
 	}
 	if dir == "" {
-		writeErr(w, http.StatusInternalServerError, errors.New("no user skills directory available"))
-		return
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		writeErr(w, http.StatusInternalServerError, errors.New("服务器没有可用的用户技能目录"))
 		return
 	}
 	// The staging root is a sibling of the skills directory: same filesystem,
@@ -106,7 +102,7 @@ func (s *Server) handleSkillUpload(w http.ResponseWriter, r *http.Request) {
 		stageRoot = filepath.Join(s.mgr.cfg.SkillRuntime.Root, ".skill-uploads")
 	}
 	if err := os.MkdirAll(stageRoot, 0o700); err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		writeErr(w, http.StatusInternalServerError, fmt.Errorf("服务器无法保存技能：%w", err))
 		return
 	}
 	sweepStaleUploads(stageRoot)
@@ -124,17 +120,17 @@ func (s *Server) handleSkillUpload(w http.ResponseWriter, r *http.Request) {
 
 	mr, err := r.MultipartReader()
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("reading upload: %w", err))
+		rejectSkillUpload(w, "INVALID_UPLOAD", fmt.Errorf("无法读取技能上传：%w", err).Error())
 		return
 	}
 	for {
 		part, err := mr.NextPart()
 		if errors.Is(err, io.EOF) {
-			writeErr(w, http.StatusBadRequest, errors.New(`upload field "file" is required`))
+			rejectSkillUpload(w, "INVALID_UPLOAD", "请在 file 字段中上传技能文件")
 			return
 		}
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, fmt.Errorf("reading upload: %w", err))
+			rejectSkillUpload(w, "INVALID_UPLOAD", fmt.Errorf("无法读取技能上传：%w", err).Error())
 			return
 		}
 		if part.FormName() != "file" {
@@ -144,7 +140,7 @@ func (s *Server) handleSkillUpload(w http.ResponseWriter, r *http.Request) {
 		zipName := part.FileName()
 		if zipName == "" || !strings.HasSuffix(strings.ToLower(zipName), ".zip") {
 			part.Close()
-			writeErr(w, http.StatusBadRequest, errors.New("only .zip uploads are accepted"))
+			rejectSkillUpload(w, "INVALID_ARCHIVE", "只能上传 .zip 格式的技能文件")
 			return
 		}
 		staged, size, err := streamToStage(part, stageRoot, limit)
@@ -182,7 +178,7 @@ func streamToStage(src io.Reader, stageRoot string, limit int64) (string, int64,
 	}
 	if limit > 0 && n > limit {
 		os.Remove(name)
-		return "", 0, fmt.Errorf("zip exceeds %d MB", limit>>20)
+		return "", 0, fmt.Errorf("技能压缩包超过 %d MB", limit>>20)
 	}
 	return name, n, nil
 }
@@ -212,10 +208,20 @@ func sweepStaleUploads(stageRoot string) {
 // mid-copy is a 500 with the story told.
 func (s *Server) replyUploadErr(w http.ResponseWriter, err error) {
 	if isDiskFull(err) {
-		writeErr(w, http.StatusInternalServerError, fmt.Errorf("staging the upload ran out of disk: %w", err))
+		writeErr(w, http.StatusInternalServerError, fmt.Errorf("服务器暂存技能上传时磁盘空间不足：%w", err))
 		return
 	}
-	writeErr(w, http.StatusBadRequest, err)
+	rejectSkillUpload(w, "INVALID_UPLOAD", fmt.Errorf("无法读取技能上传：%w", err).Error())
+}
+
+func rejectSkillUpload(w http.ResponseWriter, code, message string) {
+	rejectUnusableSkill(w, []skillruntime.SelectionIssue{{Code: code, Message: message}})
+}
+
+func rejectUnusableSkill(w http.ResponseWriter, issues []skillruntime.SelectionIssue) {
+	writeJSON(w, http.StatusBadRequest, map[string]any{
+		"error": issues[0].Message, "code": "skill_unusable", "issues": issues,
+	})
 }
 
 func isDiskFull(err error) bool {
@@ -248,7 +254,7 @@ func (s *Server) installSkillZip(w http.ResponseWriter, staged string, size int6
 	defer u.release()
 	packaged, err := runtimeSkillArchive(staged)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+		rejectSkillUpload(w, "INTEGRITY_FAILED", fmt.Errorf("技能包没有通过校验：%w", err).Error())
 		return
 	}
 	if packaged {
@@ -259,7 +265,7 @@ func (s *Server) installSkillZip(w http.ResponseWriter, staged string, size int6
 	// a private upload spool on another volume still finishes with a rename.
 	stageRoot = filepath.Join(filepath.Dir(skillsDir), ".skill-uploads")
 	if err := os.MkdirAll(stageRoot, 0700); err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		writeErr(w, http.StatusInternalServerError, fmt.Errorf("服务器无法保存技能：%w", err))
 		return
 	}
 
@@ -267,21 +273,21 @@ func (s *Server) installSkillZip(w http.ResponseWriter, staged string, size int6
 	// target, so the move into place is a rename rather than a copy.
 	extract, err := os.MkdirTemp(stageRoot, "extract-*")
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		writeErr(w, http.StatusInternalServerError, fmt.Errorf("服务器无法保存技能：%w", err))
 		return
 	}
 	defer os.RemoveAll(extract)
 
 	zf, err := os.Open(staged)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		writeErr(w, http.StatusInternalServerError, fmt.Errorf("服务器无法保存技能：%w", err))
 		return
 	}
 	defer zf.Close()
 
 	root, err := extractSkillZip(zf, size, extract)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+		rejectSkillUpload(w, "INVALID_ARCHIVE", fmt.Errorf("无法解压技能文件：%w", err).Error())
 		return
 	}
 
@@ -293,29 +299,73 @@ func (s *Server) installSkillZip(w http.ResponseWriter, staged string, size int6
 	// an invalid incoming document with the same name.
 	loaded, _ := skills.Load(skills.Options{Paths: []string{root}, Disabled: true})
 	if len(loaded) != 1 {
-		writeErr(w, http.StatusBadRequest, errors.New(
-			"no loadable skill found: the bundle needs a SKILL.md with a description (and only one skill per zip)"))
+		rejectSkillUpload(w, "SKILL_NOT_LOADABLE", "技能包需要一个包含 description 的 SKILL.md，且每个压缩包只能包含一个技能")
 		return
 	}
 	name := loaded[0].Name
 	if !skillNameRE.MatchString(name) || strings.Contains(name, "..") {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf(
-			"skill name %q is not usable as an install directory (lowercase letters, digits, . _ -)", name))
+		rejectSkillUpload(w, "INVALID_SKILL_NAME", fmt.Sprintf("技能名称 %q 不能用作安装目录，请使用小写字母、数字、点、下划线或连字符", name))
+		return
+	}
+	if s.mgr.SkillOptions().Disabled {
+		rejectSkillUpload(w, "SKILLS_DISABLED", "服务器已通过 -no-skills 关闭技能，无法添加技能")
+		return
+	}
+	if loaded[0].BrowserTask && s.mgr.cfg.browser == nil {
+		rejectSkillUpload(w, "BROWSER_UNAVAILABLE", "服务器未配置浏览器，无法使用需要浏览器的技能")
 		return
 	}
 
 	s.mgr.studio.runtimeSkillEdits.Lock()
 	defer s.mgr.studio.runtimeSkillEdits.Unlock()
-	target := filepath.Join(skillsDir, name)
-	// An upload of the same name replaces what is there. The alternative —
-	// refusing — makes iteration impossible without a delete affordance, and
-	// the file on disk is recoverable the ordinary way (it is just files).
-	if err := os.RemoveAll(target); err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+	if err := os.MkdirAll(skillsDir, 0755); err != nil {
+		writeErr(w, http.StatusInternalServerError, fmt.Errorf("服务器无法保存技能：%w", err))
 		return
 	}
-	if err := moveDir(root, target); err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+	target := filepath.Join(skillsDir, name)
+	// Keep the exact previous tree outside discovery until the boot loader has
+	// accepted the new path, including its precedence among existing names.
+	backup, err := os.MkdirTemp(stageRoot, "previous-*")
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, fmt.Errorf("服务器无法保存技能：%w", err))
+		return
+	}
+	cleanupBackup := true
+	defer func() {
+		if cleanupBackup {
+			os.RemoveAll(backup)
+		}
+	}()
+	previous := filepath.Join(backup, name)
+	hadPrevious := false
+	if _, err := os.Lstat(target); err == nil {
+		if err := os.Rename(target, previous); err != nil {
+			writeErr(w, http.StatusInternalServerError, fmt.Errorf("服务器无法保存技能：%w", err))
+			return
+		}
+		hadPrevious = true
+		cleanupBackup = false
+	} else if !os.IsNotExist(err) {
+		writeErr(w, http.StatusInternalServerError, fmt.Errorf("服务器无法保存技能：%w", err))
+		return
+	}
+	rollback := func() error {
+		if err := os.RemoveAll(target); err != nil {
+			return err
+		}
+		if hadPrevious {
+			if err := os.Rename(previous, target); err != nil {
+				return err
+			}
+			cleanupBackup = true
+		}
+		return nil
+	}
+	// Extraction and destination share a filesystem; failure must not leave a
+	// partially copied replacement visible to discovery.
+	if err := os.Rename(root, target); err != nil {
+		err = errors.Join(err, rollback())
+		writeErr(w, http.StatusInternalServerError, fmt.Errorf("服务器无法保存技能：%w", err))
 		return
 	}
 
@@ -323,6 +373,23 @@ func (s *Server) installSkillZip(w http.ResponseWriter, staged string, size int6
 	// stay in the picture, then swap the Manager's projections atomically.
 	opts := s.mgr.SkillOptions()
 	list, diags := skills.Load(opts)
+	accepted := false
+	for _, skill := range list {
+		if skill.Name == name && filepath.Clean(skill.Path) == filepath.Join(target, "SKILL.md") {
+			accepted = true
+		}
+	}
+	if !accepted {
+		if err := rollback(); err != nil {
+			writeErr(w, http.StatusInternalServerError, fmt.Errorf("服务器无法保存技能：%w", err))
+			return
+		}
+		list, _ = skills.Load(opts)
+		s.mgr.SetSkills(list)
+		rejectSkillUpload(w, "SKILL_NAME_COLLISION", fmt.Sprintf("技能名称 %q 已被其他技能占用，上传的技能无法加载", name))
+		return
+	}
+	cleanupBackup = true
 	s.mgr.SetSkills(list)
 	warnings := make([]string, 0, len(diags))
 	for _, d := range diags {
@@ -342,6 +409,7 @@ func (s *Server) installSkillZip(w http.ResponseWriter, staged string, size int6
 		"name":      name,
 		"path":      filepath.Join(target, "SKILL.md"),
 		"warnings":  warnings,
+		"ready":     true,
 	})
 }
 
@@ -395,14 +463,17 @@ func parkStagedUpload(staged string) (string, error) {
 func (s *Server) installRuntimeSkill(w http.ResponseWriter, u *stagedUpload) {
 	service := s.mgr.cfg.SkillRuntime
 	if service == nil {
-		writeErr(w, http.StatusConflict, errors.New("Skill 工具运行环境尚未启用，请先配置服务的运行目录"))
+		rejectSkillUpload(w, "EXECUTOR_REQUIRED", "技能工具运行环境尚未启用，请先配置服务的运行目录")
+		return
+	}
+	if !checkRuntimeSkillUpload(w, service, u.path) {
 		return
 	}
 	if peek, err := core.PeekSkillZIP(u.path); err == nil {
 		if existing := skillReplaceConfirm(service, peek); existing != nil {
 			token, err := parkStagedUpload(u.path)
 			if err != nil {
-				writeErr(w, http.StatusInternalServerError, err)
+				writeErr(w, http.StatusInternalServerError, fmt.Errorf("服务器无法保存技能：%w", err))
 				return
 			}
 			u.keep = true
@@ -421,52 +492,73 @@ func (s *Server) installRuntimeSkill(w http.ResponseWriter, u *stagedUpload) {
 	s.finishRuntimeSkillInstall(w, service, u.path, nil, nil)
 }
 
+func checkRuntimeSkillUpload(w http.ResponseWriter, service *skillruntime.Service, archive string) bool {
+	usability, err := service.CheckArchive(archive)
+	if err != nil {
+		replyRuntimeSkillImportError(w, err)
+		return false
+	}
+	if usability.Usable {
+		return true
+	}
+	status := service.ExecutionStatus()
+	for i, issue := range usability.Issues {
+		if issue.Code == "MEMORY_BUDGET_EXCEEDED" || !status.Configured && issue.Code == status.IssueCode || issue.Code == "UNSUPPORTED_PLATFORM" && !usability.SkillProblem {
+			usability.Issues[i].Message = fmt.Errorf("服务器的技能执行环境不可用：%w", errors.New(issue.Message)).Error()
+		}
+	}
+	rejectUnusableSkill(w, usability.Issues)
+	return false
+}
+
+func replyRuntimeSkillImportError(w http.ResponseWriter, err error) {
+	status := http.StatusBadRequest
+	code := "INTEGRITY_FAILED"
+	var pathErr *os.PathError
+	var linkErr *os.LinkError
+	if errors.Is(err, core.ErrVersionConflict) {
+		status, code = http.StatusConflict, "VERSION_CONFLICT"
+	} else if errors.As(err, &pathErr) || errors.As(err, &linkErr) {
+		status = http.StatusInternalServerError
+	}
+	message := fmt.Errorf("技能包没有通过校验：%w", err).Error()
+	writeJSON(w, status, map[string]any{
+		"error": message, "code": "skill_unusable", "issues": []skillruntime.SelectionIssue{{Code: code, Message: message}},
+	})
+}
+
 // finishRuntimeSkillInstall installs the staged archive and answers with the
 // install result; replaced lists the versions a replace decision removed and
 // deferred the removals it could not complete.
 func (s *Server) finishRuntimeSkillInstall(w http.ResponseWriter, service *skillruntime.Service, archive string, replaced, deferred []string) {
 	installed, err := service.ImportFile(archive)
 	if err != nil {
-		status := http.StatusBadRequest
-		var pathErr *os.PathError
-		var linkErr *os.LinkError
-		if errors.Is(err, core.ErrVersionConflict) {
-			status = http.StatusConflict
-		} else if errors.As(err, &pathErr) || errors.As(err, &linkErr) {
-			status = http.StatusInternalServerError
-		}
-		writeErr(w, status, err)
+		replyRuntimeSkillImportError(w, err)
 		return
 	}
+	if installed.Revoked {
+		rejectSkillUpload(w, "REVOKED", "此技能版本已停用，请上传新的版本。")
+		return
+	}
+	s.replyRuntimeSkillInstalled(w, service, installed, replaced, deferred)
+}
+
+func (s *Server) replyRuntimeSkillInstalled(w http.ResponseWriter, service *skillruntime.Service, installed skillruntime.Installed, replaced, deferred []string) {
 	// The catalog gained a version: the MCP serve layer re-registers its
 	// runtime tools off this hook.
 	s.mgr.fireRuntimeSkillChange()
 	warnings := append([]string{}, deferred...)
-	if installed.Revoked {
-		warnings = append(warnings, "此 Skill 版本已停用，请上传新的版本。")
-	}
 	for _, version := range replaced {
-		warnings = append(warnings, "已按替换原则删除旧版本 v"+version+"。仍引用它的会话会保留，但不再能使用该 Skill。")
+		warnings = append(warnings, "已按替换原则删除旧版本 v"+version+"。仍引用它的会话会保留，但不再能使用该技能。")
 	}
 	if replaced == nil {
 		replaced = []string{}
 	}
-	// Installation stores a verified bundle; it does not establish that this
-	// server can execute its binaries. Reuse the selection checks without
-	// starting package code, and keep a completed install successful even when
-	// its platform or execution environment still needs attention.
 	skillID := skillruntime.PackageSkillID(installed.Ref)
-	plan, planErr := service.PlanSelection(skillruntime.Selection{SkillIDs: []string{skillID}})
-	issues := plan.Issues
-	if issues == nil {
-		issues = []skillruntime.SelectionIssue{}
-	}
-	if planErr != nil {
-		issues = append(issues, skillruntime.SelectionIssue{Code: "SELECTION_INVALID", Message: planErr.Error()})
-	}
+	usability := service.SkillUsability(skillID)
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"status": "installed", "ready": planErr == nil && plan.Ready,
-		"execution": service.ExecutionStatus(), "issues": issues,
+		"status": "installed", "ready": usability.Usable,
+		"execution": service.ExecutionStatus(), "issues": usability.Issues,
 		"name": installed.Name, "skill_ids": []string{skillID},
 		"version": installed.Ref.Version, "warnings": warnings, "replaced_versions": replaced,
 	})
@@ -484,16 +576,16 @@ func (s *Server) handleSkillUploadResolve(w http.ResponseWriter, r *http.Request
 		Action string `json:"action"` // "replace" | "keep-old"
 	}
 	if err := decodeBody(r, &body); err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+		rejectSkillUpload(w, "INVALID_UPLOAD", fmt.Errorf("无法读取技能上传：%w", err).Error())
 		return
 	}
 	service := s.mgr.cfg.SkillRuntime
 	if service == nil {
-		writeErr(w, http.StatusConflict, errors.New("Skill 工具运行环境尚未启用，请先配置服务的运行目录"))
+		rejectSkillUpload(w, "EXECUTOR_REQUIRED", "技能工具运行环境尚未启用，请先配置服务的运行目录")
 		return
 	}
 	if !confirmTokenRE.MatchString(body.Token) {
-		writeErr(w, http.StatusBadRequest, errors.New("确认凭据无效"))
+		rejectSkillUpload(w, "INVALID_UPLOAD", "确认凭据无效")
 		return
 	}
 	stageRoot := filepath.Join(service.Root, ".skill-uploads")
@@ -504,7 +596,7 @@ func (s *Server) handleSkillUploadResolve(w http.ResponseWriter, r *http.Request
 		if os.IsNotExist(err) {
 			writeErr(w, http.StatusNotFound, errors.New("此上传的确认已过期或已被处理，请重新上传"))
 		} else {
-			writeErr(w, http.StatusInternalServerError, err)
+			writeErr(w, http.StatusInternalServerError, fmt.Errorf("服务器无法保存技能：%w", err))
 		}
 		return
 	}
@@ -518,12 +610,15 @@ func (s *Server) handleSkillUploadResolve(w http.ResponseWriter, r *http.Request
 		return
 	case "replace":
 	default:
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("unknown action %q (replace or keep-old)", body.Action))
+		rejectSkillUpload(w, "INVALID_UPLOAD", fmt.Sprintf("未知的技能上传操作 %q，请选择替换或保留旧版本", body.Action))
+		return
+	}
+	if !checkRuntimeSkillUpload(w, service, claim) {
 		return
 	}
 	peek, err := core.PeekSkillZIP(claim)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+		replyRuntimeSkillImportError(w, err)
 		return
 	}
 	// The replace principle: install first, then the other versions of the
@@ -535,7 +630,7 @@ func (s *Server) handleSkillUploadResolve(w http.ResponseWriter, r *http.Request
 	s.mgr.studio.runtimeSkillEdits.Lock()
 	installed, err := service.ImportFile(claim)
 	var replaced, deferred []string
-	if err == nil {
+	if err == nil && !installed.Revoked {
 		for _, entry := range service.List() {
 			if entry.Ref.ID != installed.Ref.ID || entry.Ref == installed.Ref {
 				continue
@@ -549,21 +644,17 @@ func (s *Server) handleSkillUploadResolve(w http.ResponseWriter, r *http.Request
 	}
 	s.mgr.studio.runtimeSkillEdits.Unlock()
 	if err != nil {
-		status := http.StatusBadRequest
-		var pathErr *os.PathError
-		var linkErr *os.LinkError
-		if errors.Is(err, core.ErrVersionConflict) {
-			status = http.StatusConflict
-		} else if errors.As(err, &pathErr) || errors.As(err, &linkErr) {
-			status = http.StatusInternalServerError
-		}
-		writeErr(w, status, err)
+		replyRuntimeSkillImportError(w, err)
+		return
+	}
+	if installed.Revoked {
+		rejectSkillUpload(w, "REVOKED", "此技能版本已停用，请上传新的版本。")
 		return
 	}
 	if s.opts.Logger != nil {
 		s.opts.Logger.Printf("skill %s@%s installed by replace decision; removed %d other version(s), %d deferred", peek.ID, peek.Version, len(replaced), len(deferred))
 	}
-	s.finishRuntimeSkillInstall(w, service, claim, replaced, deferred)
+	s.replyRuntimeSkillInstalled(w, service, installed, replaced, deferred)
 }
 
 // extractSkillZip unpacks the archive under staging and returns the skill
@@ -579,7 +670,7 @@ func (s *Server) handleSkillUploadResolve(w http.ResponseWriter, r *http.Request
 func extractSkillZip(src io.ReaderAt, size int64, staging string) (string, error) {
 	zr, err := zip.NewReader(src, size)
 	if err != nil {
-		return "", fmt.Errorf("not a readable zip: %w", err)
+		return "", fmt.Errorf("技能文件不是可读取的 ZIP 压缩包：%w", err)
 	}
 
 	budget := size * skillBombRatio
@@ -587,16 +678,16 @@ func extractSkillZip(src io.ReaderAt, size int64, staging string) (string, error
 	tops := map[string]bool{}
 	for i, zf := range zr.File {
 		if i >= skillZipMaxFiles {
-			return "", fmt.Errorf("zip has more than %d entries", skillZipMaxFiles)
+			return "", fmt.Errorf("技能压缩包包含超过 %d 个条目", skillZipMaxFiles)
 		}
 		name := path.Clean(zf.Name)
 		if name == "." || name == ".." || path.IsAbs(name) || strings.HasPrefix(name, "../") {
 			// The zip-slip guard: an entry naming a path outside the archive's
 			// own tree is damage or malice, and either way it stops here.
-			return "", fmt.Errorf("unsafe entry name %q", zf.Name)
+			return "", fmt.Errorf("技能压缩包中的路径 %q 不安全", zf.Name)
 		}
 		if depth := strings.Count(name, "/"); depth > skillZipMaxTopics {
-			return "", fmt.Errorf("entry %q nests deeper than %d levels", zf.Name, skillZipMaxTopics)
+			return "", fmt.Errorf("技能压缩包中的路径 %q 超过 %d 层目录", zf.Name, skillZipMaxTopics)
 		}
 		top := name
 		if i := strings.Index(top, "/"); i >= 0 {
@@ -611,7 +702,7 @@ func extractSkillZip(src io.ReaderAt, size int64, staging string) (string, error
 		// the one that matters on Windows, where a name like "C:evil" survives
 		// the slash checks but escapes as an absolute-ish path.
 		if !strings.HasPrefix(dest, staging+string(filepath.Separator)) && dest != staging {
-			return "", fmt.Errorf("unsafe entry name %q", zf.Name)
+			return "", fmt.Errorf("技能压缩包中的路径 %q 不安全", zf.Name)
 		}
 		if zf.FileInfo().IsDir() {
 			if err := os.MkdirAll(dest, 0o755); err != nil {
@@ -641,7 +732,7 @@ func extractSkillZip(src io.ReaderAt, size int64, staging string) (string, error
 			return "", err
 		}
 		if raw += n; raw > budget {
-			return "", fmt.Errorf("zip decompresses past %dx its compressed size", skillBombRatio)
+			return "", fmt.Errorf("技能压缩包解压后超过压缩大小的 %d 倍", skillBombRatio)
 		}
 	}
 
@@ -658,7 +749,7 @@ func extractSkillZip(src io.ReaderAt, size int64, staging string) (string, error
 		}
 	}
 	return "", errors.New(
-		`no SKILL.md found: the zip must contain SKILL.md at its root, or a single directory that contains it`)
+		"技能压缩包的根目录或唯一的第一层目录中必须包含 SKILL.md")
 }
 
 // modeOf keeps the executable bit for scripts. Windows-built zips often lose
@@ -746,12 +837,12 @@ Instructions for the model go here, in plain markdown. Keep the body under
 			_, err = fw.Write([]byte(f.body))
 		}
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err)
+			writeErr(w, http.StatusInternalServerError, fmt.Errorf("服务器无法保存技能：%w", err))
 			return
 		}
 	}
 	if err := zw.Close(); err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		writeErr(w, http.StatusInternalServerError, fmt.Errorf("服务器无法保存技能：%w", err))
 		return
 	}
 	w.Header().Set("Content-Type", "application/zip")

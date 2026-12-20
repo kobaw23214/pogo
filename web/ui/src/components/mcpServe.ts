@@ -1,5 +1,5 @@
 // The "this machine as an MCP server" section of the MCP sheet (the UI lives
-// in SettingsDialog.vue): the row↔config projection for mcp.json's "server"
+// in settings/McpServePage.vue): the row↔config projection for mcp.json's "server"
 // section, pure and Vue-free so the mutex and the validation rules are
 // testable — see mcpServe.test.ts.
 //
@@ -69,27 +69,34 @@ export function buildServeConfig(r: MCPServeRow): MCPServeConfig {
   return sc;
 }
 
-// validateServeRow: the same checks the client side applies — a variable
-// must be a *name*, a literal must not be a $-reference nor blank, and the
-// allowlist takes plain names or a single trailing-* prefix (the server
-// rejects any other glob). Empty either way is legal (no auth, all tools).
-export interface ServeRowError {
-  code: "tokenEnv" | "token" | "includeTools";
-  /** The offending allowlist entry, for includeTools. */
-  param?: string;
+/** What keeps the serving form from being saved, by the field to say it under. */
+export interface ServeRowProblems {
+  tokenEnv?: "needed" | "bad";
+  token?: "needed" | "bad";
+  /** The first allowlist entry the server would refuse. */
+  include?: string;
 }
 
-export function validateServeRow(r: MCPServeRow): ServeRowError | null {
+// serveRowProblems: the same checks the client side applies — a variable
+// must be a *name*, a literal must not be a $-reference nor blank, and the
+// allowlist takes plain names or a single trailing-* prefix (the server
+// rejects any other glob). A way to sign in that was chosen but left empty is
+// a problem too: it would save as no sign-in at all, the endpoints open to
+// anyone, while the form still read "token". "No sign-in" is its own choice.
+export function serveRowProblems(r: MCPServeRow): ServeRowProblems {
+  const problems: ServeRowProblems = {};
   if (r.tokenMode === "env") {
-    if (r.tokenEnv.trim() && !MCP_ENV_NAME_RE.test(r.tokenEnv.trim())) return { code: "tokenEnv" };
+    const name = r.tokenEnv.trim();
+    if (!name) problems.tokenEnv = "needed";
+    else if (!MCP_ENV_NAME_RE.test(name)) problems.tokenEnv = "bad";
   } else if (r.tokenMode === "direct") {
     const tok = r.token;
-    if (tok && (tok.startsWith("$") || !tok.trim())) return { code: "token" };
+    if (!tok) problems.token = "needed";
+    else if (tok.startsWith("$") || !tok.trim()) problems.token = "bad";
   }
-  for (const p of r.includeText.split(",").map((s) => s.trim()).filter(Boolean)) {
-    if (!MCP_TOOL_PATTERN_RE.test(p)) return { code: "includeTools", param: p };
-  }
-  return null;
+  const include = r.includeText.split(",").map((s) => s.trim()).filter(Boolean).find((p) => !MCP_TOOL_PATTERN_RE.test(p));
+  if (include) problems.include = include;
+  return problems;
 }
 
 // ServeStatusParts is the status line's raw material, flattened and

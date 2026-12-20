@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "name": "sample-python",
+  "profile": "python-web",
+  "version": "3.11",
+  "build": [
+    { "toolchain": "python", "argv": ["python3", "-m", "pip", "install", "--no-compile", "--target", "deps", "-r", "requirements.txt"] }
+  ],
+  "test": [
+    { "toolchain": "python", "argv": ["python3", "-m", "pip", "install", "--no-compile", "--target", "deps-test", "-r", "requirements-dev.txt"] },
+    { "toolchain": "python", "argv": ["python3", "run_tests.py"], "report": "reports/*.xml" }
+  ],
+  "artifact": { "include": ["app.py", "service/**", "deps/**"], "entry": "app.py" },
+  "start": ["python3", "{{ARTIFACT}}"],
+  "health": "/health",
+  "start_timeout_seconds": 60,
+  "resources": { "cpus": 1, "memory_mib": 256, "pids": 64 },
+  "env": [
+    { "name": "APP_MODE", "value": "demo" },
+    { "name": "API_TOKEN", "secret": true }
+  ]
+}

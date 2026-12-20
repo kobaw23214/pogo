@@ -1,5 +1,5 @@
-// The equivalent-curl board for the MCP edit form (the UI lives in
-// SettingsDialog.vue). Pure, no Vue imports — the templates are unit-tested
+// The equivalent curl of an MCP connection (copied from
+// settings/McpConnectionDialog.vue). Pure, no Vue imports — the templates are unit-tested
 // in mcpCurl.test.ts.
 //
 // The board shows what the "test connection" button does, as commands a

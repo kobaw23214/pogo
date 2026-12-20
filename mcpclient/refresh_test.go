@@ -3,6 +3,7 @@ package mcpclient
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -222,6 +223,141 @@ func TestPoolRefreshCoalescesAndPublishesAtomically(t *testing.T) {
 	}
 	if _, err := old.Execute(context.Background(), json.RawMessage(`{"text":"safe"}`)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The pre-run check sits between pressing send and the first model request.
+// A server that is slow to list, but whose catalog is already usable, must
+// cost the run no more than the soft wait; its answer is kept for the next run.
+func TestPoolRefreshDoesNotHoldARunForASlowServerThatHasACatalog(t *testing.T) {
+	f := newRefreshFixture(t)
+	p := f.pool(t)
+	old := projectedTool(t, p, "mcp_fx_a")
+	f.add("c", "added", "text")
+	f.mu.Lock()
+	f.entered, f.release = make(chan struct{}, 1), make(chan struct{})
+	entered, release := f.entered, f.release
+	f.mu.Unlock()
+	expireCatalog(p)
+	start := time.Now()
+	if err := p.Refresh(context.Background()); err != nil {
+		t.Fatalf("a slow server with a usable catalog is not a failure: %v", err)
+	}
+	if waited := time.Since(start); waited < CatalogRefreshSoftWait || waited > CatalogRefreshSoftWait+time.Second {
+		t.Fatalf("returned after %s, want about %s", waited, CatalogRefreshSoftWait)
+	}
+	select {
+	case <-entered:
+	default:
+		t.Fatal("the pull was never sent")
+	}
+	if ts, _, _ := p.Snapshot(); len(ts) != 2 || projectedTool(t, p, "mcp_fx_a") != old {
+		t.Fatalf("the run must start on the catalog it had, got %v", toolNames(ts))
+	}
+	// The late answer still lands, and unchanged tools keep their binding.
+	close(release)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if ts, _, _ := p.Snapshot(); len(ts) == 3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the late catalog never arrived")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if projectedTool(t, p, "mcp_fx_a") != old {
+		t.Fatal("unchanged tool lost its execution binding")
+	}
+	if _, err := old.Execute(context.Background(), json.RawMessage(`{"text":"safe"}`)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWorkflowRefreshSettlesSelectedCatalogOnly(t *testing.T) {
+	f, other := newRefreshFixture(t), newRefreshFixture(t)
+	p := newPool(t)
+	p.Reconcile(t.Context(), Config{Servers: map[string]*ServerConfig{
+		"fx": {URL: f.url, Required: true}, "other": {URL: other.url, Required: true},
+	}})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := p.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	expireCatalog(p)
+	f.add("c", "new", "text")
+	f.mu.Lock()
+	f.entered, f.release = make(chan struct{}, 1), make(chan struct{})
+	entered, release := f.entered, f.release
+	f.mu.Unlock()
+	allow := sync.OnceFunc(func() { close(release) })
+	defer allow()
+	only := map[string]bool{"fx": true}
+	done := make(chan error, 1)
+	go func() { done <- p.RefreshForWorkflow(ctx, only) }()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("workflow did not refresh selected catalog")
+	}
+	waiter, stop := context.WithTimeout(ctx, CatalogRefreshSoftWait+50*time.Millisecond)
+	defer stop()
+	if err := p.RefreshForWorkflow(waiter, only); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("second admission did not honor its deadline while sharing a refresh: %v", err)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("workflow sealed the old catalog after the ordinary soft wait: %v", err)
+	default:
+	}
+	allow()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	projectedTool(t, p, "mcp_fx_c")
+	if err := p.RefreshForWorkflow(ctx, only); err != nil {
+		t.Fatal(err)
+	}
+	if f.requests.Load() != 5 || other.requests.Load() != 2 || f.calls.Load() != 0 {
+		t.Fatalf("expected one selected pull, no extra polls or tool calls: %d/%d/%d", f.requests.Load(), other.requests.Load(), f.calls.Load())
+	}
+}
+
+// With nothing usable to start on, the run still waits: starting early would
+// mean starting without the server's tools.
+func TestPoolRefreshStillWaitsForAServerWithNothingUsable(t *testing.T) {
+	f := newRefreshFixture(t)
+	p := f.pool(t)
+	for _, c := range p.conns {
+		// What a reconnect leaves behind: a session that has not listed yet.
+		c.mu.Lock()
+		c.catalogSession = nil
+		c.mu.Unlock()
+	}
+	f.mu.Lock()
+	f.entered, f.release = make(chan struct{}, 1), make(chan struct{})
+	release := f.release
+	f.mu.Unlock()
+	expireCatalog(p)
+	done := make(chan error, 1)
+	go func() { done <- p.Refresh(context.Background()) }()
+	select {
+	case err := <-done:
+		t.Fatalf("returned before the server answered: %v", err)
+	case <-time.After(CatalogRefreshSoftWait + 150*time.Millisecond):
+	}
+	close(release)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("refresh did not return after the server answered")
+	}
+	if ts, _, _ := p.Snapshot(); len(ts) != 2 {
+		t.Fatalf("catalog after the wait = %v", toolNames(ts))
 	}
 }
 

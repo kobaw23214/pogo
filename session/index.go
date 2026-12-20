@@ -32,6 +32,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -44,11 +45,69 @@ import (
 // deployment mounts that directory as one volume).
 const IndexName = "index.db"
 
-// maxIndexTextRunes caps the searchable text kept per session. The first
-// quarter-million characters answer "which session was this"; what follows in
-// a runaway transcript is mostly tool traffic the text already excludes, and
-// an unbounded index would grow past the transcripts it serves.
+// maxIndexTextRunes caps the searchable text per session, including separators.
 const maxIndexTextRunes = 256 << 10
+
+// indexWindow keeps ordinary transcripts intact. When the cap is exceeded,
+// keep the opening context and give recent decisions three quarters of the
+// budget. A newline between the two stretches prevents false substring matches
+// even when both are taken from a single long message.
+func indexWindow(texts []string, limit int) ([]string, bool) {
+	remaining := limit - (len(texts) - 1)
+	for _, text := range texts {
+		if len(text) <= remaining*utf8.UTFMax {
+			remaining -= utf8.RuneCountInString(text)
+			if remaining >= 0 {
+				continue
+			}
+		}
+		head := limit / 4
+		return append(indexEdge(texts, head, false), indexEdge(texts, limit-head-1, true)...), true
+	}
+	return texts, false
+}
+
+// indexEdge copies only a clipped boundary fragment. Large omitted messages
+// must not be kept alive by a tiny substring while a whole directory rebuilds.
+func indexEdge(texts []string, budget int, newest bool) []string {
+	var parts []string
+	for i := 0; i < len(texts) && budget > 0; i++ {
+		j := i
+		if newest {
+			j = len(texts) - 1 - i
+		}
+		text := texts[j]
+		if len(text) <= budget*utf8.UTFMax {
+			if n := utf8.RuneCountInString(text); n <= budget {
+				parts = append(parts, text)
+				budget -= n + 1 // reserve a separator before the next message
+				continue
+			}
+		}
+		if newest {
+			start := len(text)
+			for range budget {
+				_, size := utf8.DecodeLastRuneInString(text[:start])
+				start -= size
+			}
+			text = text[start:]
+		} else {
+			for end := range text {
+				if budget == 0 {
+					text = text[:end]
+					break
+				}
+				budget--
+			}
+		}
+		parts = append(parts, strings.Clone(text))
+		break
+	}
+	if newest {
+		slices.Reverse(parts)
+	}
+	return parts
+}
 
 // indexEnvPath resolves POGO_SESSION_INDEX: "" means the default location,
 // "off" disables the index entirely, anything else is a file path. The escape
@@ -91,20 +150,20 @@ func withIndex(dir string, fn func(*sql.DB) error) bool {
 		return false
 	}
 	defer db.Close()
-	if err := initSchema(db); err != nil {
+	if err := initSchema(db, dir); err != nil {
 		return false
 	}
 	return fn(db) == nil
 }
 
-const indexSchemaVersion = 2
+// Version 4 changes both the rune accounting and the searchable window.
+// Even unchanged transcripts need new text and trigram rows.
+const indexSchemaVersion = 4
 
-// initSchema brings a fresh or existing index to indexSchemaVersion. Any
-// version mismatch — older build or newer one — means this file's rows are
-// shaped for a schema that is not the current one; since every row is
-// derived, the honest move is to drop and let the next reads repopulate
-// rather than guess at migrating a cache.
-func initSchema(db *sql.DB) error {
+// initSchema rebuilds a mismatched cache from the JSONL files. SearchWithin
+// or an append may be the first operation after an upgrade, before any List.
+// Publish the new version and its searchable rows in one transaction.
+func initSchema(db *sql.DB, dir string) error {
 	var version int
 	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		return err
@@ -112,18 +171,29 @@ func initSchema(db *sql.DB) error {
 	if version == indexSchemaVersion {
 		return nil
 	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// A concurrent opener may already have upgraded while we waited for
+	// the write lock. Ordinary reads never take that lock.
+	if err := tx.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version == indexSchemaVersion {
+		return err
+	}
 	if version != 0 {
-		if _, err := db.Exec(`DROP TABLE IF EXISTS sessions_fts; DROP TABLE IF EXISTS sessions;`); err != nil {
+		if _, err := tx.Exec(`DROP TABLE IF EXISTS sessions_fts; DROP TABLE IF EXISTS sessions;`); err != nil {
 			return err
 		}
 	}
-	_, err := db.Exec(`
+	_, err = tx.Exec(`
 CREATE TABLE IF NOT EXISTS sessions (
 	id       INTEGER PRIMARY KEY,
 	sid      TEXT NOT NULL UNIQUE,
 	path     TEXT NOT NULL,
 	title    TEXT NOT NULL DEFAULT '',
 	pinned   INTEGER NOT NULL DEFAULT 0,
+	archived INTEGER NOT NULL DEFAULT 0,
 	cwd      TEXT NOT NULL DEFAULT '',
 	model    TEXT NOT NULL DEFAULT '',
 	skills   TEXT NOT NULL DEFAULT '[]',
@@ -139,9 +209,29 @@ CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(
 	title, text,
 	tokenize='trigram',
 	content='', contentless_delete=1
-);
-PRAGMA user_version = ` + fmt.Sprint(indexSchemaVersion) + `;`)
-	return err
+);`)
+	if err != nil {
+		return err
+	}
+	// Keep only one transcript in memory during a full rebuild. As in
+	// listIndexed, a temporarily unreadable file can heal on the next List.
+	entries, err := listDirEntries(dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		sum, size, err := loadSummary(filepath.Join(dir, entry.name))
+		if err != nil {
+			continue
+		}
+		if err := writeSummary(tx, sum, size); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`PRAGMA user_version = ` + fmt.Sprint(indexSchemaVersion)); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // touchIndex brings one session's row current after an append landed. It
@@ -170,13 +260,17 @@ func writeSession(db *sql.DB, sum summary, size int64) error {
 		return err
 	}
 	defer tx.Rollback()
-	if err := upsertRow(tx, sum, size); err != nil {
-		return err
-	}
-	if err := replaceFTS(tx, sum); err != nil {
+	if err := writeSummary(tx, sum, size); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+func writeSummary(tx *sql.Tx, sum summary, size int64) error {
+	if err := upsertRow(tx, sum, size); err != nil {
+		return err
+	}
+	return replaceFTS(tx, sum)
 }
 
 func upsertRow(tx *sql.Tx, sum summary, size int64) error {
@@ -185,15 +279,15 @@ func upsertRow(tx *sql.Tx, sum summary, size int64) error {
 		skills = []byte("[]")
 	}
 	_, err = tx.Exec(`INSERT INTO sessions
-		(sid, path, title, pinned, cwd, model, skills, messages, created, updated, mtime, size, text)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+		(sid, path, title, pinned, archived, cwd, model, skills, messages, created, updated, mtime, size, text)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(sid) DO UPDATE SET
-		path=excluded.path, title=excluded.title, pinned=excluded.pinned,
+		path=excluded.path, title=excluded.title, pinned=excluded.pinned, archived=excluded.archived,
 		cwd=excluded.cwd, model=excluded.model, skills=excluded.skills,
 		messages=excluded.messages, created=excluded.created,
 		updated=excluded.updated, mtime=excluded.mtime, size=excluded.size,
 		text=excluded.text`,
-		sum.info.ID, sum.info.Path, sum.info.Title, b2i(sum.info.Pinned),
+		sum.info.ID, sum.info.Path, sum.info.Title, b2i(sum.info.Pinned), b2i(sum.info.Archived),
 		sum.info.Cwd, sum.info.Model, string(skills), sum.info.Messages,
 		sum.info.Created, sum.info.Updated, sum.info.Updated, size, sum.text)
 	return err
@@ -306,7 +400,7 @@ func parseSummary(f *os.File, path string, modTime int64) (summary, error) {
 // index that cannot drift undetected cannot pull a Claude Code and hide
 // sessions behind a stuck cache.
 func listIndexed(db *sql.DB, dir string, entries []fileEntry) ([]Info, error) {
-	rows, err := db.Query(`SELECT sid, path, title, pinned, cwd, model, skills, messages, created, updated, mtime, size FROM sessions`)
+	rows, err := db.Query(`SELECT sid, path, title, pinned, archived, cwd, model, skills, messages, created, updated, mtime, size FROM sessions`)
 	if err != nil {
 		return nil, err
 	}
@@ -318,15 +412,16 @@ func listIndexed(db *sql.DB, dir string, entries []fileEntry) ([]Info, error) {
 	have := map[string]cached{}
 	for rows.Next() {
 		var c cached
-		var pinned int
+		var pinned, archived int
 		var skills string
-		if err := rows.Scan(&c.info.ID, &c.info.Path, &c.info.Title, &pinned, &c.info.Cwd,
+		if err := rows.Scan(&c.info.ID, &c.info.Path, &c.info.Title, &pinned, &archived, &c.info.Cwd,
 			&c.info.Model, &skills, &c.info.Messages, &c.info.Created, &c.info.Updated,
 			&c.mtime, &c.size); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		c.info.Pinned = pinned != 0
+		c.info.Archived = archived != 0
 		_ = json.Unmarshal([]byte(skills), &c.info.Skills)
 		have[c.info.ID] = c
 	}
@@ -376,10 +471,7 @@ func writeHeals(db *sql.DB, refresh []summary, sizes []int64, stale []string) er
 	}
 	defer tx.Rollback()
 	for i, sum := range refresh {
-		if err := upsertRow(tx, sum, sizes[i]); err != nil {
-			return err
-		}
-		if err := replaceFTS(tx, sum); err != nil {
+		if err := writeSummary(tx, sum, sizes[i]); err != nil {
 			return err
 		}
 	}
@@ -399,6 +491,28 @@ func writeHeals(db *sql.DB, refresh []summary, sizes []int64, stale []string) er
 		}
 	}
 	return tx.Commit()
+}
+
+// ForgetIndexed takes a deleted transcript out of its directory's index at
+// once. Its row carries the conversation's searchable text, which must not
+// outlive the conversation until the next List heals the index — and the
+// subagents' folder is never listed. An index that is not there is not made.
+func ForgetIndexed(transcript string) {
+	dir := filepath.Dir(transcript)
+	path, off := indexEnvPath()
+	if off {
+		return
+	}
+	if path == "" {
+		path = filepath.Join(dir, IndexName)
+	}
+	if _, err := os.Stat(path); err != nil {
+		return
+	}
+	sid := strings.TrimSuffix(filepath.Base(transcript), ".jsonl")
+	withIndex(dir, func(db *sql.DB) error {
+		return writeHeals(db, nil, nil, []string{sid})
+	})
 }
 
 // Block is one quoted stretch of conversation around a cluster of matches:
@@ -431,6 +545,56 @@ type Hit struct {
 // first. Without a usable index it degrades to a slow scan — search is rare
 // enough that correctness everywhere beats fast only sometimes.
 func Search(dir, query string, limit int) ([]Hit, error) {
+	return search(dir, query, nil, limit)
+}
+
+// SearchWithin is Search over the sessions named in ids only. The restriction
+// applies before ranking and the limit, so a caller allowed to see only some
+// sessions — one owner's conversations with one Agent — never loses its hits
+// to better-ranked sessions it cannot see. No ids means no sessions; a query
+// past the ceiling is refused all the same, so the answer to it never depends
+// on whether the caller has anything to search.
+func SearchWithin(dir, query string, ids []string, limit int) ([]Hit, error) {
+	if err := CheckSearchQuery(query); err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	return search(dir, query, ids, limit)
+}
+
+// The ceiling on a search query. Each word becomes a phrase of the index's
+// match and is then looked for again in every message of every hit to quote
+// it (blocksFor), so the cost of one search grows with the words in it: a
+// query of a few thousand words cost what thousands of searches cost, and
+// every account can send one. A person looking for a conversation types a
+// few words; a model's query is bounded the same way.
+const (
+	MaxSearchQueryRunes = 200
+	MaxSearchTerms      = 16
+)
+
+// ErrSearchQueryTooLong is a query past the ceiling: a mistake of whoever
+// sent it, to be answered as one.
+var ErrSearchQueryTooLong = fmt.Errorf("the search query is too long: at most %d characters and %d words", MaxSearchQueryRunes, MaxSearchTerms)
+
+// CheckSearchQuery is the ceiling on its own: ErrSearchQueryTooLong for a
+// query past it, nil otherwise. A caller that has work to do before it
+// searches — working out whose conversations are in scope — checks first.
+func CheckSearchQuery(query string) error {
+	query = strings.TrimSpace(query)
+	if utf8.RuneCountInString(query) > MaxSearchQueryRunes || len(strings.Fields(query)) > MaxSearchTerms {
+		return ErrSearchQueryTooLong
+	}
+	return nil
+}
+
+// search is Search, restricted to ids when ids is non-nil.
+func search(dir, query string, ids []string, limit int) ([]Hit, error) {
+	if err := CheckSearchQuery(query); err != nil {
+		return nil, err
+	}
 	query = strings.TrimSpace(query)
 	if limit <= 0 {
 		limit = 20
@@ -440,20 +604,43 @@ func Search(dir, query string, limit int) ([]Hit, error) {
 	}
 	var hits []Hit
 	if withIndex(dir, func(db *sql.DB) (err error) {
-		hits, err = searchIndexed(db, dir, query, limit)
+		hits, err = searchIndexed(db, dir, query, ids, limit)
 		return err
 	}) {
 		return hits, nil
 	}
 	// A failed indexed search is not a failed search; scan instead.
-	return searchScan(dir, query, limit)
+	return searchScan(dir, query, ids, limit)
 }
 
-// searchIndexed answers from the index. Queries too short for the trigram
-// tokenizer fall back to LIKE over title and text — slower than MATCH, but it
-// keeps "样本" (two runes) findable rather than silently empty, in bodies as
-// well as titles.
-func searchIndexed(db *sql.DB, dir, query string, limit int) ([]Hit, error) {
+// trigramRunes is the shortest word the index's trigram tokenizer can match.
+const trigramRunes = 3
+
+// searchIndexed answers from the index. Every word of the query must be in
+// the conversation; how a word is looked for depends on its length. The
+// trigram tokenizer matches nothing shorter than three runes, so a query made
+// of such words ("第 1 节", "部署 失败", "v2 版") found nothing at all, and
+// one with a single such word lost every hit. Short words are looked for
+// with LIKE over title and text instead, beside a MATCH for the longer ones:
+// slower than MATCH alone, but a MATCH, when there is one, narrows the rows
+// the LIKEs read, and "样本" stays findable in bodies as well as titles.
+// Where short words are in play, the conversations holding the words as
+// typed come first: a word of one rune is in most long conversations.
+//
+// A non-nil ids restricts every form in SQL, ahead of ORDER BY and LIMIT; it
+// travels as one JSON array so its length never meets SQLite's
+// bound-parameter limit.
+func searchIndexed(db *sql.DB, dir, query string, ids []string, limit int) ([]Hit, error) {
+	var within string
+	var scopeArgs []any
+	if ids != nil {
+		raw, err := json.Marshal(ids)
+		if err != nil {
+			return nil, err
+		}
+		within = ` AND s.sid IN (SELECT value FROM json_each(?))`
+		scopeArgs = []any{string(raw)}
+	}
 	terms := strings.Fields(query)
 	scan := func(rows *sql.Rows, qerr error) ([]Hit, error) {
 		if qerr != nil {
@@ -463,34 +650,58 @@ func searchIndexed(db *sql.DB, dir, query string, limit int) ([]Hit, error) {
 		var out []Hit
 		for rows.Next() {
 			var h Hit
-			var pinned int
-			if err := rows.Scan(&h.ID, &h.Path, &h.Title, &pinned, &h.Cwd, &h.Model,
+			var pinned, archived int
+			if err := rows.Scan(&h.ID, &h.Path, &h.Title, &pinned, &archived, &h.Cwd, &h.Model,
 				&h.Messages, &h.Created, &h.Updated, &h.Score); err != nil {
 				return nil, err
 			}
 			h.Pinned = pinned != 0
+			h.Archived = archived != 0
 			h.Blocks = blocksFor(dir, h.ID, terms, maxHitBlocks)
 			out = append(out, h)
 		}
 		return out, rows.Err()
 	}
-	if utf8.RuneCountInString(query) < 3 {
-		like := "%" + likeEscape(query) + "%"
-		return scan(db.Query(`SELECT sid, path, title, pinned, cwd, model, messages, created, updated, 0.0
-			FROM sessions WHERE title LIKE ? ESCAPE '\' OR text LIKE ? ESCAPE '\'
-			ORDER BY updated DESC LIMIT ?`, like, like, limit))
+	var long, short []string
+	for _, t := range terms {
+		if utf8.RuneCountInString(t) < trigramRunes {
+			short = append(short, t)
+		} else {
+			long = append(long, t)
+		}
 	}
-	// Phrase-quote each whitespace-separated term so user input can never be
-	// parsed as FTS5 syntax — a bare NOT is a query error, and a bare *
-	// silently matches everything.
-	quoted := make([]string, len(terms))
-	for i, t := range terms {
-		quoted[i] = `"` + strings.ReplaceAll(t, `"`, `""`) + `"`
+	var conds []string
+	var args []any
+	if len(long) > 0 {
+		// Phrase-quote each word so user input can never be parsed as FTS5
+		// syntax — a bare NOT is a query error, and a bare * silently matches
+		// everything.
+		quoted := make([]string, len(long))
+		for i, t := range long {
+			quoted[i] = `"` + strings.ReplaceAll(t, `"`, `""`) + `"`
+		}
+		conds = append(conds, `sessions_fts MATCH ?`)
+		args = append(args, strings.Join(quoted, " "))
 	}
-	return scan(db.Query(`SELECT s.sid, s.path, s.title, s.pinned, s.cwd, s.model, s.messages, s.created, s.updated, rank
-		FROM sessions_fts f JOIN sessions s ON s.id = f.rowid
-		WHERE sessions_fts MATCH ?
-		ORDER BY rank LIMIT ?`, strings.Join(quoted, " "), limit))
+	for _, t := range short {
+		like := "%" + likeEscape(t) + "%"
+		conds = append(conds, `(s.title LIKE ? ESCAPE '\' OR s.text LIKE ? ESCAPE '\')`)
+		args = append(args, like, like)
+	}
+	args = append(args, scopeArgs...)
+	from, score, order := `sessions s`, `0.0`, `s.updated DESC`
+	if len(long) > 0 {
+		from, score, order = `sessions_fts f JOIN sessions s ON s.id = f.rowid`, `rank`, `rank`
+	}
+	if len(short) > 0 && len(terms) > 1 {
+		phrase := "%" + likeEscape(strings.Join(terms, " ")) + "%"
+		order = `(s.title LIKE ? ESCAPE '\' OR s.text LIKE ? ESCAPE '\') DESC, ` + order
+		args = append(args, phrase, phrase)
+	}
+	return scan(db.Query(`SELECT s.sid, s.path, s.title, s.pinned, s.archived, s.cwd, s.model, s.messages, s.created, s.updated, `+score+`
+		FROM `+from+`
+		WHERE `+strings.Join(conds, " AND ")+within+`
+		ORDER BY `+order+` LIMIT ?`, append(args, limit)...))
 }
 
 // matchBlocks quotes the stretches of one message's text where terms hit.
@@ -518,13 +729,16 @@ func matchBlocks(text string, terms []string, max int) []Block {
 			continue
 		}
 		tn := utf8.RuneCountInString(lt)
-		for off := 0; off < len(low); {
+		// Count only the newly scanned runes. Recounting the entire prefix
+		// at every hit is quadratic for a frequent word in a long message.
+		for off, runes := 0, 0; off < len(low); {
 			i := strings.Index(low[off:], lt)
 			if i < 0 {
 				break
 			}
-			s := utf8.RuneCountInString(low[:off+i])
+			s := runes + utf8.RuneCountInString(low[off:off+i])
 			spans = append(spans, span{s, s + tn})
+			runes = s + tn
 			off += i + len(lt)
 		}
 	}
@@ -582,14 +796,30 @@ func blocksFor(dir, sid string, terms []string, max int) []Block {
 	if err != nil {
 		return nil
 	}
-	var out []Block
-	for _, text := range sum.texts {
-		out = append(out, matchBlocks(text, terms, max-len(out))...)
-		if len(out) >= max {
-			break
+	return quoteBlocks(sum.texts, terms, max)
+}
+
+// quoteBlocks quotes one conversation's matches, message by message. Where
+// the words stand together as typed, those places are what is quoted;
+// otherwise each word, wherever it is. Quoting every place of every word
+// would lead with whatever came first: for "第 1 节", any "1".
+func quoteBlocks(texts, terms []string, max int) []Block {
+	quote := func(words []string) []Block {
+		var out []Block
+		for _, text := range texts {
+			out = append(out, matchBlocks(text, words, max-len(out))...)
+			if len(out) >= max {
+				break
+			}
+		}
+		return out
+	}
+	if len(terms) > 1 {
+		if out := quote([]string{strings.Join(terms, " ")}); len(out) > 0 {
+			return out
 		}
 	}
-	return out
+	return quote(terms)
 }
 
 // likeEscape neutralises LIKE's two metacharacters; % and _ in a query are
@@ -600,9 +830,10 @@ func likeEscape(s string) string {
 	return strings.ReplaceAll(s, `_`, `\_`)
 }
 
-// searchScan is the no-index search: parse each transcript and substring-match
-// the same texts the index would hold.
-func searchScan(dir, query string, limit int) ([]Hit, error) {
+// searchScan is the no-index search: parse each transcript and look for every
+// word in the same title and texts the index would hold, as the index does;
+// the conversations holding the words as typed come first.
+func searchScan(dir, query string, ids []string, limit int) ([]Hit, error) {
 	entries, err := listDirEntries(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -610,28 +841,49 @@ func searchScan(dir, query string, limit int) ([]Hit, error) {
 		}
 		return nil, err
 	}
-	lq := strings.ToLower(query)
+	var allowed map[string]bool
+	if ids != nil {
+		allowed = make(map[string]bool, len(ids))
+		for _, id := range ids {
+			allowed[id] = true
+		}
+	}
 	terms := strings.Fields(query)
-	var out []Hit
+	phrase := strings.ToLower(strings.Join(terms, " "))
+	// Hits holding the words as typed, and hits holding them apart.
+	var together, apart []Hit
 	for _, e := range entries {
-		if len(out) >= limit {
+		if len(together) >= limit {
 			break
+		}
+		if allowed != nil && !allowed[strings.TrimSuffix(e.name, ".jsonl")] {
+			continue
 		}
 		sum, _, err := loadSummary(filepath.Join(dir, e.name))
 		if err != nil {
 			continue
 		}
-		if strings.Contains(strings.ToLower(sum.info.Title), lq) ||
-			strings.Contains(strings.ToLower(sum.text), lq) {
-			var blocks []Block
-			for _, text := range sum.texts {
-				blocks = append(blocks, matchBlocks(text, terms, maxHitBlocks-len(blocks))...)
-				if len(blocks) >= maxHitBlocks {
-					break
-				}
+		title, text := strings.ToLower(sum.info.Title), strings.ToLower(sum.text)
+		every := true
+		for _, t := range terms {
+			if lt := strings.ToLower(t); !strings.Contains(title, lt) && !strings.Contains(text, lt) {
+				every = false
+				break
 			}
-			out = append(out, Hit{Info: sum.info, Blocks: blocks})
 		}
+		if !every {
+			continue
+		}
+		hit := Hit{Info: sum.info, Blocks: quoteBlocks(sum.texts, terms, maxHitBlocks)}
+		if len(terms) == 1 || strings.Contains(title, phrase) || strings.Contains(text, phrase) {
+			together = append(together, hit)
+		} else if len(apart) < limit {
+			apart = append(apart, hit)
+		}
+	}
+	out := append(together, apart...)
+	if len(out) > limit {
+		out = out[:limit]
 	}
 	return out, nil
 }

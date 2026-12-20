@@ -1,0 +1,585 @@
+/* Element Plus, brought in line with the tokens.
+
+   Scoped styles cannot reach a teleported dialog or dropdown, and the framework
+   hardcodes geometry, motion and focus rings of its own; all of that is
+   corrected here, once, so a component never has to. Its durations and curves
+   are remapped in styles/_tokens.scss. */
+
+/* Menus (ui-details 22): radius 12, 6px of padding, rows of 36 with radius 8,
+   no arrow. A dropdown and a select's list are the same object. */
+.el-popper {
+  --el-popper-border-radius: var(--pg-radius-card);
+
+  &.is-light {
+    box-shadow: var(--el-box-shadow);
+  }
+}
+
+.el-dropdown__popper,
+.el-select__popper {
+  .el-popper__arrow {
+    display: none;
+  }
+}
+
+.el-dropdown-menu {
+  padding: 6px;
+
+  .el-dropdown-menu__item {
+    min-height: 36px;
+    padding: 0 8px;
+    gap: 2px;
+    border-radius: var(--pg-radius-control);
+    font-size: var(--pg-font-ui);
+    line-height: var(--pg-line-ui);
+    color: var(--el-text-color-primary);
+
+    &:not(.is-disabled):hover,
+    &:not(.is-disabled):focus {
+      background: var(--el-fill-color-lighter);
+      color: var(--el-text-color-primary);
+    }
+
+    /* Arrow keys move real focus through the rows; the ring sits inside the
+       row because the menu clips. */
+    &:focus-visible {
+      outline-offset: -2px;
+    }
+  }
+
+  .el-dropdown-menu__item--divided {
+    margin: 6px 0 0;
+    border-top: 0;
+
+    /* Element draws the divider as a border on the row itself, which makes the
+       hover fill run under it. A line of its own, inset like the rows' text. */
+    &::before {
+      content: "";
+      position: absolute;
+      left: 8px;
+      right: 8px;
+      top: -4px;
+      height: 1px;
+      margin: 0;
+      background: var(--el-border-color-extra-light);
+    }
+
+    position: relative;
+  }
+}
+
+/* Menus grow from the corner they were opened from: 96% to 100% with a fade,
+   and they leave by fading only (ui-details 33). Element's default pulls them
+   down from the top edge over 300ms. Dropdowns and selects are positioned with
+   top/left rather than a transform, so the scale here is theirs alone. */
+.el-zoom-in-top-enter-active,
+.el-zoom-in-bottom-enter-active {
+  transform: scale(1);
+  transition:
+    opacity var(--pg-dur-fast) var(--pg-ease),
+    transform var(--pg-dur-fast) var(--pg-ease);
+}
+
+.el-zoom-in-top-enter-from,
+.el-zoom-in-bottom-enter-from {
+  opacity: 0;
+  transform: scale(0.96);
+}
+
+.el-zoom-in-top-leave-active,
+.el-zoom-in-bottom-leave-active {
+  opacity: 0;
+  transform: none;
+  transition: opacity var(--pg-dur-fast) var(--pg-ease);
+}
+
+.el-popper {
+  &[data-popper-placement^="bottom"] {
+    transform-origin: top center;
+  }
+  &[data-popper-placement="bottom-start"] {
+    transform-origin: top left;
+  }
+  &[data-popper-placement="bottom-end"] {
+    transform-origin: top right;
+  }
+  &[data-popper-placement^="top"] {
+    transform-origin: bottom center;
+  }
+  &[data-popper-placement="top-start"] {
+    transform-origin: bottom left;
+  }
+  &[data-popper-placement="top-end"] {
+    transform-origin: bottom right;
+  }
+  &[data-popper-placement^="right"] {
+    transform-origin: center left;
+  }
+  &[data-popper-placement^="left"] {
+    transform-origin: center right;
+  }
+}
+
+/* Dialogs appear where they are: the mask fades in and the window grows from
+   98% over 180ms; closing is a 120ms fade. Element's default drops the window
+   20px from above over 300ms. */
+@keyframes pg-fade-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes pg-fade-out {
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes pg-dialog-in {
+  from {
+    opacity: 0;
+    transform: scale(0.98);
+  }
+}
+
+.dialog-fade-enter-active {
+  animation: pg-fade-in var(--pg-dur-mid) var(--pg-ease);
+}
+
+.dialog-fade-enter-active .el-overlay-dialog,
+.fade-in-linear-enter-active .el-overlay-message-box {
+  animation: pg-dialog-in var(--pg-dur-mid) var(--pg-ease);
+}
+
+.dialog-fade-leave-active {
+  animation: pg-fade-out var(--pg-dur-fast) var(--pg-ease);
+}
+
+.dialog-fade-leave-active .el-overlay-dialog,
+.fade-in-linear-leave-active .el-overlay-message-box {
+  animation: pg-fade-out var(--pg-dur-fast) var(--pg-ease);
+}
+
+.el-dialog {
+  --el-dialog-border-radius: var(--pg-radius-bubble);
+  /* A title at the body size in semibold, not a size larger in regular
+     (ui-details 27) — the same for a dialog and a message box. */
+  --el-dialog-title-font-size: var(--pg-font-body);
+}
+
+.el-dialog__title,
+.el-message-box__title {
+  font-weight: 600;
+  line-height: 1.5rem;
+}
+
+/* Element spaces its own buttons in a footer with a margin between siblings.
+   The base buttons are spaced by their row, like everywhere else. */
+.el-dialog__footer:has(> .pg-btn) {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.el-message-box {
+  --el-messagebox-border-radius: var(--pg-radius-bubble);
+  --el-messagebox-font-size: var(--pg-font-body);
+  border-radius: var(--pg-radius-bubble);
+}
+
+/* The confirm box (ui-details 27, components/base/confirm.ts): 20 all round,
+   the question with its consequence 8 under it, and the buttons at the
+   right. An action that cannot be taken back is the red outline, not the
+   solid. */
+.el-message-box.pg-confirm {
+  --el-messagebox-padding-primary: 20px;
+  border: 1px solid var(--el-border-color-light);
+}
+
+.pg-confirm .el-message-box__header {
+  padding-bottom: 8px;
+}
+
+.pg-confirm .el-message-box__message p {
+  line-height: var(--pg-line-ui);
+}
+
+.pg-confirm .el-message-box__btns {
+  justify-content: flex-end;
+  gap: 8px;
+
+  .el-button + .el-button {
+    margin-left: 0;
+  }
+}
+
+/* What a confirmation acts on, one to a line, when it names several; a long
+   list scrolls inside the box instead of pushing its buttons away. */
+.pg-confirm .pg-confirm__list {
+  max-height: 10.5em;
+  margin: 8px 0;
+  padding-inline-start: 1.25em;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  color: var(--el-text-color-primary);
+  font-size: var(--pg-font-ui);
+  line-height: var(--pg-line-ui);
+  overflow-wrap: anywhere;
+}
+
+.pg-confirm .pg-confirm__more {
+  list-style: none;
+  color: var(--el-text-color-secondary);
+}
+
+.el-message-box .el-button.pg-confirm__danger {
+  --el-button-text-color: var(--pg-danger-text);
+  --el-button-bg-color: var(--el-bg-color);
+  --el-button-border-color: var(--el-color-danger-light-7);
+  --el-button-hover-text-color: var(--pg-danger-text);
+  --el-button-hover-bg-color: var(--el-color-danger-light-9);
+  --el-button-hover-border-color: var(--el-color-danger-light-5);
+  --el-button-active-text-color: var(--pg-danger-text);
+  --el-button-active-bg-color: var(--el-color-danger-light-9);
+  --el-button-active-border-color: var(--el-color-danger-light-5);
+}
+
+/* With reduced motion a dialog still fades — it is the one overlay large
+   enough that appearing in a single frame startles. */
+@media (prefers-reduced-motion: reduce) {
+  .dialog-fade-enter-active,
+  .dialog-fade-leave-active,
+  .dialog-fade-enter-active .el-overlay-dialog,
+  .dialog-fade-leave-active .el-overlay-dialog,
+  .fade-in-linear-enter-active .el-overlay-message-box,
+  .fade-in-linear-leave-active .el-overlay-message-box {
+    animation-duration: var(--pg-dur-fast) !important;
+  }
+
+  .dialog-fade-enter-active .el-overlay-dialog,
+  .fade-in-linear-enter-active .el-overlay-message-box {
+    animation-name: pg-fade-in !important;
+  }
+}
+
+/* Buttons come in three levels (ui-details 11, 36): one dark solid per page,
+   outlined, and plain text. Element's "primary" is the solid — never the
+   accent, which is spent on live state — and its "danger" is a red outline,
+   because a solid red button shouts before anything has gone wrong. The same
+   three are components/base/PgButton.vue for new code. */
+.el-button {
+  --el-button-text-color: var(--el-text-color-primary);
+  --el-button-hover-text-color: var(--el-text-color-primary);
+  --el-button-hover-bg-color: var(--el-fill-color-lighter);
+  --el-button-hover-border-color: var(--el-border-color-hover);
+  --el-button-active-text-color: var(--el-text-color-primary);
+  --el-button-active-bg-color: var(--el-fill-color-light);
+  --el-button-active-border-color: var(--el-border-color-hover);
+  font-weight: 500;
+
+  &:focus-visible,
+  &.is-text:not(.is-disabled):focus-visible {
+    outline: 2px solid var(--el-color-primary);
+    outline-offset: 2px;
+  }
+}
+
+.el-button--primary:not(.is-plain, .is-text, .is-link) {
+  --el-button-text-color: var(--pg-on-solid);
+  --el-button-bg-color: var(--pg-solid);
+  --el-button-border-color: var(--pg-solid);
+  --el-button-hover-text-color: var(--pg-on-solid);
+  --el-button-hover-bg-color: var(--pg-solid-hover);
+  --el-button-hover-border-color: var(--pg-solid-hover);
+  --el-button-active-text-color: var(--pg-on-solid);
+  --el-button-active-bg-color: var(--pg-solid-hover);
+  --el-button-active-border-color: var(--pg-solid-hover);
+  --el-button-disabled-text-color: var(--el-bg-color);
+  --el-button-disabled-bg-color: var(--el-fill-color-dark);
+  --el-button-disabled-border-color: var(--el-fill-color-dark);
+}
+
+.el-button--primary.is-plain,
+.el-button--primary.is-text,
+.el-button--primary.is-link {
+  --el-button-text-color: var(--pg-accent-text);
+  --el-button-hover-text-color: var(--pg-accent-text);
+  --el-button-active-text-color: var(--pg-accent-text);
+}
+
+.el-button--primary.is-plain {
+  --el-button-hover-bg-color: var(--pg-accent-wash);
+  --el-button-hover-border-color: var(--el-color-primary-light-5);
+  --el-button-active-bg-color: var(--pg-accent-wash);
+}
+
+.el-button--danger {
+  --el-button-text-color: var(--pg-danger-text);
+  --el-button-bg-color: var(--el-bg-color);
+  --el-button-border-color: var(--el-color-danger-light-7);
+  --el-button-hover-text-color: var(--pg-danger-text);
+  --el-button-hover-bg-color: var(--el-color-danger-light-9);
+  --el-button-hover-border-color: var(--el-color-danger-light-5);
+  --el-button-active-text-color: var(--pg-danger-text);
+  --el-button-active-bg-color: var(--el-color-danger-light-9);
+  --el-button-active-border-color: var(--el-color-danger-light-5);
+  --el-button-disabled-text-color: var(--el-text-color-disabled);
+  --el-button-disabled-bg-color: var(--el-bg-color);
+  --el-button-disabled-border-color: var(--el-border-color-lighter);
+
+  &.is-text,
+  &.is-link {
+    --el-button-bg-color: transparent;
+    --el-button-border-color: transparent;
+    --el-button-hover-border-color: transparent;
+    --el-button-active-border-color: transparent;
+  }
+}
+
+/* A text field's focus is its own border and a 3px glow (ui-details 27), on
+   any focus rather than keyboard focus only: the field is where typing goes. */
+.el-input__wrapper.is-focus,
+.el-textarea__inner:focus,
+.el-select__wrapper.is-focused {
+  box-shadow:
+    0 0 0 1px var(--el-border-color-hover) inset,
+    var(--pg-ring);
+}
+
+/* The rest of Element's keyboard rings, on the app's one ring instead of four
+   near-misses (1px off, in each control's own colour). */
+.el-checkbox input:focus-visible + .el-checkbox__inner,
+.el-radio__original:focus-visible + .el-radio__inner,
+.el-switch__input:focus-visible ~ .el-switch__core {
+  outline: 2px solid var(--el-color-primary);
+  outline-offset: 2px;
+}
+
+.el-radio-button__original-radio:focus-visible + .el-radio-button__inner {
+  outline: 2px solid var(--el-color-primary);
+  outline-offset: -2px;
+}
+
+/* A ring is there the moment focus is. Element animates the outline itself —
+   on a checkbox and a radio along a curve that overshoots, so the ring swells
+   to 3px and settles back. Their fills still ease; the outline does not. */
+.el-checkbox__inner,
+.el-radio__inner {
+  transition:
+    border-color var(--pg-dur-fast) var(--pg-ease),
+    background-color var(--pg-dur-fast) var(--pg-ease);
+}
+
+.el-radio-button__inner {
+  transition:
+    background-color var(--pg-dur-fast) var(--pg-ease),
+    color var(--pg-dur-fast) var(--pg-ease),
+    box-shadow var(--pg-dur-fast) var(--pg-ease);
+}
+
+/* Choice controls (ui-details 27): a switch that is on, a ticked box and a
+   chosen radio are the solid, not the accent — being selected is not being
+   live — and their labels stay ink. One look each, everywhere. */
+.el-switch {
+  --el-switch-on-color: var(--pg-solid);
+  /* At rest it is told from the page by its own colour alone. */
+  --el-switch-off-color: var(--pg-control-edge);
+}
+
+.el-switch.is-checked .el-switch__action {
+  background-color: var(--pg-on-solid);
+}
+
+/* Element writes a switch's transitions without a curve — so on the browser's
+   `ease` — and the knob's as `all`; a select's box and its caret likewise.
+   The knob travels, the track and the box change colour, the caret turns:
+   each on the fast step and the one curve (ui-details 11), and nothing else. */
+.el-switch > .el-switch__core {
+  transition:
+    border-color var(--pg-dur-fast) var(--pg-ease),
+    background-color var(--pg-dur-fast) var(--pg-ease);
+}
+
+.el-switch > .el-switch__core > .el-switch__action {
+  transition:
+    left var(--pg-dur-fast) var(--pg-ease),
+    background-color var(--pg-dur-fast) var(--pg-ease);
+}
+
+.el-select__wrapper {
+  transition:
+    box-shadow var(--pg-dur-fast) var(--pg-ease),
+    background-color var(--pg-dur-fast) var(--pg-ease);
+}
+
+.el-select__caret {
+  transition: transform var(--pg-dur-fast) var(--pg-ease);
+}
+
+.el-scrollbar__thumb {
+  transition: background-color var(--pg-dur-fast) var(--pg-ease);
+}
+
+/* A switch that is off and cannot be turned on (ui-details 42 draws the one
+   case: the browser refuses notifications) is the border's own grey, solid —
+   not the live "off" seen through, which reads as a switch that still works.
+   One that is on and held keeps Element's dimming. */
+.el-switch.is-disabled:not(.is-checked) {
+  opacity: 1;
+  --el-switch-off-color: var(--el-border-color);
+}
+
+/* The words beside a switch stay on one line (ui-details 44). */
+.el-switch__label {
+  white-space: nowrap;
+}
+
+/* One switch, 36 × 20 with a 16 knob 2 in from the edge, whatever size a page
+   asks for (ui-details 27). Element draws 40 × 20, 30 × 16 when small and
+   50 × 24 when large; its selectors are matched here so these win them. */
+.el-switch .el-switch__core,
+.el-switch--small .el-switch__core,
+.el-switch--large .el-switch__core {
+  min-width: 36px;
+  height: 20px;
+  border-radius: var(--pg-radius-full);
+}
+
+.el-switch .el-switch__core .el-switch__action,
+.el-switch--small .el-switch__core .el-switch__action,
+.el-switch--large .el-switch__core .el-switch__action {
+  width: 16px;
+  height: 16px;
+}
+
+.el-switch.is-checked .el-switch__core .el-switch__action,
+.el-switch--small.is-checked .el-switch__core .el-switch__action,
+.el-switch--large.is-checked .el-switch__core .el-switch__action {
+  left: calc(100% - 17px);
+}
+
+.el-switch .el-switch__core .el-switch__inner,
+.el-switch--small .el-switch__core .el-switch__inner,
+.el-switch--large .el-switch__core .el-switch__inner {
+  height: 16px;
+}
+
+.el-checkbox {
+  /* 16 square with corners of 4, and an edge that can be seen (ui-details 38). */
+  --el-checkbox-input-width: 16px;
+  --el-checkbox-input-height: 16px;
+  --el-checkbox-border-radius: 4px;
+  --el-checkbox-input-border: 1px solid var(--pg-control-edge);
+  --el-checkbox-checked-text-color: var(--el-text-color-primary);
+  --el-checkbox-checked-bg-color: var(--pg-solid);
+  --el-checkbox-checked-input-border-color: var(--pg-solid);
+  --el-checkbox-checked-icon-color: var(--pg-on-solid);
+  --el-checkbox-input-border-color-hover: var(--el-border-color-hover);
+}
+
+/* The dash of a partly ticked box sits at the middle of the taller box. */
+.el-checkbox__input.is-indeterminate .el-checkbox__inner::before {
+  top: 6px;
+}
+
+.el-radio {
+  --el-radio-input-border: 1px solid var(--pg-control-edge);
+  --el-radio-input-border-color-hover: var(--el-border-color-hover);
+}
+
+.el-radio__input.is-checked .el-radio__inner {
+  border-color: var(--pg-solid);
+  background: var(--pg-solid);
+
+  &::after {
+    background-color: var(--pg-on-solid);
+  }
+}
+
+.el-radio__input.is-checked + .el-radio__label {
+  color: var(--el-text-color-primary);
+}
+
+/* A group of radio buttons is the segmented control (ui-details 36): a track
+   with the chosen segment raised on it, no accent. PgSegmented.vue is the same
+   control for new code. */
+.el-radio-group:has(> .el-radio-button) {
+  padding: 2px;
+  border-radius: var(--pg-radius-control);
+  background: var(--el-fill-color);
+}
+
+.el-radio-button {
+  --el-radio-button-checked-bg-color: var(--pg-segment-thumb);
+  --el-radio-button-checked-text-color: var(--el-text-color-primary);
+  --el-radio-button-checked-border-color: transparent;
+
+  .el-radio-button__inner,
+  &:first-child .el-radio-button__inner,
+  &:last-child .el-radio-button__inner {
+    height: 28px;
+    padding: 0 12px;
+    border: 0;
+    border-radius: var(--pg-radius-tag);
+    background: transparent;
+    box-shadow: none;
+    color: var(--el-text-color-regular);
+    font-size: var(--pg-font-aux);
+    font-weight: 400;
+    line-height: 1.75rem;
+  }
+
+  /* Element's own selector for the chosen one, matched so this wins it. */
+  &.is-active .el-radio-button__original-radio:not(:disabled) + .el-radio-button__inner {
+    background: var(--pg-segment-thumb);
+    box-shadow: var(--pg-shadow-raised);
+    color: var(--el-text-color-primary);
+    font-weight: 500;
+  }
+
+  &:not(.is-active) .el-radio-button__inner:hover {
+    color: var(--el-text-color-primary);
+  }
+}
+
+/* In forced colours (styles/_forced-colors.scss) the track and the knob were a
+   fill on a fill, and the mode takes fills away: the switch was an empty
+   outline whether on or off. A track with an edge, a knob that shows, and the
+   system's highlight when it is on. */
+@media (forced-colors: active) {
+  .el-switch .el-switch__core {
+    forced-color-adjust: none;
+    border: 1px solid ButtonText !important;
+    background-color: Canvas !important;
+  }
+
+  .el-switch .el-switch__core .el-switch__action {
+    forced-color-adjust: none;
+    background-color: ButtonText !important;
+  }
+
+  .el-switch.is-checked .el-switch__core {
+    border-color: Highlight !important;
+    background-color: Highlight !important;
+  }
+
+  .el-switch.is-checked .el-switch__core .el-switch__action {
+    background-color: HighlightText !important;
+  }
+}
+
+/* Element's own type scale and control heights, in rem rather than its px, so
+   its text and the fields and buttons around it follow the reader's text size
+   (ui-details 46). Equal to Element's at the default 16px. */
+:root {
+  --el-font-size-extra-large: 1.25rem;
+  --el-font-size-large: 1.125rem;
+  --el-font-size-medium: 1rem;
+  --el-font-size-base: 0.875rem;
+  --el-font-size-small: 0.8125rem;
+  --el-font-size-extra-small: 0.75rem;
+  --el-component-size-large: 2.5rem;
+  --el-component-size: 2rem;
+  --el-component-size-small: 1.5rem;
+}
+

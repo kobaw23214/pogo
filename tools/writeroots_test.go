@@ -126,6 +126,21 @@ func TestWriteRootsStillRefuseEscape(t *testing.T) {
 			"path": path, "content": "x",
 		}); err == nil {
 			t.Errorf("write escaped to %s", path)
+		} else {
+			message := strings.ToLower(err.Error())
+			for _, hint := range []string{"writable roots", ".verify/run-tests.js", "/tmp"} {
+				if !strings.Contains(message, hint) {
+					t.Errorf("write refusal for %s is missing %q: %v", path, hint, err)
+				}
+			}
+			// The refusal reaches Agents without bash too: it must not tell
+			// them they have one (tools/write.go, writeWorkspaceGuidance).
+			if strings.Contains(message, "bash") {
+				t.Errorf("write refusal for %s names bash, which this conversation may not have: %v", path, err)
+			}
+			if strings.Contains(message, "readable roots") {
+				t.Errorf("write refusal labels the allowed roots as readable: %v", err)
+			}
 		}
 		if _, err := callTool(t, find(t, r, "read"), map[string]any{"path": path}); err == nil {
 			t.Errorf("read escaped to %s", path)

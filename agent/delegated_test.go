@@ -37,7 +37,7 @@ func TestDelegatedUsageIsAddedToTheRunTotal(t *testing.T) {
 		// Two calls in one batch, so the parallel path is the one measured.
 		toolCalls("sub", "sub"),
 	}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(tool)})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool)})
 
 	drain(a.Run(context.Background(), "delegate twice"))
 
@@ -53,7 +53,7 @@ func TestDelegatedUsageIsAddedToTheRunTotal(t *testing.T) {
 func TestOrdinaryToolsAddNothing(t *testing.T) {
 	tool := &fakeTool{name: "t"}
 	c := &fakeClient{responses: []llm.Response{toolCalls("t")}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(tool)})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool)})
 
 	drain(a.Run(context.Background(), "go"))
 
@@ -68,7 +68,7 @@ func TestOrdinaryToolsAddNothing(t *testing.T) {
 func TestDelegatedUsageCountsEvenWhenTheToolFails(t *testing.T) {
 	tool := &failingDelegate{usage: tools.SubagentDetails{InputTok: 700, OutTok: 20}}
 	c := &fakeClient{responses: []llm.Response{toolCalls("sub")}}
-	a := New(Config{Client: c, Registry: tools.NewRegistry(tool)})
+	a := newWithEvidence(Config{Client: c, Registry: tools.NewRegistry(tool)})
 
 	drain(a.Run(context.Background(), "delegate and fail"))
 

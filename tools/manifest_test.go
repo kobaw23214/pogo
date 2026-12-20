@@ -249,3 +249,60 @@ func TestSynthToolsReadOnlyFilter(t *testing.T) {
 		t.Fatal("non-read-only declared tool must not reach a read-only session")
 	}
 }
+
+// An action tool is checked as strictly as a single one: every property
+// reaches some command, no command takes a property the schema lacks, and the
+// enum and the actions agree.
+func TestActionManifestsAreCheckedAtLoad(t *testing.T) {
+	tool := func(props, required, actions string, extra string) string {
+		return `{"tools": [{"name": "x", "description": "d", "inputSchema": {"type": "object", "properties": {` + props +
+			`}, "required": [` + required + `]}, "x-pogo-actions": {` + actions + `}` + extra + `}]}`
+	}
+	const action = `"action": {"type": "string", "enum": ["a", "b"]}`
+	const two = `"a": {"x-pogo-exec": {"argv": ["true"], "map": {"f": "append"}}}, "b": {"x-pogo-exec": {"argv": ["false"]}, "x-pogo-renderer": "code"}`
+	good := tool(action+`, "f": {"type": "string"}`, `"action"`, two, "")
+	got, catalog, diags := LoadSynthTools([]SynthSource{writeManifest(t, "s", good)})
+	if len(diags) != 0 || len(got) != 1 || catalog[0].Renderer != "text" {
+		t.Fatalf("a good action tool: %+v %+v", diags, catalog)
+	}
+
+	for _, tc := range []struct{ name, body, want string }{
+		{"exec beside actions", tool(action+`, "f": {"type": "string"}`, `"action"`, two, `, "x-pogo-exec": {"argv": ["true"]}`), "replaces x-pogo-exec"},
+		{"no action property", tool(`"f": {"type": "string"}`, ``, two, ""), `string property "action"`},
+		{"an enum that misses one", tool(`"action": {"type": "string", "enum": ["a"]}, "f": {"type": "string"}`, `"action"`, two, ""), "exactly once"},
+		{"action not required", tool(action+`, "f": {"type": "string"}`, ``, two, ""), "must be required"},
+		{"a property no action maps", tool(action+`, "f": {"type": "string"}, "g": {"type": "string"}`, `"action"`, two, ""), `"g" is mapped by no action`},
+		{"a mapped property the schema lacks", tool(action+`, "f": {"type": "string"}`, `"action"`,
+			`"a": {"x-pogo-exec": {"argv": ["true"], "map": {"f": "append", "h": "append"}}}, "b": {"x-pogo-exec": {"argv": ["false"]}}`, ""), `maps "h"`},
+		{"a requirement the action does not map", tool(action+`, "f": {"type": "string"}`, `"action"`,
+			`"a": {"x-pogo-exec": {"argv": ["true"], "map": {"f": "append"}}}, "b": {"x-pogo-exec": {"argv": ["false"]}, "required": ["f"]}`, ""), `requires "f"`},
+		{"an action without a command", tool(action+`, "f": {"type": "string"}`, `"action"`,
+			`"a": {"x-pogo-exec": {"argv": ["true"], "map": {"f": "append"}}}, "b": {}`, ""), "has no x-pogo-exec"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, diags := LoadSynthTools([]SynthSource{writeManifest(t, "s", tc.body)})
+			if len(diags) == 0 || !strings.Contains(diags[0].Message, tc.want) {
+				t.Fatalf("want a diagnostic mentioning %q, got %+v", tc.want, diags)
+			}
+		})
+	}
+}
+
+// x-pogo-declared false keeps a tool callable and out of every declaration.
+func TestUndeclaredManifestToolsStayCallable(t *testing.T) {
+	body := `{"tools": [
+		{"name": "x.new", "description": "d", "inputSchema": {"type": "object"}, "x-pogo-exec": {"argv": ["true"]}},
+		{"name": "x.old", "description": "d", "inputSchema": {"type": "object"}, "x-pogo-exec": {"argv": ["true"]}, "x-pogo-declared": false}]}`
+	got, _, diags := LoadSynthTools([]SynthSource{writeManifest(t, "s", body)})
+	if len(diags) != 0 || len(got) != 2 {
+		t.Fatalf("%+v, %d tools", diags, len(got))
+	}
+	registry := NewRegistry(got...)
+	if _, ok := registry.Get("x_old"); !ok {
+		t.Fatal("the undeclared tool is not registered")
+	}
+	declared := registry.Declarable()
+	if len(declared) != 1 || declared[0].Name() != "x_new" {
+		t.Errorf("declared: %v", declared)
+	}
+}

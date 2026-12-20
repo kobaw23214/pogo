@@ -1,0 +1,357 @@
+/* Rules every settings page stands on: the dialog box, the split with its
+   nav and pane, and the form parts (sections, fields, small buttons, hints).
+   Unscoped and nested under .settings-dialog, the class both the fullscreen
+   dialog and the embedded Studio page carry (SettingsContainer.vue).
+
+   SettingsDialog.vue imports this file before any page component, so these
+   rules come first in the stylesheet and a page's own rules, of the same
+   weight, can still override them. */
+.settings-dialog {
+  /* A fullscreen dialog is a page: the body must stretch so the footer sits
+     on the floor instead of floating after whatever the current page
+     rendered. The flex lives on .settings-dialog itself because that IS the
+     .el-dialog element — el-dialog spreads its attrs, class included, onto
+     the dialog box, so a ".settings-dialog .el-dialog" descendant rule
+     matches nothing. Default el-dialog is a block, which is what left the
+     gap. */
+  display: flex;
+  flex-direction: column;
+
+  .el-dialog__body {
+    flex: 1;
+    min-height: 0;
+    overflow: hidden; /* the pane scrolls, not the body */
+  }
+
+  .note {
+    font-size: 0.75rem;
+    color: var(--el-text-color-secondary);
+
+    &.bad {
+      color: var(--pg-danger-text);
+    }
+  }
+
+  /* The split: GitHub-settings shape — a grouped index on the left, one page
+     at a time on the right. The nav is an index, not a tree: every entry is a
+     peer, groups are labels rather than collapsibles, because nothing here is
+     deep enough to bury. */
+  .settings-split {
+    display: flex;
+    gap: 16px;
+    min-height: 0;
+    height: 100%;
+  }
+
+  .settings-nav {
+    flex: 0 0 200px;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    overflow-y: auto;
+    padding-right: 4px;
+
+    .nav-group {
+      padding: 10px 8px 4px;
+      font-size: var(--pg-font-note);
+      font-weight: 600;
+      color: var(--el-text-color-secondary);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+
+      &:first-child {
+        padding-top: 2px;
+      }
+    }
+
+    .nav-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      /* Indented under the group label: the label is level one, these are its
+         children, and the indent is what says so. */
+      margin-left: 12px;
+      border: 0;
+      background: transparent;
+      padding: 6px 8px;
+      border-radius: var(--pg-radius-control);
+      font: inherit;
+      font-size: 0.8125rem;
+      text-align: left;
+      color: var(--el-text-color-regular);
+      cursor: pointer;
+      transition: background var(--pg-transition);
+
+      &:hover {
+        background: var(--el-fill-color-light);
+        color: var(--el-text-color-primary);
+      }
+
+      &.on {
+        background: var(--el-fill-color-dark);
+        color: var(--el-text-color-primary);
+        font-weight: 600;
+      }
+    }
+
+    .dirty-dot {
+      flex: 0 0 auto;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--el-color-danger);
+
+      /* Something waits to be confirmed there (ui-details 62): the accent. */
+      &.is-waiting {
+        background: var(--el-color-primary);
+      }
+    }
+  }
+
+  /* The pane takes what the dialog's body leaves; it is the old .form-body
+     (scroll + column gap) grown to fill the split. */
+  .settings-pane {
+    flex: 1;
+    min-width: 0;
+    max-height: none;
+    height: 100%;
+  }
+
+  .pane-head {
+    margin-bottom: 2px;
+
+    h2 {
+      margin: 0;
+      font-size: 0.9375rem;
+      font-weight: 600;
+      color: var(--el-text-color-primary);
+    }
+
+    p {
+      margin: 2px 0 8px;
+      font-size: 0.75rem;
+      color: var(--el-text-color-secondary);
+    }
+  }
+
+  .monitor-page {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-height: 0;
+    height: 100%;
+    flex: 1;
+    > :last-child { flex: 1; min-height: 0; height: auto; }
+  }
+
+  /* Narrow screens: the nav becomes a horizontally scrolling strip of chips
+     above the pane — the same index, laid out for a thumb. */
+  @media (max-width: 720px) {
+    .settings-split {
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .settings-nav {
+      flex: 0 0 auto;
+      flex-direction: row;
+      align-items: center;
+      gap: 4px;
+      overflow-x: auto;
+      overflow-y: hidden;
+      padding: 0 0 4px;
+
+      .nav-group {
+        padding: 0 6px 0 8px;
+        white-space: nowrap;
+      }
+
+      .nav-item {
+        flex: 0 0 auto;
+        white-space: nowrap;
+      }
+    }
+
+    /* The pane takes what the strip leaves, down to the foot of the page,
+       and scrolls there. It used to stop at 62vh — a cap from when the
+       dialog had no height of its own — which on a phone left the last
+       third of the screen empty under a page that was still scrolling. */
+    .settings-pane {
+      flex: 1 1 auto;
+      min-height: 0;
+      height: auto;
+      max-height: none;
+    }
+  }
+
+  .form-body {
+    // No max-height here: the split pane's own height: 100% governs (narrow
+    // screens: what the nav strip leaves, see above). A vh cap at this spot wins on
+    // source order over .settings-pane's max-height: none and would pin the
+    // pane short of the footer on tall windows.
+    overflow-y: auto;
+    // Folding a provider changes the scroll range. Reaching the new edge
+    // must not hand a trackpad gesture to the document behind the Studio.
+    overscroll-behavior-y: contain;
+    scrollbar-gutter: stable;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .sect {
+    border: 1px solid var(--el-border-color-lighter);
+    border-radius: var(--pg-radius-control);
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  /* Stacked section cards on one page (e.g. the storage sheet's spill and
+     turn-limit cards) need air between them; nested stacks already get their
+     gap from the parent .sect's flex gap. */
+  .pane-page > .sect + .sect {
+    margin-top: 10px;
+  }
+
+  .sect-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: var(--pg-font-aux);
+    font-weight: 600;
+    color: var(--el-text-color-primary);
+  }
+
+  /* A tools-only head row (no title) pins its buttons to the right. */
+  .sect-head.end {
+    justify-content: flex-end;
+  }
+
+  .prow-line {
+    display: flex;
+    align-items: flex-end;
+    gap: 8px;
+  }
+
+  /* A field of the pages not yet redone, at the form's size (ui-details 27):
+     the label 13/20 in ink, the control 36 high with corners of 8. */
+  .fld {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+
+    &.grow {
+      flex: 1 1 0;
+    }
+
+    &.num > input {
+      width: 120px;
+    }
+
+    &.wide {
+      width: 360px;
+      max-width: 100%;
+    }
+
+    > span {
+      color: var(--el-text-color-primary);
+      font-size: var(--pg-font-aux);
+      font-weight: 500;
+      line-height: var(--pg-line-aux);
+    }
+
+    /* A control and what it switches on, side by side. */
+    .fld__row {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+
+      > input {
+        width: 120px;
+      }
+    }
+
+    > input,
+    > select,
+    .fld__row > input {
+      box-sizing: border-box;
+      height: 36px;
+      border: 1px solid var(--el-border-color);
+      border-radius: var(--pg-radius-control);
+      background: var(--el-fill-color-blank);
+      color: var(--el-text-color-primary);
+      font: inherit;
+      font-size: var(--pg-font-ui);
+      padding: 0 10px;
+      outline: none;
+      min-width: 0;
+
+      /* The field's own border and a 3px glow (ui-details 27), like every
+         other field in the app. */
+      &:focus {
+        border-color: var(--el-border-color-hover);
+        box-shadow: var(--pg-ring);
+      }
+    }
+  }
+
+  .hint {
+    font-size: var(--pg-font-note);
+    color: var(--el-text-color-secondary);
+    margin: 0;
+    line-height: 1.5;
+  }
+
+  .hint-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+
+    .hint {
+      flex: 1 1 0;
+    }
+  }
+
+  .hint-actions {
+    display: flex;
+    gap: 6px;
+    flex: 0 0 auto;
+  }
+
+  /* The status light of the MCP serving page's status line. */
+  .mcp-dot {
+    flex: 0 0 auto;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--el-text-color-disabled);
+
+    &.on {
+      background: var(--el-color-success);
+    }
+
+    &.wait {
+      background: var(--el-color-warning);
+    }
+
+    &.bad {
+      background: var(--el-color-danger);
+    }
+  }
+
+  .warnings {
+    margin: 8px 0 0;
+    padding: 8px 10px 8px 26px;
+    border-radius: var(--pg-radius-control);
+    background: var(--el-color-warning-light-9, #fdf6ec);
+    font-size: var(--pg-font-note);
+    color: var(--el-text-color-regular);
+    max-height: 120px;
+    overflow-y: auto;
+  }
+}

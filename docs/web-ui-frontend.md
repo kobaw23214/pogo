@@ -64,7 +64,7 @@
 
 ## 6. 输入区
 
-- **可执行斜杠命令只剩 `/compact` 一个**（`AgentView.vue:655-658` 的 `COMMANDS`，带 `noAbbrev`：`/c` 不会扩成 `/compact` 把会话换掉）。注释自述理由：其余命令做过的事这里都有专属控件（策略、模型、上下文仪表），它们只是 TUI 习惯；TUI 自己的命令表不动。`/skill:` 不是命令，是服务器展开的 prompt（见 §9）。
+- **可执行斜杠命令有 `/compact` 和 `/btw` 两个**（`agent/page/usePageState.ts` 的 `COMMANDS`）。`/compact` 带 `noAbbrev`：`/c` 不会扩成 `/compact` 把会话换掉。`/btw` 带 `noChip`：在输入框里保持打出来的字，后面的话是旁问的问题（`agent/page/useSideQuestion.ts`）。注释自述理由：其余命令做过的事这里都有专属控件（策略、模型、上下文仪表），它们只是 TUI 习惯；TUI 自己的命令表不动。`/skill:` 不是命令，是服务器展开的 prompt（见 §9）。
 - **输入栏三个入口**（模型、上下文、审批是发送前一刻做的决定，所以控件在发送按钮旁边）：
   - `PolicyPicker`：strict / standard / auto 三模式；auto（完全访问）常驻橙色——警示跟语义走，不跟选中态走；轮次受限的 auto 运行时按钮上显示剩余轮次（`·N`）。
   - `ModelPicker`：按钮 + popover 列表；未配置 key 的模型列出但不可选——隐藏会让人以为模型没了。

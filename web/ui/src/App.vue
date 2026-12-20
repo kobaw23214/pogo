@@ -1,22 +1,22 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, h, onBeforeUnmount, onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
-import { ElConfigProvider } from "element-plus";
-import zhCn from "element-plus/es/locale/lang/zh-cn";
-import en from "element-plus/es/locale/lang/en";
-import zhTw from "element-plus/es/locale/lang/zh-tw";
-import ja from "element-plus/es/locale/lang/ja";
-import ko from "element-plus/es/locale/lang/ko";
-import de from "element-plus/es/locale/lang/de";
-import fr from "element-plus/es/locale/lang/fr";
-import es from "element-plus/es/locale/lang/es";
+import { ElConfigProvider, ElMessage } from "element-plus";
+import { LOCALE_LABELS, onLocaleLoadFailure } from "@/i18n";
+import { elementLocale } from "@/i18n/elementLocale";
 import { parseStudioRoute, workbenchRedirect } from "@/agent/studioRoutes";
 import { confirmStudioNavigation } from "@/agent/studioNavigation";
 import { clearUIIcons, refreshUIIcons } from "@/agent/uiIcons";
+import { useSignedIn } from "@/agent/useSignedIn";
 import StudioEntryPage from "@/components/studio/StudioEntryPage.vue";
 const AgentView = defineAsyncComponent({
   loader: () => import("@/views/AgentView.vue"),
   loadingComponent: () => h(StudioEntryPage, { kind: "chat" }),
+  delay: 0,
+});
+const WorkflowView = defineAsyncComponent({
+  loader: () => import("@/views/WorkflowView.vue"),
+  loadingComponent: () => h("div", { class: "workflow-entry-loading", "aria-busy": "true", role: "status" }, t("common.loading")),
   delay: 0,
 });
 const ShareView = defineAsyncComponent({
@@ -24,6 +24,8 @@ const ShareView = defineAsyncComponent({
   loadingComponent: () => h(StudioEntryPage, { kind: "share" }),
   delay: 0,
 });
+// Counts requests waiting across assistants in the tab title.
+const AssistantAttention = defineAsyncComponent(() => import("@/components/assistant/AssistantAttention.vue"));
 const StudioShell = defineAsyncComponent({
   loader: () => import("@/views/StudioShell.vue"),
   loadingComponent: () => h(StudioEntryPage, {
@@ -66,19 +68,24 @@ onBeforeUnmount(() => {
 const studioRoute = computed(() => parseStudioRoute(pathname.value, search.value));
 const studioChat = computed(() => studioRoute.value?.kind === "chat" ? studioRoute.value : null);
 const studioSection = computed(() => studioRoute.value?.kind === "manage" ? studioRoute.value.section : "agents");
+const settingsTab = computed(() => new URLSearchParams(search.value).get("tab") ?? undefined);
 const memoryAgentId = computed(() => studioSection.value === "memory" ? new URLSearchParams(search.value).get("agent") || undefined : undefined);
 // Published and managed views never inherit each other's mounted UI state.
+// Management pages only: published and embedded chats are other people's
+// surfaces, and assistant mode lives in the managed chat.
+const attentionSurface = computed(() => studioRoute.value?.kind === "manage" || studioChat.value?.managedChat === true);
 const studioViewKey = computed(() => studioChat.value
   ? `${studioChat.value.agentId}:${studioChat.value.managedChat}:${studioChat.value.embedded}`
   : "management");
 
 // Element Plus's own built-in copy (dialog buttons, popconfirm, ...) follows
 // the app locale; our own strings go through vue-i18n message files.
-const { locale } = useI18n();
-const elLocales = { "zh-CN": zhCn, "zh-TW": zhTw, en, ja, ko, de, fr, es } as const;
-const elLocale = computed(
-  () => elLocales[locale.value as keyof typeof elLocales] ?? en,
-);
+const { locale, t } = useI18n();
+// A language is fetched when it is chosen. When that fails the page stays as
+// it was, so the message is in the language the reader still sees.
+onLocaleLoadFailure(failed => { ElMessage.error(t("language.loadFailed", { language: LOCALE_LABELS[failed] })); });
+// Those strings arrive with the language pack (see i18n/elementLocale.ts).
+const elLocale = computed(() => elementLocale(locale.value));
 
 // /share/{id} is the public page: the server serves it without a token (it is
 // not under /api), and routing it to its own view keeps every gate — token,
@@ -87,7 +94,12 @@ const elLocale = computed(
 const isSharePage = computed(() => pathname.value.startsWith("/share/"));
 // Anonymous shares lazily resolve only the immutable icon IDs they render.
 // Authenticated surfaces refresh the library without keeping it in storage.
-const refreshIcons = () => { if (!isSharePage.value) void refreshUIIcons(); };
+// What only a signed-in page may ask for — the icon library here, what waits
+// on the user below — starts once the server has taken this page's sign-in
+// (agent/useSignedIn.ts). A visitor on the landing page asks for neither:
+// both would only be refused.
+const signedIn = useSignedIn(() => refreshIcons());
+const refreshIcons = () => { if (!isSharePage.value && signedIn.value) void refreshUIIcons(); };
 const authChanged = (event: Event) => { clearUIIcons(); if ((event as CustomEvent<{authenticated?:boolean}>).detail?.authenticated !== false) refreshIcons(); };
 onMounted(() => { refreshIcons(); window.addEventListener('focus', refreshIcons); window.addEventListener('pogo:auth-changed', authChanged); window.addEventListener('pagehide', clearUIIcons); });
 onBeforeUnmount(() => { window.removeEventListener('focus', refreshIcons); window.removeEventListener('pogo:auth-changed', authChanged); window.removeEventListener('pagehide', clearUIIcons); clearUIIcons(); });
@@ -96,13 +108,22 @@ onBeforeUnmount(() => { window.removeEventListener('focus', refreshIcons); windo
 
 <template>
   <el-config-provider :locale="elLocale">
+    <AssistantAttention v-if="attentionSurface && signedIn" />
+    <WorkflowView
+      v-if="studioRoute?.kind === 'workflows'"
+      :key="pathname + ':' + studioRoute.embedded"
+      :agent-id="studioRoute.agentId"
+      :workflow-id="studioRoute.workflowId"
+      :embedded="studioRoute.embedded"
+    />
     <StudioShell
-      v-if="studioRoute"
+      v-else-if="studioRoute"
       :key="studioViewKey"
       :agent-id="studioChat?.agentId"
       :managed-chat="studioChat?.managedChat ?? (studioRoute.kind === 'invalid' && studioRoute.management)"
       :embedded="studioChat?.embedded"
       :section="studioSection"
+      :settings-tab="settingsTab"
       :memory-agent-id="memoryAgentId"
       :invalid-route="studioRoute.kind === 'invalid'"
     />

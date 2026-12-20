@@ -14,12 +14,15 @@ import (
 
 	"github.com/yosukeno/pogo/agent"
 	af "github.com/yosukeno/pogo/agentworkflow"
-	"github.com/yosukeno/pogo/mcpobserve"
 	"github.com/yosukeno/pogo/session"
 	"github.com/yosukeno/pogo/taskqueue"
 )
 
 const awGraphConcurrency = 10
+
+// awGraphMaxStalls is how many dispatcher passes in a row may end in a refused
+// save, a tick apart, before the execution stops as interrupted.
+const awGraphMaxStalls = 10
 const awGraphContextMaxBytes = 64 << 10
 
 type awGraphNodeResult struct {
@@ -39,12 +42,14 @@ func awGraphIndex(run af.Run, id string) int {
 	}
 	return -1
 }
-func awGraphOutcome(run af.Run) taskqueue.Outcome {
+func awExecutionOutcome(ctx context.Context, run af.Run) taskqueue.Outcome {
 	status := run.Status
 	reason := ""
 	if status == af.WaitingConfirmation {
 		status = taskqueue.Completed
 		reason = "waiting_confirmation"
+	} else if status == af.Failed && errors.Is(context.Cause(ctx), errAWExecutionTimeout) {
+		reason = "timeout"
 	}
 	return taskqueue.Outcome{Status: status, SessionID: run.ExecutionSessionID, Summary: run.Summary, Error: run.Error, EndReason: reason}
 }
@@ -55,11 +60,14 @@ func awGraphOutcome(run af.Run) taskqueue.Outcome {
 func (r *taskRunRuntime) executeAgentWorkflowGraph(parent context.Context, db *taskqueue.Store, execution taskqueue.Run, run af.Run, snap awExecutionSnapshot) taskqueue.Outcome {
 	parent = awExecutionSlotsContext(parent)
 	if awGraphTerminal(run.Status) {
-		return awGraphOutcome(run)
+		return awExecutionOutcome(parent, run)
 	} // a durable confirmation wake may already be consumed
-	ctx, cancel := context.WithTimeout(parent, 15*time.Minute)
+	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	check := func() error {
+		if e := r.m.eventRunAllowed(db, snap.Owner, run.ID, true); e != nil {
+			return e
+		}
 		r.m.mu.Lock()
 		valid := r.m.scheduleOwnerValid
 		r.m.mu.Unlock()
@@ -70,8 +78,8 @@ func (r *taskRunRuntime) executeAgentWorkflowGraph(parent context.Context, db *t
 		if !ok || current.Status != "ready" || !r.m.studioNativeSelected(current, "agent_workflow_run") {
 			return errors.New("所属 Agent 或执行授权已撤销")
 		}
-		if r.m.agentWorkflowFingerprint(current, snap.Owner) != run.AgentFingerprint {
-			return errors.New("Agent 模型、指令或能力配置已变化，请重新校验并发起新运行")
+		if err := r.m.checkAgentWorkflowFingerprint(current, snap.Owner, &run); err != nil {
+			return err
 		}
 		return r.m.checkAgentWorkflowResources(ctx, snap.Owner, current, run)
 	}
@@ -86,6 +94,9 @@ func (r *taskRunRuntime) executeAgentWorkflowGraph(parent context.Context, db *t
 		next, e := db.AWGraphSaveStep(run.OwnerID, run.AgentID, run.WorkflowID, run.ID, execution.ID, execution.Revision, before, after)
 		if e == nil {
 			run = next
+			if before.Status != after.Status && after.Status == af.WaitingConfirmation {
+				r.m.assistantWorkChanged(snap.Owner, run.AgentID, run.SourceSessionID)
+			}
 		}
 		return e
 	}
@@ -106,13 +117,20 @@ func (r *taskRunRuntime) executeAgentWorkflowGraph(parent context.Context, db *t
 	persistFailed := false
 	fail := func(status, text string) {
 		if failure == "" {
+			if ctx.Err() != nil {
+				status, text = awExecutionStopped(ctx, r)
+			}
 			failure, message = status, text
 			cancel()
 		}
 	}
-	failNode := func(before af.StepRun, text string) {
+	failNode := func(before af.StepRun, cause error) {
+		text := cause.Error()
 		after := before
 		after.Status, after.Summary = af.Failed, text
+		// A node that cannot go on in the conversation it stopped in says so,
+		// and its run is offered only a run from the first node.
+		after.SessionGone = errors.Is(cause, errAWResumeSessionGone)
 		after.StartedAt = time.Now().UnixMilli()
 		after.FinishedAt = after.StartedAt
 		if err := save(before, after); err != nil {
@@ -128,7 +146,13 @@ func (r *taskRunRuntime) executeAgentWorkflowGraph(parent context.Context, db *t
 	}
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
+	// stalls counts the passes in a row that ended in a save the record
+	// refused: each waits for the next tick instead of planning again at once,
+	// and enough of them end the execution rather than let it spin (as a
+	// dispatcher that kept opening conversations it could not save did).
+	stalls := 0
 	for {
+		conflicted := false
 		if err := read(); err != nil {
 			fail(af.Interrupted, "并行流程记录不可读")
 			persistFailed = true
@@ -139,13 +163,13 @@ func (r *taskRunRuntime) executeAgentWorkflowGraph(parent context.Context, db *t
 				v := <-results
 				delete(active, v.before.StepID)
 			}
-			return awGraphOutcome(run)
+			return awExecutionOutcome(ctx, run)
 		}
 		if failure == "" {
-			if r.ctx.Err() != nil {
-				fail(af.Interrupted, "服务停止，执行结果待核查；未自动重跑")
-			} else if ctx.Err() != nil || run.CancelRequested {
-				fail(af.Cancelled, "本次执行已停止，已产生的影响不会自动撤销")
+			if ctx.Err() != nil {
+				fail(awExecutionStopped(ctx, r))
+			} else if run.CancelRequested {
+				fail(af.Cancelled, "本次执行已取消")
 			} else if err := check(); err != nil {
 				fail(af.Interrupted, err.Error())
 			}
@@ -183,6 +207,8 @@ func (r *taskRunRuntime) executeAgentWorkflowGraph(parent context.Context, db *t
 						if !errors.Is(err, taskqueue.ErrConflict) {
 							fail(af.Interrupted, "跳过分支保存失败")
 							persistFailed = true
+						} else {
+							conflicted = true
 						}
 						break
 					}
@@ -204,20 +230,24 @@ func (r *taskRunRuntime) executeAgentWorkflowGraph(parent context.Context, db *t
 							if len(active) >= awGraphConcurrency {
 								continue
 							}
-							sess, e := r.awGraphPrepareSession(run, snap, id)
+							sess, kept, e := r.awGraphNodeSession(run, snap, id, before.ResumeSessionID)
 							if e != nil {
-								failNode(before, e.Error())
+								failNode(before, e)
 								break
 							}
 							after := before
 							after.Status = af.Running
 							after.StartedAt = time.Now().UnixMilli()
-							after.SessionID = sess.ID
+							after.SessionID, after.ResumeSessionID = sess.ID, ""
 							if e = save(before, after); e != nil {
-								sess.closeUnpublished()
+								if !kept {
+									sess.closeUnpublished()
+								}
 								if !errors.Is(e, taskqueue.ErrConflict) {
 									fail(af.Interrupted, "节点执行绑定保存失败")
 									persistFailed = true
+								} else {
+									conflicted = true
 								}
 								break
 							}
@@ -235,7 +265,7 @@ func (r *taskRunRuntime) executeAgentWorkflowGraph(parent context.Context, db *t
 							if step.Kind == "code" {
 								after.CodeInputs, err = af.ResolveCodeInputs(run, id)
 								if err != nil {
-									failNode(before, err.Error())
+									failNode(before, err)
 									break
 								}
 							}
@@ -282,7 +312,7 @@ func (r *taskRunRuntime) executeAgentWorkflowGraph(parent context.Context, db *t
 						case "condition":
 							result, e := af.EvaluateCondition(step, run.Inputs, run.Steps)
 							if e != nil {
-								failNode(before, e.Error())
+								failNode(before, e)
 								break
 							}
 							after.Branch = "false"
@@ -296,12 +326,12 @@ func (r *taskRunRuntime) executeAgentWorkflowGraph(parent context.Context, db *t
 							after.Summary = awGraphPreviousContext(run, id)
 							after.Output, err = awJoinOutput(run, id)
 							if err != nil {
-								failNode(before, err.Error())
+								failNode(before, err)
 							}
 						case "confirm":
 							text, e := af.Render(step.Prompt, run.Inputs, run.Steps)
 							if e != nil {
-								failNode(before, e.Error())
+								failNode(before, e)
 								break
 							}
 							after.Status = af.WaitingConfirmation
@@ -317,6 +347,8 @@ func (r *taskRunRuntime) executeAgentWorkflowGraph(parent context.Context, db *t
 							if !errors.Is(err, taskqueue.ErrConflict) {
 								fail(af.Interrupted, "节点状态保存失败")
 								persistFailed = true
+							} else {
+								conflicted = true
 							}
 							break
 						}
@@ -324,9 +356,10 @@ func (r *taskRunRuntime) executeAgentWorkflowGraph(parent context.Context, db *t
 					}
 				}
 				if progressed && failure == "" {
+					stalls = 0
 					continue
 				}
-				if failure == "" && len(active) == 0 {
+				if failure == "" && len(active) == 0 && !conflicted {
 					target := af.WaitingConfirmation
 					if plan.Done {
 						target = af.Completed
@@ -336,10 +369,15 @@ func (r *taskRunRuntime) executeAgentWorkflowGraph(parent context.Context, db *t
 						fail(af.Interrupted, "图运行结果保存失败")
 						persistFailed = true
 					} else if ok {
-						return awGraphOutcome(run)
+						return awExecutionOutcome(ctx, run)
 					} else {
-						continue
+						conflicted = true
 					}
+				}
+				if !conflicted {
+					stalls = 0
+				} else if stalls++; stalls >= awGraphMaxStalls && failure == "" {
+					fail(af.Interrupted, "流程记录反复冲突，未继续执行；请核查后再运行")
 				}
 			}
 		}
@@ -352,7 +390,7 @@ func (r *taskRunRuntime) executeAgentWorkflowGraph(parent context.Context, db *t
 				return taskqueue.Outcome{Status: taskqueue.Interrupted, SessionID: run.ExecutionSessionID, Error: "图运行终态保存失败；请核查，未自动重跑"}
 			}
 			if ok {
-				return awGraphOutcome(run)
+				return awExecutionOutcome(ctx, run)
 			}
 			continue
 		}
@@ -502,6 +540,29 @@ func awGraphTrimEncodedText(value string, budget int, marker string) string {
 	return string(runes[:low]) + marker
 }
 
+// awGraphNodeSession is the conversation an Agent node executes in. A node a
+// person resumed after its run stopped (taskqueue.Store.AWResume) names, in
+// ResumeSessionID, the conversation it stopped in, and goes on there, where
+// what it had done is; kept reports that case. When that conversation can no
+// longer be used the node fails, asking for a run from the first node: going
+// on somewhere else is not going on, and the record would refuse it anyway.
+// Every other node gets a new conversation.
+func (r *taskRunRuntime) awGraphNodeSession(run af.Run, snap awExecutionSnapshot, id, previous string) (sess *Session, kept bool, err error) {
+	if previous != "" {
+		s, e := r.m.Get(previous)
+		if e != nil || !r.m.agentWorkflowSessionOwned(previous, r.m.agentWorkflowMarker(previous)) {
+			return nil, false, errAWResumeSessionGone
+		}
+		s.SetPolicy(awWorkflowToolApprovalMode(run.Definition), 0)
+		return s, true, nil
+	}
+	sess, err = r.awGraphPrepareSession(run, snap, id)
+	return sess, false, err
+}
+
+// errAWResumeSessionGone ends a resumed node whose conversation is gone.
+var errAWResumeSessionGone = errors.New("节点停下时的会话已不可用，不能从停下的节点继续；请从头重新运行")
+
 func (r *taskRunRuntime) awGraphPrepareSession(run af.Run, snap awExecutionSnapshot, id string) (*Session, error) {
 	dir := filepath.Join(run.Workspace, "nodes", id)
 	relative, err := r.m.awRelative(snap.Owner, dir)
@@ -567,6 +628,9 @@ func (r *taskRunRuntime) awGraphExecuteNode(ctx context.Context, db *taskqueue.S
 	before := run.Steps[i]
 	result := awGraphNodeResult{before: before, after: before}
 	fail := func(status, message string) awGraphNodeResult {
+		if ctx.Err() != nil {
+			status, message = awExecutionStopped(ctx, r)
+		}
 		result.failure, result.message = status, message
 		result.after.Status = status
 		result.after.Summary = message
@@ -576,7 +640,7 @@ func (r *taskRunRuntime) awGraphExecuteNode(ctx context.Context, db *taskqueue.S
 	step := run.Definition.Steps[i]
 	release, slotErr := awAcquireExecutionSlot(ctx)
 	if slotErr != nil {
-		return fail(af.Cancelled, "等待节点执行名额时已停止")
+		return fail(awExecutionStopped(ctx, r))
 	}
 	defer release()
 	text, err := af.Render(step.Task, run.Inputs, run.Steps)
@@ -600,7 +664,7 @@ func (r *taskRunRuntime) awGraphExecuteNode(ctx context.Context, db *taskqueue.S
 		prompt += "请将本步骤实际产物写入工作目录内的 " + step.OutputFile + "，完成后简要说明结果和来源。不能只声称已写入。\n"
 	}
 	if ctx.Err() != nil {
-		return fail(af.Cancelled, "本节点启动前已停止")
+		return fail(awExecutionStopped(ctx, r))
 	}
 	resourcePrompt, resourceErr := r.m.agentWorkflowResourcePrompt(snap.Owner, run, id, sess.cwd, false)
 	if resourceErr != nil {
@@ -609,8 +673,7 @@ func (r *taskRunRuntime) awGraphExecuteNode(ctx context.Context, db *taskqueue.S
 	prompt += resourcePrompt
 	receipt := &scheduleRunReceipt{}
 	var active *activeRun
-	sess.agent.SetTurnLimitOverride(32)
-	_, err = sess.startOrderedInput(prompt, nil, nil, "", "", mcpobserve.Metadata{TaskID: run.ID}, "", func(ar *activeRun) { active = ar; ar.observe = receipt.observe })
+	_, err = r.startWorkflowAgentStep(ctx, run, snap, sess, prompt, func(ar *activeRun) { active = ar; ar.observe = receipt.observe })
 	if err != nil {
 		return fail(af.Failed, err.Error())
 	}
@@ -633,13 +696,15 @@ func (r *taskRunRuntime) awGraphExecuteNode(ctx context.Context, db *taskqueue.S
 	case <-ctx.Done():
 		active.cancel()
 		<-active.done
-		if r.ctx.Err() != nil {
-			return fail(af.Interrupted, "服务停止，节点工具结果待核查；未自动重跑")
-		}
-		return fail(af.Cancelled, "本次节点执行已停止")
+	}
+	if ctx.Err() != nil {
+		return fail(awExecutionStopped(ctx, r))
 	}
 	if !receipt.ended || active.persistErr != nil {
 		return fail(af.Interrupted, "节点缺少持久完成记录，结果待核查")
+	}
+	if stop := active.workflowRecoveryStop; stop != nil {
+		return fail(stop.status, stop.err.Error())
 	}
 	if receipt.endReason != string(agent.EndCompleted) || receipt.err != "" {
 		message := receipt.err

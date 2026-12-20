@@ -11,23 +11,14 @@ import (
 
 	"github.com/yosukeno/pogo/sentinel"
 	"github.com/yosukeno/pogo/sentinelexec"
-	"github.com/yosukeno/pogo/tools"
 )
 
-func sentinelDryRunDiagnosticBackend(t *testing.T, mode string) (*backgroundTaskBackend, json.RawMessage) {
+func sentinelDryRunDiagnosticBackend(t *testing.T, mode string) (*sentinelToolBackend, json.RawMessage) {
 	t.Helper()
 	h, _ := newSentinelHarness(t, nil)
 	s := sentinelTestSession(t, h)
 	script := sentinelTestBundle(t, s)
-	return h.mgr.backgroundTaskBackend(s).(*backgroundTaskBackend), json.RawMessage(studioBody(map[string]any{"action": "check", "source": "sentinel", "script_path": script, "mode": mode, "timeout_seconds": 1}))
-}
-
-func sentinelDryRun(b *backgroundTaskBackend, ctx context.Context, raw json.RawMessage) (any, error) {
-	receipt, err := b.Task(ctx, raw)
-	if err != nil {
-		return nil, err
-	}
-	return receipt.Result, nil
+	return h.mgr.sentinelBackend(s).(*sentinelToolBackend), json.RawMessage(studioBody(map[string]any{"script_path": script, "mode": mode, "timeout_seconds": 1}))
 }
 
 func TestSentinelDryRunQuietStreamDeadlineIsUnverified(t *testing.T) {
@@ -36,15 +27,11 @@ func TestSentinelDryRunQuietStreamDeadlineIsUnverified(t *testing.T) {
 		<-ctx.Done()
 		return ctx.Err()
 	}
-	receipt, err := b.Task(context.Background(), raw)
-	if err != nil || receipt.Status != "unverified" || receipt.Verification != "unverified" || receipt.Registered || receipt.Enabled {
-		t.Fatalf("quiet deadline was not classified as unverified: receipt=%+v err=%v", receipt, err)
+	result, err := b.Test(context.Background(), raw)
+	if result != nil || !errors.Is(err, errSentinelTestNoFrame) {
+		t.Fatalf("quiet deadline did not return the unverified outcome: %v, %v", result, err)
 	}
-	result, ok := receipt.Result.(map[string]any)
-	if !ok || result["protocol_frame_verified"] != false || result["script_execution_attempted"] != true {
-		t.Fatalf("quiet deadline produced an invalid receipt: %+v", receipt.Result)
-	}
-	reason, _ := result["reason"].(string)
+	reason := err.Error()
 	for _, text := range []string{"quiet source does not mean", "events:[] checkpoint", "accepted ACK", "explicitly authorized test event", "Do not claim this test passed"} {
 		if !strings.Contains(reason, text) {
 			t.Errorf("missing diagnostic %q: %v", text, reason)
@@ -73,7 +60,7 @@ func TestSentinelDryRunPreservesParentCancellationAndDeadline(t *testing.T) {
 				original = fmt.Errorf("source interrupted: %w", ctx.Err())
 				return original
 			}
-			result, err := sentinelDryRun(b, parent, raw)
+			result, err := b.Test(parent, raw)
 			if result != nil || err != original || errors.Is(err, errSentinelTestNoFrame) {
 				t.Fatalf("parent error changed: result=%v err=%v original=%v", result, err, original)
 			}
@@ -93,7 +80,7 @@ func TestSentinelDryRunPreservesPollFailures(t *testing.T) {
 				}
 				return original
 			}
-			result, err := sentinelDryRun(b, context.Background(), raw)
+			result, err := b.Test(context.Background(), raw)
 			if result != nil || err != original || errors.Is(err, errSentinelTestNoFrame) {
 				t.Fatalf("poll failure changed: result=%v err=%v original=%v", result, err, original)
 			}
@@ -106,7 +93,7 @@ func TestSentinelDryRunFirstQuietFrameSucceeds(t *testing.T) {
 	b.m.sentinels.runner = func(_ context.Context, _ sentinelexec.Config, accept func(sentinel.Frame) error) error {
 		return accept(sentinel.Frame{V: 1, ID: "checkpoint-content-hash", Events: []sentinel.InputEvent{}, Cursor: json.RawMessage(`{"sequence":12}`)})
 	}
-	result, err := sentinelDryRun(b, context.Background(), raw)
+	result, err := b.Test(context.Background(), raw)
 	if err != nil || result == nil {
 		t.Fatalf("valid quiet frame failed: result=%v err=%v", result, err)
 	}
@@ -123,18 +110,8 @@ func TestSentinelDryRunFirstQuietFrameSucceeds(t *testing.T) {
 func TestSentinelDryRunNoFrameExitNeverSucceeds(t *testing.T) {
 	b, raw := sentinelDryRunDiagnosticBackend(t, "stream")
 	b.m.sentinels.runner = func(context.Context, sentinelexec.Config, func(sentinel.Frame) error) error { return nil }
-	result, err := sentinelDryRun(b, context.Background(), raw)
+	result, err := b.Test(context.Background(), raw)
 	if result != nil || err == nil || !strings.Contains(err.Error(), "without a valid protocol frame") {
 		t.Fatalf("empty stream exit accepted: result=%v err=%v", result, err)
-	}
-}
-
-func TestSentinelDryRunDescriptionsExplainQuietValidationAndFrameIdentity(t *testing.T) {
-	for _, tool := range []tools.Tool{&tools.Watch{}, &tools.WatchTest{}} {
-		for _, text := range []string{"valid frame", "events:[] checkpoint", "authorized test event", "complete immutable payload", "events, state or cursor", "event-to-quiet transition", "canonical JSON content hash of events, state and cursor (excluding the frame id)", "event key", "deduplication"} {
-			if !strings.Contains(tool.Description(), text) {
-				t.Errorf("%s description omits %q", tool.Name(), text)
-			}
-		}
 	}
 }

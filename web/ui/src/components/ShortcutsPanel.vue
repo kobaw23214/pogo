@@ -1,27 +1,48 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { ElMessage } from "element-plus";
-import { Plus, Search, EditPen, Delete, TopRight, DocumentCopy, Close, Folder, FolderAdd, ArrowRight } from "@element-plus/icons-vue";
+import { Icon } from "@iconify/vue/offline";
+import { ChevronDown, ChevronLeft, ChevronRight, Close, Copy, Delete, Edit, Folder, FolderAdd, FolderOpened, Grid, Lightning, More, Search, View, Warning } from "@/components/icons/lineIcons";
+import { PgButton, PgEmpty, PgIconButton, PgMenu, PgSegmented, toast, type PgMenuEntry } from "@/components/base";
 import { shortcutsApi, shortcutAssetsApi, shortcutEntries, resolveStarterShortcut, ShortcutsAPIError, type ShortcutFolder, type ShortcutSnapshot, type ShortcutsView } from "@/api/shortcuts";
 import { api } from "@/api/client";
 import { resolveInformationEntry } from "@/api/information";
 import { informationComposerParts } from "@/agent/informationComposer";
 import { useInformationFilePicker } from "@/agent/useInformationFilePicker";
-import type { MessageInputPart, SkillInfo, StarterCard } from "@/api/types";
+import type { MessageInputPart, SkillInfo } from "@/api/types";
+// Panel actions (starter_actions) are never shown here: a card that opens a
+// page is not material to reference (the cards part lists prompt snapshots only).
 import { observeStarterShortcutsChanged } from "@/agent/shortcutSources";
 import { registerStudioNavigationGuard } from "@/agent/studioNavigation";
 import { randomUUID } from "@/utils/uuid";
 import { cloneInputParts, inputPartsHaveFiles, inputPartsText } from "@/agent/shortcutStructure";
-import { shortcutFolderChildren, shortcutFolderNotEmpty, shortcutFolderPath, shortcutParent } from "@/agent/shortcutFolderTree";
+import { shortcutFolderNotEmpty, shortcutFolderPath, shortcutParent } from "@/agent/shortcutFolderTree";
+import { folderRowKey, itemRowKey, shortcutRowAfter, shortcutRowParentKey, shortcutSearchRows, shortcutTreeRows, type ShortcutRow } from "@/agent/shortcutRows";
+import { copyPlainText } from "@/agent/copyText";
+import { starterIconFor } from "@/components/starterIcons";
 import ShortcutEditorDialog from "./ShortcutEditorDialog.vue";
-import ShortcutReference from "./ShortcutReference.vue";
+import ShortcutContent from "./ShortcutContent.vue";
 import InformationPickerDialog from "./InformationPickerDialog.vue";
 import ConfirmDialog from "./ConfirmDialog.vue";
-import { shortcutSearchPreview, shortcutSearchSegments, shortcutTextMatches } from "./shortcutPresentation";
-const props = withDefaults(defineProps<{ agentId?: string; sessionId?: string | null; disabled?: boolean; active?: boolean; displayTitle?: string; privateOnly?: boolean; sourceOnly?: boolean; readOnly?: boolean; folderId?: string; hideClose?: boolean }>(), { agentId: "", sessionId: "", disabled: false, active: true, privateOnly: false, sourceOnly: false, readOnly: false, folderId: "", hideClose: false });
-const emit = defineEmits<{ insert: [shortcut: ShortcutSnapshot]; openStarter: [card: StarterCard]; manageStarters: []; close: []; openFolder: [id: string]; view: [view: ShortcutsView] }>();
+import LinkButton from "./LinkButton.vue";
+import { shortcutLanguage, shortcutLanguages } from "./shortcutPresentation";
+import { renderMath } from "./markdownMath";
+import { oneLineTex } from "@/agent/shortcutRows";
+
+/**
+ * One part of the shortcuts panel (ui-details 47): the Agent's own shortcuts
+ * as a tree whose folders open in place, or the home page's cards as a flat
+ * list. A click on a shortcut's row references it in the message box; the row
+ * gives way to 查看 and 更多 when it is pointed at or focused. 查看 replaces the
+ * list with the shortcut itself, the way a file's preview replaces the file
+ * list (25). The panel's own bar (the pills, search, new, close) belongs to
+ * ShortcutWorkspace; search opens here, under it.
+ */
+const props = withDefaults(defineProps<{ agentId?: string; sessionId?: string | null; disabled?: boolean; active?: boolean; privateOnly?: boolean; sourceOnly?: boolean; readOnly?: boolean }>(), { agentId: "", sessionId: "", disabled: false, active: true, privateOnly: false, sourceOnly: false, readOnly: false });
+const emit = defineEmits<{ insert: [shortcut: ShortcutSnapshot]; view: [view: ShortcutsView]; searchClosed: [] }>();
+const searchOpen = defineModel<boolean>("searchOpen", { default: false });
 const { t } = useI18n();
+const uid = useId();
 const scope = computed(() => props.agentId || "");
 const view = ref<ShortcutsView | null>(null), loading = ref(false), loadError = ref(""), query = ref(""), saving = ref(false);
 const editing = ref(false), editingExisting = ref(false), editingScope = ref(""), editingSession = ref(""), editingParent = ref("");
@@ -30,6 +51,10 @@ const editor = ref<InstanceType<typeof ShortcutEditorDialog> | null>(null), leav
 const skills = ref<SkillInfo[]>([]), deleteTarget = ref<ShortcutSnapshot | null>(null), deletingScope = ref(""), deleteError = ref("");
 const folderDraft = ref<{ id: string; name: string; parent_id: string } | null>(null), folderMode = ref<"create" | "rename">("create"), folderScope = ref(""), folderInitial = ref(""), folderError = ref("");
 const folderDelete = ref<ShortcutFolder | null>(null), folderDeleteScope = ref(""), folderDeleteError = ref("");
+const expanded = ref<Set<string>>(new Set()), focusKey = ref(""), detail = ref<ShortcutSnapshot | null>(null), detailLanguage = ref("text"), announcement = ref("");
+const tree = ref<HTMLElement | null>(null), searchInput = ref<HTMLInputElement | null>(null), detailBody = ref<HTMLElement | null>(null);
+const deleteCancel = ref<InstanceType<typeof PgButton> | null>(null), folderDeleteCancel = ref<InstanceType<typeof PgButton> | null>(null), folderNameInput = ref<{ focus(): void } | null>(null);
+const rowMenus = new Map<string, InstanceType<typeof PgMenu>>();
 const limit = 256;
 let sequence = 0, disposed = false, loadController: AbortController | undefined;
 const editable = computed(() => !props.readOnly && !props.sourceOnly);
@@ -37,13 +62,19 @@ const needsAgent = computed(() => props.privateOnly && !props.agentId);
 const folders = computed(() => view.value?.folders || []);
 const referenceEntries = computed(() => shortcutEntries(view.value));
 const allEntries = computed(() => props.sourceOnly ? (view.value?.starter_shortcuts || []).map(item => ({ ...item, source: "starter" as const })) : props.privateOnly ? view.value?.shortcuts || [] : referenceEntries.value);
-const scopedEntries = computed(() => props.privateOnly ? allEntries.value.filter(item => shortcutParent(item) === (props.folderId || "")) : allEntries.value);
-const visible = computed(() => scopedEntries.value.filter(item => shortcutTextMatches(`${item.title}\n${item.parts?.length ? inputPartsText(item.parts) : item.content}`, query.value)).map(item => ({ item, titleSegments: shortcutSearchSegments(item.title, query.value), previewSegments: shortcutSearchSegments(shortcutSearchPreview(query.value.trim() && item.parts?.length ? inputPartsText(item.parts) : item.content, query.value), query.value) })));
-const currentFolders = computed(() => props.privateOnly ? shortcutFolderChildren(folders.value, props.folderId || "") : []);
-const visibleFolders = computed(() => currentFolders.value.filter(folder => shortcutTextMatches(folder.name, query.value)).map(folder => ({ folder, segments: shortcutSearchSegments(folder.name, query.value) })));
-// A source directory contains referenceable snapshots only. Panel actions must
-// never execute merely because they were shown under "Quick Card".
-const actions = computed(() => props.sourceOnly || props.privateOnly || !editable.value ? [] : (view.value?.starter_actions || []).filter(card => shortcutTextMatches(`${card.title}\n${card.label || ""}`, query.value)).map(card => ({ card, titleSegments: shortcutSearchSegments(card.title, query.value), previewSegments: shortcutSearchSegments(card.label || t("shortcuts.starterPanelHint"), query.value) })));
+const treeFolders = computed(() => props.privateOnly ? folders.value : []);
+const searching = computed(() => !!query.value.trim());
+const rows = computed<ShortcutRow[]>(() => searching.value ? shortcutSearchRows(treeFolders.value, allEntries.value, query.value) : shortcutTreeRows(treeFolders.value, allEntries.value, expanded.value));
+const previewMath = computed(() => {
+  const rendered = new Map<string, string | null>();
+  for (const row of rows.value) if (row.kind === "item") for (const piece of row.preview) if (piece.math && !rendered.has(piece.text)) {
+    try { rendered.set(piece.text, renderMath(oneLineTex(piece.text), false)); }
+    catch { rendered.set(piece.text, null); }
+  }
+  return rendered;
+});
+const tabKey = computed(() => rows.value.some(row => row.key === focusKey.value) ? focusKey.value : rows.value[0]?.key || "");
+const nothingYet = computed(() => !!view.value && !allEntries.value.length && !treeFolders.value.length);
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 const clone = (item: ShortcutSnapshot): ShortcutSnapshot => ({ ...item, icon: item.icon || "", ...(item.parts ? { parts: cloneInputParts(item.parts) } : {}) });
 watch(view, value => { if (value && props.privateOnly) emit("view", JSON.parse(JSON.stringify(value))); });
@@ -55,19 +86,30 @@ async function load() {
   catch (error) { if (!disposed && ticket === sequence && !controller.signal.aborted) loadError.value = t("shortcuts.loadFailed", { message: errorText(error) }); }
   finally { if (!disposed && ticket === sequence) loading.value = false; }
 }
-watch(scope, () => { view.value = null; query.value = ""; void load(); }, { immediate: true });
+watch(scope, () => { view.value = null; query.value = ""; expanded.value = new Set(); focusKey.value = ""; detail.value = null; void load(); }, { immediate: true });
 watch(() => props.active, active => { if (active) void load(); });
-watch(() => props.folderId, () => { query.value = ""; });
 const stopObservingSources = observeStarterShortcutsChanged(() => scope.value, () => { if (!disposed) void load(); });
 watch(() => [props.sessionId, props.agentId], async () => { const sid = props.sessionId, agent = props.agentId; skills.value = []; if (!sid || !editable.value) return; try { const result = await api.skills(sid); if (!disposed && sid === props.sessionId && agent === props.agentId) skills.value = result.skills; } catch { /* Text editing remains available without a skill catalog. */ } }, { immediate: true });
+// What is on show follows the list: a shortcut deleted or changed elsewhere is
+// dropped from view, or shown as it is now.
+watch(allEntries, entries => {
+  if (!detail.value) return;
+  const current = entries.find(entry => entry.id === detail.value!.id);
+  if (!current) closeDetail(false); else if (current !== detail.value) detail.value = clone(current);
+});
 const canChange = () => !disposed && props.active !== false && editable.value && !props.disabled && !saving.value && !needsAgent.value && !!view.value && view.value.agent_id === scope.value;
-function openAdd() {
-  if (!canChange()) return;
-  editingScope.value = scope.value; editingSession.value = props.sessionId || ""; editingParent.value = props.privateOnly ? props.folderId || "" : ""; editingExisting.value = false;
+const folderExists = (id: string) => folders.value.some(folder => folder.id === id);
+function openAdd(parent = "") {
+  if (!canChange() || parent && !folderExists(parent)) return;
+  editingScope.value = scope.value; editingSession.value = props.sessionId || ""; editingParent.value = props.privateOnly ? parent : ""; editingExisting.value = false;
   draft.value = { id: randomUUID(), title: "", content: "", icon: "", ...(editingParent.value ? { parent_id: editingParent.value } : {}) }; editing.value = true;
 }
 function openEdit(item: ShortcutSnapshot) { if (!canChange() || item.source === "starter") return; editingScope.value = scope.value; editingSession.value = props.sessionId || ""; editingParent.value = shortcutParent(item); editingExisting.value = true; draft.value = clone(item); editing.value = true; }
-function insert(item: ShortcutSnapshot) { if (!disposed && props.active !== false && !props.disabled && !saving.value && view.value?.agent_id === scope.value && allEntries.value.some(value => value.id === item.id)) emit("insert", clone(item)); }
+function insert(item: ShortcutSnapshot) {
+  if (disposed || props.active === false || props.disabled || saving.value || view.value?.agent_id !== scope.value || !allEntries.value.some(value => value.id === item.id)) return;
+  emit("insert", clone(item));
+  say(t("shortcutWorkspace.referenced", { title: item.title }));
+}
 function conflict(error: unknown, agent: string) { if (!(error instanceof ShortcutsAPIError) || error.status !== 409 || !error.current || error.current.agent_id !== agent || scope.value !== agent) return false; view.value = error.current; return true; }
 async function prepareParts(parts: MessageInputPart[]) { if (!editable.value) throw new Error(t("shortcutWorkspace.readOnlySource")); if (!inputPartsHaveFiles(parts)) return parts; if (!editingSession.value || editingSession.value !== props.sessionId || editingScope.value !== scope.value) throw new Error(t("nestedShortcuts.sessionRequired")); return (await shortcutAssetsApi.save(editingSession.value, { parts, input_layout: "inline" })).parts; }
 const uploadFile = computed(() => editable.value && props.sessionId ? (file: File) => api.uploadAttachment(props.sessionId!, file, file.name) : undefined);
@@ -83,6 +125,13 @@ async function resolveReference(id: string) {
   const sid = editingSession.value, agent = editingScope.value; if (!sid || sid !== props.sessionId || agent !== scope.value) throw new Error(t("nestedShortcuts.sessionRequired"));
   const result = await resolveStarterShortcut(sid, clone(item)); if (disposed || sid !== props.sessionId || agent !== scope.value) throw new Error(t("shortcuts.scopeChanged")); return result;
 }
+/** Opens every folder on the way to `id`, so what was just made in it is on show. */
+function reveal(id: string) {
+  if (!id) return;
+  const next = new Set(expanded.value);
+  for (const folder of shortcutFolderPath(folders.value, id)) next.add(folder.id);
+  expanded.value = next;
+}
 async function saveDraft(item: ShortcutSnapshot) {
   if (!canChange() || !view.value || editingScope.value !== scope.value || editingSession.value !== (props.sessionId || "")) throw new Error(t("shortcuts.scopeChanged"));
   const before = view.value, agent = scope.value, index = before.shortcuts.findIndex(entry => entry.id === item.id), parent = editingParent.value;
@@ -92,7 +141,13 @@ async function saveDraft(item: ShortcutSnapshot) {
   const { source: _source, ...saved } = clone(item); if (parent) saved.parent_id = parent; else delete saved.parent_id;
   const next = [...before.shortcuts]; if (index >= 0) next[index] = saved; else next.push(saved);
   saving.value = true;
-  try { const result = await shortcutsApi.save(agent, { ...before, folders: [...(before.folders || [])], shortcuts: next }); if (disposed || scope.value !== agent) throw new Error(t("shortcuts.scopeChanged")); view.value = result; if (!editingExisting.value) query.value = ""; ElMessage.success(t("shortcuts.saved")); }
+  try {
+    const result = await shortcutsApi.save(agent, { ...before, folders: [...(before.folders || [])], shortcuts: next });
+    if (disposed || scope.value !== agent) throw new Error(t("shortcuts.scopeChanged"));
+    view.value = result;
+    if (!editingExisting.value) { query.value = ""; reveal(parent); focusKey.value = itemRowKey(saved.id); }
+    toast(t("shortcuts.saved"));
+  }
   catch (error) { throw new Error(conflict(error, agent) ? t("shortcuts.conflict") : t("shortcuts.saveFailed", { message: errorText(error) })); }
   finally { if (!disposed) saving.value = false; }
 }
@@ -101,12 +156,12 @@ async function remove() {
   if (!canChange() || !deleteTarget.value || !view.value) return;
   if (deletingScope.value !== scope.value) { deleteError.value = t("shortcuts.scopeChanged"); return; }
   const before = view.value, agent = scope.value, id = deleteTarget.value.id; saving.value = true; deleteError.value = "";
-  try { const result = await shortcutsApi.save(agent, { ...before, folders: [...(before.folders || [])], shortcuts: before.shortcuts.filter(item => item.id !== id) }); if (disposed) return; if (scope.value !== agent) { deleteError.value = t("shortcuts.scopeChanged"); return; } view.value = result; deleteTarget.value = null; ElMessage.success(t("shortcuts.removed")); }
+  try { const result = await shortcutsApi.save(agent, { ...before, folders: [...(before.folders || [])], shortcuts: before.shortcuts.filter(item => item.id !== id) }); if (disposed) return; if (scope.value !== agent) { deleteError.value = t("shortcuts.scopeChanged"); return; } view.value = result; deleteTarget.value = null; toast(t("shortcuts.removed")); }
   catch (error) { if (!disposed) deleteError.value = conflict(error, agent) ? t("shortcuts.deleteConflict") : errorText(error); }
   finally { if (!disposed) saving.value = false; }
 }
 const deleteOpen = computed({ get: () => !!deleteTarget.value, set: value => { if (!value && !saving.value) deleteTarget.value = null; } });
-function addFolder(parent = props.folderId || "") { if (!canChange() || !props.privateOnly || folders.value.length >= 256 || parent && !folders.value.some(folder => folder.id === parent)) return; folderMode.value = "create"; folderScope.value = scope.value; folderDraft.value = { id: "folder_" + randomUUID().replaceAll("-", ""), name: "", parent_id: parent }; folderInitial.value = ""; folderError.value = ""; }
+function addFolder(parent = "") { if (!canChange() || !props.privateOnly || folders.value.length >= 256 || parent && !folderExists(parent)) return; folderMode.value = "create"; folderScope.value = scope.value; folderDraft.value = { id: "folder_" + randomUUID().replaceAll("-", ""), name: "", parent_id: parent }; folderInitial.value = ""; folderError.value = ""; }
 function renameFolder(folder: ShortcutFolder) { if (!canChange() || !props.privateOnly) return; folderMode.value = "rename"; folderScope.value = scope.value; folderDraft.value = { ...folder, parent_id: shortcutParent(folder) }; folderInitial.value = folder.name; folderError.value = ""; }
 const folderDraftDirty = computed(() => !!folderDraft.value && folderDraft.value.name !== folderInitial.value);
 async function confirmFolderLeave() { if (saving.value) return false; if (!folderDraftDirty.value) return true; return await leaveDialog.value?.ask({ title: t("information.discardTitle"), body: t("information.discardBody"), confirmText: t("information.discard"), cancelText: t("shortcuts.cancel"), danger: true }) ?? false; }
@@ -123,11 +178,19 @@ async function saveFolder() {
   if (index >= 0 && shortcutParent(next[index]) !== value.parent_id) { folderError.value = t("shortcutWorkspace.locationChanged"); return; }
   if (index >= 0) next[index] = value; else next.push(value);
   saving.value = true; folderError.value = "";
-  try { const result = await shortcutsApi.save(agent, { ...before, folders: next, shortcuts: [...before.shortcuts] }); if (disposed || scope.value !== agent) return; view.value = result; folderDraft.value = null; ElMessage.success(t("shortcuts.saved")); }
+  try {
+    const result = await shortcutsApi.save(agent, { ...before, folders: next, shortcuts: [...before.shortcuts] });
+    if (disposed || scope.value !== agent) return;
+    view.value = result; folderDraft.value = null; reveal(value.parent_id); focusKey.value = folderRowKey(value.id);
+    toast(t("shortcuts.saved"));
+  }
   catch (error) { if (!disposed && scope.value === agent) folderError.value = conflict(error, agent) ? t("shortcuts.conflict") : errorText(error); }
   finally { if (!disposed) saving.value = false; }
 }
-const folderPathLabel = computed(() => shortcutFolderPath(folders.value, folderDraft.value?.parent_id || "").map(folder => folder.name).join(" / ") || t("shortcutWorkspace.rootFolder"));
+const folderPlace = computed(() => {
+  const chain = shortcutFolderPath(folders.value, folderDraft.value?.parent_id || ""), parent = chain[chain.length - 1];
+  return parent ? t("shortcutWorkspace.folderPlace", { name: parent.name }) : t("shortcutWorkspace.folderPlaceRoot");
+});
 function askDeleteFolder(folder: ShortcutFolder) { if (!canChange() || !props.privateOnly) return; folderDelete.value = { ...folder }; folderDeleteScope.value = scope.value; folderDeleteError.value = ""; }
 const folderDeleteBlocked = computed(() => !!folderDelete.value && shortcutFolderNotEmpty(folders.value, view.value?.shortcuts || [], folderDelete.value.id));
 async function removeFolder() {
@@ -137,10 +200,181 @@ async function removeFolder() {
   const current = folders.value.find(folder => folder.id === id);
   if (!current || current.name !== folderDelete.value.name || shortcutParent(current) !== shortcutParent(folderDelete.value)) { folderDeleteError.value = t("shortcutWorkspace.locationChanged"); return; }
   saving.value = true;
-  try { const result = await shortcutsApi.save(agent, { ...before, folders: (before.folders || []).filter(folder => folder.id !== id), shortcuts: [...before.shortcuts] }); if (disposed || scope.value !== agent) return; view.value = result; folderDelete.value = null; ElMessage.success(t("shortcuts.removed")); }
+  try { const result = await shortcutsApi.save(agent, { ...before, folders: (before.folders || []).filter(folder => folder.id !== id), shortcuts: [...before.shortcuts] }); if (disposed || scope.value !== agent) return; view.value = result; folderDelete.value = null; toast(t("shortcuts.removed")); }
   catch (error) { if (!disposed && scope.value === agent) folderDeleteError.value = conflict(error, agent) ? t("shortcuts.deleteConflict") : errorText(error); }
   finally { if (!disposed) saving.value = false; }
 }
+
+// ── the tree ────────────────────────────────────────────────────────────────
+const blocked = computed(() => props.disabled || saving.value);
+function toggleFolder(id: string, open?: boolean) {
+  const next = new Set(expanded.value);
+  if (open ?? !next.has(id)) next.add(id); else next.delete(id);
+  expanded.value = next;
+}
+/** A click on a row, or Enter on it: a shortcut goes into the message box, a folder opens or closes. */
+function activate(row: ShortcutRow) {
+  if (blocked.value) return;
+  focusKey.value = row.key;
+  if (row.kind === "item") insert(row.item);
+  else if (searching.value) { query.value = ""; reveal(row.folder.id); toggleFolder(row.folder.id, true); focusRow(row.key); }
+  else toggleFolder(row.folder.id);
+}
+function nodeOf(key: string) { return tree.value?.querySelector<HTMLElement>(`[data-key="${CSS.escape(key)}"]`) ?? null; }
+function focusRow(key: string) {
+  if (!key) return;
+  focusKey.value = key;
+  void nextTick(() => nodeOf(key)?.focus());
+}
+function rowByKey(key: string) { return rows.value.find(row => row.key === key); }
+function onTreeKey(event: KeyboardEvent) {
+  const node = (event.target as HTMLElement).closest<HTMLElement>("[role='treeitem']");
+  const row = node ? rowByKey(node.dataset.key || "") : undefined;
+  if (!row) return;
+  const move = event.key === "ArrowDown" ? "next" : event.key === "ArrowUp" ? "prev" : event.key === "Home" ? "first" : event.key === "End" ? "last" : null;
+  if (move) { event.preventDefault(); focusRow(shortcutRowAfter(rows.value, row.key, move)); return; }
+  if (event.key === "ArrowRight") {
+    event.preventDefault();
+    if (row.kind === "folder" && !searching.value) { if (!row.open) toggleFolder(row.folder.id, true); else focusRow(shortcutRowAfter(rows.value, row.key, "next")); }
+    else focusActs(row.key);
+    return;
+  }
+  if (event.key === "ArrowLeft") {
+    event.preventDefault();
+    if (row.kind === "folder" && row.open && !searching.value) toggleFolder(row.folder.id, false);
+    else if (!searching.value) focusRow(shortcutRowParentKey(row));
+    return;
+  }
+  if (event.key === "Enter") { event.preventDefault(); activate(row); return; }
+  if (event.key === " ") { event.preventDefault(); if (row.kind === "item") openDetail(row.item); else if (!blocked.value) activate(row); return; }
+  if (event.key === "ContextMenu" || event.key === "F10" && event.shiftKey) { event.preventDefault(); openRowMenu(row); }
+}
+/** → on a shortcut's row: to the first of its buttons, which show while the row holds focus. */
+function focusActs(key: string) { nodeOf(key)?.parentElement?.querySelector<HTMLElement>(".acts button")?.focus(); }
+function onActsKey(event: KeyboardEvent, key: string) {
+  const buttons = Array.from((event.currentTarget as HTMLElement).querySelectorAll<HTMLElement>("button"));
+  const at = buttons.indexOf(event.target as HTMLElement);
+  if (event.key === "ArrowLeft" || event.key === "Escape") { event.preventDefault(); if (event.key === "ArrowLeft" && at > 0) buttons[at - 1].focus(); else nodeOf(key)?.focus(); }
+  else if (event.key === "ArrowRight" && at >= 0 && at < buttons.length - 1) { event.preventDefault(); buttons[at + 1].focus(); }
+}
+function setRowMenu(key: string, menu: unknown) { if (menu) rowMenus.set(key, menu as InstanceType<typeof PgMenu>); else rowMenus.delete(key); }
+function openRowMenu(row: ShortcutRow) {
+  if (blocked.value || !rowMenu(row).length) return;
+  focusKey.value = row.key;
+  const trigger = nodeOf(row.key)?.parentElement?.querySelector<HTMLElement>(".acts .more");
+  trigger?.focus();
+  rowMenus.get(row.key)?.show();
+}
+const rowTitle = (row: ShortcutRow) => (row.kind === "folder" ? row.folder.name : row.item.title);
+function rowMenu(row: ShortcutRow): PgMenuEntry[] {
+  if (row.kind === "folder") {
+    if (!editable.value) return [];
+    const inside = shortcutFolderNotEmpty(folders.value, view.value?.shortcuts || [], row.folder.id);
+    const count = row.count;
+    return [
+      { key: "new", label: t("shortcutWorkspace.newHere"), icon: Lightning, disabled: (view.value?.shortcuts.length || 0) >= limit },
+      { key: "folder", label: t("shortcutWorkspace.newSubfolder"), icon: FolderAdd, disabled: folders.value.length >= 256 || shortcutFolderPath(folders.value, row.folder.id).length >= 16 },
+      { key: "rename", label: t("shortcutWorkspace.rename"), icon: Edit },
+      { separator: true },
+      inside ? { key: "delete", label: t("shortcuts.remove"), icon: Delete, disabled: true, description: t("shortcutWorkspace.deleteFolderBlocked", { n: count }, count) } : { key: "delete", label: t("shortcuts.remove"), icon: Delete, danger: true },
+    ];
+  }
+  const entries: PgMenuEntry[] = [{ key: "view", label: t("shortcutWorkspace.view"), icon: View }];
+  if (editable.value && row.item.source !== "starter") entries.push({ key: "edit", label: t("shortcutWorkspace.edit"), icon: Edit });
+  entries.push({ key: "copy", label: t("shortcutWorkspace.copyAll"), icon: Copy });
+  if (editable.value && row.item.source !== "starter") entries.push({ separator: true }, { key: "delete", label: t("shortcuts.remove"), icon: Delete, danger: true });
+  return entries;
+}
+function onRowMenu(row: ShortcutRow, key: string) {
+  if (row.kind === "folder") {
+    if (key === "new") { reveal(row.folder.id); toggleFolder(row.folder.id, true); openAdd(row.folder.id); }
+    else if (key === "folder") addFolder(row.folder.id);
+    else if (key === "rename") renameFolder(row.folder);
+    else if (key === "delete") askDeleteFolder(row.folder);
+    return;
+  }
+  if (key === "view") openDetail(row.item);
+  else if (key === "edit") openEdit(row.item);
+  else if (key === "copy") void copyAll(row.item);
+  else if (key === "delete") askDelete(row.item);
+}
+const textOf = (item: ShortcutSnapshot) => (item.parts?.length ? inputPartsText(item.parts) : item.content);
+async function copyAll(item: ShortcutSnapshot) {
+  const ok = await copyPlainText(textOf(item));
+  if (ok) toast(t("shortcutWorkspace.copied", { title: item.title }));
+  else toast(t("shortcutWorkspace.copyFailed"), { tone: "error" });
+}
+function say(text: string) { announcement.value = ""; void nextTick(() => { announcement.value = text; }); }
+const iconOf = (item: ShortcutSnapshot) => starterIconFor(item.icon);
+const indent = (row: ShortcutRow) => ({ "--indent": `${8 + (row.level - 1) * 20}px` });
+const pathText = (row: ShortcutRow) => row.path.map(folder => folder.name).join(" / ");
+
+// ── search ──────────────────────────────────────────────────────────────────
+watch(searchOpen, open => { if (open) void nextTick(() => searchInput.value?.focus()); else query.value = ""; });
+function closeSearch() { query.value = ""; searchOpen.value = false; emit("searchClosed"); }
+function onSearchKey(event: KeyboardEvent) {
+  if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); closeSearch(); }
+  else if (event.key === "ArrowDown" && rows.value.length) { event.preventDefault(); focusRow(rows.value[0].key); }
+}
+
+// ── 查看 ────────────────────────────────────────────────────────────────────
+const detailPath = computed(() => (detail.value && props.privateOnly ? shortcutFolderPath(folders.value, shortcutParent(detail.value)) : []));
+const detailIsMarkdown = computed(() => !detail.value?.parts?.length && shortcutLanguage(detail.value?.language) === "markdown");
+const detailCode = computed(() => !!detail.value && !detail.value.parts?.length && !detailIsMarkdown.value);
+const languageName = (value: string) => t(`shortcuts.languages.${shortcutLanguage(value)}`);
+const languageItems = computed<PgMenuEntry[]>(() => shortcutLanguages.filter(value => value !== "markdown").map(value => ({ key: value, label: languageName(value), checked: detailLanguage.value === value })));
+const modeOptions = computed(() => [{ value: "markdown", label: t("shortcutWorkspace.previewMode") }, { value: "text", label: t("shortcutWorkspace.sourceMode") }]);
+const detailMenu = computed<PgMenuEntry[]>(() => {
+  if (!detail.value) return [];
+  const own = editable.value && detail.value.source !== "starter";
+  const entries: PgMenuEntry[] = [];
+  if (own) entries.push({ key: "edit", label: t("shortcutWorkspace.edit"), icon: Edit });
+  entries.push({ key: "copy", label: t("shortcutWorkspace.copyAll"), icon: Copy });
+  if (own) entries.push({ separator: true }, { key: "delete", label: t("shortcuts.remove"), icon: Delete, danger: true });
+  return entries;
+});
+const detailMeta = computed(() => {
+  const item = detail.value;
+  if (!item) return "";
+  if (item.parts?.length) {
+    const refs = item.parts.filter(part => part.type !== "text").length;
+    return refs ? t("shortcutWorkspace.metaRefs", { n: refs }, refs) : t("shortcutWorkspace.metaChars", { n: [...inputPartsText(item.parts)].length }, [...inputPartsText(item.parts)].length);
+  }
+  if (detailCode.value) { const lines = item.content.split("\n").length; return t("shortcutWorkspace.metaLines", { language: languageName(item.language || "text"), n: lines }, lines); }
+  const chars = [...item.content].length;
+  return t("shortcutWorkspace.metaChars", { n: chars }, chars);
+});
+function openDetail(item: ShortcutSnapshot) {
+  if (props.disabled) return;
+  detail.value = clone(item);
+  detailLanguage.value = shortcutLanguage(item.language);
+  focusKey.value = itemRowKey(item.id);
+  void nextTick(() => detailBody.value?.focus());
+}
+function closeDetail(restoreFocus = true) {
+  const id = detail.value?.id;
+  detail.value = null;
+  if (restoreFocus && id) focusRow(itemRowKey(id));
+}
+function onDetailMenu(key: string) {
+  const item = detail.value;
+  if (!item) return;
+  if (key === "edit") openEdit(allEntries.value.find(entry => entry.id === item.id) || item);
+  else if (key === "copy") void copyAll(item);
+  else if (key === "delete") askDelete(item);
+}
+function onDetailKey(event: KeyboardEvent) { if (event.key === "Escape" && !event.defaultPrevented) { event.preventDefault(); closeDetail(); } }
+
+// ── 底栏 ─────────────────────────────────────────────────────────────────────
+const footer = computed(() => {
+  if (!view.value || nothingYet.value) return "";
+  if (props.sourceOnly) { const n = allEntries.value.length; return t("shortcutWorkspace.footerCards", { n }, n); }
+  const shortcuts = allEntries.value.length, folderCount = treeFolders.value.length;
+  const parts = [t("shortcutWorkspace.footerShortcuts", { n: shortcuts }, shortcuts)];
+  if (folderCount) parts.push(t("shortcutWorkspace.footerFolders", { n: folderCount }, folderCount));
+  return parts.join(" · ");
+});
+
 async function confirmLeave() {
   if (saving.value || informationPickerBusy.value) return false;
   if (editing.value) { if (!editor.value || !await editor.value.confirmLeave()) return false; editing.value = false; }
@@ -150,88 +384,268 @@ const unregister = registerStudioNavigationGuard(async () => { if (!folderDraft.
 function beforeUnload(event: BeforeUnloadEvent) { if (folderDraftDirty.value || saving.value) { event.preventDefault(); event.returnValue = ""; } }
 window.addEventListener("beforeunload", beforeUnload);
 onBeforeUnmount(() => { disposed = true; sequence++; loadController?.abort(); stopObservingSources(); unregister(); window.removeEventListener("beforeunload", beforeUnload); });
-defineExpose({ refresh: load, confirmLeave, addFolder, renameFolder, askDeleteFolder });
+defineExpose({ refresh: load, confirmLeave, openAdd, addFolder, renameFolder, askDeleteFolder, canAdd: () => canChange() && (view.value?.shortcuts.length || 0) < limit, canAddFolder: () => canChange() && props.privateOnly && folders.value.length < 256 });
 </script>
 <template>
-  <section class="shortcuts-panel" :class="{ 'source-only': sourceOnly, 'private-panel': privateOnly }" data-testid="shortcuts-panel" :aria-label="displayTitle || t('shortcuts.title')">
-    <header class="shortcuts-head"><div class="shortcuts-heading"><h2>{{ displayTitle || t('shortcuts.title') }}</h2><span v-if="view" class="shortcuts-count">{{ t('shortcuts.count', { n: scopedEntries.length + currentFolders.length + actions.length }) }}</span></div><div class="shortcuts-head-actions"><button v-if="editable && privateOnly" type="button" class="shortcut-folder-add" :disabled="disabled || saving || loading || !view || folders.length >= 256" data-testid="shortcut-add-folder" @click="addFolder()"><el-icon><FolderAdd /></el-icon><span>{{ t('shortcutWorkspace.addFolder') }}</span></button><button v-if="editable" type="button" class="shortcut-add" :disabled="disabled || saving || loading || !view || view.shortcuts.length >= limit" data-testid="shortcut-add" @click="openAdd"><el-icon><Plus /></el-icon><span>{{ t('shortcuts.add') }}</span></button><button v-if="!hideClose" type="button" class="shortcut-close-panel" :aria-label="t('shortcuts.closePanel')" @click="emit('close')"><el-icon><Close /></el-icon></button></div><p>{{ t(sourceOnly ? 'shortcutWorkspace.sourceOnlyHint' : privateOnly ? 'shortcutWorkspace.agentOnlyHint' : 'shortcuts.description') }}</p></header>
-    <div class="shortcuts-search"><el-icon aria-hidden="true"><Search /></el-icon><input v-model="query" type="search" :placeholder="t(privateOnly ? 'shortcutWorkspace.searchCurrentFolder' : 'shortcuts.search')" :aria-label="t(privateOnly ? 'shortcutWorkspace.searchCurrentFolder' : 'shortcuts.search')" data-testid="shortcuts-search" /></div>
-    <div class="shortcuts-body">
-      <slot name="root-presets" />
-      <div v-if="needsAgent" class="shortcut-state"><strong>{{ t('shortcutWorkspace.agentRequired') }}</strong></div>
-      <div v-else-if="loading && !view" class="shortcut-state" role="status">{{ t('shortcuts.loading') }}</div>
-      <div v-else-if="loadError" class="shortcut-state error" role="alert"><p>{{ loadError }}</p><button type="button" class="shortcut-link" @click="load">{{ t('shortcuts.retry') }}</button></div>
-      <template v-else>
-        <ul v-if="visibleFolders.length" class="shortcut-folder-list"><li v-for="{ folder, segments } in visibleFolders" :key="folder.id" class="shortcut-folder-item" data-testid="shortcut-private-folder"><button type="button" class="shortcut-folder-open" :disabled="disabled || saving" @click="emit('openFolder', folder.id)"><el-icon><Folder /></el-icon><span><strong><template v-for="(segment, index) in segments" :key="index"><mark v-if="segment.match">{{ segment.text }}</mark><template v-else>{{ segment.text }}</template></template></strong><small>{{ t('shortcutWorkspace.privateFolder') }}</small></span><el-icon class="folder-enter"><ArrowRight /></el-icon></button><div v-if="editable" class="shortcut-folder-actions"><button type="button" :disabled="disabled || saving" :title="t('shortcutWorkspace.renameFolder')" :aria-label="`${t('shortcutWorkspace.renameFolder')} ${folder.name}`" data-testid="shortcut-folder-rename" @click="renameFolder(folder)"><el-icon><EditPen /></el-icon></button><button type="button" class="danger" :disabled="disabled || saving" :title="t('shortcuts.remove')" :aria-label="`${t('shortcuts.remove')} ${folder.name}`" data-testid="shortcut-folder-delete" @click="askDeleteFolder(folder)"><el-icon><Delete /></el-icon></button></div></li></ul>
-        <div v-if="!scopedEntries.length && !currentFolders.length && !actions.length" class="shortcut-state empty"><el-icon class="empty-mark" aria-hidden="true"><DocumentCopy /></el-icon><strong>{{ t(sourceOnly ? 'shortcutWorkspace.noSourceCards' : 'shortcuts.empty') }}</strong><p>{{ t(sourceOnly ? 'shortcutWorkspace.noSourceCardsHint' : 'shortcuts.emptyHint') }}</p><button v-if="editable" type="button" class="shortcut-add" :disabled="disabled || !view" @click="openAdd"><el-icon><Plus /></el-icon>{{ t('shortcuts.add') }}</button></div>
-        <div v-else-if="!visible.length && !visibleFolders.length && !actions.length" class="shortcut-state"><strong>{{ t('shortcuts.noResults') }}</strong><p>{{ t(privateOnly ? 'shortcutWorkspace.searchCurrentFolderHint' : 'shortcuts.noResultsHint') }}</p><button type="button" class="shortcut-link" @click="query = ''">{{ t('shortcuts.clearSearch') }}</button></div>
-        <ul v-if="visible.length || actions.length" class="shortcut-list">
-          <li v-for="{ item, previewSegments } in visible" :key="item.id" class="shortcut-item" data-testid="shortcut-item"><div class="shortcut-entry-heading"><ShortcutReference :title="item.title" :content="item.content" :parts="item.parts" :language="item.language" :icon="item.icon" :highlight="query" /><div v-if="editable && item.source !== 'starter'" class="shortcut-inline-actions"><button type="button" :disabled="disabled || saving" :aria-label="`${t('shortcuts.edit')} ${item.title}`" :title="t('shortcuts.edit')" data-testid="shortcut-edit" @click="openEdit(item)"><el-icon><EditPen /></el-icon></button><button type="button" class="danger" :disabled="disabled || saving" :aria-label="`${t('shortcuts.remove')} ${item.title}`" :title="t('shortcuts.remove')" data-testid="shortcut-delete" @click="askDelete(item)"><el-icon><Delete /></el-icon></button></div></div><button type="button" class="shortcut-content" :disabled="disabled || saving" :aria-label="t('shortcuts.insertTitle', { title: item.title })" @click="insert(item)"><span class="shortcut-summary"><template v-for="(segment, index) in previewSegments" :key="index"><mark v-if="segment.match">{{ segment.text }}</mark><template v-else>{{ segment.text }}</template></template></span><span class="shortcut-card-foot"><span v-if="item.source === 'starter'" class="shortcut-source-label">{{ t('shortcuts.starterSource') }}</span><span class="shortcut-insert-hint"><el-icon><TopRight /></el-icon>{{ t('shortcuts.insert') }}</span></span></button></li>
-          <li v-for="{ card, titleSegments, previewSegments } in actions" :key="`action:${card.panel}:${card.title}`" class="shortcut-item" data-testid="starter-action"><button class="shortcut-content" type="button" :disabled="disabled || saving" @click="emit('openStarter', card)"><strong><template v-for="(segment, index) in titleSegments" :key="index"><mark v-if="segment.match">{{ segment.text }}</mark><template v-else>{{ segment.text }}</template></template></strong><span class="shortcut-summary"><template v-for="(segment, index) in previewSegments" :key="index"><mark v-if="segment.match">{{ segment.text }}</mark><template v-else>{{ segment.text }}</template></template></span><span class="shortcut-source-label">{{ t('shortcuts.starterAction') }}</span></button></li>
-        </ul>
+  <section class="shortcuts-panel" :class="{ cards: sourceOnly }" data-testid="shortcuts-panel">
+    <div v-if="searchOpen && !detail" class="search-row">
+      <el-icon class="search-icon" aria-hidden="true"><Search /></el-icon>
+      <input ref="searchInput" v-model="query" type="search" class="search-input" :placeholder="t('shortcutWorkspace.searchPlaceholder')" :aria-label="t(sourceOnly ? 'shortcutWorkspace.searchCards' : 'shortcutWorkspace.search')" data-testid="shortcuts-search" @keydown="onSearchKey" />
+      <PgIconButton v-if="query" :size="28" :icon-size="14" :label="t('shortcuts.clearSearch')" data-testid="shortcuts-search-clear" @click="query = ''; searchInput?.focus()"><Close /></PgIconButton>
+    </div>
+
+    <div v-if="detail" class="detail" data-testid="shortcut-detail" @keydown="onDetailKey">
+      <div class="detail-bar">
+        <PgIconButton :size="28" :label="t('shortcutWorkspace.back')" data-testid="shortcut-detail-back" @click="closeDetail()"><ChevronLeft /></PgIconButton>
+        <span class="crumbs">
+          <template v-for="folder in detailPath" :key="folder.id"><span class="crumb">{{ folder.name }}</span><span class="crumb-sep" aria-hidden="true">/</span></template>
+          <strong class="crumb-current">{{ detail.title }}</strong>
+        </span>
+        <PgSegmented v-if="detailIsMarkdown" v-model="detailLanguage" size="sm" :options="modeOptions" :label="t('shortcutWorkspace.format')" />
+        <PgMenu v-else-if="detailCode" :items="languageItems" :label="t('shortcutWorkspace.format')" placement="bottom-end" @select="detailLanguage = $event">
+          <template #trigger="{ props: bind }">
+            <button v-bind="bind" type="button" class="format-btn" :aria-label="t('shortcutWorkspace.formatNamed', { name: languageName(detailLanguage) })" data-testid="shortcut-detail-format">{{ languageName(detailLanguage) }}<el-icon aria-hidden="true"><ChevronDown /></el-icon></button>
+          </template>
+        </PgMenu>
+        <PgMenu :items="detailMenu" :label="t('shortcutWorkspace.moreNamed', { title: detail.title })" placement="bottom-end" @select="onDetailMenu">
+          <template #trigger="{ props: bind }">
+            <PgIconButton v-bind="bind" :size="28" :label="t('shortcutWorkspace.moreNamed', { title: detail.title })" :tip="t('files.more')" data-testid="shortcut-detail-more"><More /></PgIconButton>
+          </template>
+        </PgMenu>
+      </div>
+      <div ref="detailBody" class="detail-body" tabindex="0" :aria-label="detail.title" data-testid="shortcut-reference-body"><ShortcutContent :parts="detail.parts" :content="detail.content" :language="detail.parts?.length ? detail.language : detailLanguage" /></div>
+      <div class="detail-foot">
+        <span class="detail-meta">{{ detailMeta }}</span>
+        <PgButton variant="solid" :disabled="disabled || saving" data-testid="shortcut-detail-add" @click="insert(detail)">{{ t('shortcutWorkspace.addToMessage') }}</PgButton>
+      </div>
+    </div>
+
+    <div v-show="!detail" class="body">
+      <PgEmpty v-if="needsAgent" :body="t('shortcutWorkspace.agentRequired')" />
+      <div v-else-if="loading && !view" class="skeleton" role="status" :aria-label="t('shortcuts.loading')">
+        <div v-for="width in [52, 40, 58, 46]" :key="width" class="skeleton-row"><span :style="{ width: `${width}%` }" /><span :style="{ width: `${width + 24}%` }" /></div>
+      </div>
+      <PgEmpty v-else-if="loadError" role="alert" :icon="Warning" tone="danger" :title="t('shortcutWorkspace.loadFailedTitle')" :body="loadError">
+        <template #action><PgButton @click="load">{{ t('shortcuts.retry') }}</PgButton></template>
+      </PgEmpty>
+      <PgEmpty v-else-if="nothingYet" data-testid="shortcuts-empty" :icon="Lightning" :title="t(sourceOnly ? 'shortcutWorkspace.cardsEmptyTitle' : 'shortcutWorkspace.emptyTitle')" :body="t(sourceOnly ? 'shortcutWorkspace.cardsEmptyBody' : 'shortcutWorkspace.emptyBody')">
+        <template v-if="editable" #action><PgButton :disabled="disabled || !view" data-testid="shortcut-add-empty" @click="openAdd()"><template #icon><Lightning /></template>{{ t('shortcutWorkspace.newShortcut') }}</PgButton></template>
+      </PgEmpty>
+      <template v-else-if="view">
+        <p v-if="searching && !rows.length" class="no-match">{{ t('shortcutWorkspace.noMatch', { query: query.trim() }) }}<LinkButton @click="query = ''; searchInput?.focus()">{{ t('shortcuts.clearSearch') }}</LinkButton></p>
+        <div v-else ref="tree" class="tree" role="tree" :aria-label="t(sourceOnly ? 'shortcutWorkspace.cardsFolder' : 'shortcuts.title')" :aria-describedby="`${uid}-hint`" @keydown="onTreeKey">
+          <template v-for="row in rows" :key="row.key">
+            <div class="row" :class="[row.kind, { searching, 'one-line': row.kind === 'item' && !row.preview.length && !(searching && row.path.length) }]" :style="indent(row)" role="none">
+              <div
+                class="node"
+                role="treeitem"
+                :tabindex="row.key === tabKey ? 0 : -1"
+                :aria-level="row.level"
+                :aria-setsize="row.setsize"
+                :aria-posinset="row.posinset"
+                :aria-expanded="row.kind === 'folder' && !searching ? row.open : undefined"
+                :aria-disabled="blocked || undefined"
+                :data-key="row.key"
+                :data-testid="row.kind === 'folder' ? 'shortcut-folder-row' : 'shortcut-item'"
+                @click="activate(row)"
+                @focus="focusKey = row.key"
+                @contextmenu.prevent="openRowMenu(row)"
+              >
+                <template v-if="row.kind === 'folder'">
+                  <el-icon v-if="!searching" class="chev" :class="{ open: row.open }" aria-hidden="true"><ChevronRight /></el-icon>
+                  <el-icon class="kind" aria-hidden="true"><FolderOpened v-if="row.open" /><Folder v-else /></el-icon>
+                  <span class="name"><template v-for="(segment, index) in row.segments" :key="index"><mark v-if="segment.match">{{ segment.text }}</mark><template v-else>{{ segment.text }}</template></template></span>
+                  <span v-if="searching && row.path.length" class="where">{{ pathText(row) }}</span>
+                  <span class="count" aria-hidden="true">{{ row.count || t('shortcutWorkspace.folderEmpty') }}</span>
+                  <span class="pg-sr-only">{{ t('shortcutWorkspace.folderItems', { n: row.count }, row.count) }}</span>
+                </template>
+                <template v-else>
+                  <span class="kind" aria-hidden="true"><Icon v-if="iconOf(row.item)" :icon="iconOf(row.item)!" /><Grid v-else-if="row.item.source === 'starter'" /><Lightning v-else /></span>
+                  <span class="text">
+                    <span class="title"><template v-for="(segment, index) in row.titleSegments" :key="index"><mark v-if="segment.match">{{ segment.text }}</mark><template v-else>{{ segment.text }}</template></template></span>
+                    <span class="preview"><template v-if="searching && row.path.length">{{ pathText(row) }} · </template><template v-for="(piece, index) in row.preview" :key="index"><template v-if="piece.math"><span v-if="previewMath.get(piece.text)" class="preview-math" v-html="previewMath.get(piece.text)" /><code v-else class="preview-tex">{{ piece.text }}</code></template><mark v-else-if="piece.match">{{ piece.text }}</mark><span v-else-if="piece.ref" class="ref">{{ piece.text }}</span><template v-else>{{ piece.text }}</template>{{ ' ' }}</template></span>
+                  </span>
+                </template>
+              </div>
+              <span v-if="row.kind === 'item' || rowMenu(row).length" class="acts" role="none" @keydown="onActsKey($event, row.key)">
+                <PgIconButton v-if="row.kind === 'item'" :size="28" :icon-size="16" tabindex="-1" :label="t('shortcutWorkspace.viewNamed', { title: row.item.title })" :tip="t('shortcutWorkspace.view')" data-testid="shortcut-view" @click="openDetail(row.item)"><View /></PgIconButton>
+                <PgMenu v-if="rowMenu(row).length" :ref="menu => setRowMenu(row.key, menu)" :items="rowMenu(row)" :label="t('shortcutWorkspace.moreNamed', { title: rowTitle(row) })" placement="bottom-end" @select="onRowMenu(row, $event)">
+                  <template #trigger="{ props: bind }">
+                    <PgIconButton v-bind="bind" class="more" :size="28" :icon-size="16" tabindex="-1" :label="t('shortcutWorkspace.moreNamed', { title: rowTitle(row) })" :tip="t('files.more')" :disabled="blocked" data-testid="shortcut-more"><More /></PgIconButton>
+                  </template>
+                </PgMenu>
+              </span>
+            </div>
+            <!-- Seen, not read: the folder's row already says it holds nothing, and its
+                 menu has 在这里新建快捷方式 for a keyboard. Inside the tree only rows take focus. -->
+            <p v-if="row.kind === 'folder' && row.open && !row.count && !searching" class="hint" aria-hidden="true" :style="{ '--indent': `${8 + row.level * 20 + 20}px` }">{{ t('shortcutWorkspace.emptyFolder') }}<LinkButton v-if="editable" tabindex="-1" :disabled="blocked" @click="openAdd(row.folder.id)">{{ t('shortcutWorkspace.emptyFolderNew') }}</LinkButton></p>
+          </template>
+        </div>
       </template>
     </div>
+
+    <footer v-if="footer && !detail" class="foot" data-testid="shortcuts-footer"><span class="foot-text">{{ footer }}</span></footer>
+    <span :id="`${uid}-hint`" class="pg-sr-only">{{ t('shortcutWorkspace.treeHint') }}</span>
+    <span class="pg-sr-only" aria-live="polite">{{ announcement }}</span>
+
     <ShortcutEditorDialog v-if="editable" ref="editor" v-model="editing" :item="draft" :existing="editingExisting" :scope-key="scope" :session-id="sessionId" :library="view?.shortcuts || []" :reference-choices="referenceEntries" :resolve-reference="resolveReference" :skills="skills" :disabled="disabled" :save="saveDraft" :prepare-parts="prepareParts" :upload-file="uploadFile" :pick-information="pickInformation" />
     <InformationPickerDialog v-if="editable && informationPickerOpen" :model-value="informationPickerOpen" :disabled="informationPickerBusy" :error="informationPickerError" @update:model-value="!$event && informationPicker.cancel()" @select="informationPicker.select" />
-    <el-dialog v-model="deleteOpen" :title="t('shortcuts.deleteTitle')" width="min(420px, calc(100vw - 32px))" append-to-body :show-close="!saving" :close-on-click-modal="!saving" :close-on-press-escape="!saving" data-testid="shortcut-delete-confirm"><p class="shortcut-delete-copy">{{ t('shortcuts.deleteHint', { title: deleteTarget?.title }) }}</p><template #footer><p v-if="deleteError" class="shortcut-form-error" role="alert">{{ deleteError }}</p><el-button :disabled="saving" @click="deleteTarget = null">{{ t('shortcuts.cancel') }}</el-button><el-button type="danger" :loading="saving" :disabled="disabled || !editable || deletingScope !== scope || !view" data-testid="shortcut-delete-yes" @click="remove">{{ t('shortcuts.deleteConfirm') }}</el-button></template></el-dialog>
-    <el-dialog :model-value="!!folderDraft" :title="t(folderMode === 'create' ? 'shortcutWorkspace.addFolder' : 'shortcutWorkspace.renameFolder')" width="min(520px, calc(100vw - 28px))" append-to-body :show-close="!saving" :close-on-click-modal="false" :close-on-press-escape="!saving" :before-close="closeFolder" data-testid="shortcut-folder-editor"><form v-if="folderDraft" class="shortcut-folder-form" @submit.prevent="saveFolder"><p>{{ t('shortcutWorkspace.folderLocation', { path: folderPathLabel }) }}</p><label><span>{{ t('shortcutWorkspace.folderName') }}</span><el-input v-model="folderDraft.name" :disabled="saving" :placeholder="t('shortcutWorkspace.folderNamePlaceholder')" data-testid="shortcut-folder-name" /></label></form><template #footer><p v-if="folderError || folderScope !== scope" class="shortcut-form-error" role="alert">{{ folderScope !== scope ? t('shortcuts.scopeChanged') : folderError }}</p><el-button :disabled="saving" @click="closeFolder">{{ t('shortcuts.cancel') }}</el-button><el-button type="primary" :disabled="disabled || !editable || folderScope !== scope || !folderDraft?.name.trim()" :loading="saving" data-testid="shortcut-folder-save" @click="saveFolder">{{ t('shortcuts.save') }}</el-button></template></el-dialog>
-    <el-dialog :model-value="!!folderDelete" :title="t('shortcutWorkspace.deleteFolder')" width="min(460px, calc(100vw - 28px))" append-to-body :show-close="!saving" :close-on-click-modal="!saving" :close-on-press-escape="!saving" data-testid="shortcut-folder-delete-confirm" @update:model-value="!saving && !$event && (folderDelete = null)"><p class="shortcut-delete-copy">{{ t(folderDeleteBlocked ? 'shortcutWorkspace.folderNotEmpty' : 'shortcutWorkspace.deleteFolderHint', { name: folderDelete?.name }) }}</p><template #footer><p v-if="folderDeleteError" class="shortcut-form-error" role="alert">{{ folderDeleteError }}</p><el-button :disabled="saving" @click="folderDelete = null">{{ t('shortcuts.cancel') }}</el-button><el-button v-if="!folderDeleteBlocked" type="danger" :disabled="disabled || !editable || folderDeleteScope !== scope" :loading="saving" data-testid="shortcut-folder-delete-yes" @click="removeFolder">{{ t('shortcuts.remove') }}</el-button></template></el-dialog>
+    <el-dialog v-model="deleteOpen" :title="t('shortcutWorkspace.deleteQuestion', { title: deleteTarget?.title || '' })" width="min(420px, calc(100vw - 32px))" append-to-body :show-close="false" :close-on-click-modal="!saving" :close-on-press-escape="!saving" data-testid="shortcut-delete-confirm" @opened="deleteCancel?.$el?.focus()">
+      <p class="dialog-body">{{ t('shortcutWorkspace.deleteBody') }}</p>
+      <p v-if="deleteError" class="dialog-error" role="alert">{{ deleteError }}</p>
+      <template #footer>
+        <PgButton ref="deleteCancel" :disabled="saving" @click="deleteTarget = null">{{ t('shortcuts.cancel') }}</PgButton>
+        <PgButton danger :loading="saving" :disabled="disabled || !editable || deletingScope !== scope || !view" data-testid="shortcut-delete-yes" @click="remove">{{ t('shortcuts.deleteConfirm') }}</PgButton>
+      </template>
+    </el-dialog>
+    <el-dialog :model-value="!!folderDraft" :title="t(folderMode === 'create' ? 'shortcutWorkspace.addFolder' : 'shortcutWorkspace.renameFolder')" width="min(420px, calc(100vw - 32px))" append-to-body :show-close="false" :close-on-click-modal="false" :close-on-press-escape="!saving" :before-close="closeFolder" data-testid="shortcut-folder-editor" @opened="folderNameInput?.focus()">
+      <form v-if="folderDraft" class="folder-form" novalidate @submit.prevent="saveFolder">
+        <label :for="`${uid}-folder-name`">{{ t('shortcutWorkspace.nameLabel') }}</label>
+        <el-input :id="`${uid}-folder-name`" ref="folderNameInput" v-model="folderDraft.name" :disabled="saving" :placeholder="t('shortcutWorkspace.folderNamePlaceholder')" :aria-invalid="folderError ? 'true' : undefined" data-testid="shortcut-folder-name" />
+        <p v-if="folderMode === 'create'" class="folder-place">{{ folderPlace }}</p>
+        <p v-if="folderError || folderScope !== scope" class="dialog-error" role="alert">{{ folderScope !== scope ? t('shortcuts.scopeChanged') : folderError }}</p>
+      </form>
+      <template #footer>
+        <PgButton :disabled="saving" @click="closeFolder">{{ t('shortcuts.cancel') }}</PgButton>
+        <PgButton variant="solid" :disabled="disabled || !editable || folderScope !== scope || !folderDraft?.name.trim()" :loading="saving" data-testid="shortcut-folder-save" @click="saveFolder">{{ t(folderMode === 'create' ? 'shortcutWorkspace.create' : 'shortcuts.save') }}</PgButton>
+      </template>
+    </el-dialog>
+    <el-dialog :model-value="!!folderDelete" :title="t('shortcutWorkspace.deleteFolderQuestion', { name: folderDelete?.name || '' })" width="min(420px, calc(100vw - 32px))" append-to-body :show-close="false" :close-on-click-modal="!saving" :close-on-press-escape="!saving" data-testid="shortcut-folder-delete-confirm" @update:model-value="!saving && !$event && (folderDelete = null)" @opened="folderDeleteCancel?.$el?.focus()">
+      <p class="dialog-body">{{ folderDeleteBlocked ? t('shortcutWorkspace.folderNotEmpty', { name: folderDelete?.name }) : t('shortcutWorkspace.deleteFolderBody') }}</p>
+      <p v-if="folderDeleteError" class="dialog-error" role="alert">{{ folderDeleteError }}</p>
+      <template #footer>
+        <PgButton ref="folderDeleteCancel" :disabled="saving" @click="folderDelete = null">{{ t('shortcuts.cancel') }}</PgButton>
+        <PgButton v-if="!folderDeleteBlocked" danger :disabled="disabled || !editable || folderDeleteScope !== scope" :loading="saving" data-testid="shortcut-folder-delete-yes" @click="removeFolder">{{ t('shortcuts.remove') }}</PgButton>
+      </template>
+    </el-dialog>
     <ConfirmDialog ref="leaveDialog" />
   </section>
 </template>
 <style scoped>
-.shortcuts-panel { display:flex; flex-direction:column; height:100%; min-height:0; color:var(--el-text-color-primary); background:var(--el-bg-color); }
-.shortcuts-head { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:8px 12px; padding:22px 22px 14px; }
-.shortcuts-heading { display:flex; min-width:0; align-items:center; gap:9px; }
-.shortcuts-heading h2 { margin:0; font-size:17px; font-weight:600; letter-spacing:-.2px; }
-.shortcuts-count { padding:2px 6px; border-radius:6px; background:var(--el-fill-color-light); color:var(--el-text-color-secondary); font-size:11px; white-space:nowrap; }
-.shortcuts-head p { grid-column:1/-1; margin:0; font-size:12px; line-height:1.6; color:var(--el-text-color-secondary); }
-.shortcuts-head-actions { display:flex; align-items:center; gap:8px; }.shortcut-close-panel { display:grid; place-items:center; width:28px; height:28px; padding:0; border:0; border-radius:7px; background:transparent; color:var(--el-text-color-secondary); cursor:pointer; }.shortcut-close-panel:hover { background:var(--el-fill-color-light); color:var(--el-text-color-primary); }
-.shortcut-add { display:inline-flex; align-items:center; justify-content:center; gap:6px; min-height:32px; padding:6px 10px; border:1px solid var(--pg-accent-line); border-radius:8px; background:var(--el-color-primary-light-9); color:var(--el-color-primary); font:inherit; font-size:12px; cursor:pointer; }
-button:disabled { cursor:not-allowed; opacity:.5; }
-.shortcut-add:hover:not(:disabled) { background:var(--el-color-primary-light-8); }
-.shortcuts-search { display:flex; align-items:center; gap:7px; margin:0 22px 14px; padding:8px 10px; border:1px solid var(--el-border-color-light); border-radius:9px; background:var(--el-fill-color-lighter); color:var(--el-text-color-placeholder); }
-.shortcuts-search:focus-within { border-color:var(--el-color-primary); }
-.shortcuts-search input { width:100%; min-width:0; padding:0; border:0; outline:0; background:transparent; color:var(--el-text-color-primary); font:inherit; font-size:12px; }
-.shortcuts-search input::placeholder { color:var(--el-text-color-placeholder); }
-.shortcuts-body { flex:1; min-height:0; overflow:auto; overscroll-behavior:contain; padding:0 22px 22px; }
-.shortcut-list { display:flex; flex-direction:column; gap:10px; margin:0; padding:0; list-style:none; }
-.shortcut-item { position:relative; border:1px solid var(--el-border-color-light); border-radius:12px; background:var(--el-bg-color); transition:border-color 120ms,box-shadow 120ms; overflow:hidden; }
-.shortcut-item:hover, .shortcut-item:focus-within { border-color:var(--pg-accent-line); box-shadow:0 3px 12px rgb(0 0 0 / 4%); }
-.shortcut-content { display:flex; flex-direction:column; align-items:stretch; gap:7px; width:100%; padding:14px; border:0; background:transparent; text-align:left; color:inherit; font:inherit; cursor:pointer; }
-.shortcut-content strong { display:flex; align-items:flex-start; gap:8px; padding-right:55px; font-size:13px; font-weight:550; line-height:1.5; overflow-wrap:anywhere; }
-.shortcut-content strong svg { width:17px; height:17px; flex:0 0 auto; margin-top:1px; color:var(--el-color-primary); }
-.shortcut-summary { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; min-height:36px; color:var(--el-text-color-secondary); font-size:12px; line-height:1.55; overflow-wrap:anywhere; }
-mark { padding:0 1px; border-radius:2px; background:color-mix(in srgb,var(--el-color-primary) 22%,transparent); color:var(--el-text-color-primary); font-weight:650; }
-.shortcut-source-label { align-self:flex-start; padding:2px 6px; border-radius:5px; color:var(--el-text-color-secondary); background:var(--el-fill-color-light); font-size:10px; }.shortcut-manage-source { display:block; margin:0 14px 12px; padding:0; border:0; background:transparent; color:var(--el-color-primary); font:inherit; font-size:11px; cursor:pointer; }
-.shortcut-ordered-editor { min-height:286px; max-height:50dvh; overflow:auto; border:1px solid var(--el-border-color); border-radius:8px; padding:12px; font-size:13px; line-height:1.8; background:var(--el-bg-color); }.shortcut-insert-tools { display:flex; align-items:center; flex-wrap:wrap; gap:7px; }.shortcut-insert-tools button { border:1px solid var(--el-border-color-light); border-radius:6px; padding:5px 8px; color:var(--el-text-color-regular); background:var(--el-bg-color); cursor:pointer; }.shortcut-insert-tools small { flex:1 1 180px; color:var(--el-text-color-placeholder); font-size:11px; }.shortcut-content-toolbar { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; }
-.shortcut-content-controls { display:flex; align-items:center; flex-wrap:wrap; gap:10px; }
-.shortcut-content-modes { display:inline-flex; padding:2px; border:1px solid var(--el-border-color-light); border-radius:8px; background:var(--el-fill-color-lighter); }
-.shortcut-content-modes button { min-height:26px; padding:3px 10px; border:0; border-radius:5px; background:transparent; color:var(--el-text-color-secondary); font:inherit; font-size:12px; cursor:pointer; }
-.shortcut-content-modes button.active { background:var(--el-bg-color); color:var(--el-color-primary); box-shadow:0 1px 3px rgb(0 0 0 / 8%); }
-.shortcut-content-preview { box-sizing:border-box; padding:12px; font-size:13px; font-weight:400; line-height:1.85; min-height:286px; max-height:50dvh; overflow:auto; border:1px solid var(--el-border-color); border-radius:6px; background:var(--el-fill-color-lighter); }
-.shortcut-content-preview :deep(.bar) { display:none; }
-.shortcut-content-preview :deep(.code-block) { border:0; }
-.shortcut-content-preview :deep(.body) { overflow:visible; }
-.shortcut-content-preview > p { margin:20px; color:var(--el-text-color-placeholder); font-size:12px; }
-.shortcut-insert-hint { display:flex; align-items:center; gap:4px; color:var(--el-color-primary); font-size:11px; opacity:0; transition:opacity 120ms; }
-.shortcut-item:hover .shortcut-insert-hint,.shortcut-item:focus-within .shortcut-insert-hint { opacity:1; }
-.shortcut-actions { position:absolute; display:flex; gap:2px; top:10px; right:8px; opacity:0; transition:opacity 120ms; }
-.shortcut-item:hover .shortcut-actions,.shortcut-item:focus-within .shortcut-actions { opacity:1; }
-.shortcut-actions button { display:grid; place-items:center; width:27px; height:27px; padding:0; border:0; border-radius:7px; background:var(--el-bg-color); color:var(--el-text-color-secondary); cursor:pointer; }
-.shortcut-actions button:hover { background:var(--el-fill-color-light); color:var(--el-color-primary); }.shortcut-actions .danger:hover { color:var(--el-color-danger); }
-button:focus-visible { outline:2px solid var(--el-color-primary); outline-offset:-2px; }
-.shortcut-state { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:12px; min-height:220px; padding:32px 12px; text-align:center; color:var(--el-text-color-secondary); font-size:13px; line-height:1.7; }
-.shortcut-state strong { color:var(--el-text-color-primary); font-weight:550; }.shortcut-state p { max-width:280px; margin:0; font-size:12px; overflow-wrap:anywhere; }.shortcut-state.error { color:var(--el-color-danger); }
-.empty-mark { display:grid; place-items:center; width:46px; height:46px; border:1px solid var(--el-border-color-light); border-radius:14px; background:var(--el-fill-color-lighter); color:var(--el-text-color-placeholder); font-size:22px; }
-.shortcut-link { padding:3px 8px; border:0; border-radius:5px; background:transparent; color:var(--el-color-primary); font:inherit; font-size:12px; cursor:pointer; }
-.shortcut-editor-form { display:flex; flex-direction:column; gap:19px; }.shortcut-field { display:flex; flex-direction:column; gap:8px; min-width:0; font-size:13px; font-weight:500; }
-.shortcut-field :deep(textarea) { font-family:inherit; line-height:1.7; min-height:200px; max-height:45dvh; }.shortcut-byte-count { align-self:flex-end; color:var(--el-text-color-placeholder); font-size:11px; font-weight:400; }
-.shortcut-icon-field { display:flex; flex-wrap:wrap; align-items:center; gap:8px 12px; font-size:12px; }.shortcut-field-label small { margin-left:4px; color:var(--el-text-color-placeholder); font-size:11px; }.shortcut-icon-picker { width:160px; }.shortcut-icon-note { color:var(--el-text-color-placeholder); font-size:11px; }
-.shortcut-form-error,.shortcut-form-note { margin:0 0 10px; font-size:12px; line-height:1.6; text-align:left; overflow-wrap:anywhere; }.shortcut-form-error { color:var(--el-color-danger); }.shortcut-form-note { color:var(--el-text-color-secondary); }.shortcut-delete-copy { margin:0; line-height:1.8; overflow-wrap:anywhere; }
-@media(hover:none),(pointer:coarse) { .shortcut-actions,.shortcut-insert-hint { opacity:1; } }
-@media(max-width:440px) { .shortcuts-head { padding:16px 14px 12px; }.shortcuts-search { margin:0 14px 12px; }.shortcuts-body { padding:0 14px 14px; } }
-</style>
-<style scoped>
-.shortcuts-panel{min-width:0}.shortcuts-head{padding:18px 22px 12px}.shortcuts-heading h2{font-size:15px}.shortcuts-head-actions{flex-wrap:wrap;justify-content:flex-end}.shortcut-folder-add{display:inline-flex;align-items:center;gap:5px;min-height:32px;padding:6px 9px;border:1px solid var(--el-border-color-light);border-radius:8px;background:var(--el-bg-color);color:var(--el-text-color-regular);font:inherit;font-size:12px;cursor:pointer}.shortcut-folder-add:hover:not(:disabled){border-color:var(--pg-accent-line);color:var(--el-color-primary)}.shortcut-folder-list{display:flex;flex-direction:column;gap:8px;margin:0 0 14px;padding:0;list-style:none}.shortcut-folder-item{display:flex;align-items:center;gap:8px;border:1px solid var(--el-border-color-light);border-radius:10px;background:var(--el-fill-color-lighter);min-width:0}.shortcut-folder-open{display:flex;align-items:center;gap:11px;min-width:0;flex:1;padding:13px 14px;border:0;background:none;color:var(--el-text-color-primary);text-align:left;cursor:pointer}.shortcut-folder-open>.el-icon:first-child{font-size:25px;color:var(--el-color-primary);flex:none}.shortcut-folder-open>span{display:flex;flex-direction:column;gap:4px;min-width:0}.shortcut-folder-open strong{font-size:13px;font-weight:550;overflow-wrap:anywhere}.shortcut-folder-open small{font-size:10px;color:var(--el-text-color-secondary)}.folder-enter{margin-left:auto;color:var(--el-text-color-placeholder);flex:none;font-size:12px}.shortcut-folder-actions,.shortcut-inline-actions{display:flex;gap:2px;flex:none;padding:0 8px 0 0}.shortcut-folder-actions button,.shortcut-inline-actions button{display:grid;place-items:center;width:28px;height:28px;padding:0;border:0;border-radius:6px;background:none;color:var(--el-text-color-secondary);cursor:pointer}.shortcut-folder-actions button:hover,.shortcut-inline-actions button:hover{background:var(--el-fill-color);color:var(--el-color-primary)}.shortcut-folder-actions .danger:hover,.shortcut-inline-actions .danger:hover{color:var(--el-color-danger)}.shortcut-entry-heading{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:12px 12px 0;min-width:0}.shortcut-entry-heading :deep(.shortcut-reference){min-width:0;flex:1}.shortcut-entry-heading :deep(.shortcut-reference-trigger){border:0;background:none;font-size:13px;font-weight:550;max-width:100%;margin:0;padding:0;color:var(--el-text-color-primary);line-height:1.7}.shortcut-entry-heading :deep(.shortcut-reference-trigger:hover){color:var(--el-color-primary)}.shortcut-content{padding:9px 14px 13px;gap:9px}.shortcut-summary{min-height:35px}.shortcut-card-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:19px}.shortcut-insert-hint{opacity:1;margin-left:auto}.source-only .shortcut-entry-heading{padding-top:14px}.shortcut-folder-form{display:flex;flex-direction:column;gap:14px}.shortcut-folder-form>p{margin:0;color:var(--el-text-color-secondary);font-size:12px;line-height:1.7;overflow-wrap:anywhere}.shortcut-folder-form label{display:flex;flex-direction:column;gap:9px;font-size:12px}.shortcut-inline-actions{padding:0}.shortcuts-body:has(.workspace-presets){padding-top:0}@media(max-width:600px){.shortcuts-head{grid-template-columns:minmax(0,1fr);gap:11px}.shortcuts-head-actions{justify-content:flex-start}.shortcuts-head p{grid-column:1}.shortcut-entry-heading{align-items:flex-start}.shortcuts-head-actions .shortcut-add,.shortcut-folder-add{font-size:11px}.shortcuts-search{margin-inline:14px}.shortcuts-body{padding-inline:14px}}
+.shortcuts-panel { display: flex; flex-direction: column; height: 100%; min-height: 0; min-width: 0; color: var(--el-text-color-primary); background: var(--el-bg-color); }
+
+/* Search: a row of its own under the bar, 40 high (47). */
+.search-row { flex: none; display: flex; align-items: center; gap: 8px; height: 40px; padding: 0 8px 0 12px; box-sizing: border-box; border-bottom: 1px solid var(--el-border-color-extra-light); }
+.search-icon { flex: none; font-size: 1rem; color: var(--el-text-color-secondary); }
+.search-input { flex: 1 1 auto; min-width: 0; height: 28px; padding: 0; border: 0; outline: 0; background: transparent; color: var(--el-text-color-primary); font: inherit; font-size: var(--pg-font-aux); line-height: var(--pg-line-aux); }
+.search-input::placeholder { color: var(--el-text-color-placeholder); }
+.search-input::-webkit-search-cancel-button { display: none; }
+.search-row:focus-within { box-shadow: inset 0 -2px 0 var(--pg-accent-line); }
+
+.body { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 4px 0; }
+
+/* The tree: one row a folder (32) or a shortcut (56), twenty further in a level. */
+.tree { display: flex; flex-direction: column; }
+.row { position: relative; display: flex; align-items: stretch; min-width: 0; }
+.row:hover, .row:has(:focus-visible) { background: var(--el-fill-color-light); }
+.node { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 6px; padding: 0 12px 0 var(--indent); box-sizing: border-box; font-size: var(--pg-font-aux); line-height: var(--pg-line-aux); color: var(--el-text-color-primary); cursor: pointer; outline: none; user-select: none; }
+.folder .node { height: 32px; }
+.item .node { min-height: 56px; align-items: flex-start; gap: 8px; padding-top: 9px; padding-bottom: 9px; padding-left: calc(var(--indent) + 20px); }
+.searching.item .node { padding-left: 12px; }
+.one-line .node { align-items: center; padding-top: 0; padding-bottom: 0; }
+.one-line .kind { margin-top: 0; }
+.searching.folder .node { padding-left: 12px; }
+.node[aria-disabled="true"] { cursor: default; }
+.node:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: -2px; border-radius: var(--pg-radius-tag); }
+.chev { flex: 0 0 14px; width: 14px; font-size: 0.875rem; color: var(--el-text-color-secondary); transition: transform var(--pg-dur-fast) var(--pg-ease); }
+.chev.open { transform: rotate(90deg); }
+.kind { flex: 0 0 16px; width: 16px; height: 16px; display: inline-flex; align-items: center; justify-content: center; font-size: 1rem; color: var(--el-text-color-regular); }
+.kind :deep(svg) { width: 16px; height: 16px; }
+.item .kind { margin-top: 2px; }
+.name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.where { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--el-text-color-secondary); font-size: var(--pg-font-note); line-height: var(--pg-line-note); }
+.count { flex: none; margin-left: auto; color: var(--el-text-color-secondary); font-size: var(--pg-font-note); line-height: var(--pg-line-note); font-variant-numeric: tabular-nums; }
+.text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
+.title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.preview { min-width: 0; max-height: var(--pg-line-note); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--el-text-color-secondary); font-size: var(--pg-font-note); line-height: var(--pg-line-note); }
+.preview .ref { color: var(--pg-accent-text); }
+/* On the words' baseline; fractions are written on the line (oneLineTex), so
+   a formula fits the line and the words beside it keep their place. */
+.preview-math { display: inline; }
+/* An ellipsis would cut a formula's parts apart: a line holding one fades out instead. */
+.preview:has(> .preview-math) { text-overflow: clip; mask-image: linear-gradient(to right, black calc(100% - 2em), transparent); }
+.preview-math :deep(.katex) { font-size: inherit; line-height: 1; vertical-align: baseline; }
+.preview-tex { font-family: var(--pg-mono); font-size: inherit; line-height: inherit; vertical-align: baseline; }
+mark { padding: 0 1px; border-radius: 2px; background: color-mix(in srgb, var(--el-color-primary) 18%, transparent); color: inherit; }
+
+/* 查看 and 更多: hidden until the row is pointed at or holds focus (45: a button
+   that shows on hover shows on focus too). Twenty-four square, as on 41. */
+.acts { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); display: flex; align-items: center; gap: 4px; opacity: 0; pointer-events: none; transition: opacity var(--pg-dur-fast) var(--pg-ease); }
+.folder .acts { top: 16px; }
+.item .acts { top: 28px; }
+.acts :deep(.pg-iconbtn) { width: 24px; height: 24px; border-radius: var(--pg-radius-tag); }
+.row:hover .acts, .row:has(:focus-visible) .acts, .acts:focus-within, .acts:has([aria-expanded="true"]) { opacity: 1; pointer-events: auto; }
+.row:hover .count, .row:has(:focus-visible) .count, .row:has(.acts:focus-within) .count { visibility: hidden; }
+.row.item:hover .node, .row.item:has(:focus-visible) .node { padding-right: 68px; }
+.row.folder:hover .node, .row.folder:has(:focus-visible) .node { padding-right: 40px; }
+
+/* A line in the list that is not a row: an empty folder, nothing found. */
+.hint, .no-match { display: flex; align-items: center; gap: 6px; min-height: 32px; margin: 0; padding: 0 12px 0 var(--indent, 12px); color: var(--el-text-color-secondary); font-size: var(--pg-font-note); line-height: var(--pg-line-note); }
+.no-match { padding-top: 8px; }
+
+/* Nothing yet, or nothing loaded: in the middle, one thing to do (09, 17). */
+
+/* Loading: the rows' outline, no words (31). */
+.skeleton { padding: 4px 0; }
+.skeleton-row { display: flex; flex-direction: column; justify-content: center; gap: 8px; height: 56px; padding: 0 12px 0 28px; }
+.skeleton-row span { display: block; height: 12px; border-radius: var(--pg-radius-tag); background: var(--el-fill-color); }
+.skeleton-row span + span { height: 10px; background: var(--el-fill-color-light); }
+
+/* 底栏: how many, 36 high, as on 41. */
+.foot { flex: none; display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 12px 0 16px; box-sizing: border-box; border-top: 1px solid var(--el-border-color-extra-light); color: var(--el-text-color-secondary); font-size: var(--pg-font-note); line-height: var(--pg-line-note); }
+.foot-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* 查看: the list gives way, as a file's preview does (25). */
+.detail { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+.detail-bar { flex: none; display: flex; align-items: center; gap: 6px; height: 40px; padding: 0 8px 0 6px; box-sizing: border-box; border-bottom: 1px solid var(--el-border-color-extra-light); font-size: var(--pg-font-aux); line-height: var(--pg-line-aux); }
+.detail-bar :deep(.pg-iconbtn:not(:hover, .is-active)) { color: var(--el-text-color-secondary); }
+.crumbs { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 6px; overflow: hidden; white-space: nowrap; }
+.crumb { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--el-text-color-secondary); }
+.crumb-sep { flex: none; color: var(--el-text-color-secondary); }
+.crumb-current { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 500; }
+.format-btn { flex: none; display: inline-flex; align-items: center; gap: 4px; height: 28px; padding: 0 6px 0 8px; border: 0; border-radius: var(--pg-radius-control); background: none; color: var(--el-text-color-regular); font: inherit; font-size: var(--pg-font-note); line-height: var(--pg-line-note); cursor: pointer; }
+.format-btn:hover, .format-btn[aria-expanded="true"] { background: var(--el-fill-color-light); }
+.format-btn .el-icon { font-size: 0.75rem; }
+.format-btn:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: -2px; }
+.detail-body { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 16px 20px; font-size: var(--pg-font-aux); line-height: var(--pg-line-aux); user-select: text; overflow-wrap: anywhere; outline: none; }
+.detail-body:focus-visible { box-shadow: inset 0 0 0 2px var(--el-color-primary); }
+.detail-body :deep(.bar) { display: none; }
+.detail-body :deep(.code-block) { border: 0; background: transparent; margin: -12px -14px; }
+.detail-body :deep(.body) { overflow: visible; }
+.detail-body :deep(pre), .detail-body :deep(.txt) { white-space: pre-wrap; overflow-wrap: anywhere; }
+.detail-foot { flex: none; display: flex; align-items: center; gap: 8px; height: 48px; padding: 0 12px 0 16px; box-sizing: border-box; border-top: 1px solid var(--el-border-color-extra-light); }
+.detail-meta { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--el-text-color-secondary); font-size: var(--pg-font-note); line-height: var(--pg-line-note); }
+
+.dialog-body { margin: 0; color: var(--el-text-color-regular); font-size: var(--pg-font-aux); line-height: var(--pg-line-aux); overflow-wrap: anywhere; }
+.dialog-error { margin: 8px 0 0; color: var(--pg-danger-text); font-size: var(--pg-font-note); line-height: var(--pg-line-note); overflow-wrap: anywhere; }
+.folder-form { display: flex; flex-direction: column; gap: 6px; }
+.folder-form label { font-size: var(--pg-font-aux); line-height: var(--pg-line-aux); font-weight: 600; }
+.folder-place { margin: 0; color: var(--el-text-color-secondary); font-size: var(--pg-font-note); line-height: var(--pg-line-note); overflow-wrap: anywhere; }
+
+/* No pointer to hover with: 更多 stays, and every row is 44 to press (13). */
+@media (hover: none), (pointer: coarse) {
+  .acts { opacity: 1; pointer-events: auto; }
+  .acts :deep(.pg-iconbtn) { width: 44px; height: 44px; }
+  .acts :deep(.pg-iconbtn:not(.more)) { display: none; }
+  .folder .node { height: 44px; }
+  .folder .acts { top: 22px; }
+  .count { visibility: hidden; }
+  .node { padding-right: 52px; }
+}
+/* A phone's width (13: under 600, the panel then under 520), with or without a
+   pointer: the same, as the information library's tab beside it does. */
+@container shortcut-workspace (max-width: 520px) {
+  .acts { opacity: 1; pointer-events: auto; }
+  .acts :deep(.pg-iconbtn) { width: 44px; height: 44px; }
+  .acts :deep(.pg-iconbtn:not(.more)) { display: none; }
+  .folder .node { height: 44px; }
+  .folder .acts { top: 22px; }
+  .count { visibility: hidden; }
+  .node { padding-right: 52px; }
+}
+
+@media (forced-colors: active) {
+  .row:hover .node, .row:has(:focus-visible) .node { outline: 1px solid CanvasText; outline-offset: -1px; }
+  mark { forced-color-adjust: none; background: Highlight; color: HighlightText; }
+}
 </style>

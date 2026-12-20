@@ -26,15 +26,17 @@ export function defaultNativeTools(catalog: Catalog | null, selectedSkills: read
   const selected = new Set(selectedSkills);
   const selectedGroups = new Set(boundNativeSkills(catalog).filter(skill => selected.has(skill.id)).map(skill => skill.name));
   return (catalog?.builtin_tools ?? []).filter(tool => {
+    if (tool.opt_in) return false;
     const owner = nativeToolSkill(tool.name, catalog);
     return !owner || selectedGroups.has(owner);
   }).map(tool => tool.name);
 }
 
-/** Old nil tool selections included compatibility verbs absent from today's picker. */
+/** Old nil tool selections included compatibility verbs absent from today's picker,
+ *  and leave out the opt-in tools, which only an explicit selection grants. */
 export function inheritedNativeTools(catalog: Catalog | null): string[] {
   return [...new Set([
-    ...(catalog?.builtin_tools ?? []).map(tool => tool.name),
+    ...(catalog?.builtin_tools ?? []).filter(tool => !tool.opt_in).map(tool => tool.name),
     ...boundNativeSkills(catalog).flatMap(skill => skill.legacy_native_tools ?? []),
   ])];
 }

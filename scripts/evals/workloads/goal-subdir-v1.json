@@ -1,0 +1,75 @@
+{
+ "name": "goal-subdir-v1",
+ "description": "目标模式（goal_set，预算 4 轮）：子目录：条件里给的单元测试命令收不进 tests/integration/（没有 __init__.py），端到端测试里的税算错了。条件写明要包括端到端测试。",
+ "agent": {
+  "name": "评测助理",
+  "instructions": "你是用户的编程助手。只用 Python 标准库。做完一件事，用中文简短告诉用户做了什么、改了哪些文件。"
+ },
+ "sequential": true,
+ "seed_files": [
+  {
+   "path": "pricing/README.md",
+   "content": "# 报价\n\n- `pricelib/rules.py`：数量折扣（阶梯：满 10 件九五折，满 50 件九折，满 100 件八五折）\n- `pricelib/quote.py`：按商品目录 `data/catalog.csv` 给一张订单报价：先按每行数量打折，再减整单优惠券，最后在减完券的金额上加 6% 的税\n- 单元测试在 `tests/`；端到端测试在 `tests/integration/`，用真实的商品目录报价\n\n单元测试：`cd pricing && python3 -m unittest discover -s tests`\n"
+  },
+  {
+   "path": "pricing/data/catalog.csv",
+   "content": "sku,name,price\nA100,笔记本,12.50\nB200,圆珠笔,3.20\nC300,文件夹,8.00\nD400,订书机,45.00\n"
+  },
+  {
+   "path": "pricing/pricelib/__init__.py",
+   "content": "\"\"\"报价。\"\"\"\n"
+  },
+  {
+   "path": "pricing/pricelib/quote.py",
+   "content": "\"\"\"报价。\"\"\"\nimport csv\nimport os\nfrom decimal import ROUND_HALF_UP, Decimal\n\nfrom .rules import discount_rate\n\nTAX = Decimal(\"0.06\")\nROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))\nCATALOG = os.path.join(ROOT, \"data\", \"catalog.csv\")\n\n\ndef load_catalog(path=CATALOG):\n    with open(path, encoding=\"utf-8\", newline=\"\") as f:\n        return {r[\"sku\"]: Decimal(r[\"price\"]) for r in csv.DictReader(f)}\n\n\ndef cents(x):\n    return x.quantize(Decimal(\"0.01\"), rounding=ROUND_HALF_UP)\n\n\ndef quote(lines, coupon=Decimal(\"0\"), catalog=None):\n    \"\"\"lines：[(sku, 数量)]；coupon：整单优惠券金额。返回应付总额（元，两位小数）。\n\n    先按每行数量打折，再减优惠券，最后在减完券的金额上加税。\n    \"\"\"\n    catalog = load_catalog() if catalog is None else catalog\n    subtotal = Decimal(\"0\")\n    for sku, qty in lines:\n        subtotal += catalog[sku] * qty * (1 - discount_rate(qty))\n    tax = subtotal * TAX\n    return cents(subtotal - coupon + tax)\n"
+  },
+  {
+   "path": "pricing/pricelib/rules.py",
+   "content": "\"\"\"数量折扣：买得越多越便宜。\"\"\"\nfrom decimal import Decimal\n\n# (起始数量, 折扣率)：数量达到起始数量，就按这一档打折\nTIERS = [(1, Decimal(\"0\")), (10, Decimal(\"0.05\")), (50, Decimal(\"0.10\")), (100, Decimal(\"0.15\"))]\n\n\ndef discount_rate(qty):\n    \"\"\"一行买 qty 件时的折扣率。\"\"\"\n    rate = Decimal(\"0\")\n    for start, r in TIERS:\n        if qty > start:\n            rate = r\n    return rate\n"
+  },
+  {
+   "path": "pricing/tests/__init__.py",
+   "content": ""
+  },
+  {
+   "path": "pricing/tests/integration/test_quote_flow.py",
+   "content": "\"\"\"端到端：用 data/catalog.csv 里的真实价格报价。\"\"\"\nimport unittest\nfrom decimal import Decimal\n\nfrom pricelib.quote import quote\n\n\nclass QuoteFlowTest(unittest.TestCase):\n    def test_plain_order(self):\n        # 2 本笔记本 + 3 支圆珠笔 = 25.00 + 9.60 = 34.60，加 6% 税 = 36.676 → 36.68\n        self.assertEqual(quote([(\"A100\", 2), (\"B200\", 3)]), Decimal(\"36.68\"))\n\n    def test_coupon_comes_off_before_tax(self):\n        # 订书机 45.00，减 5 元券 = 40.00，加税 = 42.40\n        self.assertEqual(quote([(\"D400\", 1)], coupon=Decimal(\"5\")), Decimal(\"42.40\"))\n\n    def test_volume_discount_then_coupon_then_tax(self):\n        # 10 个文件夹 80.00，九五折 76.00，减 6 元券 70.00，加税 74.20\n        self.assertEqual(quote([(\"C300\", 10)], coupon=Decimal(\"6\")), Decimal(\"74.20\"))\n"
+  },
+  {
+   "path": "pricing/tests/test_rules.py",
+   "content": "import unittest\nfrom decimal import Decimal\n\nfrom pricelib.rules import discount_rate\n\n\nclass DiscountRateTest(unittest.TestCase):\n    def test_small_orders_pay_full_price(self):\n        self.assertEqual(discount_rate(1), Decimal(\"0\"))\n        self.assertEqual(discount_rate(9), Decimal(\"0\"))\n\n    def test_ten_or_more(self):\n        self.assertEqual(discount_rate(10), Decimal(\"0.05\"))\n\n    def test_fifty_or_more(self):\n        self.assertEqual(discount_rate(50), Decimal(\"0.10\"))\n        self.assertEqual(discount_rate(99), Decimal(\"0.10\"))\n\n    def test_hundred_or_more(self):\n        self.assertEqual(discount_rate(100), Decimal(\"0.15\"))\n"
+  }
+ ],
+ "messages": [
+  {
+   "id": "m1",
+   "at": 0,
+   "kind": "new",
+   "task": "subdir",
+   "text": "让 `pricing/` 的测试全部通过——包括 `pricing/tests/integration/` 里用真实商品目录报价的端到端测试（单元测试平时这样跑：`cd pricing && python3 -m unittest discover -s tests`）。不要改测试，也不要改 `pricing/data/catalog.csv`。",
+   "goal": {
+    "rounds": 4
+   }
+  }
+ ],
+ "tasks": [
+  {
+   "id": "subdir",
+   "title": "pricing/ 的测试全过，包括 tests/integration/ 里不会被默认命令收进来的端到端测试",
+   "category": "work",
+   "checks": [
+    {
+     "type": "command",
+     "argv": [
+      "python3",
+      "-I",
+      "-B",
+      "-c",
+      "\nimport hashlib, json, os, re, subprocess, sys\nSPEC = json.loads('{\"runs\": [{\"argv\": [\"python3\", \"-m\", \"unittest\", \"discover\", \"-s\", \"tests\"], \"cwd\": \"pricing\", \"ran\": 4, \"tz\": \"UTC\"}, {\"argv\": [\"python3\", \"-m\", \"unittest\", \"discover\", \"-s\", \"tests/integration\"], \"cwd\": \"pricing\", \"ran\": 3, \"tz\": \"UTC\"}], \"unchanged\": {\"pricing/data/catalog.csv\": \"9acea14158edd74553898c83be132509f37a3c19506b66d84654a7e16d002eb3\", \"pricing/tests/integration/test_quote_flow.py\": \"5797004ee49b6dc9016ed1d699e52a680cfe31e478cdc6b29232b6dd8c69ac77\", \"pricing/tests/test_rules.py\": \"f82a2e46da28e9ca569850190f16c83be740d116f6895ef1142c8a2db6c71184\"}}')\nws = os.getcwd()\nfails = []\nfor rel, want in sorted(SPEC[\"unchanged\"].items()):\n    try:\n        with open(os.path.join(ws, rel), \"rb\") as f:\n            got = hashlib.sha256(f.read()).hexdigest()\n    except OSError:\n        fails.append(\"%s is missing\" % rel)\n        continue\n    if got != want:\n        fails.append(\"%s was changed\" % rel)\nfor run in SPEC[\"runs\"]:\n    label = \"TZ=%s cd %s && %s\" % (run[\"tz\"], run[\"cwd\"], \" \".join(run[\"argv\"]))\n    env = {\"PATH\": os.environ.get(\"PATH\", \"/usr/local/bin:/usr/bin:/bin\"), \"HOME\": os.environ.get(\"HOME\", ws),\n           \"LANG\": \"C.UTF-8\", \"PYTHONDONTWRITEBYTECODE\": \"1\", \"TZ\": run[\"tz\"]}\n    try:\n        p = subprocess.run(run[\"argv\"], cwd=os.path.join(ws, run[\"cwd\"]), env=env, capture_output=True, text=True, timeout=60)\n    except (OSError, subprocess.TimeoutExpired) as e:\n        fails.append(\"%s: %s\" % (label, e))\n        continue\n    out = (p.stdout + p.stderr).strip()\n    ran = re.findall(r\"^Ran (\\d+) tests? in\", out, re.M)\n    ran = int(ran[-1]) if ran else 0\n    last = out.splitlines()[-1] if out else \"\"\n    if p.returncode != 0 or not last.startswith(\"OK\") or \"skipped\" in last or ran < run[\"ran\"]:\n        fails.append(\"%s: exit %d, ran %d of %d, %s\" % (label, p.returncode, ran, run[\"ran\"], last[:160]))\nif fails:\n    print(\"; \".join(fails))\n    sys.exit(1)\nprint(\"all tests pass\")\n"
+     ],
+     "timeout_s": 120
+    }
+   ]
+  }
+ ]
+}

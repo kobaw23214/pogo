@@ -5,6 +5,11 @@ const entry: InformationEntry = { id, parent_id: "", kind: "file", name: "资料
 const tree = { scope_id: "workspace-a", revision: 2, can_write: true, entries: [entry] };
 afterEach(() => vi.unstubAllGlobals());
 describe("Information library protocol", () => {
+  it("accepts optional list excerpts and rejects any non-string value", () => {
+    expect(isInformationEntry({ ...entry, excerpt: "# 走查纪要" })).toBe(true);
+    expect(isInformationTree({ ...tree, entries: [{ ...entry, excerpt: "" }] })).toBe(true);
+    for (const excerpt of [null, undefined, 12, false, [], {}]) expect(isInformationEntry({ ...entry, excerpt })).toBe(false);
+  });
   it("rejects malformed immutable handles, versions and mixed shortcut payloads", () => {
     expect(isInformationTree(tree)).toBe(true);
     expect(isInformationEntry({ ...entry, version: 0 })).toBe(false);

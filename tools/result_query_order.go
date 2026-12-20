@@ -54,21 +54,21 @@ type resultQueryGroup struct {
 
 func resultQuerySortSchema() map[string]any {
 	item := object([]string{"pointer", "direction"}, map[string]any{
-		"pointer":   prop("string", "Row pointer; grouped: /count, /aggregate/value, /keys/0/value. /aggregate/value and /aggregate/sum sort as exact rationals."),
+		"pointer":   prop("string", "Row pointer; grouped: /count, /aggregate/value or /keys/0/value"),
 		"direction": map[string]any{"type": "string", "enum": []string{"asc", "desc"}},
 	})
 	item["additionalProperties"] = false
 	return map[string]any{
 		"type": "array", "minItems": 1, "maxItems": resultQueryMaxSort, "items": item,
-		"description": "Up to 4 stable keys before paging. Each key needs one scalar type; mixed non-null types/containers fail. Null then missing always last. Ties retain row order or group-key order. Rows must be included.",
+		"description": "query: up to 4 stable keys, applied before paging",
 	}
 }
 
 func resultQueryGroupBySchema() map[string]any {
 	return map[string]any{
 		"type": "array", "minItems": 1, "maxItems": resultQueryMaxGroupBy,
-		"items":       prop("string", "Row scalar pointer; empty selects scalar row."),
-		"description": "Up to 4 keys; missing/null distinct, equal numbers merge. Requires aggregate; no select/include_rows=true. Items: keys(present/value), count, aggregate, group_index. Scan all before group paging (default20/max200). Max1000 groups/8192 encoded key bytes; overflow fails. Default key order: bool,number,string,null,missing. offset counts groups, not source rows.",
+		"items":       prop("string", "Row scalar pointer; empty selects a scalar row"),
+		"description": "query: up to 4 keys; requires aggregate; pages groups, not rows",
 	}
 }
 

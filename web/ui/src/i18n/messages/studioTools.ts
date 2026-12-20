@@ -8,7 +8,7 @@ export default {
       retry: "重试更新",
       view: "查看技能与工具",
       nativeTitle: "内置工具",
-      nativeLinkedTitle: "内置工具 · Skill 关联",
+      nativeLinkedTitle: "内置工具 · 技能关联",
       nativeGeneralTitle: "内置工具 · 一般工具",
       linkedSkill: "关联 {skill}",
       effectiveHint: "当前会话已生效的工具",

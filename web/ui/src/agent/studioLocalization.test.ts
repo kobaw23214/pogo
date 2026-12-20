@@ -23,9 +23,9 @@ describe("Studio text uses the active locale rather than an import-time snapshot
   });
 
   it("keeps localized illustration copy fresh while preserving stable scenario identities", () => {
-    const before = landingScenarios.research;
+    const before = landingScenarios.assistant;
     copy.locale = "ja";
-    const after = landingScenarios.research;
+    const after = landingScenarios.assistant;
     expect(before.role).toMatch(/^zh-CN:/);
     expect(after.role).toMatch(/^ja:/);
     expect(after.question).toMatch(/^ja:/);
@@ -45,7 +45,7 @@ describe("Studio text uses the active locale rather than an import-time snapshot
   });
 
   it("keeps ordinary English landing and login copy in message catalogs", () => {
-    const brands = new Set(["pogo", "THE POGO ATLAS", "/ POGO ATLAS", "Agent", "Skills", "MCP", "POGO / 02", "SKILL", "pogo /", "POGO /"]);
+    const brands = new Set(["DSH", "dsh-video-lens", "dsh-video-lens / video_analyze", "pogo", "THE POGO ATLAS", "/ POGO ATLAS", "Agent", "Skills", "MCP", "POGO / 02", "SKILL", "pogo /", "POGO /"]);
     for (const file of ["StudioLanding.vue", "StudioLogin.vue"]) {
       const source = readFileSync(new URL(`../components/studio/${file}`, import.meta.url), "utf8");
       const template = parseTemplate(parseSFC(source).descriptor.template!.content);

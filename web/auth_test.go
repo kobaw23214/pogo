@@ -1,7 +1,11 @@
 package web
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
@@ -107,6 +111,13 @@ func authHarness(t *testing.T) (*httptest.Server, string) {
 // （删号、令牌回收）从这里走，其余调用方仍用 authHarness 的两返回值形态。
 func authHarnessWithServer(t *testing.T) (*httptest.Server, *Server, string) {
 	t.Helper()
+	return authHarnessWithToken(t, "test-token")
+}
+
+// authHarnessWithToken 同上，部署 token 由调用方给：建号测试需要一个形状
+// 合格的部署 token，才验得到"访问密钥不得与它相同"。
+func authHarnessWithToken(t *testing.T, token string) (*httptest.Server, *Server, string) {
+	t.Helper()
 	t.Setenv("KIMI_API_KEY", "test-key")
 	installTestCatalog(t)
 
@@ -136,7 +147,7 @@ func authHarnessWithServer(t *testing.T) (*httptest.Server, *Server, string) {
 	}
 	t.Cleanup(mgr.Close)
 
-	srv, err := NewServer(mgr, ServerOptions{Token: "test-token", UsersFile: usersPath})
+	srv, err := NewServer(mgr, ServerOptions{Token: token, UsersFile: usersPath})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +162,7 @@ func authHarnessWithServer(t *testing.T) (*httptest.Server, *Server, string) {
 
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
-	return ts, srv, "test-token"
+	return ts, srv, token
 }
 
 func TestLoginFlowEndToEnd(t *testing.T) {
@@ -713,5 +724,289 @@ func TestDeleteAccountEndToEnd(t *testing.T) {
 	res.Body.Close()
 	if res.StatusCode != 200 {
 		t.Fatalf("carol re-provision = %d, want 200 (provision channel is still open)", res.StatusCode)
+	}
+}
+
+// 面板建号端到端："账户与安全"的新建账号。只有管理员能建；新账号是普通
+// 用户，凭建号时给的访问密钥进自己的空间（就是登录页"访问密钥"一栏的
+// 那条通道）；密码可选，给了才能用账号密码登录；名字与密钥的形状、唯一性
+// 各回一个 code；写盘即生效，响应里没有密钥。
+func TestCreateAccountEndToEnd(t *testing.T) {
+	const deployToken = "deploy-token-0123456789"
+	ts, srv, tok := authHarnessWithToken(t, deployToken)
+	plain := &http.Client{}
+	send := func(client *http.Client, token, body string) (int, string, string) {
+		t.Helper()
+		req, _ := http.NewRequest("POST", ts.URL+"/api/accounts", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		res, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		raw, _ := io.ReadAll(res.Body)
+		var out struct {
+			Code string `json:"code"`
+		}
+		json.Unmarshal(raw, &out)
+		return res.StatusCode, out.Code, string(raw)
+	}
+	create := func(body string) (int, string) {
+		t.Helper()
+		status, code, _ := send(plain, tok, body)
+		return status, code
+	}
+	get := func(path, token string) (int, []byte) {
+		t.Helper()
+		req, _ := http.NewRequest("GET", ts.URL+path, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		res, err := plain.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		raw, _ := io.ReadAll(res.Body)
+		return res.StatusCode, raw
+	}
+	loginCode := func(user, pw string) int {
+		t.Helper()
+		res, err := plain.Post(ts.URL+"/api/login", "application/json",
+			strings.NewReader(`{"username":"`+user+`","password":"`+pw+`"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		return res.StatusCode
+	}
+
+	const zhangKey = "zhangsan-key-0123456789"
+	body := `{"username":"zhangsan","access_key":"` + zhangKey + `"}`
+
+	// 没有凭据：401；普通会话：403——建号是运维面。
+	if status, _, _ := send(plain, "", body); status != 401 {
+		t.Fatalf("anonymous create = %d, want 401", status)
+	}
+	alice := &http.Client{Jar: func() http.CookieJar { j, _ := cookiejar.New(nil); return j }()}
+	if res, err := alice.Post(ts.URL+"/api/login", "application/json",
+		strings.NewReader(`{"username":"alice","password":"pw-test-1"}`)); err != nil || res.StatusCode != 200 {
+		t.Fatalf("alice login: %v %v", err, res)
+	} else {
+		res.Body.Close()
+	}
+	if status, _, _ := send(alice, "", body); status != 403 {
+		t.Fatalf("ordinary account creates = %d, want 403", status)
+	}
+
+	// 管理员（部署 token）建 zhangsan，只给访问密钥：200，响应不回显密钥。
+	status, _, raw := send(plain, tok, body)
+	if status != 200 {
+		t.Fatalf("admin creates zhangsan = %d (%s), want 200", status, raw)
+	}
+	if strings.Contains(raw, zhangKey) {
+		t.Fatalf("create response echoes the access key: %s", raw)
+	}
+	// 访问密钥就是这个账号：身份是 zhangsan，普通用户，运维端点 403。
+	code, statusRaw := get("/api/auth/status", zhangKey)
+	var st struct {
+		User  string `json:"user"`
+		Admin bool   `json:"admin"`
+	}
+	json.Unmarshal(statusRaw, &st)
+	if code != 200 || st.User != "zhangsan" || st.Admin {
+		t.Fatalf("zhangsan's key status = %d %+v, want user=zhangsan admin=false", code, st)
+	}
+	if code, _ := get("/api/models", zhangKey); code != 200 {
+		t.Fatalf("zhangsan's key on /api/models = %d, want 200", code)
+	}
+	if code, _ := get("/api/config", zhangKey); code != 403 {
+		t.Fatalf("zhangsan's key on an operator endpoint = %d, want 403", code)
+	}
+	// 没给密码：存的是谁也不知道的随机密码，账号密码登录进不去。
+	if c := loginCode("zhangsan", ""); c != 401 {
+		t.Fatalf("zhangsan password login with no password = %d, want 401", c)
+	}
+	// 清单里有它、显示配了密钥；文件里是一行普通账号。
+	if code, list := get("/api/accounts", tok); code != 200 || !strings.Contains(string(list), `"username":"zhangsan"`) {
+		t.Fatalf("accounts after create = %d %s", code, list)
+	}
+	srv.auth.mu.RLock()
+	rec := srv.auth.users["zhangsan"]
+	srv.auth.mu.RUnlock()
+	if rec.Token != zhangKey || rec.Admin || rec.Hash == "" || rec.Created == "" {
+		t.Fatalf("zhangsan's row = %+v", rec)
+	}
+	disk, err := os.ReadFile(srv.auth.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(disk), `"username": "zhangsan"`) {
+		t.Fatalf("users.json lacks zhangsan: %s", disk)
+	}
+
+	// 给了密码：两条路都能进；名字两端的空白不算名字。
+	if status, code := create(`{"username":"  lisi  ","access_key":"lisi-key-0123456789ab","password":"lisi-pass-01"}`); status != 200 {
+		t.Fatalf("create lisi = %d %s, want 200", status, code)
+	}
+	if c := loginCode("lisi", "lisi-pass-01"); c != 200 {
+		t.Fatalf("lisi password login = %d, want 200", c)
+	}
+	if code, _ := get("/api/models", "lisi-key-0123456789ab"); code != 200 {
+		t.Fatalf("lisi's key = %d, want 200", code)
+	}
+
+	// 重名、保留名、撞密钥（别的账号的，或部署 token）：409 + code。
+	for _, tc := range []struct {
+		body, code string
+	}{
+		{`{"username":"zhangsan","access_key":"another-key-0123456789"}`, "username_taken"},
+		{`{"username":"alice","access_key":"another-key-0123456789"}`, "username_taken"},
+		{`{"username":"admin","access_key":"another-key-0123456789"}`, "username_taken"},
+		{`{"username":"wangwu","access_key":"` + zhangKey + `"}`, "access_key_taken"},
+		{`{"username":"wangwu","access_key":"` + deployToken + `"}`, "access_key_taken"},
+	} {
+		if status, code := create(tc.body); status != 409 || code != tc.code {
+			t.Fatalf("create %s = %d %q, want 409 %q", tc.body, status, code, tc.code)
+		}
+	}
+	// 形状不对：400 + code，且什么都没建。
+	for _, tc := range []struct {
+		body, code string
+	}{
+		{`{"username":"","access_key":"wangwu-key-0123456789"}`, "invalid_username"},
+		{`{"username":"wang/wu","access_key":"wangwu-key-0123456789"}`, "invalid_username"},
+		{`{"username":"wangwu","access_key":"too-short"}`, "invalid_access_key"},
+		{`{"username":"wangwu","access_key":"has space 0123456789"}`, "invalid_access_key"},
+		{`{"username":"wangwu"}`, "invalid_access_key"},
+		{`{"username":"wangwu","access_key":"wangwu-key-0123456789","password":"short"}`, "invalid_password"},
+	} {
+		if status, code := create(tc.body); status != 400 || code != tc.code {
+			t.Fatalf("create %s = %d %q, want 400 %q", tc.body, status, code, tc.code)
+		}
+	}
+	srv.auth.mu.RLock()
+	_, wangwu := srv.auth.users["wangwu"]
+	srv.auth.mu.RUnlock()
+	if wangwu {
+		t.Fatal("a rejected create left an account behind")
+	}
+
+	// 删号收回访问密钥，和手写进文件的 token 一样。
+	req, _ := http.NewRequest("DELETE", ts.URL+"/api/accounts/zhangsan", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	res, err := plain.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 200 {
+		t.Fatalf("delete zhangsan = %d, want 200", res.StatusCode)
+	}
+	if code, _ := get("/api/models", zhangKey); code != 401 {
+		t.Fatalf("zhangsan's key after delete = %d, want 401", code)
+	}
+}
+
+func TestValidAccessKey(t *testing.T) {
+	for key, want := range map[string]bool{
+		"abcdefghjkmnpqrstuvwxyzABCDEFGH": true, // pogo -gen-token 的形状
+		"0123456789abcdef":                true, // 16，下限
+		strings.Repeat("a", 128):          true,
+		"0123456789abcde":                 false, // 15
+		strings.Repeat("a", 129):          false,
+		"with-dash_under.dot~tilde":       true,
+		"has space 0123456789":            false,
+		"plus+0123456789abcd":             false, // 放进 ?token= 会变成空格
+		"中文密钥0123456789abcd":              false,
+	} {
+		if got := validAccessKey(key); got != want {
+			t.Errorf("validAccessKey(%q) = %v, want %v", key, got, want)
+		}
+	}
+}
+
+// 改了自己的密码：别处已登录的地方（另一个浏览器的 cookie）立刻失效，
+// 改密的这一处换到新 cookie 留在原处；管理员替别人改密时，那个账号的
+// 所有会话都作废。
+func TestChangingAPasswordSignsOutTheAccountsOtherSessions(t *testing.T) {
+	srv, tok := authHarness(t)
+	signedIn := func() *http.Client {
+		client := srv.Client()
+		jar, _ := cookiejar.New(nil)
+		client = &http.Client{Transport: client.Transport, Jar: jar}
+		res, err := client.Post(srv.URL+"/api/login", "application/json", strings.NewReader(`{"username":"alice","password":"pw-test-1"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != 200 {
+			t.Fatalf("login = %d", res.StatusCode)
+		}
+		return client
+	}
+	status := func(client *http.Client) int {
+		res, err := client.Get(srv.URL + "/api/sessions")
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		return res.StatusCode
+	}
+	here, elsewhere := signedIn(), signedIn()
+	if status(here) != 200 || status(elsewhere) != 200 {
+		t.Fatal("precondition: both sessions work")
+	}
+	time.Sleep(5 * time.Millisecond)
+	res, err := here.Post(srv.URL+"/api/auth/password", "application/json", strings.NewReader(`{"current":"pw-test-1","next":"new-pw-42!"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 200 {
+		t.Fatalf("change own password = %d, want 200", res.StatusCode)
+	}
+	if code := status(here); code != 200 {
+		t.Fatalf("the session that changed it = %d, want 200 (it gets a new cookie)", code)
+	}
+	if code := status(elsewhere); code != 401 {
+		t.Fatalf("a session signed in elsewhere = %d, want 401", code)
+	}
+
+	// An administrator resets alice's password: every alice session goes, including the one above.
+	time.Sleep(5 * time.Millisecond)
+	req, _ := http.NewRequest("POST", srv.URL+"/api/auth/password", strings.NewReader(`{"username":"alice","next":"reset-pw-9!"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+tok)
+	res, err = (&http.Client{}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 200 {
+		t.Fatalf("admin reset = %d, want 200", res.StatusCode)
+	}
+	if code := status(here); code != 401 {
+		t.Fatalf("alice's session after an admin reset = %d, want 401", code)
+	}
+}
+
+// 改版前签的 cookie（只有 user|exp）照样认，直到账号改密。
+func TestSessionCookiesWithoutIssueTimeStillWork(t *testing.T) {
+	a := &authStore{path: "x", key: []byte("k"), users: map[string]userRecord{"alice": {Username: "alice"}}}
+	now := time.Now()
+	payload := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf("alice|%d", now.Add(sessionTTL).Unix())))
+	mac := hmac.New(sha256.New, a.key)
+	mac.Write([]byte(payload))
+	cookie := payload + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	r := httptest.NewRequest("GET", "/", nil)
+	r.AddCookie(&http.Cookie{Name: sessionCookie, Value: cookie})
+	if user, ok := a.sessionUser(r, now); !ok || user != "alice" {
+		t.Fatalf("old-format cookie = %q %v, want alice", user, ok)
+	}
+	a.users["alice"] = userRecord{Username: "alice", SessionsFrom: now.Add(time.Second).UnixMilli()}
+	if _, ok := a.sessionUser(r, now); ok {
+		t.Fatal("old-format cookie survived a password change")
 	}
 }

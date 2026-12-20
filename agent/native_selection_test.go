@@ -13,7 +13,7 @@ func TestReplaceNativeSelectionCommitFailureAndBusyAreAtomic(t *testing.T) {
 	empty := []string{}
 	child := &tools.Subagent{}
 	r := tools.New(tools.Options{Cwd: t.TempDir(), Enabled: &empty, Todo: true, Subagent: child})
-	a := New(Config{Registry: r, SystemPrompt: "keep prompt", Citations: true})
+	a := newWithEvidence(Config{Registry: r, SystemPrompt: "keep prompt", Citations: true})
 	a.SetMessages([]llm.Message{{Role: llm.RoleUser, Content: []llm.Block{{Type: llm.BlockText, Text: "keep history"}}}})
 	beforeSources := a.sources
 	want := []string{"bash"}
@@ -40,7 +40,7 @@ func TestReplaceNativeSelectionCommitFailureAndBusyAreAtomic(t *testing.T) {
 func TestNativeSelectionWithheldBrowserTracksModelVision(t *testing.T) {
 	empty := []string{}
 	r := tools.New(tools.Options{Cwd: t.TempDir(), Enabled: &empty, Browser: capabilityBrowserLink{}})
-	a := New(Config{Registry: r})
+	a := newWithEvidence(Config{Registry: r})
 	if err := a.SetBrowserModelVision(true); err != nil {
 		t.Fatal(err)
 	}

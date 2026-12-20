@@ -1,0 +1,93 @@
+/* Press (ui-details 32): a control answers the press at once, and is back when
+   it is let go. Three kinds of control, three answers.
+
+   The base buttons draw theirs themselves (base/PgButton.vue,
+   PgIconButton.vue). The controls named here are drawn by hand in their own
+   components. Walked on a trial instance, they answered the pointer and the
+   keyboard but not the press — 53 kinds of control in 60 had no pressed state
+   at all — so pressing one of them felt like pressing a picture of a button.
+
+   They are named in three rules rather than given a hundred near-copies of
+   them; styles/press.test.ts fails when a name stops existing, so the lists
+   cannot rot quietly. Zero specificity (:where): a component that wants a
+   press of its own writes it and wins. Each rule sets a property the
+   components leave alone, so it composes with what they draw:
+
+     1. A compact control gives a little: `scale` 97%. Not `transform`:
+        several of these are placed or turned with a transform of their own.
+     2. A row, a card, a tab or a segment does not shrink — 3% off a wide row
+        is a twitch. It goes one step deeper than its hover: a veil of the
+        ink over whatever fill it has (an inset `box-shadow`, so the
+        component's own `background` rules are not in the way). Deeper on a
+        light skin is darker; on a dark one, lighter — as hover is.
+     3. A link in a control — a name that opens something, "更换", a column
+        header that sorts — dims: `opacity`.
+
+   The second and third rules name classes that other things also carry (a
+   table's `.cell`, a diagram's `.node`), so they hold only for what can be
+   pressed: a button, a link, or an element with a pressable role.
+
+   Not here, on purpose: links in running text (a heading's own link among
+   them: it is drawn only while the heading is under the pointer), inputs,
+   and the grips that resize a panel. */
+:where(
+  .rail-btn,
+  .rail-icon,
+  .side-icon,
+  .menu-btn,
+  .studio-back,
+  .attach-add,
+  .tool-btn,
+  .head-btn,
+  .picker-btn,
+  .policy-btn,
+  .meter-btn,
+  .ws-chip,
+  .theme-btn,
+  .lang-btn,
+  .ed-avatar,
+  .ghost
+):where(:not(:disabled, [aria-disabled="true"])):active {
+  scale: 0.97;
+}
+
+:where(
+  .rail-tab,
+  .srow-open,
+  .waiting-entry,
+  .account,
+  .node,
+  .pal-row,
+  .pg-menu__row,
+  .cfg-row,
+  .cfg-fold,
+  .option-row,
+  .preview-row,
+  .card-new,
+  .tile,
+  .family,
+  .pg-seg__item,
+  .pg-tabs__tab,
+  .ms-option,
+  .pill,
+  .tab,
+  .nav-item,
+  .chip,
+  .cell
+):where(button, a, [role="button"], [role="tab"], [role="option"], [role="radio"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"]):where(:not(:disabled, [aria-disabled="true"])):active {
+  box-shadow: inset 0 0 0 100vmax var(--pg-press);
+}
+
+:where(
+  .card-name,
+  .sc-name,
+  .card-last,
+  .cfg-link,
+  .models__sort,
+  .inspect-toggle,
+  .trigger,
+  .link-btn,
+  .af-text-button
+):where(button, a, [role="button"]):where(:not(:disabled, [aria-disabled="true"])):active {
+  opacity: 0.7;
+}

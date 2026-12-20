@@ -157,7 +157,10 @@ func pageMarkerSteerNotice(markers []string) string {
 // completed batch. It does not classify every citable result: commands can also
 // supply evidence, but an operation receipt alone must not
 // force citations into a completion acknowledgement. Unknown tool semantics
-// therefore do not opt a run into the missing-citation check.
+// therefore do not opt a run into the missing-citation check. Nor do a
+// directory listing or a file search: they say where material is, and reading
+// it is another call. Matched lines (grep), a fetched page, a search's
+// results and a library entry are material.
 func (a *Agent) citationReadLabels(calls, results []llm.Block) []string {
 	if a.sources == nil {
 		return nil
@@ -193,8 +196,12 @@ func (a *Agent) citationReadLabels(calls, results []llm.Block) []string {
 				switch source.Type {
 				case SourceFileRead:
 					eligible = strings.HasPrefix(source.Locator, "file://") && !a.citationInstructionPath(source.Title)
-				case SourceSearch, SourceInformation:
+				case SourceSearch:
+					eligible = read.OriginalTool == citationGrepTool
+				case SourceInformation:
 					eligible = true
+				case SourceTool:
+					eligible = citationWebTool(read.OriginalTool)
 				case SourceWebPage:
 					page, err := url.Parse(source.Locator)
 					eligible = err == nil && page.Host != "" && (page.Scheme == "https" || page.Scheme == "http")
@@ -210,7 +217,7 @@ func (a *Agent) citationReadLabels(calls, results []llm.Block) []string {
 			}
 			continue
 		}
-		if a.citationDerivedRead(call, result, source) {
+		if a.citationDerivedRead(call, result, source) || citationWebRead(call.Name, result.Details) {
 			labels = append(labels, source.Label)
 			continue
 		}
@@ -219,10 +226,12 @@ func (a *Agent) citationReadLabels(calls, results []llm.Block) []string {
 			eligible = a.citationFileRead(result.Details)
 		case SourceSearch:
 			var detail struct {
-				Entries int `json:"entries"`
 				Matches int `json:"matches"`
 			}
-			eligible = json.Unmarshal(result.Details, &detail) == nil && (detail.Entries > 0 || detail.Matches > 0)
+			eligible = call.Name == citationGrepTool && json.Unmarshal(result.Details, &detail) == nil && detail.Matches > 0
+		case SourceInformation:
+			// Registered only for an entry's body (SourceStore.Next).
+			eligible = true
 		case SourceWebPage:
 			var detail struct {
 				OK                 bool `json:"ok"`
@@ -250,6 +259,26 @@ func (a *Agent) citationReadLabels(calls, results []llm.Block) []string {
 		}
 	}
 	return labels
+}
+
+// citationWebRead reports a page fetched or a search answered: material like a
+// file, though their stamps say "tool" (SourceStore.Next has no web type for
+// them). Judged by the result's own record, as the browser's is.
+func citationWebRead(name string, details json.RawMessage) bool {
+	switch name {
+	case tools.WebFetchName:
+		var fetched tools.WebFetchDetails
+		return json.Unmarshal(details, &fetched) == nil && fetched.Status >= 200 && fetched.Status < 300 && fetched.Bytes > 0
+	case tools.WebSearchName:
+		var found tools.WebSearchDetails
+		return json.Unmarshal(details, &found) == nil && len(found.Results) > 0
+	}
+	return false
+}
+
+// citationWebTool is the same for a stored result, by the tool that made it.
+func citationWebTool(name string) bool {
+	return name == tools.WebFetchName || name == tools.WebSearchName
 }
 
 // A bootstrap instruction file enables a tool; merely reading it must not make
@@ -329,6 +358,21 @@ func missingCitationNotice(answer string, labels []string, store *SourceStore) s
 		"Recommendations, acknowledgements and statements of an evidence gap need no forced citation; " +
 		"if the answer contains only these, preserve it. Narrow unsupported claims and retain material " +
 		"failures or limitations. Return the complete requested answer, not a correction acknowledgement."
+}
+
+// answerLacksCitations reports the one case that may be noted rather than
+// rewritten: a prose answer, after material was read in this run, with no
+// registered citation in it — and nothing else wrong with the citations it
+// does not have. An answer with an unknown label or a bare page marker goes
+// to the rewrite instead and is not also noted; a declared JSON object keeps
+// its rewrite (see the loop). The loop notes it only when the answer
+// restates the material somewhere (citationRestatedPlaces).
+func answerLacksCitations(answer string, labels []string, store *SourceStore) bool {
+	if store == nil || parseCitationJSONObject(answer) != nil {
+		return false
+	}
+	return missingCitationNotice(answer, labels, store) != "" &&
+		len(ValidateCitations(answer, store)) == 0 && len(FindPageMarkers(answer)) == 0
 }
 
 func citationReviewableProse(answer string) bool {
@@ -419,4 +463,53 @@ func citationOpeningAcknowledgement(answer string, labels []string, store *Sourc
 		}
 	}
 	return false
+}
+
+// citationFinishCheck is the citation check. The one bounded, text-only
+// rewrite is for a citation that is wrong: a label this session never
+// produced, a malformed anchor, a bare page marker. Each of those is in the
+// text and misleads whoever follows it, so the answer goes back once.
+//
+// An answer that merely has no citations is not rewritten. It used to be: the
+// whole answer was generated a second time while the person who had just read
+// it waited, to add markers to a text that was otherwise fine. It now stands
+// as written and carries a note (answerLacksCitations, in the loop) that the
+// interface turns into an offer to add them. Nothing false is in the text
+// either way; a citation that is present is still checked.
+//
+// A declared JSON sources array is the exception that keeps its rewrite: there
+// the anchors are part of a format someone asked for, and nobody is reading
+// the first copy while the second is made.
+//
+// A label's existence is not a judgment that it supports the claim: that
+// remains the model's review.
+func citationFinishCheck(a *Agent, f *finishAttempt) (string, finishStep) {
+	if a.sources == nil || a.citeRetried || f.stop != llm.StopEndTurn || !a.hasTurnCapacity(f.turn+1) {
+		return "", finishPass
+	}
+	text := f.answer.Text()
+	invalid := ValidateCitations(text, a.sources)
+	markers := FindPageMarkers(text)
+	missing := missingCitationNotice(text, f.run.citationReads, a.sources)
+	structuredMissing := missing != "" && parseCitationJSONObject(text) != nil
+	if len(invalid) == 0 && len(markers) == 0 && !structuredMissing {
+		return "", finishPass
+	}
+	a.citeRetried = true
+	fallback := f.answer
+	// The fallback is the answer as it stood before any note; a rewrite that
+	// is turned down reports its own outcome.
+	fallback.AnswerReview = nil
+	f.run.citationFallback = &fallback
+	var parts []string
+	if len(invalid) > 0 {
+		parts = append(parts, citeSteerNotice(invalid))
+	}
+	if len(markers) > 0 {
+		parts = append(parts, pageMarkerSteerNotice(markers))
+	}
+	if missing != "" {
+		parts = append(parts, missing)
+	}
+	return strings.Join(parts, " ") + structuredCitationNotice(text, f.run.citationReads) + citationRewriteOnlyNotice, finishAgain
 }

@@ -28,6 +28,7 @@ import (
 	"github.com/yosukeno/pogo/identity"
 	"github.com/yosukeno/pogo/llm"
 	"github.com/yosukeno/pogo/session"
+	"github.com/yosukeno/pogo/tools"
 )
 
 // mdTurn is one parsed conversation turn: a message plus when it happened.
@@ -67,14 +68,17 @@ func (s *Server) handleSessionImportMarkdown(w http.ResponseWriter, r *http.Requ
 		base = s.mgr.UserRoot(scope)
 	}
 	if workspace != nil {
-		abs, err := s.mgr.resolveWorkspaceUnder(base, *workspace)
+		abs, err := s.mgr.resolveWorkspaceFor(owner, base, *workspace)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
 		cwd = abs
 	}
-	if cwd == "" || !insideRoot(base, cwd) {
+	// The document's own directory is honoured only inside the caller's root,
+	// and with accounts only where it does not lead out of it through a
+	// symbolic link (file_access.go).
+	if cwd == "" || !insideRoot(base, cwd) || owner != nil && !tools.Confined(base, cwd) {
 		cwd = base
 	}
 

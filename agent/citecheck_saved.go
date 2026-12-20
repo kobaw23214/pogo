@@ -69,8 +69,12 @@ func (a *Agent) citationDerivedRead(call, result llm.Block, source *Source) bool
 	switch origin.Type {
 	case SourceFileRead:
 		return strings.HasPrefix(origin.Locator, "file://") && !a.citationInstructionPath(origin.Title)
-	case SourceSearch, SourceInformation:
+	case SourceSearch:
+		return read.OriginalTool == citationGrepTool
+	case SourceInformation:
 		return true
+	case SourceTool:
+		return citationWebTool(read.OriginalTool)
 	case SourceWebPage:
 		page, err := url.Parse(origin.Locator)
 		return err == nil && page.Host != "" && (page.Scheme == "https" || page.Scheme == "http")

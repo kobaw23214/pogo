@@ -22,6 +22,9 @@ function visibility(visible: boolean) { if (!visible) reference.value = null; }
 .shortcut-reference-dialog .el-dialog__title { display:block; padding-right:22px; white-space:normal; overflow-wrap:anywhere; }
 .shortcut-reference-dialog > .el-dialog__body { display:flex; flex:1 1 auto; flex-direction:column; min-width:0; min-height:0; overflow:hidden; }
 .shortcut-reference-dialog > .el-dialog__body > .shortcut-details { flex:1 1 auto; }
-.shortcut-reference-dialog > .el-dialog__body > .shortcut-details > .shortcut-details-heading { display:none; }
-.shortcut-local-edit{display:flex;align-items:center;justify-content:space-between;gap:14px;padding-top:4px;font-size:12px;color:var(--el-text-color-secondary)}.shortcut-local-edit button{flex:none;border:1px solid var(--el-color-primary);border-radius:7px;background:var(--el-color-primary-light-9);color:var(--el-color-primary);padding:7px 12px;font:inherit;cursor:pointer}.shortcut-local-edit button:focus-visible{outline:2px solid var(--el-color-primary);outline-offset:2px}
+.shortcut-reference-dialog > .el-dialog__body > .shortcut-details > .shortcut-details-heading { justify-content:flex-end; min-height:36px; padding:0; border-bottom:0; }
+.shortcut-reference-dialog > .el-dialog__body > .shortcut-details > .shortcut-details-heading > :is(.sd-mark, .sd-title) { display:none; }
+.shortcut-reference-dialog > .el-dialog__body > .shortcut-details > .shortcut-details-body { padding:4px 0 12px; }
+.shortcut-reference-dialog > .el-dialog__body > .shortcut-details > .shortcut-details-foot { padding:0; }
+.shortcut-local-edit{display:flex;align-items:center;justify-content:space-between;gap:14px;padding-top:4px;font-size:0.75rem;color:var(--el-text-color-secondary)}.shortcut-local-edit button{flex:none;border:1px solid var(--el-color-primary);border-radius:var(--pg-radius-control);background:var(--el-color-primary-light-9);color:var(--pg-accent-text);padding:7px 12px;font:inherit;cursor:pointer}.shortcut-local-edit button:focus-visible{outline:2px solid var(--el-color-primary);outline-offset:2px}
 </style>

@@ -300,3 +300,68 @@ func TestToolEndCarriesTheSourceStamp(t *testing.T) {
 		t.Errorf("marshalled tool_end = %s, want no source key when unset", blob)
 	}
 }
+
+// A settled message carries the model call that produced it, so an interface
+// can say how long the first token took without keeping its own clock.
+func TestMessageCarriesItsCallRecord(t *testing.T) {
+	call := &llm.CallStats{Model: "m", TTFBMS: 90, TTFTMS: 4800, FirstTextMS: 5200, TotalMS: 7100,
+		Usage: llm.Usage{Input: 12000, Output: 60, CacheRead: 11000}}
+	ev, ok := wire.FromAgent(agent.Event{
+		Kind:    agent.EventMessage,
+		Message: llm.Message{Role: llm.RoleAssistant, Content: []llm.Block{{Type: llm.BlockText, Text: "hi"}}, Call: call},
+	})
+	if !ok || ev.Call == nil || *ev.Call != *call {
+		t.Fatalf("call on the message event = %+v, want %+v", ev.Call, call)
+	}
+	if ev.Call == call {
+		t.Error("the event shares the message's record instead of copying it")
+	}
+	blob, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	for _, want := range []string{`"ttft_ms":4800`, `"first_text_ms":5200`, `"total_ms":7100`, `"cache_read":11000`} {
+		if !strings.Contains(string(blob), want) {
+			t.Errorf("marshalled message = %s, want %s in it", blob, want)
+		}
+	}
+	// Nothing measured: the key stays off the wire rather than arriving empty.
+	bare, _ := wire.FromAgent(agent.Event{Kind: agent.EventMessage, Message: llm.Message{Role: llm.RoleAssistant}})
+	if blob, _ := json.Marshal(bare); strings.Contains(string(blob), `"call"`) {
+		t.Errorf("marshalled message = %s, want no call key", blob)
+	}
+}
+
+// A user_message says whose it is where the host has said, so a consumer that
+// told a notice from a person's words by how the text begins can ask the
+// event instead: a person can type the same beginning.
+func TestUserMessageCarriesItsOrigin(t *testing.T) {
+	notice := llm.UserText("[pogo] Turn checkpoint: 10 turns used")
+	notice.Origin = llm.OriginLoop
+	pasted := llm.UserText("[pogo] Turn checkpoint: what does this mean?")
+	pasted.Origin = llm.OriginPerson
+	for _, c := range []struct {
+		m    llm.Message
+		want string
+	}{
+		{notice, `"message_origin":"loop"`},
+		{pasted, `"message_origin":"person"`},
+	} {
+		ev, ok := wire.FromAgent(agent.Event{Kind: agent.EventSteer, Text: c.m.Text(), Message: c.m})
+		if !ok || ev.Type != wire.UserMessage || ev.MessageOrigin != c.m.Origin || ev.Text != c.m.Text() {
+			t.Fatalf("user_message for %q = %+v", c.m.Text(), ev)
+		}
+		blob, err := json.Marshal(ev)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		if !strings.Contains(string(blob), c.want) {
+			t.Errorf("marshalled user_message = %s, want %s in it", blob, c.want)
+		}
+	}
+	// Nobody classified it: the key stays off the wire rather than arriving empty.
+	bare, _ := wire.FromAgent(agent.Event{Kind: agent.EventSteer, Text: "one more thing", Message: llm.UserText("one more thing")})
+	if blob, _ := json.Marshal(bare); strings.Contains(string(blob), "message_origin") {
+		t.Errorf("marshalled user_message = %s, want no message_origin key when unset", blob)
+	}
+}

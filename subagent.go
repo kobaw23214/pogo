@@ -40,6 +40,8 @@ func toolOptions(cwd, model string, readRoots, writeRoots []string, synth, mcp [
 		// Only a spawned child consumes this capability. A top-level CLI never
 		// guesses a library from SessionDir or a stale server environment.
 		o.Information = tools.InformationFromEnvironment(cwd)
+		// The parent conversation's command boundary, when it has one.
+		o.Scope = tools.CommandScopeFromEnvironment()
 	}
 
 	// A child has no browser of its own, so it borrows its parent's pane over a

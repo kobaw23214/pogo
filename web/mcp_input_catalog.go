@@ -3,6 +3,7 @@ package web
 import (
 	"net/http"
 	"slices"
+	"strings"
 
 	"github.com/yosukeno/pogo/agent"
 	"github.com/yosukeno/pogo/identity"
@@ -28,8 +29,7 @@ func (s *Server) mcpMethodsForRequest(r *http.Request) ([]agent.MCPInvocationMet
 		if err != nil {
 			return nil, ErrNotFound
 		}
-		sess.refreshMCPInputCatalog()
-		return validMCPInvocationMethods(sess.agent.MCPInvocationMethods()), nil
+		return sess.availableMCPMethods(), nil
 	}
 	var owner *identity.Scope
 	if scope, ok := s.ownerScope(r); ok {
@@ -37,13 +37,39 @@ func (s *Server) mcpMethodsForRequest(r *http.Request) ([]agent.MCPInvocationMet
 	}
 	var definition *studioAgent
 	if aid := r.URL.Query().Get("agent_id"); aid != "" {
-		a, ok := s.mgr.studio.get(aid)
-		if !ok || a.Deleted || a.Status != "ready" {
+		// An Agent the caller reaches, as its page asks (reachableAgent):
+		// published is not enough, another account's assistant is that too.
+		a, ok := s.reachableAgent(r, aid)
+		if !ok {
 			return nil, ErrNotFound
+		}
+		if key, super := s.mgr.studio.superOwnerKey(a.ID); super && key == sessionResultOwnerKey(owner) {
+			return s.mgr.superMCPInvocationMethods(owner), nil
 		}
 		definition = &a
 	}
 	return s.mgr.draftMCPInvocationMethods(owner, definition), nil
+}
+
+// A busy chat refreshes its plugins between steps. A grant revoked, disabled
+// or replaced before that point must disappear from completion and typed
+// selectors immediately. Routers carry only references their targets can receive.
+func (s *Session) availableMCPMethods() []agent.MCPInvocationMethod {
+	if s.isAssistantRouter() {
+		return s.mgr.roleMCPInvocationMethods(s)
+	}
+	s.refreshMCPInputCatalog()
+	methods := validMCPInvocationMethods(s.agent.MCPInvocationMethods())
+	if !slices.ContainsFunc(methods, func(m agent.MCPInvocationMethod) bool { return m.PluginID != "" }) {
+		return methods
+	}
+	current := map[string]int{}
+	for _, e := range s.mgr.plugins.granted(s.studioID) {
+		current[e.ID] = e.Revision
+	}
+	return slices.DeleteFunc(methods, func(m agent.MCPInvocationMethod) bool {
+		return m.PluginID != "" && current[m.PluginID] != m.PluginRevision
+	})
 }
 
 // A session can have been created before its MCP connections finished starting.
@@ -53,8 +79,12 @@ func (s *Session) refreshMCPInputCatalog() {
 	if s.agent == nil || s.studioID != "" && !s.studioWeb {
 		return
 	}
+	// As refreshMCP: a conversation with a role is given no MCP tools.
+	if s.isAssistantRouter() {
+		return
+	}
 	pool := s.mgr.poolFor(s.owner)
-	if pool == nil {
+	if pool == nil && (s.plugins == nil || s.mgr.plugins == nil) {
 		return
 	}
 	s.mu.Lock()
@@ -62,12 +92,13 @@ func (s *Session) refreshMCPInputCatalog() {
 	if s.closing || s.active != nil || s.compacting || s.BgActive() || s.inboxStarting != "" {
 		return
 	}
-	all, trusted, _ := pool.SnapshotServers(s.mcpOnly)
+	all, trusted := sessionMCPSnapshot(pool, s.mcpOnly)
 	projected, trusted := dedupeMCP(all, trusted, s.mcpReserved)
+	projected = s.plugins.project(s.mgr.plugins, projected, s.mcpReserved, trusted)
 	wanted := []agent.MCPInvocationMethod{}
 	for _, t := range projected {
 		if mt, ok := t.(*tools.MCPTool); ok {
-			wanted = append(wanted, agent.MCPInvocationMethod{Server: mt.ServerName(), Name: mt.ServerToolName(), WireName: mt.Name(), Description: mt.Description(), Fingerprint: mt.DefinitionFingerprint()})
+			wanted = append(wanted, agent.InvocationMethod(mt))
 		}
 	}
 	if slices.Equal(s.agent.MCPInvocationMethods(), wanted) {
@@ -94,17 +125,61 @@ func (m *Manager) draftMCPInvocationMethods(owner *identity.Scope, definition *s
 			v = m.filterSkillViews(v, subset)
 		}
 	}
-	projected, _ := m.mcpProjectionFor(v.synthTools, owner, only)
+	projected, trusted := m.mcpProjectionFor(v.synthTools, owner, only)
+	if definition != nil && (owner == nil && !m.Isolation() || owner != nil && owner.Valid() && !owner.IsRoom()) {
+		draft := &sessionPlugins{agentID: definition.ID}
+		projected = draft.project(m.plugins, projected, v.synthTools, trusted)
+	}
 	// Build a metadata-only registry projection: it does not instantiate host
 	// tools, bind a Skill runtime, write a workspace, or contact an MCP server.
 	registry := tools.NewRegistry(v.synthTools...).WithMCP(projected)
 	methods := []agent.MCPInvocationMethod{}
 	for _, t := range registry.All() {
 		if mt, ok := t.(*tools.MCPTool); ok {
-			methods = append(methods, agent.MCPInvocationMethod{Server: mt.ServerName(), Name: mt.ServerToolName(), WireName: mt.Name(), Description: mt.Description()})
+			methods = append(methods, agent.InvocationMethod(mt))
 		}
 	}
 	return validMCPInvocationMethods(methods)
+}
+
+// roleMCPInvocationMethods lists the references a role can carry with a hand-off.
+func (m *Manager) roleMCPInvocationMethods(sess *Session) []agent.MCPInvocationMethod {
+	if sess.isSuperAssistant() && !roomSuper(sess.assistant, sess.owner) {
+		return m.superMCPInvocationMethods(sess.owner)
+	}
+	b, ok := m.studio.binding(sess.ID)
+	if !ok {
+		return []agent.MCPInvocationMethod{}
+	}
+	selection := b.effectiveSkillBinding().Agent
+	selection.MCPServers = b.effectiveMCPServers()
+	return m.draftMCPInvocationMethods(sess.owner, &selection)
+}
+
+// The account assistant can carry a method if one of its eligible Agents can
+// take it. Each projection uses the account's pool and the target's selection.
+func (m *Manager) superMCPInvocationMethods(owner *identity.Scope) []agent.MCPInvocationMethod {
+	methods := []agent.MCPInvocationMethod{}
+	seen := map[[3]string]bool{}
+	for _, target := range m.superDirectory(owner) {
+		for _, method := range m.draftMCPInvocationMethods(owner, &target) {
+			key := [3]string{method.Server, method.Name, method.PluginID}
+			if !seen[key] {
+				seen[key] = true
+				methods = append(methods, method)
+			}
+		}
+	}
+	slices.SortFunc(methods, func(a, b agent.MCPInvocationMethod) int {
+		if server := strings.Compare(a.Server, b.Server); server != 0 {
+			return server
+		}
+		if name := strings.Compare(a.Name, b.Name); name != 0 {
+			return name
+		}
+		return strings.Compare(a.PluginID, b.PluginID)
+	})
+	return methods
 }
 
 func validMCPInvocationMethods(methods []agent.MCPInvocationMethod) []agent.MCPInvocationMethod {

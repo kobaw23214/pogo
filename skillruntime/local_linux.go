@@ -28,11 +28,11 @@ func NewLocalExecutor(ctx context.Context, root string) (*LocalExecutor, error) 
 	}
 	bwrap, err := exec.LookPath("bwrap")
 	if err != nil {
-		return nil, executionError("SANDBOX_UNAVAILABLE", "本地 Skill 沙箱缺少 bubblewrap，请使用包含运行器的 Pogo 镜像")
+		return nil, executionError("SANDBOX_UNAVAILABLE", "本地技能沙箱缺少 bubblewrap，请使用包含运行器的 Pogo 镜像")
 	}
 	helper, err := exec.LookPath("pogo-skill-runner")
 	if err != nil {
-		return nil, executionError("RUNNER_UNAVAILABLE", "本地 Skill 运行器缺失，请重新构建 %s 的 Pogo 镜像", platform.host)
+		return nil, executionError("RUNNER_UNAVAILABLE", "本地技能运行器缺失，请重新构建 %s 的 Pogo 镜像", platform.host)
 	}
 	root, err = filepath.Abs(root)
 	if err != nil {
@@ -68,11 +68,11 @@ func NewLocalExecutor(ctx context.Context, root string) (*LocalExecutor, error) 
 	stderr := &boundedCapture{max: 4096, cancel: cancel}
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	if err := cmd.Run(); err != nil {
-		return nil, executionError("SANDBOX_UNAVAILABLE", "本地 Skill 沙箱不可用（用户/PID/网络命名空间或挂载权限）：%s", strings.TrimSpace(stderr.buf.String()))
+		return nil, executionError("SANDBOX_UNAVAILABLE", "本地技能沙箱不可用（用户/PID/网络命名空间或挂载权限）：%s", strings.TrimSpace(stderr.buf.String()))
 	}
 	var reply localResult
 	if json.Unmarshal(stdout.buf.Bytes(), &reply) != nil || reply.Protocol != localProtocol || reply.Error != "" {
-		return nil, executionError("RUNNER_UNAVAILABLE", "本地 Skill 运行器握手失败，未启用非隔离执行")
+		return nil, executionError("RUNNER_UNAVAILABLE", "本地技能运行器握手失败，未启用非隔离执行")
 	}
 	return e, nil
 }

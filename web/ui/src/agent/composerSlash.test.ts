@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { composerSlashQuery, completeComposerTextSkill } from "./composerSlash";
+import { composerMentionQuery, composerSlashQuery, completeComposerTextSkill } from "./composerSlash";
 import { composerDraftWithToken, readComposerToken } from "./composerTokens";
 import { composerTypedText, replaceComposerTypedText, skillComposerPart, type ComposerPart } from "./composerParts";
 import { composerInputParts } from "./orderedInput";
@@ -73,5 +73,21 @@ describe("caret-scoped slash completion", () => {
     const result = completeComposerTextSkill(typed, atEnd(body)!, "browser-use");
     expect(result.filter(part => part.type === "skill").map(part => part.name)).toEqual(["office", "browser-use", "yx-business"]);
     expect(result.filter(part => part.type !== "text").filter(part => part.id === first.id || part.id === second.id)).toEqual([first, second]);
+  });
+});
+
+describe("caret-scoped @ mentions", () => {
+  const at = (text: string) => composerMentionQuery(text, text.length);
+  it("opens on an @ at a word start, including straight after CJK text", () => {
+    expect(at("@")).toEqual({ text: "@", from: 0, to: 1 });
+    expect(at("请 @bo")).toEqual({ text: "@bo", from: 2, to: 5 });
+    expect(at("你好@张")).toEqual({ text: "@张", from: 2, to: 4 });
+    expect(at("￼@b")).toEqual({ text: "@b", from: 1, to: 3 });
+  });
+  it("replaces the whole name under the caret", () => {
+    expect(composerMentionQuery("hi @bob there", "hi @b".length)).toEqual({ text: "@b", from: 3, to: 7 });
+  });
+  it.each(["bob@example.com", "@bob ", "a@", "", "@a@"])("leaves %j alone", (text) => {
+    expect(at(text)).toBeNull();
   });
 });

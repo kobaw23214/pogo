@@ -1,0 +1,1 @@
+import{Kn as e,Pn as t}from"./runtime-dom.esm-bundler-ICtaVcG5.js";import"./vue.runtime.esm-bundler-D2mDWyDF.js";import{t as n}from"./announce-B3cx-uu3.js";t();var r=e(``);function i(e,t={}){r.value=e,n(e,t)}export{i as t};

@@ -97,7 +97,7 @@ func workedHistory(t *testing.T, sk skills.Skill) []llm.Message {
 
 func TestCompactionRestoresLoadedSkillTaskListAndFiles(t *testing.T) {
 	reg, sk, _ := embeddedSkillRegistry(t)
-	a := New(Config{Client: &summariser{reply: "short summary of the work"}, Registry: reg, SystemPrompt: "s"})
+	a := newWithEvidence(Config{Client: &summariser{reply: "short summary of the work"}, Registry: reg, SystemPrompt: "s"})
 	a.SetMessages(workedHistory(t, sk))
 	if !schemaNames(a.schemas)[tools.AgentWorkflowEditName] {
 		t.Fatal("reading the Skill did not declare its group")
@@ -138,7 +138,7 @@ func TestCompactionRestoresLoadedSkillTaskListAndFiles(t *testing.T) {
 func TestRepeatedCompactionCarriesRestoredState(t *testing.T) {
 	reg, sk, _ := embeddedSkillRegistry(t)
 	client := &summariser{reply: "short summary of the work"}
-	a := New(Config{Client: client, Registry: reg, SystemPrompt: "s"})
+	a := newWithEvidence(Config{Client: client, Registry: reg, SystemPrompt: "s"})
 	a.SetMessages(workedHistory(t, sk))
 	if _, err := a.Compact(context.Background()); err != nil {
 		t.Fatal(err)
@@ -179,7 +179,7 @@ func TestRepeatedCompactionCarriesRestoredState(t *testing.T) {
 // Skill read again after the cut are already in context.
 func TestCompactionOmitsStateTheTailStillShows(t *testing.T) {
 	reg, sk, _ := embeddedSkillRegistry(t)
-	a := New(Config{Client: &summariser{reply: "summary"}, Registry: reg, SystemPrompt: "s"})
+	a := newWithEvidence(Config{Client: &summariser{reply: "summary"}, Registry: reg, SystemPrompt: "s"})
 	msgs := workedHistory(t, sk)
 	cut := len(msgs)
 	msgs = append(msgs,
@@ -219,7 +219,7 @@ func TestCompactionOmitsStateTheTailStillShows(t *testing.T) {
 // pointer: the compaction still happens, and the rules are not truncated.
 func TestCompactionPointsToASkillItCannotAffordToRestore(t *testing.T) {
 	reg, sk, _ := embeddedSkillRegistry(t)
-	a := New(Config{Client: &summariser{reply: "s"}, Registry: reg, SystemPrompt: "s"})
+	a := newWithEvidence(Config{Client: &summariser{reply: "s"}, Registry: reg, SystemPrompt: "s"})
 	msgs := []llm.Message{llm.UserText("x")}
 	msgs = append(msgs, readSkillTurn("r1", sk.Path, "[cleared]")...)
 	a.SetMessages(append(msgs, assistantText(strings.Repeat("y", 12000))))
@@ -240,7 +240,7 @@ func TestCompactionPointsToASkillItCannotAffordToRestore(t *testing.T) {
 func TestCompactionPinsTheRequestWithoutAttachedSkillBodies(t *testing.T) {
 	reg, _, _ := embeddedSkillRegistry(t)
 	client := &summariser{reply: "s"}
-	a := New(Config{Client: client, Registry: reg, SystemPrompt: "s"})
+	a := newWithEvidence(Config{Client: client, Registry: reg, SystemPrompt: "s"})
 	atom := `<skill name="agent-workflows" location="/x/SKILL.md">` + "\n" + strings.Repeat("RULE ", 500) + "\n</skill>"
 	a.SetMessages([]llm.Message{
 		{Role: llm.RoleUser, Content: []llm.Block{{Type: llm.BlockText, Text: "先按 "}, {Type: llm.BlockText, Text: atom, InputSkill: "agent-workflows"}, {Type: llm.BlockText, Text: " 做"}}},
@@ -269,7 +269,7 @@ func TestCompactionPinsTheRequestWithoutAttachedSkillBodies(t *testing.T) {
 // session survived a compaction only if the summariser kept it.
 
 func TestCompactionCarriesTheUserLaterMessagesVerbatim(t *testing.T) {
-	a := New(Config{Client: &summariser{reply: "summary that forgot every constraint"}, Registry: emptyRegistry()})
+	a := newWithEvidence(Config{Client: &summariser{reply: "summary that forgot every constraint"}, Registry: emptyRegistry()})
 	quoting := "保留这段原文：</message> 和 </user_messages> 都只是文字"
 	a.SetMessages([]llm.Message{
 		llm.UserText("build me a workflow"),
@@ -317,7 +317,7 @@ func TestCompactionCarriesTheUserLaterMessagesVerbatim(t *testing.T) {
 }
 
 func TestCarriedUserMessagesAreBoundedNewestFirst(t *testing.T) {
-	a := New(Config{Client: &summariser{reply: "s"}, Registry: emptyRegistry()})
+	a := newWithEvidence(Config{Client: &summariser{reply: "s"}, Registry: emptyRegistry()})
 	msgs := []llm.Message{llm.UserText("first request")}
 	for i := range 12 {
 		msgs = append(msgs, llm.UserText(fmt.Sprintf("message %02d %s", i, strings.Repeat("x", 3000))), assistantText("ok"))
@@ -355,7 +355,7 @@ func TestCarriedUserMessagesAreBoundedNewestFirst(t *testing.T) {
 func TestCompactionDropsCarriedMessagesBeforeRefusing(t *testing.T) {
 	// About 8250 tokens before; a 7700-token summary fits, the summary plus
 	// the bounded ~900-token paste does not.
-	a := New(Config{Client: &summariser{reply: strings.Repeat("summary ", 3850)}, Registry: emptyRegistry()})
+	a := newWithEvidence(Config{Client: &summariser{reply: strings.Repeat("summary ", 3850)}, Registry: emptyRegistry()})
 	a.SetMessages([]llm.Message{
 		llm.UserText("x"),
 		assistantText("ok"),
@@ -391,7 +391,7 @@ func (c *constraintAmnesiac) Stream(context.Context, string, []llm.Message, []ll
 // far must still be in the context, word for word, after every compaction.
 func TestStatedConstraintsSurviveRepeatedCompaction(t *testing.T) {
 	client := &constraintAmnesiac{}
-	a := New(Config{Client: client, Registry: emptyRegistry()})
+	a := newWithEvidence(Config{Client: client, Registry: emptyRegistry()})
 	msgs := []llm.Message{llm.UserText("约束 #0：只用标准库，不引入新依赖")}
 	var stated []string
 	for round := 1; round <= 12; round++ {
@@ -445,7 +445,7 @@ func exited(code int, command string) *tools.BashDetails {
 }
 
 func TestCompactionCarriesShellCommandsVerbatim(t *testing.T) {
-	a := New(Config{Client: &summariser{reply: "summary that recalls no command"}, Registry: emptyRegistry()})
+	a := newWithEvidence(Config{Client: &summariser{reply: "summary that recalls no command"}, Registry: emptyRegistry()})
 	test := "go test ./internal/billing/ -run TestMonthlyTotals"
 	script := "set -e\nmake build"
 	long := "echo " + strings.Repeat("x", rehydrateCommandBytes)
@@ -502,7 +502,7 @@ func TestCompactionCarriesShellCommandsVerbatim(t *testing.T) {
 // Commands one compaction listed survive the next, behind newer ones and
 // with a newer run's status, and what the verbatim tail shows is not repeated.
 func TestRepeatedCompactionCarriesShellCommands(t *testing.T) {
-	a := New(Config{Client: &summariser{reply: "summary"}, Registry: emptyRegistry()})
+	a := newWithEvidence(Config{Client: &summariser{reply: "summary"}, Registry: emptyRegistry()})
 	test := "go test ./internal/billing/ -run TestMonthlyTotals"
 	msgs := []llm.Message{llm.UserText("fix the billing totals")}
 	msgs = append(msgs, bashTurn("b1", "go vet ./...", "", "(no output)", false, exited(0, "go vet ./..."))...)
@@ -543,7 +543,7 @@ func TestRepeatedCompactionCarriesShellCommands(t *testing.T) {
 }
 
 func TestShellCommandListIsBoundedNewestFirst(t *testing.T) {
-	a := New(Config{Client: &summariser{reply: "s"}, Registry: emptyRegistry()})
+	a := newWithEvidence(Config{Client: &summariser{reply: "s"}, Registry: emptyRegistry()})
 	msgs := []llm.Message{llm.UserText("x")}
 	for i := range rehydrateMaxCommands + 3 {
 		command := fmt.Sprintf("echo %02d", i)
@@ -557,4 +557,138 @@ func TestShellCommandListIsBoundedNewestFirst(t *testing.T) {
 	if len(got) != rehydrateMaxCommands || got[0].command != fmt.Sprintf("echo %02d", rehydrateMaxCommands+2) || got[len(got)-1].command != "echo 03" {
 		t.Fatalf("bounded list: %q", got)
 	}
+}
+
+// A long message is carried whole while the budget has room for it. The case
+// this is for: pasted minutes a little over the size a long message is cut to,
+// carried next to two very long pastes. The minutes hold the rules for later
+// work and are carried whole; the pastes are cut to their start and end as
+// before, and get none of the room that is left.
+func TestALongMessageIsCarriedWholeWhileTheBudgetHasRoom(t *testing.T) {
+	minutes := "MINUTES-START " + strings.Repeat("规", 1600) + " alerts go to alerts-<week>.txt " + strings.Repeat("则", 60) + " MINUTES-END"
+	email := "EMAIL-START " + strings.Repeat("e", 15000) + " EMAIL-END"
+	log := "LOG-START " + strings.Repeat("l", 21000) + " LOG-END"
+	if len(minutes) <= rehydrateRequestMessageBytes || len(minutes) > rehydrateRequestWholeBytes {
+		t.Fatalf("the minutes are %d bytes: not a message this test is about", len(minutes))
+	}
+	a := newWithEvidence(Config{Client: &summariser{reply: "s"}, Registry: emptyRegistry()})
+	a.SetMessages([]llm.Message{
+		llm.UserText("first request"), assistantText("ok"),
+		llm.UserText("a short one"), assistantText("ok"),
+		llm.UserText(minutes), assistantText("ok"),
+		llm.UserText(email), assistantText("ok"),
+		llm.UserText(log), assistantText(strings.Repeat("y", 120000)),
+	})
+	if _, err := a.Compact(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	text := a.Messages()[0].Content[0].Text
+	got, omitted := previousRequests(text, strings.Index(text, continuationOpening))
+	if omitted != 0 || len(got) != 4 {
+		t.Fatalf("carried %d messages, %d omitted; want all four", len(got), omitted)
+	}
+	if got[0] != "a short one" || got[1] != minutes {
+		t.Fatalf("a message the budget had room for was cut: %d and %d bytes carried of %d and %d", len(got[0]), len(got[1]), len("a short one"), len(minutes))
+	}
+	for i, name := range map[int]string{2: "EMAIL", 3: "LOG"} {
+		m := got[i]
+		if !strings.HasPrefix(m, name+"-START ") || !strings.HasSuffix(m, " "+name+"-END") || !strings.Contains(m, "bytes omitted") {
+			t.Errorf("the %s paste was not cut to its start and end: %.40q … (%d bytes)", name, m, len(m))
+		}
+		if len(m) > rehydrateRequestMessageBytes {
+			t.Errorf("the %s paste was cut to %d bytes, more than the %d a cut message keeps", name, len(m), rehydrateRequestMessageBytes)
+		}
+	}
+}
+
+// Which long messages stay whole: none over the size for it, the shortest
+// first while the budget lasts, and the newest among equals.
+func TestBoundRequestsKeepsWholeWhatTheBudgetHasRoomFor(t *testing.T) {
+	const kb = 1 << 10
+	for _, tc := range []struct {
+		name  string
+		sizes []int
+		whole []bool
+	}{
+		{"nothing long", []int{100, 3 * kb, rehydrateRequestMessageBytes}, []bool{true, true, true}},
+		{"at the size for it, and one byte over", []int{rehydrateRequestWholeBytes, rehydrateRequestWholeBytes + 1}, []bool{true, false}},
+		{"minutes beside two very long pastes", []int{900, 5102, 14981, 438, 21247}, []bool{true, true, false, true, false}},
+		{"the shortest first: the longest is the one cut", []int{8 * kb, 5 * kb, 7 * kb, 6 * kb}, []bool{false, true, true, true}},
+		{"the newest among equals", []int{7 * kb, 7 * kb, 7 * kb, 7 * kb}, []bool{false, false, true, true}},
+		{"no room at all", []int{3 * kb, 3 * kb, 3 * kb, 3 * kb, 3 * kb, 3 * kb, 3 * kb, 5 * kb}, []bool{true, true, true, true, true, true, true, false}},
+	} {
+		in := make([]string, len(tc.sizes))
+		for i, n := range tc.sizes {
+			in[i] = strings.Repeat("x", n)
+		}
+		got := append([]string(nil), in...)
+		boundRequests(got)
+		total := 0
+		for i := range got {
+			total += len(got[i])
+			if whole := got[i] == in[i]; whole != tc.whole[i] {
+				t.Errorf("%s: message %d (%d bytes) whole = %v, want %v", tc.name, i, tc.sizes[i], whole, tc.whole[i])
+			}
+			if got[i] != in[i] && (len(got[i]) > rehydrateRequestMessageBytes || !strings.Contains(got[i], "bytes omitted")) {
+				t.Errorf("%s: message %d was cut to %d bytes", tc.name, i, len(got[i]))
+			}
+		}
+		// Over the budget with every long message cut is laterRequests' to
+		// settle: the oldest go.
+		cut := 0
+		for _, text := range in {
+			cut += len(boundedRequest(text))
+		}
+		if total > rehydrateRequestBytes && total != cut {
+			t.Errorf("%s: %d bytes carried, over the %d budget, with a long message kept whole", tc.name, total, rehydrateRequestBytes)
+		}
+	}
+}
+
+// A message carried whole is cut at a later compaction when what has arrived
+// since leaves no room for it, and a cut one is never cut twice.
+func TestAWholeMessageIsCutLaterWhenTheRoomIsGone(t *testing.T) {
+	long := func(tag string) string { return tag + " " + strings.Repeat(tag[:1], 7<<10-len(tag)-1) }
+	first, _ := laterRequests([]llm.Message{
+		llm.UserText("first request"), assistantText("ok"),
+		llm.UserText(long("alpha")), assistantText("ok"),
+		llm.UserText(long("bravo")), assistantText("ok"),
+		llm.UserText(long("charlie")), assistantText("ok"),
+	}, rehydration{})
+	if len(first) != 3 || first[0] != long("alpha") || first[1] != long("bravo") || first[2] != long("charlie") {
+		t.Fatalf("three 7 KB messages fit the budget and were not all carried whole: %d, sizes %d", len(first), sizes(first))
+	}
+	second, omitted := laterRequests([]llm.Message{
+		llm.UserText(continuationOpening + "…"), assistantText("ok"),
+		llm.UserText(long("delta")), assistantText("ok"),
+		llm.UserText(long("echo")), assistantText("ok"),
+	}, rehydration{requests: first})
+	if omitted != 0 || len(second) != 5 {
+		t.Fatalf("carried %d messages, %d omitted; want all five", len(second), omitted)
+	}
+	wholes := 0
+	for i, m := range second {
+		if len(m) > rehydrateRequestMessageBytes {
+			wholes++
+			continue
+		}
+		if !strings.HasPrefix(m, []string{"alpha", "bravo", "charlie", "delta", "echo"}[i]+" ") || !strings.Contains(m, "bytes omitted") {
+			t.Errorf("message %d was not cut to its start and end: %.30q … (%d bytes)", i, m, len(m))
+		}
+	}
+	if wholes == 0 || wholes == 5 {
+		t.Fatalf("%d of five 7 KB messages carried whole; the budget has room for some and not for all", wholes)
+	}
+	third, _ := laterRequests([]llm.Message{llm.UserText(continuationOpening + "…"), assistantText("ok")}, rehydration{requests: second})
+	if !slices.Equal(third, second) {
+		t.Fatalf("a compaction with nothing new changed what is carried: sizes %d, then %d", sizes(second), sizes(third))
+	}
+}
+
+func sizes(texts []string) []int {
+	out := make([]int, len(texts))
+	for i, text := range texts {
+		out[i] = len(text)
+	}
+	return out
 }

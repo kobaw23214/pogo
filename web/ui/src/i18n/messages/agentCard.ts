@@ -1,0 +1,72 @@
+// An Agent's card on "My Agents" (ui-details 30): who it is, what it does,
+// when it was last used. All eight languages live in this file, which keeps
+// the namespace out of the per-language JSON packs.
+export default {
+  namespace: "agentCard",
+  messages: {
+    "zh-CN": {
+      draft: "草稿",
+      sessions: "还没有会话 | {count} 个会话 | {count} 个会话",
+      lastUsed: "上次用是{when}",
+      notPublished: "还没发布",
+      lastEdited: "上次编辑是{when}",
+      newCard: { title: "新建 Agent", hint: "从空白开始，或者选一个模板" },
+    },
+    "zh-TW": {
+      draft: "草稿",
+      sessions: "還沒有會話 | {count} 個會話 | {count} 個會話",
+      lastUsed: "上次用是{when}",
+      notPublished: "還沒發佈",
+      lastEdited: "上次編輯是{when}",
+      newCard: { title: "新增 Agent", hint: "從空白開始，或選一個範本" },
+    },
+    en: {
+      draft: "Draft",
+      sessions: "No sessions yet | {count} session | {count} sessions",
+      lastUsed: "last used {when}",
+      notPublished: "Not published",
+      lastEdited: "last edited {when}",
+      newCard: { title: "New Agent", hint: "Start blank, or from a template" },
+    },
+    ja: {
+      draft: "下書き",
+      sessions: "セッションなし | セッション {count} 件 | セッション {count} 件",
+      lastUsed: "最後に使ったのは{when}",
+      notPublished: "未公開",
+      lastEdited: "最後の編集は{when}",
+      newCard: { title: "新しい Agent", hint: "空白から、またはテンプレートから" },
+    },
+    ko: {
+      draft: "초안",
+      sessions: "세션 없음 | 세션 {count}개 | 세션 {count}개",
+      lastUsed: "마지막 사용 {when}",
+      notPublished: "아직 게시 안 함",
+      lastEdited: "마지막 편집 {when}",
+      newCard: { title: "새 Agent", hint: "빈 양식이나 템플릿으로 시작" },
+    },
+    de: {
+      draft: "Entwurf",
+      sessions: "Noch keine Sitzungen | {count} Sitzung | {count} Sitzungen",
+      lastUsed: "zuletzt genutzt {when}",
+      notPublished: "Nicht veröffentlicht",
+      lastEdited: "zuletzt bearbeitet {when}",
+      newCard: { title: "Neuer Agent", hint: "Leer beginnen oder mit einer Vorlage" },
+    },
+    fr: {
+      draft: "Brouillon",
+      sessions: "Aucune session | {count} session | {count} sessions",
+      lastUsed: "dernière utilisation {when}",
+      notPublished: "Non publié",
+      lastEdited: "dernière modification {when}",
+      newCard: { title: "Nouvel Agent", hint: "Partir de zéro ou d’un modèle" },
+    },
+    es: {
+      draft: "Borrador",
+      sessions: "Ninguna sesión todavía | {count} sesión | {count} sesiones",
+      lastUsed: "último uso {when}",
+      notPublished: "Sin publicar",
+      lastEdited: "última edición {when}",
+      newCard: { title: "Nuevo Agent", hint: "Empieza en blanco o con una plantilla" },
+    },
+  },
+};

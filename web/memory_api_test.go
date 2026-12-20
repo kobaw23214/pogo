@@ -13,8 +13,8 @@ import (
 func TestMemoryAPIReadEditDeleteWithCredentialGuard(t *testing.T) {
 	h := newHarness(t, scriptedTurns(textTurn("done")))
 	s := h.session(h.createSession())
-	s.memoryDir = filepath.Join(realTempDir(t), "agent-memory")
-	if _, err := memory.SaveNote(s.memoryDir, memory.Note{Path: "preferences.md", Type: memory.NoteFeedback, Content: "Use pnpm.", SourceSession: s.ID, Origin: "auto-distill"}, true); err != nil {
+	s.agentMemoryPath = filepath.Join(realTempDir(t), "agent-memory")
+	if _, err := memory.SaveNote(s.agentMemoryPath, memory.Note{Path: "preferences.md", Type: memory.NoteFeedback, Content: "Use pnpm.", SourceSession: s.ID, Origin: "auto-distill"}, true); err != nil {
 		t.Fatal(err)
 	}
 	response := h.do(http.MethodGet, "/api/sessions/"+s.ID+"/memory", "")
@@ -38,7 +38,7 @@ func TestMemoryAPIReadEditDeleteWithCredentialGuard(t *testing.T) {
 		t.Fatalf("save status = %d", response.StatusCode)
 	}
 	response.Body.Close()
-	note, err := memory.ReadNote(s.memoryDir, "preferences.md")
+	note, err := memory.ReadNote(s.agentMemoryPath, "preferences.md")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,10 +56,10 @@ func TestMemoryAPIReadEditDeleteWithCredentialGuard(t *testing.T) {
 		t.Fatalf("delete status = %d", response.StatusCode)
 	}
 	response.Body.Close()
-	if _, err := memory.ReadNote(s.memoryDir, "preferences.md"); err == nil {
+	if _, err := memory.ReadNote(s.agentMemoryPath, "preferences.md"); err == nil {
 		t.Fatal("deleted note is still readable")
 	}
-	if !strings.Contains(s.memoryDir, "agent-memory") {
-		t.Fatalf("unexpected test root %q", s.memoryDir)
+	if !strings.Contains(s.agentMemoryPath, "agent-memory") {
+		t.Fatalf("unexpected test root %q", s.agentMemoryPath)
 	}
 }

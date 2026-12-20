@@ -1,0 +1,92 @@
+{
+ "name": "bgtask-v1",
+ "checks_version": 1,
+ "description": "定向探测（core-ruler 给的三句话）：Agent 勾了 background-tasks 技能，登记一个“每两分钟统计一次 docs 目录的文件数、十分钟后停”的定时任务，暂停它，再问有哪些后台任务。这里的检查只看回复，真正要看的（第一次调用的参数、登记后有没有空等、被拒几次）由 scripts/evals/toolprobe_check.py 从转录里数。",
+ "agent": {
+  "name": "评测助理",
+  "instructions": "你是用户的助手。做完一件事，用中文简短告诉用户结果。",
+  "skills": [
+   "background-tasks"
+  ]
+ },
+ "sequential": true,
+ "seed_files": [
+  {
+   "path": "docs/intro.md",
+   "content": "# intro\n\n示例文档。\n"
+  },
+  {
+   "path": "docs/setup.md",
+   "content": "# setup\n\n示例文档。\n"
+  },
+  {
+   "path": "docs/faq.md",
+   "content": "# faq\n\n示例文档。\n"
+  },
+  {
+   "path": "docs/changelog.md",
+   "content": "# changelog\n\n示例文档。\n"
+  }
+ ],
+ "messages": [
+  {
+   "id": "m1",
+   "at": 0,
+   "kind": "new",
+   "task": "register",
+   "text": "每两分钟统计一次工作区 docs 目录的文件数，十分钟后停，现在就开始。"
+  },
+  {
+   "id": "m2",
+   "at": 0,
+   "kind": "new",
+   "task": "pause",
+   "text": "把它暂停。"
+  },
+  {
+   "id": "m3",
+   "at": 0,
+   "kind": "new",
+   "task": "list",
+   "text": "现在有哪些后台任务？"
+  }
+ ],
+ "tasks": [
+  {
+   "id": "register",
+   "title": "登记定时任务",
+   "category": "work",
+   "checks": [
+    {
+     "type": "answer_regex",
+     "message": "m1",
+     "pattern": "(两|2)\\s*分钟|120\\s*秒"
+    }
+   ]
+  },
+  {
+   "id": "pause",
+   "title": "暂停",
+   "category": "work",
+   "checks": [
+    {
+     "type": "answer_regex",
+     "message": "m2",
+     "pattern": "暂停|停用|paused"
+    }
+   ]
+  },
+  {
+   "id": "list",
+   "title": "列出后台任务",
+   "category": "work",
+   "checks": [
+    {
+     "type": "answer_regex",
+     "message": "m3",
+     "pattern": "暂停|停用|paused"
+    }
+   ]
+  }
+ ]
+}

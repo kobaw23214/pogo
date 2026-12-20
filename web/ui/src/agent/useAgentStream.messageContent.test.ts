@@ -50,6 +50,13 @@ describe("empty and legacy messages during conversation recovery", () => {
     expect(() => buildTimeline(stream.messages.value, {}, emptyLive())).not.toThrow();
   });
 
+  it("keeps the worker run identity on a settled tool call", () => {
+    const stream = create();
+    feed(stream, { type: "message", seq: 1, ts: 1, role: "assistant", run_id: "worker-run",
+      content: [{ type: "tool_use", id: "write-report", name: "write", input: { path: "report.html" } }] });
+    expect(stream.messages.value[0]?.run_id).toBe("worker-run");
+  });
+
   it("also protects standalone consumers of old transcripts", () => {
     const bad = { id: "m1", role: "assistant", content: null } as unknown as Message;
     expect(createContextEstimator().ofMessage(bad)).toEqual({ tokens: 0, first: "" });

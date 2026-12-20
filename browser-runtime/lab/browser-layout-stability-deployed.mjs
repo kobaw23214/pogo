@@ -1,6 +1,7 @@
 // Actual Studio -> Go -> Docker Chromium, with owned synthetic site and session.
 // Captures every animation-frame client geometry during a slow real WS click.
 // No model turn, user session, browser tab or deployment configuration is edited.
+import { readAgentDeleteKey } from '../../scripts/agent-delete-key.cjs';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
@@ -15,11 +16,12 @@ const cfg = JSON.parse(await readFile(file, 'utf8'));
 assert.match(cfg.appURL, /^http:\/\/(?:127\.0\.0\.1|localhost):[0-9]+\/?$/);
 cfg.appURL = new URL(cfg.appURL).origin;
 const mode = cfg.layoutMode === 'baseline' ? 'baseline' : 'optimized';
+const deleteKey = readAgentDeleteKey();
 await mkdir(output, { mode: 0o700 });
 const report = { kind: 'actual-docker-browser-layout', mode, scope: 'Synthetic slow human click and bound keyboard operation via actual live WebSocket / HTTP, Studio, Go and Docker Chromium. Per-frame geometry and viewport stability; not physical input latency or a real-model action test.', passed: false, checks: [], samples: [], viewport_requests: [] };
 const headers = { Authorization: 'Bearer ' + cfg.token, Origin: cfg.appURL, ...(cfg.releaseToken ? { 'X-Pogo-Release': cfg.releaseToken } : {}) };
 const api = async (route, body, method = body === undefined ? 'GET' : 'POST') => {
-  const response = await fetch(cfg.appURL + route, { method, headers: { ...headers, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(30000) });
+  const response = await fetch(cfg.appURL + route, { method, redirect: body?.credential ? 'error' : 'follow', headers: { ...headers, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(30000) });
   assert.ok(response.ok, `${method} ${route}: HTTP ${response.status}`); return response.status === 204 ? null : response.json();
 };
 const check = (label, pass) => { assert.ok(pass, label); report.checks.push(label); };
@@ -115,7 +117,7 @@ try {
 finally {
   report.failures = failures; await browser?.close();
   if (session) try { await api(`/api/sessions/${session.id}`, undefined, 'DELETE'); report.session_cleaned = true; } catch { report.session_cleaned = false; report.passed = false; }
-  if (agent) try { await api(`/api/manage/agents/${agent.id}`, undefined, 'DELETE'); report.agent_cleaned = true; } catch { report.agent_cleaned = false; report.passed = false; }
+  if (agent) try { await api(`/api/manage/agents/${agent.id}`, { credential: deleteKey }, 'DELETE'); report.agent_cleaned = true; } catch { report.agent_cleaned = false; report.passed = false; }
   if (fixture) { fixture.closeAllConnections(); await new Promise(resolve => fixture.close(resolve)); }
   await writeFile(path.join(output, 'summary.json'), JSON.stringify(report, null, 2) + '\n', { mode: 0o600 });
 }

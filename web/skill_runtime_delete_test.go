@@ -38,7 +38,7 @@ func TestRuntimeSkillDeleteProtectsDraftsAndHistoricalBindings(t *testing.T) {
 	h.mgr.studio.mu.Unlock()
 	runtimeSkillResponse(t, h.doAs(h.token, "DELETE", path, ""), 409, nil)
 	// A deleted Agent's retained conversation is still a pinned dependency.
-	runtimeSkillResponse(t, h.doAs(h.token, "DELETE", "/api/manage/agents/"+a.ID, ""), 204, nil)
+	runtimeSkillResponse(t, h.doAs(h.token, "DELETE", "/api/manage/agents/"+a.ID, studioDeleteCredentialBody(testAgentDeleteKey)), 204, nil)
 	sid := "Skill-delete-history"
 	transcript := filepath.Join(h.mgr.cfg.SessionDir, sid+".jsonl")
 	if err := os.WriteFile(transcript, []byte("{}\n"), 0600); err != nil {

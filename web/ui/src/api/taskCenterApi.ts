@@ -70,7 +70,19 @@ function runPath(id: string, revision: number) {
   if (!id.trim() || !Number.isSafeInteger(revision) || revision < 1) throw new Error("Run identity and revision are required");
   return `/api/task-runs/${encodeURIComponent(id)}`;
 }
+/** What of the task center's results the account has not looked at (web/task_inbox.go). */
+export interface TaskInbox {
+  /** When the account first had one: what ended before is not news. */
+  created: number;
+  /** By Agent, when its run records were last looked at as a whole. */
+  seen: Record<string, number>;
+  /** The runs opened one by one since, the newest last. */
+  opened: string[];
+}
 export const taskCenterApi = {
+  inbox: (signal?: AbortSignal) => taskCenterRequest<TaskInbox>("GET", "/api/tasks/inbox", undefined, signal),
+  inboxOpened: (runId: string) => taskCenterRequest<TaskInbox>("POST", "/api/tasks/inbox/opened", { run_id: runId }),
+  inboxSeen: (agentId: string) => taskCenterRequest<TaskInbox>("POST", "/api/tasks/inbox/seen", { agent_id: agentId }),
   list: (agentId: string, signal?: AbortSignal) => {
     if (!agentId.trim()) throw new Error("Agent scope is required");
     return taskCenterRequest<BackgroundTaskCenter>("GET", `/api/tasks?${new URLSearchParams({ agent_id: agentId })}`, undefined, signal);

@@ -23,7 +23,7 @@ const state = (): NativeBrowserState => ({
 function pick(label = "导出"): ElementPick {
   const snapshot = state();
   return { ...nativeElementPick({ tab_id: "t1", version: snapshot.version!, url: snapshot.url, title: snapshot.title,
-    viewport: snapshot.viewport, observation_scope: "native-dom-accessibility", element: { ref: "p1", tag: "button", role: "button", name: label, text: label, rect: { x: 20, y: 30, width: 90, height: 35 } } }, snapshot)!, icon: "data:image/png;base64,AAAA" };
+    viewport: snapshot.viewport, element: { ref: "p1", tag: "button", role: "button", name: label, text: label, rect: { x: 20, y: 30, width: 90, height: 35 } } }, snapshot)!, icon: "data:image/png;base64,AAAA" };
 }
 const scopes: ReturnType<typeof effectScope>[] = [];
 interface Controller {
@@ -54,7 +54,7 @@ describe("Browser-based web reference authoring", () => {
     c.create(); expect(emit).toHaveBeenCalledTimes(1); expect(emit.mock.calls[0][0]).toBe("create");
     const result = emit.mock.calls[0][1] as ComposerElementPart;
     expect(result.id).not.toBe(c.selected.value?.id); expect(result.text).toBe(captured.block);
-    expect(result.text).toContain("observation_scope: native-dom-accessibility");
+    expect(result.text).toContain("observation_ref: p1");
     expect(result.text).not.toContain("user-authored-web-reference");
     expect(emit).not.toHaveBeenCalledWith("update:modelValue", false);
   });

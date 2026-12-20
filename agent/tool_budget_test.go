@@ -39,7 +39,7 @@ func TestToolBudgetRealRegistryPreservesMixedHistoryAndRecovery(t *testing.T) {
 	}
 	before, _ := json.Marshal(history)
 	cfg := ToolOutputBudgetConfig{ContextWindow: 128000, MaxOutputTokens: 1000, PerResultTokens: 512, BatchTokens: 1024}
-	a := New(Config{Client: &fakeClient{}, Registry: registry, ToolOutputBudget: cfg})
+	a := newWithEvidence(Config{Client: &fakeClient{}, Registry: registry, ToolOutputBudget: cfg})
 	a.SetMessages(history)
 	a.ensureToolHistoryBudgets(ctx)
 	view := a.cachedToolPrompt(a.Messages())
@@ -70,7 +70,7 @@ func TestToolBudgetRealRegistryPreservesMixedHistoryAndRecovery(t *testing.T) {
 
 	// Recreate the registry against the durable test scope; no original action
 	// is executed while rebuilding the request view after resume.
-	resumed := New(Config{Client: &fakeClient{}, Registry: tools.New(options), ToolOutputBudget: cfg})
+	resumed := newWithEvidence(Config{Client: &fakeClient{}, Registry: tools.New(options), ToolOutputBudget: cfg})
 	resumed.SetMessages(history)
 	resumed.ensureToolHistoryBudgets(ctx)
 	if got := resumed.cachedToolPrompt(resumed.Messages())[1].Content[1]; got.Text != bounded.Text || got.ResultID != bounded.ResultID {
@@ -92,7 +92,7 @@ func TestToolBudgetPromptBaselineAcceptsZeroTextEstimate(t *testing.T) {
 		StopReason: llm.StopEndTurn,
 		Usage:      llm.Usage{Input: 5000},
 	}}}
-	a := New(Config{Client: client, Registry: tools.NewRegistry()})
+	a := newWithEvidence(Config{Client: client, Registry: tools.NewRegistry()})
 	events := drain(a.Run(context.Background(), "hi"))
 	if end := events[len(events)-1]; end.Err != nil {
 		t.Fatalf("mock loop failed: %+v", end)
@@ -109,7 +109,7 @@ func TestToolBudgetGeneratedReadIDRetainsOriginalSourceAcrossResume(t *testing.T
 	ctx := context.Background()
 	registry, options := budgetRegistryForTest(t)
 	cfg := ToolOutputBudgetConfig{PerResultTokens: 512, BatchTokens: 1024}
-	a := New(Config{Client: &fakeClient{}, Registry: registry, Citations: true, ToolOutputBudget: cfg})
+	a := newWithEvidence(Config{Client: &fakeClient{}, Registry: registry, Citations: true, ToolOutputBudget: cfg})
 	body := strings.Repeat("This is the observed file body.\n", 900)
 	detail := tools.ReadDetails{Path: "observed.txt", FirstLine: 1, ShownLines: 900}
 	source := a.sources.Next("read", detail, "read-file", body, nil)
@@ -123,7 +123,7 @@ func TestToolBudgetGeneratedReadIDRetainsOriginalSourceAcrossResume(t *testing.T
 		t.Fatal("budget-generated read ID changed original citation or transcript metadata")
 	}
 
-	for _, current := range []*Agent{a, New(Config{Client: &fakeClient{}, Registry: tools.New(options), Citations: true, ToolOutputBudget: cfg})} {
+	for _, current := range []*Agent{a, newWithEvidence(Config{Client: &fakeClient{}, Registry: tools.New(options), Citations: true, ToolOutputBudget: cfg})} {
 		if current != a {
 			current.SetMessages(history)
 			current.ensureToolHistoryBudgets(ctx)
@@ -167,7 +167,7 @@ func TestToolBudgetLoopBudgetsCompleteBatchWithoutChangingEvents(t *testing.T) {
 	}}
 	registry, _ := budgetRegistryForTest(t, slow, fast)
 	client := &fakeClient{responses: []llm.Response{toolCalls(slow.name, fast.name)}}
-	a := New(Config{Client: client, Registry: registry, ToolOutputBudget: ToolOutputBudgetConfig{PerResultTokens: 512, BatchTokens: 768}})
+	a := newWithEvidence(Config{Client: client, Registry: registry, ToolOutputBudget: ToolOutputBudgetConfig{PerResultTokens: 512, BatchTokens: 768}})
 	events := drain(a.Run(ctx, "Collect both observations"))
 	if end := events[len(events)-1]; end.Kind != EventAgentEnd || end.Err != nil {
 		t.Fatalf("mock loop failed: %+v", end)
@@ -221,7 +221,7 @@ func TestToolBudgetLoopBudgetsCompleteBatchWithoutChangingEvents(t *testing.T) {
 
 func TestToolBudgetUnavailableStoreRetainsOnlyCopyAndReportsZeroTarget(t *testing.T) {
 	body := strings.Repeat("cannot discard this only copy\n", 300)
-	a := New(Config{Client: &fakeClient{}, Registry: tools.NewRegistry(), ToolOutputBudget: ToolOutputBudgetConfig{ContextWindow: 1}})
+	a := newWithEvidence(Config{Client: &fakeClient{}, Registry: tools.NewRegistry(), ToolOutputBudget: ToolOutputBudgetConfig{ContextWindow: 1}})
 	result := llm.Block{Type: llm.BlockToolResult, ToolUseID: "call", Text: body, IsError: true}
 	a.cacheToolBatch(context.Background(), []llm.Block{{Name: "lookup"}}, []llm.Block{result}, 0, 0)
 	a.messages = []llm.Message{{Role: llm.RoleUser, Content: []llm.Block{result}}}
@@ -236,7 +236,7 @@ func TestToolBudgetUnavailableStoreRetainsOnlyCopyAndReportsZeroTarget(t *testin
 
 func TestToolBudgetPromptBaselineUsesCachedTextAndFrozenRecovery(t *testing.T) {
 	registry, _ := budgetRegistryForTest(t)
-	a := New(Config{Client: &fakeClient{}, Registry: registry, ToolOutputBudget: ToolOutputBudgetConfig{PerResultTokens: 512, BatchTokens: 1024}})
+	a := newWithEvidence(Config{Client: &fakeClient{}, Registry: registry, ToolOutputBudget: ToolOutputBudgetConfig{PerResultTokens: 512, BatchTokens: 1024}})
 	var calls, results []llm.Block
 	for _, id := range []string{"first", "second"} {
 		calls = append(calls, llm.Block{Type: llm.BlockToolUse, ID: id, Name: "read", Input: json.RawMessage(`{"path":"data.txt"}`)})
@@ -284,7 +284,7 @@ func TestToolBudgetLoopComparisonPreservesRecoveryAndAvoidsReplay(t *testing.T) 
 		}}
 		registry, _ := budgetRegistryForTest(t, action)
 		client := &fakeClient{responses: []llm.Response{toolCalls(action.name)}}
-		a := New(Config{Client: client, Registry: registry, ToolOutputBudget: ToolOutputBudgetConfig{PerResultTokens: 512, BatchTokens: 512, Disabled: disabled}})
+		a := newWithEvidence(Config{Client: client, Registry: registry, ToolOutputBudget: ToolOutputBudgetConfig{PerResultTokens: 512, BatchTokens: 512, Disabled: disabled}})
 		events := drain(a.Run(ctx, "Read the observed rows once and report the result."))
 		if end := events[len(events)-1]; end.Kind != EventAgentEnd || end.Err != nil {
 			t.Fatalf("disabled=%v: mock loop failed: %+v", disabled, end)
@@ -377,7 +377,7 @@ func TestToolBudgetFittingJSONAndCitationRemainWholeForEveryByteAlignment(t *tes
 							counterfactualReductions++
 						}
 					}
-					a := New(Config{Client: &fakeClient{}, Registry: registry, ToolOutputBudget: ToolOutputBudgetConfig{PerResultTokens: cost, BatchTokens: cost, Disabled: disabled}})
+					a := newWithEvidence(Config{Client: &fakeClient{}, Registry: registry, ToolOutputBudget: ToolOutputBudgetConfig{PerResultTokens: cost, BatchTokens: cost, Disabled: disabled}})
 					a.messages = []llm.Message{{Role: llm.RoleAssistant, Content: []llm.Block{{Type: llm.BlockToolUse, ID: block.ToolUseID, Name: "alignment_fixture", Input: json.RawMessage(`{}`)}}}}
 					a.cacheToolBatch(ctx, a.messages[0].Content, []llm.Block{block}, 1, 0)
 					a.messages = append(a.messages, llm.Message{Role: llm.RoleUser, Content: []llm.Block{block}})

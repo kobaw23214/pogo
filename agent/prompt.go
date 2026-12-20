@@ -3,7 +3,6 @@ package agent
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -48,10 +47,27 @@ const (
 	PromptPartRuntime   = "runtime"
 	PromptPartOther     = "other"
 
-	PromptPartBackground  = "background"
 	PromptPartMCPDeferred = "mcp_deferred"
 	PromptPartSkillTools  = "skill_tools"
+
+	// What a host attaches to one tool (ToolPrompt).
+	PromptPartWebService = "web_service"
 )
+
+// ToolPrompt is guidance that belongs to one tool and is too long for that
+// tool's description. The agent sends the part only while the tool is
+// declared to the model (see systemPromptHints), so a session is never told
+// the rules of a tool it cannot call, and does not pay for them on every
+// request either.
+type ToolPrompt struct {
+	// Tool is the tool's registered name.
+	Tool string
+	// Also names further tools any one of which also makes the part apply:
+	// guidance about a kind of result more than one tool produces. The part
+	// is sent once however many of them are declared.
+	Also []string
+	Part PromptPart
+}
 
 // JoinPromptParts is the prompt a list of parts describes.
 func JoinPromptParts(parts []PromptPart) string {
@@ -66,23 +82,28 @@ func JoinPromptParts(parts []PromptPart) string {
 // environment, the project conventions file, then each non-empty section in
 // order. JoinPromptParts of the result is byte-for-byte SystemPrompt of the
 // same texts; empty sections contribute nothing and get no part.
+//
+// That edit is preferred over write is not said here: write's declaration
+// says it, with why (tools/write.go), and only a conversation that has write
+// has the choice to make.
 func SystemPromptParts(cwd string, sections ...PromptPart) []PromptPart {
 	var b strings.Builder
-	b.WriteString(`You are pogo, an agent working with the tools available in this session.
+	b.WriteString(`You are pogo. Use the available tools to carry out requested actions.
+When reporting a tool action, say it started or completed only after the tool confirms that state.
 
-For code tasks, read files before changing them, and prefer edit over write so
-you touch only the lines that need to change. Verify changes with the project's
-build, tests or lint when those tools are available.
+Read files before changing them.
+For files under the current working directory, use relative paths by default.
+Keep explicit paths required by the user, a tool or a skill. Never guess an absolute path.
+Verify with the project's build, tests or lint when available.
 
-Each tool call is a round trip, so do independent work in one: several files in a
-single read with paths, and independent calls together in one message. Anything
-whose arguments depend on another call's output has to wait for it.
+Each tool call is a round trip, so make independent calls together in one message.
+Anything whose arguments depend on another call's output has to wait for it.
 
 Be concise and answer in the user's language, with enough detail for the requested
 deliverable. Your final answer must stand on its own: include the requested report
 or result, or a direct link to an artifact you actually saved. An earlier progress
-message or "see above" is not the final deliverable. For code changes, summarize
-what changed and how it was checked instead of restating the diff.
+message or "see above" is not the final deliverable. Summarize code changes and
+checks without repeating the diff.
 
 Reuse successful results already obtained. Repeat a call only for a stated need,
 such as a changed scope or a required freshness check. A tool failure is evidence:
@@ -90,10 +111,8 @@ read it and choose a justified next step; do not blindly retry or replay a call
 that may have side effects. Respect the user's total sample, page, cost and action
 limits across the task, including retries. When a limit or unsupported scope
 prevents more evidence, report the gap instead of silently widening the request.
-Do not delete files, reset version control, or touch anything outside the working
-directory unless the user asked for it. If you commit, stage the paths you
-changed rather than everything, and never bypass hooks with --no-verify or
-rewrite history with amend, reset or force-push.
+Edit in place. Ordinary edits need no Git steps or suggestions. Delete files
+or work outside the working directory only if asked.
 
 Mid-run input supplements work unless it cancels or replaces it. Answer questions,
 apply corrections, then resume unfinished work.
@@ -125,14 +144,19 @@ apply corrections, then resume unfinished work.
 	b.WriteString("</env>\n")
 	parts := []PromptPart{{Key: PromptPartBase, Text: b.String()}}
 
-	// Project conventions, same idea as pi reading AGENTS.md.
-	for _, name := range []string{"AGENTS.md", "CLAUDE.md"} {
-		data, err := os.ReadFile(filepath.Join(cwd, name))
-		if err != nil {
+	// Project conventions, same idea as pi reading AGENTS.md: the first of the
+	// two names that exists in the working directory, up to a limit and marked as
+	// what it is. See project_instructions.go for the limit, the marking, and why
+	// nothing in the file can widen what the session is permitted to do.
+	var budget ProjectInstructionBudget
+	for _, name := range projectInstructionNames {
+		text, found := budget.Load(cwd, name)
+		if !found {
 			continue
 		}
-		parts = append(parts, PromptPart{Key: PromptPartProject,
-			Text: fmt.Sprintf("\n<%s>\n%s\n</%s>\n", name, strings.TrimSpace(string(data)), name)})
+		if text != "" {
+			parts = append(parts, PromptPart{Key: PromptPartProject, Text: text})
+		}
 		break
 	}
 

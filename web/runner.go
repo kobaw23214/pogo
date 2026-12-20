@@ -2,13 +2,14 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yosukeno/pogo/agent"
@@ -26,19 +27,30 @@ import (
 // Session is one conversation: an Agent, its transcript on disk, its event Hub,
 // and its approval gate.
 type Session struct {
-	ID string
+	computerEligible bool
+	pendingComputer  *computerTask  // protected by mu until the next explicit message starts
+	diveReference    *diveReference // last direct goal for the same Dive only, protected by mu
+	ID               string
 	// studioID pins this conversation to a server-owned Agent definition.
 	studioID string
+	// assistant is the conversation's assistant-mode role (Router or Worker),
+	// copied from its Studio binding; nil for every other conversation.
+	assistant *studioAssistantRole
 	// Pinned, server-owned identity; read without taking a second Studio lease.
 	studioName string
 	// studioWeb reuses Pogo's original workbench runtime and policy. Older
 	// text-only bindings keep their limited profile when restored.
-	studioWeb    bool
-	runtimeSkill *skillruntime.BoundSession
+	studioWeb bool
+	// A personal Web session may use the standing-service host. The identity
+	// and runtime binding that establish this are fixed when opened or restored.
+	personalWebUnits bool
+	runtimeSkill     *skillruntime.BoundSession
 	// browserTool records whether the pinned definition's tool selection kept
 	// the browser tool (legacy/nil selections keep it). The /skill:name arming
 	// path consults it: an Agent without the tool never opens the gate.
-	browserTool bool
+	browserTool           bool
+	workspaceContext      *tools.WorkspaceContext
+	initialWorkspaceTools string // available while agent.New constructs its runtime prompt
 
 	mgr           *Manager
 	hub           *Hub
@@ -47,6 +59,31 @@ type Session struct {
 	userInput     *WebUserInput
 	browser       *BrowserGate
 	nativeBrowser *nativeBrowser
+
+	// Outside content the conversation has read (external_input.go).
+	// outsideCalls holds the ids of the calls the gate passed whose results
+	// will be outside content, until each ends. externalKept, guarded by mu,
+	// says the mark is in the transcript. Guarded by subMu: subStarted and
+	// subOutside are what the conversation's subagents read from outside,
+	// subWrote and ownWrote what their calls and the conversation's own
+	// carried, outsideClock what orders all of these, and givenSeen the
+	// addresses found to be given.
+	outsideCalls sync.Map
+	externalKept bool
+	subMu        sync.Mutex
+	subStarted   map[string]json.RawMessage
+	subOutside   []subagentOutside
+	subWrote     carriedLog
+	ownWrote     carriedLog
+	outsideClock int
+	givenSeen    map[string]bool
+
+	// plan is what the running model has been told about plan mode (plan.go).
+	plan planState
+
+	// retryNow cuts short the wait before a model request is retried, at the
+	// person's request (RetryNow). Every run's context carries it.
+	retryNow *llm.RetryNow
 
 	// mu guards everything an HTTP request and the run goroutine both touch.
 	// Note what it does not guard: the Hub and the gate have their own locks and
@@ -58,7 +95,10 @@ type Session struct {
 	store              *session.Store
 	cfg                config.Resolved
 	modelConfigPending bool // saved settings waiting for an idle boundary; guarded by mu
-	persisted          int
+	// lastContextUsage is the last context breakdown computed (context_usage.go),
+	// returned marked stale while a run holds the conversation; guarded by mu.
+	lastContextUsage *ContextUsage
+	persisted        int
 	// cwd is the session's working directory, resolved and validated at
 	// creation. The file tools' path guard and the terminal's shell both root
 	// here.
@@ -67,6 +107,11 @@ type Session struct {
 	// the owner's root in multi-user mode. The journal, checkpoint repo and
 	// memory the session's tools use are the ones keyed to this root.
 	root string
+	// held, for a conversation without an account, is the directory it is
+	// held to all the same: an MCP-exported Agent's own (file_access.go,
+	// exportedAgentRoot). "" for every other conversation; one with an
+	// account is held to root.
+	held string
 	// owner is the session's owning scope in multi-user mode; nil is the
 	// classic unowned session of the single-user server.
 	owner  *identity.Scope
@@ -82,20 +127,67 @@ type Session struct {
 	// recorded is how much of the agent's running totals is already on disk, so each
 	// run records only what it added. Touched only from finish(), under the same
 	// conditions that make reading the agent's counters safe.
-	recorded      session.Recorded
-	active        *activeRun
-	compacting    bool
-	compactCancel context.CancelFunc
-	compactDone   chan struct{}
-	closing       bool
-	closeDone     chan struct{}
-	lastUsed      time.Time
+	recorded session.Recorded
+	// Like unrecorded usage, keep the finished measurement until its stats
+	// record lands. A later Start retries a failed append before admitting a run.
+	pendingDiveTiming *session.DiveTiming
+	active            *activeRun
+	compacting        bool
+	compactCancel     context.CancelFunc
+	compactDone       chan struct{}
+	closing           bool
+	closeDone         chan struct{}
+	lastUsed          atomic.Int64 // Unix nanoseconds; touching a loaded session never waits for its run
+	busyForList       atomic.Bool  // active, compacting or starting an inbox item; published under mu
+	// idle is this session's part in compacting after a run rather than
+	// before the next one (idle_compact.go). Guarded by mu.
+	idle idleCompaction
 	// Inbox state is session-local and uses the same mutex and transcript owner.
 	inbox         []InboxItem
 	inboxHashes   map[string]string
 	inboxLoaded   bool
 	inboxErr      error
 	inboxStarting string
+	// driver is who the current run answers to in a group conversation: the
+	// author of the message that started it, or of the last steering message
+	// delivered into it. Nil outside rooms. Guarded by mu.
+	driver *llm.Author
+	// room is a group conversation's room log (room_log.go); nil elsewhere.
+	room *roomLog
+	// roomAudit is a group conversation's ledger of who did what and what
+	// each run spent (room_audit.go); nil elsewhere. payer is who started the
+	// run under way or last finished, the account its spend is written
+	// against. Guarded by mu.
+	roomAudit *roomAudit
+	payer     *llm.Author
+	// usagePayer is payer's account subject, for the usage ledger, which
+	// reads it from model calls without the lock (usage_meter.go).
+	usagePayer atomic.Pointer[string]
+	// roomNoShell marks a conversation on a host without the strict command
+	// boundary where it needs one — a group conversation, or any conversation
+	// of a multi-account instance: it has no shell or terminal, and a tool
+	// policy sync must not bring one back (room_shell.go). Set once, at
+	// construction.
+	roomNoShell bool
+	// shellScope is the per-session boundary this conversation's commands run
+	// in, nil for the generic sandbox; the web terminal opens inside it too.
+	// Set once, at construction.
+	shellScope *tools.CommandScope
+
+	// roomThrough is the last room-log line this conversation's model has
+	// been shown (guarded by room.mu); roomBase is the transcript path the
+	// shared room log and ledger are kept beside (room_log.go).
+	roomThrough int64
+	roomBase    string
+
+	// lendNext is a member's offer to lend their own MCP credentials to the
+	// run their message starts, and lend the run that has them (guarded by
+	// mu); lent holds the results waiting for that member (guarded by
+	// lentMu). See room_lend.go.
+	lendNext *roomLendRequest
+	lend     *roomLend
+	lentMu   sync.Mutex
+	lent     map[string]*lentResult
 
 	// images are this conversation's attachments, oldest first, in the shape
 	// the analyze_image tool resolves names against. Seeded from history on
@@ -123,10 +215,15 @@ type Session struct {
 	// session goes away. Work a run spawns but must not wait on — follow-up
 	// suggestion generation — is parented here. Shares bgCancel's lifetime.
 	sessCtx context.Context
-	// followupsOn is the server's -followups switch, fixed at creation: when
-	// off, a run's end suggests nothing and the client's rule-based matching
-	// is the only source of chips.
+	// followupsOn enables model-generated suggestions for this conversation.
+	// Fixed at construction so a background worker never schedules the call.
 	followupsOn bool
+	// recap is this session's part in the line written about a run nobody
+	// was watching (recap.go).
+	recap recapState
+	// side is this session's part in questions asked beside the conversation
+	// (side_question.go).
+	side sideState
 	// memoryDistill marks the session eligible for memory distillation:
 	// an ordinary interactive Agent session. Background runs (schedule,
 	// sentinel, workflow) are ineligible — their transcripts are task output,
@@ -134,13 +231,19 @@ type Session struct {
 	// it is the Manager's live setting (prefs.json memory_auto), read at each
 	// run's end so a settings change applies without a reload.
 	memoryDistill bool
-	// memoryDir is the Agent-level memory directory, <owner root>/agents/<id>/
-	// .pogo/memory. Empty for sessions without an Agent binding, and for
-	// bindings whose id does not have the generated directory shape.
-	memoryDir string
+	// agentMemoryPath is the Agent-level memory directory, <owner root>/
+	// agents/<id>/.pogo/memory. Empty for sessions without an Agent binding,
+	// and for bindings whose id does not have the generated directory shape.
+	// It is a path in the account's workspace and is kept for as long as the
+	// conversation is: read it through memoryDir(), which gives it only while
+	// it still resolves inside that workspace (memory_held.go).
+	agentMemoryPath string
 	// Effective Skill snapshot used for MCP name collisions. New MCP catalogs
 	// never reload Skills; explicit Agent edits synchronize only while idle.
 	mcpReserved []tools.Tool
+	// plugins is set once, only for eligible Web Agent conversations and
+	// workflow sessions. A nil binding cannot inherit any plugin tools.
+	plugins *sessionPlugins
 	// skillSnapshot is this session's captured skill observation view: the
 	// trusted identities discovery events are emitted for and the read
 	// targets loads are attributed through. Fixed at creation with the rest
@@ -153,26 +256,65 @@ type Session struct {
 	// is the skill set /skill:name may expand from;
 	// mcpOnly narrows every MCP projection and refresh (nil = the whole
 	// pool, which is also what ordinary sessions carry).
-	studioModels            []string
-	invocationSkills        []skills.Skill
-	buildSkillPrompt        func(skillViews, string) (string, []agent.PromptPart)
+	studioModels []string
+	// goal is the conversation's goal (goal.go), guarded by mu.
+	goal             *Goal
+	invocationSkills []skills.Skill
+	buildSkillPrompt func(skillViews, string) (string, []agent.PromptPart)
+	// buildMemoryPrompt re-reads only this conversation's configured memory
+	// scope. Its snapshot is installed between runs, never while a loop owns it.
+	buildMemoryPrompt       func() string
 	skillProtectionManifest string
 	mcpOnly                 map[string]bool
 }
 
 type activeRun struct {
-	id     string
-	cancel context.CancelFunc
-	done   chan struct{}
+	computer    *computerTask
+	pluginInput *pluginRun
+	review      turnCapture
+	id          string
+	cancel      context.CancelFunc
+	// stopWith stops the run with a cause the run's context reports
+	// (context.Cause): the watchdog's, or the server stopping.
+	stopWith context.CancelCauseFunc
+	done     chan struct{}
+	// closing is set before run_end. It closes when synchronous end hooks
+	// release the session; guarded by Session.mu.
+	closing chan struct{}
+	// stopped is set when this server stops the run itself — it went quiet, or
+	// reached its ceiling — so the closing event can say which (run_watch.go).
+	stopped atomic.Pointer[runStop]
 	// Internal scheduled-run receipt; published only by closing done.
-	persistErr error
-	model      string
-	observe    func(Event)
-	wake       *sentinelWakeBinding
+	persistErr            error
+	model                 string
+	observe               func(Event)
+	wake                  *sentinelWakeBinding
+	workflowModelRecovery agent.ModelRecovery
+	workflowRecoveryStop  *workflowRecoveryStop
 	// Input arriving during catalog/image preparation belongs to this run.
 	// Guarded by Session.mu until it is handed to the agent at launch.
 	preparing bool
 	steering  []llm.Message
+	// retry: the run is the page's "retry" after a failed one (StartRetryAs).
+	retry bool
+	// pageText marks an actual browser request. Automatic runs using this
+	// session cannot resolve service names from their generated prompts.
+	pageText *string
+	// fallback is the backup model the conversation goes on with once this
+	// run, stopped at a provider's limit, has finished (resume_later.go).
+	fallback string
+	// trace is the run's own span and what it records under it, when a
+	// collector is configured (run_trace.go); nil otherwise.
+	trace *runTrace
+	// goal is the goal this run is a round of; judgeGoal says it ended
+	// normally and is to be judged once it has finished; toolCalls counts
+	// the calls it made (goal.go).
+	goal      *Goal
+	judgeGoal bool
+	toolCalls int
+	// recap is the line about this run that is held back while the goal's
+	// judge decides whether another round follows (recap.go).
+	recap *recapJob
 }
 
 func (s *Session) Hub() *Hub             { return s.hub }
@@ -181,9 +323,8 @@ func (s *Session) Policy() *Policy       { return s.policy }
 func (s *Session) Browser() *BrowserGate { return s.browser }
 
 // browserToolEnabled reports whether this session's registry carries the
-// browser tool — false when a pinned definition or device-owner binding
-// withholds it. The arming path refuses without it: the grant and
-// the tool are one capability.
+// browser tool. A pinned definition can withhold it, in which case the
+// arming path refuses the grant as well.
 func (s *Session) browserToolEnabled() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -221,6 +362,17 @@ func (s *Session) Workspace() string {
 // SetInfo appends sidebar edits (pin state, custom title) as a meta record.
 // Under s.mu for the same reason finish() persists under it: the run goroutine
 // may be mid-append, and store.append is not internally locked.
+// markRoom records in the transcript that this conversation belongs to a
+// group conversation (session.Meta.Room).
+func (s *Session) markRoom(roomID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing {
+		return ErrNotFound
+	}
+	return s.store.AppendMeta(&session.Meta{Room: roomID})
+}
+
 func (s *Session) SetInfo(title *string, pinned *bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -233,10 +385,55 @@ func (s *Session) SetInfo(title *string, pinned *bool) error {
 	return s.store.AppendMeta(&session.Meta{Title: title, Pinned: pinned})
 }
 
+// SetArchived records that the conversation was put away in the sidebar's
+// archive, or taken out of it: a meta record like SetInfo's.
+func (s *Session) SetArchived(archived bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing {
+		return ErrNotFound
+	}
+	if s.compacting {
+		return ErrRunActive
+	}
+	return s.store.AppendMeta(&session.Meta{Archived: &archived})
+}
+
+// RetryNow asks for the model request this session's run is waiting to retry
+// to be made now, skipping the rest of the wait, whether it is this side's
+// backoff or the time the provider asked for. The retry frame that follows
+// carries skipped_by "user". It reports whether a wait was in progress;
+// nothing is kept for a later one.
+func (s *Session) RetryNow() bool { return s.retryNow.Skip("user") }
+
 func (s *Session) Active() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.busyLocked()
+}
+
+func (s *Session) busyLocked() bool {
 	return s.active != nil || s.compacting || s.inboxStarting != ""
+}
+
+// Keep the lock-free list view current whenever one reservation changes. More
+// than one can briefly be set while an inbox reservation becomes an active run.
+func (s *Session) setActiveLocked(run *activeRun) {
+	s.active = run
+	if run == nil && s.plugins != nil {
+		s.plugins.settings.setView(false)
+	}
+	s.busyForList.Store(s.busyLocked())
+}
+
+func (s *Session) setInboxStartingLocked(id string) {
+	s.inboxStarting = id
+	s.busyForList.Store(s.busyLocked())
+}
+
+func (s *Session) setCompactionLocked(cancel context.CancelFunc, done chan struct{}) {
+	s.compacting, s.compactCancel, s.compactDone = done != nil, cancel, done
+	s.busyForList.Store(s.busyLocked())
 }
 
 // Terminal returns the session's shell, spawning it on first use and
@@ -252,7 +449,10 @@ func (s *Session) Terminal() (*Terminal, error) {
 		s.term = nil
 	}
 	if s.term == nil {
-		t, err := startTerminal(s.cwd, 80, 24)
+		if s.roomNoShell {
+			return nil, errors.New("the terminal is unavailable: this host cannot keep conversations' commands apart")
+		}
+		t, err := startTerminalWithScope(s.cwd, 80, 24, s.shellScope)
 		if err != nil {
 			return nil, err
 		}
@@ -275,21 +475,19 @@ func (s *Session) closeTerminal() {
 }
 
 func (s *Session) touch() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.lastUsed = time.Now()
+	s.lastUsed.Store(time.Now().UnixNano())
 }
 
 func (s *Session) idleSince() time.Time {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.lastUsed
+	return time.Unix(0, s.lastUsed.Load())
 }
 
 // compactCircuit is how many consecutive failed auto-compactions disable the
-// browser's pre-run check for the rest of the session — the same number, and
-// for the same reason, as the terminal driver's breaker in main.go. A failing
+// browser's automatic compaction for the session — the same number, and for
+// the same reason, as the terminal driver's breaker in main.go. A failing
 // summariser must not turn every submitted prompt into a failed model call.
+// A compaction that succeeds closes it again: an automatic one, or one the
+// person asked for (compact).
 const compactCircuit = 3
 
 // prepareInputAttachments is outside the run lock, shared by immediate and
@@ -298,6 +496,8 @@ func (s *Session) prepareInputAttachments(attachments []string, parts []MessageI
 	var imageBlocks, fileBlocks []llm.Block
 	byPath := make(map[string][]llm.Block)
 	var handles []tools.ImageHandle
+	files := s.filesAt(s.cwd)
+	defer files.Close()
 	requests := flatInputParts(parts)
 	if parts == nil {
 		for _, rel := range attachments {
@@ -324,19 +524,30 @@ func (s *Session) prepareInputAttachments(attachments []string, parts []MessageI
 				return nil, nil, nil, nil, fmt.Errorf("%w: 附件 %s 不存在或越出工作区", errMessageInputInvalid, rel)
 			}
 		}
-		st, err := os.Stat(abs)
+		st, err := files.Stat(abs)
 		if err != nil {
 			return nil, nil, nil, nil, fmt.Errorf("%w: 附件 %s 不存在（可能已被移动或删除），请重新上传", errMessageInputInvalid, rel)
 		}
 		if !st.Mode().IsRegular() {
 			return nil, nil, nil, nil, fmt.Errorf("%w: 附件 %s 不是普通文件", errMessageInputInvalid, rel)
 		}
+		attachmentID := ""
+		if isUploadRef(rel) && s.ID != "" {
+			sum, err := attachmentDigest(files, s.cwd, rel)
+			if err != nil {
+				return nil, nil, nil, nil, fmt.Errorf("%w: 附件 %s 无法读取，请重新选择", errMessageInputInvalid, rel)
+			}
+			attachmentID = attachmentRefID(s.ID, rel, sum)
+		}
+		if part.AttachmentID != "" && part.AttachmentID != attachmentID {
+			return nil, nil, nil, nil, fmt.Errorf("%w: 附件 %s 已更改或不属于当前会话，请重新选择", errMessageInputInvalid, rel)
+		}
 		name := filepath.Base(rel)
 		if runtime := s.runtimeSkillSnapshot(); runtime != nil {
 			if !st.Mode().IsRegular() || st.Size() > 32<<20 {
-				return nil, nil, nil, nil, fmt.Errorf("Skill 附件 %s 必须是最多 32 MiB 的普通文件", rel)
+				return nil, nil, nil, nil, fmt.Errorf("技能附件 %s 必须是最多 32 MiB 的普通文件", rel)
 			}
-			f, err := os.Open(abs)
+			f, err := files.Open(abs)
 			if err != nil {
 				return nil, nil, nil, nil, err
 			}
@@ -347,7 +558,7 @@ func (s *Session) prepareInputAttachments(attachments []string, parts []MessageI
 			}
 			upload, err := runtime.Upload(data)
 			if err != nil {
-				return nil, nil, nil, nil, fmt.Errorf("Skill 附件 %s: %w", rel, err)
+				return nil, nil, nil, nil, fmt.Errorf("技能附件 %s: %w", rel, err)
 			}
 			note := llm.Block{Type: llm.BlockText, Text: fmt.Sprintf("Skill attachment %q: fileId=%s, digest=%s. Use this fileId with the bound Skill tools.", name, upload.FileID, upload.Digest)}
 			fileBlocks = append(fileBlocks, note)
@@ -355,7 +566,7 @@ func (s *Session) prepareInputAttachments(attachments []string, parts []MessageI
 		}
 		ext := strings.ToLower(filepath.Ext(name))
 		if _, ok := attachImageExts[extToMime(ext)]; (ok || isImageExt(ext)) && !part.AsFile {
-			block := llm.Block{Type: llm.BlockImage, ImageRef: rel, ImageName: name}
+			block := llm.Block{Type: llm.BlockImage, ImageRef: rel, ImageName: name, AttachmentID: attachmentID}
 			handles = append(handles, tools.ImageHandle{Ref: rel, Name: name})
 			imageBlocks = append(imageBlocks, block)
 			byPath[key] = append(current, block)
@@ -363,7 +574,7 @@ func (s *Session) prepareInputAttachments(attachments []string, parts []MessageI
 		}
 		kind := fileKindByExt(ext)
 		block := llm.Block{
-			Type: llm.BlockFile, FilePath: rel, FileName: name,
+			Type: llm.BlockFile, FilePath: rel, FileName: name, AttachmentID: attachmentID,
 			FileSize: st.Size(), FileKind: kind,
 		}
 		fileBlocks = append(fileBlocks, block)
@@ -397,11 +608,8 @@ func (s *Session) Start(prompt string, attachments []string, clientID string) (s
 // StartObserved is Start for a run another observed call initiated (the MCP
 // submit tool): the run continues the caller's trace instead of opening a new
 // one, so the tool calls the model makes inside it correlate back to the
-// inbound request that caused them. Only TraceID, ParentID and TaskID are
-// taken from observed — SessionID, OwnerID and RunID are authoritative local
-// facts this session assigns itself; a remote caller's claims about identity
-// are never trusted. observed says nothing about the prompt's handling, and a
-// zero Metadata makes StartObserved exactly Start.
+// inbound request that caused them. The host supplies the origin, trace and
+// task metadata. The session assigns SessionID, OwnerID and RunID locally.
 func (s *Session) StartObserved(prompt string, attachments []string, clientID string, observed mcpobserve.Metadata) (string, error) {
 	return s.start(prompt, attachments, clientID, observed)
 }
@@ -419,11 +627,41 @@ func (s *Session) StartParts(prompt string, attachments []string, parts []Messag
 	return s.startOrderedInput(prompt, attachments, parts, layout, clientID, observed, "")
 }
 
-func (s *Session) startOrderedInput(prompt string, attachments []string, parts []MessageInputPart, layout, clientID string, observed mcpobserve.Metadata, inboxID string, capture ...func(*activeRun)) (string, error) {
-	return s.startPreparedInput(prompt, attachments, parts, layout, clientID, observed, inboxID, nil, nil, capture...)
+// StartPartsAs is StartParts for a message with an author: in a group
+// conversation the transcript, everyone reading it and the model all see who
+// asked, and the asker becomes the run's driver.
+func (s *Session) StartPartsAs(author *llm.Author, prompt string, attachments []string, parts []MessageInputPart, layout, clientID string, observed mcpobserve.Metadata) (string, error) {
+	return s.startPreparedInput(prompt, attachments, parts, layout, clientID, observed, "", nil, nil, author)
 }
 
-func (s *Session) startPreparedInput(prompt string, attachments []string, parts []MessageInputPart, layout, clientID string, observed mcpobserve.Metadata, inboxID string, preparationContext context.Context, prepare func() error, capture ...func(*activeRun)) (string, error) {
+// StartRetryAs is StartPartsAs for a page's "retry" after a failed run: the
+// same words reach the model as any message ("继续"), and the message carries
+// Retry so the page draws "retried" rather than a bubble the person never
+// typed (walkthrough 13).
+func (s *Session) StartRetryAs(author *llm.Author, prompt string, attachments []string, parts []MessageInputPart, layout, clientID string, observed mcpobserve.Metadata) (string, error) {
+	return s.startPreparedInput(prompt, attachments, parts, layout, clientID, observed, "", nil, nil, author, func(run *activeRun) { run.retry = true })
+}
+
+// Driver is who the current run answers to in a group conversation, nil
+// when nothing runs or the conversation is not a room's.
+func (s *Session) Driver() *llm.Author {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.active == nil {
+		return nil
+	}
+	return s.driver.Clone()
+}
+
+func (s *Session) startOrderedInput(prompt string, attachments []string, parts []MessageInputPart, layout, clientID string, observed mcpobserve.Metadata, inboxID string, capture ...func(*activeRun)) (string, error) {
+	return s.startOrderedInputContext(nil, prompt, attachments, parts, layout, clientID, observed, inboxID, capture...)
+}
+
+func (s *Session) startOrderedInputContext(ctx context.Context, prompt string, attachments []string, parts []MessageInputPart, layout, clientID string, observed mcpobserve.Metadata, inboxID string, capture ...func(*activeRun)) (string, error) {
+	return s.startPreparedInput(prompt, attachments, parts, layout, clientID, observed, inboxID, ctx, nil, nil, capture...)
+}
+
+func (s *Session) startPreparedInput(prompt string, attachments []string, parts []MessageInputPart, layout, clientID string, observed mcpobserve.Metadata, inboxID string, preparationContext context.Context, prepare func() error, author *llm.Author, capture ...func(*activeRun)) (string, error) {
 	var err error
 	parts, err = canonicalMCPInput(prompt, attachments, parts, layout)
 	if err != nil {
@@ -436,6 +674,9 @@ func (s *Session) startPreparedInput(prompt string, attachments []string, parts 
 	// Configuration synchronization and activation use Session.mu -> Studio.mu order.
 	if _, err := s.syncModelConfig(inboxID); err != nil {
 		return "", err
+	}
+	if s.onPlaceholderModel() {
+		return "", ErrModelPlaceholder
 	}
 	if s.studioID != "" {
 		if err := s.syncStudioCapabilities(inboxID); err != nil {
@@ -460,14 +701,26 @@ func (s *Session) startPreparedInput(prompt string, attachments []string, parts 
 		return "", err
 	}
 	if observed.TraceID == "" && skillObserved.TraceID != "" {
-		observed = skillObserved
+		// Skill loading supplies a trace link. The caller still owns the
+		// entrypoint and task identity, including a schedule continuing this session.
+		observed.TraceID = skillObserved.TraceID
 	}
 	imageBlocks, fileBlocks, byPath, handles, err := s.prepareInputAttachments(attachments, parts)
 	if err != nil {
 		return "", err
 	}
+	var pluginFiles map[string]string
+	if observed.TaskID == "" && (observed.Entrypoint == "" || observed.Entrypoint == "pogo") {
+		pluginFiles = s.pluginAttachments(attachments)
+	}
 
-	s.mu.Lock()
+	// A compaction that began when the last run ended is waited out rather
+	// than refused: the message is not asked to come back, it starts when the
+	// compaction is over (idle_compact.go).
+	s.awaitIdleCompaction(preparationContext)
+	if err := s.lockAfterRunEnd(preparationContext); err != nil {
+		return "", err
+	}
 	if s.closing {
 		s.mu.Unlock()
 		return "", ErrNotFound
@@ -496,8 +749,12 @@ func (s *Session) startPreparedInput(prompt string, attachments []string, parts 
 	// concurrent second Start is closed on the far side: Session.Compact
 	// refuses when a run has appeared by the time it applies, so the worst case
 	// is one wasted summary, never a double application.
+	//
+	// Not when the gap after the last run already had its attempt at this very
+	// conversation: between two requests to the model there is one compaction
+	// at most, and a message does not wait for a second try at what just failed.
 	fails := s.compactFails
-	due := s.agent.CompactThreshold() > 0 && fails < compactCircuit && s.agent.ShouldCompact()
+	due := s.agent.CompactThreshold() > 0 && fails < compactCircuit && !s.compactedHereLocked() && s.agent.ShouldCompact()
 	s.mu.Unlock()
 	if preparationContext != nil && preparationContext.Err() != nil {
 		return "", preparationContext.Err()
@@ -518,15 +775,27 @@ func (s *Session) startPreparedInput(prompt string, attachments []string, parts 
 		_, cerr := s.CompactAuto(cctx)
 		ccancel()
 		s.mu.Lock()
-		if cerr != nil {
-			s.compactFails++
-			fmt.Fprintf(os.Stderr, "session %s: auto-compaction failed (%v)\n", s.ID, cerr)
-			if s.compactFails == compactCircuit {
-				fmt.Fprintf(os.Stderr, "session %s: auto-compaction disabled after %d consecutive failures; the /compact button still works\n",
-					s.ID, compactCircuit)
-			}
-		} else {
+		// Cancel marks the compaction it stops, and the mark is cleared when a
+		// compaction takes the session, so with a cancelled call it means this
+		// one was stopped by a person.
+		stopped := s.idle.stopped && errors.Is(cerr, context.Canceled)
+		switch {
+		case cerr == nil:
 			s.compactFails = 0
+		case stopped, errors.Is(cerr, ErrRunActive), errors.Is(cerr, ErrNotFound):
+			// Someone pressed stop, a run or another compaction took the
+			// session first, or the session is going away. None of them is a
+			// failure of compaction, and the breaker counts those alone: the
+			// gap after a run draws the same line (idle_compact.go). Counted,
+			// three stops switched automatic compaction off for the
+			// conversation with nothing said to the person in it.
+		default:
+			s.compactFails++
+			sessionLog(s.ID, "").Warn("auto-compaction failed", "err", cerr)
+			if s.compactFails == compactCircuit {
+				sessionLog(s.ID, "").Warn("auto-compaction disabled after consecutive failures; the /compact button still works",
+					"failures", compactCircuit)
+			}
 		}
 		s.mu.Unlock()
 	}
@@ -555,6 +824,13 @@ func (s *Session) startPreparedInput(prompt string, attachments []string, parts 
 		s.mu.Unlock()
 		return "", ErrRunActive
 	}
+	// A note can have changed in another conversation, the memory page or a
+	// background consolidation while this Session stayed in memory. Install
+	// the current index at the actual activation boundary, before taking active.
+	if err := s.refreshMemoryPromptLocked(); err != nil {
+		s.mu.Unlock()
+		return "", err
+	}
 	runID := randomID(4)
 	if isShellNotificationID(inboxID) && !s.shellNotificationPendingLocked(inboxID) {
 		s.mu.Unlock()
@@ -567,6 +843,10 @@ func (s *Session) startPreparedInput(prompt string, attachments []string, parts 
 			return "", errInboxConflict
 		}
 		old := s.inbox[i]
+		if author == nil {
+			// A queued message keeps the author it was sent with.
+			author = old.Author.Clone()
+		}
 		s.inbox[i].RunID = runID
 		s.inbox[i].Revision++
 		s.inbox[i].UpdatedAt = nowMS()
@@ -589,14 +869,18 @@ func (s *Session) startPreparedInput(prompt string, attachments []string, parts 
 			return "", err
 		}
 	}
-	// The hard timeout is the ceiling that replaces "the client disconnected".
-	// It reaches the HTTP request to the model and every bash child process
-	// through the same context.
+	// The run's context is what replaces "the client disconnected": cancelling
+	// it reaches the HTTP request to the model and every bash child process.
+	// Two things cancel it besides a person pressing stop, and each leaves its
+	// reason on the run: the ceiling, a timer set here, and the idle watchdog,
+	// started with the run below. A deadline on the context would do the first
+	// and could not say afterwards that it had.
 	runParent := preparationContext
 	if runParent == nil {
 		runParent = context.Background()
 	}
-	ctx, cancel := context.WithTimeout(runParent, s.mgr.cfg.RunTimeout)
+	ctx, stopRun := context.WithCancelCause(runParent)
+	ctx = llm.WithRetryNow(ctx, s.retryNow)
 	// Observation wiring rides the run context: a fresh trace per run unless an
 	// observed caller (MCP submit) continued one, with the session's own IDs as
 	// the authoritative correlation — never the caller's. The recorder is the
@@ -615,13 +899,17 @@ func (s *Session) startPreparedInput(prompt string, attachments []string, parts 
 	if s.owner != nil {
 		runMeta.OwnerID = s.owner.SubjectID
 	}
-	// The run's origin: an observed caller (MCP submit) declares its own,
-	// everything else is an ordinary pogo run.
+	// A background wake is internal Pogo traffic for telemetry. Retain its
+	// original source below when authorizing interactive host tools.
 	runMeta.Entrypoint = observed.Entrypoint
-	if runMeta.Entrypoint == "" {
+	if runMeta.Entrypoint == "" || runMeta.Entrypoint == backgroundNotificationEntrypoint {
 		runMeta.Entrypoint = "pogo"
 	}
+	// The run's own span, when a collector is configured, becomes the parent
+	// of what its tools observe (run_trace.go).
+	trace := newRunTrace(s.mgr.SpanRecorder(), &runMeta, time.Now())
 	ctx = mcpobserve.WithMetadata(ctx, runMeta)
+	ctx = s.withProjectGitRun(ctx, observed, author)
 	if rec := s.mgr.MCPRecorder(); rec != nil {
 		ctx = mcpobserve.WithRecorder(ctx, rec)
 	}
@@ -632,15 +920,86 @@ func (s *Session) startPreparedInput(prompt string, attachments []string, parts 
 	if rec := s.mgr.SkillRecorder(); rec != nil {
 		ctx = skillobserve.WithRecorder(ctx, rec)
 	}
-	run := &activeRun{id: runID, cancel: cancel, done: make(chan struct{}), preparing: true, model: s.cfg.Model}
-	s.active = run
+	// A client shared between conversations (image descriptions) writes its
+	// calls in this run to the usage ledger against this conversation.
+	ctx = withUsageSource(ctx, s)
+	run := &activeRun{id: runID, done: make(chan struct{}), preparing: true, model: s.cfg.Model, trace: trace}
+	if s.plugins != nil {
+		run.pluginInput = &pluginRun{session: s, files: pluginFiles}
+		ctx = context.WithValue(ctx, pluginRunKey{}, run.pluginInput)
+	}
+	// A run a background command's result started has nobody in it until a
+	// person steers into it (gate.go, RunUnattended).
+	s.gate.RunUnattended(observed.Entrypoint == backgroundNotificationEntrypoint)
+	// The ceiling counts from here, as the deadline it replaces did: preparation
+	// is part of the run. NewManager always sets a limit; a Manager built
+	// without one has no ceiling.
+	stopWith := stopRun
+	// Where a person is in the conversation the ceiling counts the run's own
+	// time and not the time it waited for them at a card, and watchRun keeps
+	// it (WebGate.Attend). Elsewhere it is plain wall clock, as below.
+	watchedCeiling := s.ceilingWatched()
+	if limit := s.mgr.cfg.RunTimeout; limit > 0 && !watchedCeiling {
+		ceiling := time.AfterFunc(limit, func() { run.halt(abortTimeLimit, limit, stopRun, errRunTimeLimit) })
+		stopWith = func(cause error) {
+			ceiling.Stop()
+			stopRun(cause)
+		}
+	}
+	cancel := func() { stopWith(nil) }
+	run.cancel, run.stopWith = cancel, stopWith
+	s.setActiveLocked(run)
+	// A new run: whatever was waiting at a card, or going, when an earlier
+	// process stopped is behind it now (session.Store.StoppedAtConfirmation,
+	// InterruptedByRestart). This one is going until it ends (finish).
+	s.gate.takeExpired() // a count from before this run is not this run's
+	if err := s.store.MarkWaiting(nil); err != nil {
+		sessionLog(s.ID, runID).Warn("could not clear the calls waiting for confirmation", "err", err)
+	}
+	if err := s.store.MarkRunning(runID); err != nil {
+		sessionLog(s.ID, runID).Warn("could not record the run as going", "err", err)
+	}
+	// And a plan to go on at a time is behind it too (resume_later.go).
+	s.supersedeResumeLocked()
+	s.runBeganLocked()
+	s.diveReference = nil
+	s.driver = author.Clone()
+	s.roomRunStartedLocked(runID, author, prompt)
 	if len(capture) > 0 && capture[0] != nil {
 		capture[0](run)
+	}
+	if t := run.computer; t != nil {
+		started := time.Now()
+		t.startDiveTiming(started)
+		t.mu.Lock()
+		t.run, t.prompt = runID, prompt
+		if t.realtime != nil {
+			t.workspace.started = started
+		}
+		if t.realtime != nil && run.pageText != nil {
+			t.prompt = *run.pageText
+			t.display.begin(runID, *run.pageText)
+		}
+		t.mu.Unlock()
+		ctx = tools.WithComputer(ctx, t)
+		context.AfterFunc(ctx, t.stop)
+		// A desktop grant covers this explicit request only. A goal's judge
+		// and its next round would run outside that authorization.
+		if s.goal != nil && s.goal.State == goalActive {
+			s.goal.pause(goalStopped)
+			s.goalChangedLocked("paused")
+		}
+		if s.shellJobs != nil {
+			// Deferred shell receipts rearm on the next ordinary human input.
+			s.shellNotificationStateLocked().held = true
+		}
+	} else {
+		s.goalRoundStartedLocked(run)
 	}
 	// Only a host-dispatched event batch may expose watch_decide. Normal
 	// conversations and scheduled executions never inherit that schema.
 	if err := s.agent.SetSentinelEvent(run.wake != nil); err != nil {
-		s.active = nil
+		s.setActiveLocked(nil)
 		cancel()
 		close(run.done)
 		s.reconcileInboxLocked(s.agent.Messages(), "任务准备失败，消息尚未处理。")
@@ -649,9 +1008,9 @@ func (s *Session) startPreparedInput(prompt string, attachments []string, parts 
 		return "", err
 	}
 	if s.inboxStarting == inboxID {
-		s.inboxStarting = ""
+		s.setInboxStartingLocked("")
 	}
-	s.lastUsed = time.Now()
+	s.touch()
 	s.images = append(s.images, handles...)
 	a, model, provider := s.agent, s.cfg.Model, s.cfg.Provider
 	seesImages := s.cfg.SeesImages
@@ -674,10 +1033,32 @@ func (s *Session) startPreparedInput(prompt string, attachments []string, parts 
 	if parts != nil {
 		blocks = orderedInputBlocks(parts, byPath, skillBlocks)
 	}
-	first := llm.Message{Role: llm.RoleUser, Content: blocks, InboxID: inboxID, RunID: runID, InputLayout: layout}
+	// A group conversation shows the run what members said since the model
+	// last looked, ahead of the request's words (images stay first), and
+	// records how far that reaches. It goes into blocks itself: the describe
+	// step below fills image alts in place, and first must share that slice.
+	var roomThrough int64
+	var roomImages []tools.ImageHandle
+	blocks, roomThrough, roomImages = s.withRoomEvents(blocks, true)
+	s.markRoomShown(roomThrough)
+	if len(roomImages) > 0 {
+		// Images members shared in the room are this conversation's images
+		// too: a model that cannot look at them asks about them by handle.
+		s.mu.Lock()
+		s.images = append(s.images, roomImages...)
+		s.mu.Unlock()
+	}
+	first := llm.Message{Role: llm.RoleUser, Content: blocks, InboxID: inboxID, RunID: runID, InputLayout: layout, Author: author.Clone(), RoomThrough: roomThrough}
 	first.Steering = isShellNotificationID(inboxID)
+	first.Retry = run.retry
 	if run.wake != nil {
 		first.WakeID = run.wake.input.ID
+	}
+	if run.pageText != nil {
+		// An actual browser request: whatever the words begin with, a person
+		// sent them. Every other start — a schedule, a hand-off, a wake, a
+		// background task's report — leaves the message unmarked.
+		sentByPerson(&first)
 	}
 
 	// The persister writes the run to disk as it happens: the prompt once the
@@ -693,6 +1074,11 @@ func (s *Session) startPreparedInput(prompt string, attachments []string, parts 
 			return err
 		}
 		s.persisted += len(ms)
+		// These calls' results are in the transcript now: a restart would
+		// find them there (restart_continue.go).
+		if err := s.store.ToolsLanded(toolResultIDs(ms)); err != nil {
+			sessionLog(s.ID, runID).Warn("could not record the tool calls as done", "err", err)
+		}
 		return nil
 	}, func(err error) {
 		s.hub.Publish(Event{Type: EvError, Error: "incremental persist failed; the run is still saved when it ends: " + err.Error()})
@@ -704,11 +1090,13 @@ func (s *Session) startPreparedInput(prompt string, attachments []string, parts 
 	// for this point — it never blocks the run.
 	if s.shadow != nil {
 		if err := s.shadow.Checkpoint(head); err != nil {
-			fmt.Fprintf(os.Stderr, "session %s: checkpoint failed: %v\n", s.ID, err)
+			sessionLog(s.ID, runID).Warn("checkpoint failed", "err", err)
+		} else if s.held == "" {
+			run.review.base = head
 		}
 	}
 
-	s.hub.Publish(Event{Type: EvRunStart, RunID: runID, Model: model, Provider: provider})
+	s.hub.Publish(Event{Type: EvRunStart, RunID: runID, Model: model, Provider: provider, Author: author.Clone()})
 	// Published rather than merely appended, so a second tab sees the prompt
 	// appear as it happens — now literally as it happens, before the describe
 	// step. Content gets a copy of the blocks: the goroutine fills the image
@@ -716,7 +1104,7 @@ func (s *Session) startPreparedInput(prompt string, attachments []string, parts 
 	// pre-describe shape. Text stays the prompt alone; ClientID lets the
 	// sending client retire the optimistic placeholder it drew before this
 	// round-trip.
-	s.hub.Publish(Event{Type: EvUserMessage, Text: prompt, Content: append([]llm.Block(nil), blocks...), ClientID: clientID, InboxID: inboxID, RunID: runID, Steering: first.Steering, InputLayout: layout})
+	s.hub.Publish(Event{Type: EvUserMessage, Text: prompt, Content: append([]llm.Block(nil), blocks...), ClientID: clientID, InboxID: inboxID, RunID: runID, Steering: first.Steering, Retry: first.Retry, InputLayout: layout, MessageOrigin: first.Origin, Author: author.Clone()})
 
 	go func() {
 		defer close(run.done)
@@ -724,6 +1112,11 @@ func (s *Session) startPreparedInput(prompt string, attachments []string, parts 
 		if run.wake != nil {
 			defer run.wake.finish()
 		}
+		ceiling := time.Duration(0)
+		if watchedCeiling {
+			ceiling = s.mgr.cfg.RunTimeout
+		}
+		go s.watchRun(ctx, run, s.mgr.cfg.RunIdleTimeout, ceiling, stopRun)
 		// Step one for a text-only conversation model: each image gets the
 		// description it will carry for the rest of the session. Announced per
 		// image because a cold helper takes tens of seconds — an operation
@@ -731,7 +1124,7 @@ func (s *Session) startPreparedInput(prompt string, attachments []string, parts 
 		// Sequential on purpose: the helper may be one local model, and
 		// parallel calls would fight over it. blocks is indexed directly so
 		// the alts land in the slice first.Content actually holds.
-		if len(imageBlocks) > 0 && !seesImages {
+		if !seesImages && (len(imageBlocks) > 0 || len(roomImages) > 0) {
 			for i := range blocks {
 				if blocks[i].Type != llm.BlockImage {
 					continue
@@ -755,7 +1148,7 @@ func (s *Session) startPreparedInput(prompt string, attachments []string, parts 
 			}
 		}
 		persister.Add(first)
-		if !persister.Failed() && !session.IsHarnessNotice(first.Text()) {
+		if run.computer == nil && !persister.Failed() && !session.IsNotice(first) {
 			s.rearmShellNotifications()
 		}
 		if run.wake != nil {
@@ -772,8 +1165,7 @@ func (s *Session) startPreparedInput(prompt string, attachments []string, parts 
 					s.mu.Unlock()
 				}
 				run.persistErr = admissionErr
-				s.hub.Publish(Event{Type: EvRunEnd, EndReason: "aborted", Error: admissionErr.Error()})
-				s.finish()
+				s.finish(func() { s.hub.Publish(Event{Type: EvRunEnd, EndReason: "aborted", Error: admissionErr.Error()}) })
 				return
 			}
 		}
@@ -782,45 +1174,109 @@ func (s *Session) startPreparedInput(prompt string, attachments []string, parts 
 				if isShellNotificationID(inboxID) {
 					s.holdShellNotifications()
 				}
-				s.hub.Publish(Event{Type: EvRunEnd, StopReason: "aborted", EndReason: "aborted", Error: "消息保存失败，未开始执行。"})
 				s.holdQueuedInputs("执行未完成，待处理消息需要点击发送。")
-				s.finish()
+				s.finish(func() {
+					s.hub.Publish(Event{Type: EvRunEnd, StopReason: "aborted", EndReason: "aborted", Error: "消息保存失败，未开始执行。"})
+				})
 				return
 			}
 			if err := s.markInboxDelivered(first); err != nil {
 				// Add succeeded but the receipt did not. Keep the agent's history
 				// aligned with its transcript without making a provider call.
 				a.SetMessages(append(a.Messages(), first))
-				s.hub.Publish(Event{Type: EvRunEnd, StopReason: "aborted", EndReason: "aborted", Error: "收件状态保存失败，未开始执行。"})
 				s.holdQueuedInputs("执行未完成，待处理消息需要点击发送。")
-				s.finish()
+				s.finish(func() {
+					s.hub.Publish(Event{Type: EvRunEnd, StopReason: "aborted", EndReason: "aborted", Error: "收件状态保存失败，未开始执行。"})
+				})
 				return
 			}
 		}
 		// active reserves the session while the bounded network check runs.
-		// The model and executor then use this one snapshot for the whole run.
-		s.refreshMCP(ctx)
+		// External MCP stays pinned. Interactive sessions can pick up saved
+		// local plugin settings at the next safe point in the loop.
+		modelCtx := s.refreshMCP(ctx)
 		s.mu.Lock()
 		if ctx.Err() == nil {
 			s.recordSkillDiscovery(ctx)
 		}
-		events := a.RunMessageWithPending(ctx, first, run.steering)
+		if run.workflowModelRecovery != nil {
+			modelCtx = llm.WithRateLimitWaitObserver(modelCtx, func(delay time.Duration) func() {
+				resume := awPauseForRateLimit(ctx)
+				clear := s.hub.beginWorkflowRateLimitWait(run.id, delay)
+				return func() {
+					clear()
+					resume()
+				}
+			})
+		}
+		if run.pageText != nil {
+			first.RequestSuffix = s.webServiceInputSuffix(*run.pageText)
+		}
+		events := a.RunMessageWithModelRecovery(modelCtx, first, s.planNoticeAtStart(a, run.steering), run.workflowModelRecovery)
 		run.preparing, run.steering = false, nil
 		s.mu.Unlock()
-		completed := s.consume(events, persister, run.observe)
-		if !completed || ctx.Err() != nil {
+		end := s.consume(events, persister, run)
+		if run.computer != nil {
+			end.DiveTiming = run.computer.diveTiming(run.id, end.EndReason)
+			s.mu.Lock()
+			s.pendingDiveTiming = end.DiveTiming.Clone()
+			s.mu.Unlock()
+		}
+		if run.workflowModelRecovery != nil && preparationContext != nil && errors.Is(context.Cause(preparationContext), errAWExecutionTimeout) {
+			end.StopReason, end.EndReason = string(llm.StopAborted), string(agent.EndAborted)
+			end.AbortReason, end.Error = abortTimeLimit, awTimeoutMessage(preparationContext)
+		}
+		run.trace.end(end, time.Now())
+		completed := end.EndReason == string(agent.EndCompleted) && end.Error == "" && !persister.Failed()
+		if run.computer == nil && (!completed || ctx.Err() != nil) {
 			s.holdQueuedInputs("执行未完成，待处理消息需要点击发送。")
 		}
 		// The browser task gate closes with the run that opened it: page
 		// operations are granted per task, and the next ordinary prompt must
 		// find them closed without anyone remembering to close them.
 		s.browser.Disarm()
-		s.finish()
+		if run.computer != nil {
+			recoverable := end.EndReason == string(agent.EndComputerDecision) && end.DiveTiming != nil &&
+				end.DiveTiming.Outcome == "failed" && !persister.Failed()
+			if (completed || recoverable) && run.pageText != nil && ctx.Err() == nil {
+				ref := run.computer.completedReference(run.id, *run.pageText, end.DiveTiming)
+				s.mu.Lock()
+				s.diveReference = ref
+				s.mu.Unlock()
+			}
+			run.computer.display.end(run.id, false)
+			run.computer.stop()
+		}
+		// Read before finish: once it returns, another run may start writing.
+		answered := s.roomAnswerLine(runID)
+		s.finish(func() {
+			s.publishAgentEnd(run, end)
+			if s.room != nil {
+				s.mu.Lock()
+				answered.Author = s.driver.Clone()
+				s.mu.Unlock()
+				if _, err := s.appendRoomEntry(answered); err != nil {
+					sessionLog(s.ID, run.id).Warn("could not add to the room log", "err", err)
+				}
+			}
+		})
+		if run.computer != nil {
+			// Never carry a desktop task into an ordinary run or idle helper.
+			return
+		}
+		if run.fallback != "" {
+			s.goOnWithFallback(run.fallback)
+		}
+		// A round of the goal that ended normally is judged, and the next
+		// one starts when the goal is not met (goal.go).
+		s.afterGoalRound(run)
 		if completed && ctx.Err() == nil {
 			s.startNextQueuedInput()
 			if s.userInput != nil {
 				s.userInput.recoverAnswers()
 			}
+			// With nothing queued to start, the gap is the time to compact.
+			s.compactWhenIdle()
 		}
 	}()
 	return runID, nil
@@ -830,9 +1286,12 @@ func (s *Session) startPreparedInput(prompt string, attachments []string, parts 
 // message enters the transcript at the moment it enters the conversation, not
 // at the end of the run. This is the third consumer of the same event stream,
 // after the terminal renderer and the tests.
-func (s *Session) consume(events <-chan agent.Event, persister *agent.TurnPersister, observe ...func(Event)) bool {
-	ended := false
-	completed := false
+func (s *Session) consume(events <-chan agent.Event, persister *agent.TurnPersister, run *activeRun) Event {
+	var end Event
+	var observe func(Event)
+	if run != nil {
+		observe = run.observe
+	}
 	for e := range events {
 		persister.OnEvent(e)
 		if e.SteerAck != nil && persister.Failed() {
@@ -854,6 +1313,52 @@ func (s *Session) consume(events <-chan agent.Event, persister *agent.TurnPersis
 			overheadTotal, overheadParts = s.agent.OverheadBreakdown()
 			carryOverhead = s.hub.OverheadUnstreamed(overheadTotal, overheadParts)
 		}
+		// A subagent made its calls in a process of its own; what it reported
+		// is written to the usage ledger here. One sent to the background is
+		// written when it completes (onBgComplete).
+		if e.Kind == agent.EventToolEnd {
+			if run != nil {
+				switch d := e.ToolDetails.(type) {
+				case tools.EditDetails:
+					s.captureReceipt(&run.review, d.Path, d.BeforeBlob, d.AfterBlob)
+				case tools.WriteDetails:
+					s.captureReceipt(&run.review, d.Path, d.BeforeBlob, d.AfterBlob)
+				}
+				switch d := e.ToolDetails.(type) {
+				case tools.BashDetails:
+					if !d.Background {
+						readOnly, _ := tools.ReadOnlyCommand(d.Command, d.Workdir, tools.ReadScope{Cwd: s.cwd})
+						run.review.opaque = run.review.opaque || !readOnly
+					}
+				case tools.SubagentDetails:
+					run.review.opaque = run.review.opaque || (!d.Background && d.Mode != "explore")
+				}
+			}
+			if d, ok := e.ToolDetails.(tools.SubagentDetails); ok && !d.Background {
+				s.recordChildUsage(d)
+			}
+		}
+		// What the run read from outside the conversation (external_input.go).
+		s.observeOutside(e)
+		// What the run finished, as spans when a collector is configured.
+		if run != nil {
+			run.trace.observe(e, time.Now())
+		}
+		if e.Kind == agent.EventImagesRetired && e.ImagesRetired != nil {
+			// The budget stopped sending a batch of older images as pixels.
+			s.hub.Publish(Event{Type: EvImagesRetired, ImagesRetired: e.ImagesRetired})
+			continue
+		}
+		if e.Kind == agent.EventFinishReview && e.FinishReview != nil {
+			s.hub.Publish(Event{Type: EvReview, Review: e.FinishReview})
+			continue
+		}
+		if e.Kind == agent.EventRetry && e.Retry != nil {
+			// The loop discarded a cut-off reply and is asking again. Same frame
+			// as the model client's own retries, which reach the hub directly.
+			s.hub.Publish(retryEvent(*e.Retry))
+			continue
+		}
 		we, ok := fromAgentEvent(e)
 		if !ok {
 			continue
@@ -861,13 +1366,20 @@ func (s *Session) consume(events <-chan agent.Event, persister *agent.TurnPersis
 		if carryOverhead && we.Type == EvTurnStart {
 			we.OverheadTokens, we.OverheadBreakdown = &overheadTotal, overheadParts
 		}
-		if we.Type == EvRunEnd && s.hub.HasCompactions() {
-			we.ContextPrompt = newContextPrompt(s.agent.Messages(), s.agent.OverheadTokens())
+		if we.Type == EvRunEnd {
+			end = we
+			continue
 		}
-		if len(observe) > 0 && observe[0] != nil {
-			observe[0](we)
+		if observe != nil {
+			observe(we)
+		}
+		if we.Type == EvToolStart && run != nil {
+			run.toolCalls++
 		}
 		s.hub.Publish(we)
+		if run != nil && run.computer != nil && run.computer.display != nil && we.Type == EvMessage {
+			run.computer.display.reply(run.id, we)
+		}
 		var deliveryErr error
 		if e.Kind == agent.EventSteer && e.Message.InboxID != "" {
 			deliveryErr = s.markInboxDelivered(e.Message)
@@ -875,37 +1387,79 @@ func (s *Session) consume(events <-chan agent.Event, persister *agent.TurnPersis
 		if e.SteerAck != nil {
 			e.SteerAck <- deliveryErr
 		}
-		switch we.Type {
-		case EvTurnStart:
+		if we.Type == EvTurnStart {
 			s.spendAutoTurn()
-		case EvRunEnd:
-			ended = true
-			completed = we.EndReason == string(agent.EndCompleted) && we.Error == "" && !persister.Failed()
-			// A completion notification that was steered but never delivered
-			// must not die with the run: re-queue it for the idle path, which
-			// opens a fresh run for it instead.
-			for _, u := range we.Undelivered {
-				if strings.HasPrefix(u, bgNotificationMarker) {
-					s.queueBgNotification(u)
-				}
-			}
-			// Follow-up suggestions generate off this goroutine: finish() is
-			// next and must not wait on a model call. The event, not the return
-			// of consume, is the hook so the chips can only ever describe a run
-			// that announced its own end.
-			s.maybeFollowups(we)
-			// Memory distillation rides the same hook for the same reason:
-			// its model call must not delay finish() either.
-			s.maybeDistillMemory(we)
+			s.planNoticeMidRun()
 		}
 	}
-	if !ended {
-		// Belt and braces. The loop always ends with one, but a client that never
-		// sees run_end would show a turn in progress forever, and a stuck spinner
-		// is a worse failure than a slightly redundant event.
-		s.hub.Publish(Event{Type: EvRunEnd, StopReason: "aborted"})
+	if end.Type == "" {
+		end = Event{Type: EvRunEnd, StopReason: "aborted", EndReason: string(agent.EndAborted)}
 	}
-	return completed
+	run.stopReason(&end)
+	s.finishTurnReview(run)
+	end.Unconfirmed = s.gate.takeExpired()
+	if s.hub.HasCompactions() {
+		end.ContextPrompt = newContextPrompt(s.agent.Messages(), s.agent.OverheadTokens())
+	}
+	if end.Limit != nil && (run == nil || run.computer == nil) {
+		end.Limit.Fallback = s.fallbackFor(run)
+	}
+	return end
+}
+
+// The closing frame follows usage settlement. The session remains reserved
+// while the hooks snapshot this run's history and schedule its continuations.
+func (s *Session) publishAgentEnd(run *activeRun, end Event) {
+	if run.observe != nil {
+		run.observe(end)
+	}
+	s.hub.Publish(end)
+	s.planRunEnded()
+	if run.computer != nil {
+		// Skip fallback, automatic resume, follow-ups, memory extraction
+		// and recaps, even on success. No helper model inherits the grant.
+		return
+	}
+	if end.Limit != nil && end.Limit.Fallback != "" {
+		run.fallback = end.Limit.Fallback
+	} else {
+		s.planResume(end, run)
+	}
+	s.goalRoundEnded(run, end)
+	for _, message := range end.Undelivered {
+		if strings.HasPrefix(message, bgNotificationMarker) {
+			s.queueBgNotification(message)
+		}
+	}
+	// A Sentinel wake identifies its own run even if an old worker's
+	// retained session link was unavailable when the conversation reopened.
+	if run.wake == nil {
+		s.maybeFollowups(end)
+	}
+	s.maybeDistillMemory(end)
+	s.maybeRecap(end, run)
+}
+
+// A request made after run_end may need to wait for the remaining local
+// bookkeeping. A genuinely running model is still rejected by the caller.
+// A successful return holds s.mu, including when another run won the slot.
+func (s *Session) lockAfterRunEnd(ctx context.Context) error {
+	s.mu.Lock()
+	for s.active != nil && s.active.closing != nil {
+		closed := s.active.closing
+		s.mu.Unlock()
+		if ctx == nil {
+			<-closed
+		} else {
+			select {
+			case <-closed:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		s.mu.Lock()
+	}
+	return nil
 }
 
 // spendAutoTurn counts down a turn-limited auto mode and announces the reversion.
@@ -927,7 +1481,7 @@ func (s *Session) spendAutoTurn() {
 // Reading the agent's messages here is safe because the event channel is closed,
 // which happens after the loop's final append. Doing it mid-run would be a data
 // race, which is why persistence is per-run rather than per-turn.
-func (s *Session) finish() {
+func (s *Session) finish(announce func()) {
 	s.mu.Lock()
 	run := s.active
 	msgs := s.agent.Messages()
@@ -941,11 +1495,55 @@ func (s *Session) finish() {
 	if run != nil {
 		run.persistErr = errors.Join(run.persistErr, err)
 	}
+	// The run is over, unless the server stopping ended it: then it is
+	// interrupted, as if the process had ended under it, and says so after
+	// the restart (session.Store.InterruptedByRestart).
+	if run == nil || !run.stoppedBy(abortRestart) {
+		if err := s.store.MarkRunning(""); err != nil {
+			runID := ""
+			if run != nil {
+				runID = run.id
+			}
+			sessionLog(s.ID, runID).Warn("could not record the run as ended", "err", err)
+		}
+	}
+	if announce != nil {
+		run.closing = make(chan struct{})
+		s.mu.Unlock()
+		announce()
+		s.mu.Lock()
+		close(run.closing)
+	}
+	if run != nil && run.computer != nil {
+		// Include messages queued during closing, up to the instant the
+		// active slot is released. They require a fresh explicit submission.
+		s.holdQueuedInputsLocked("电脑任务已结束，请确认后发送待处理消息。")
+	}
 	s.releaseShellNotificationsLocked()
-	s.active = nil
+	s.setActiveLocked(nil)
 	s.reconcileInboxLocked(msgs, "本次执行已结束，消息尚未处理。")
-	s.lastUsed = time.Now()
+	s.touch()
+	finishedRun := ""
+	if run != nil {
+		finishedRun = run.id
+	}
 	s.mu.Unlock()
+	// A Studio conversation carrying a work item reports the item's runs to
+	// its Router (the ledger decides; see assistantWorkerFinished). Off the
+	// run goroutine: delivery restores and wakes another session.
+	if finishedRun != "" && s.mgr != nil && s.studioID != "" && s.assistant == nil {
+		s.mgr.assistantGo(func() { s.mgr.assistantWorkerFinished(s, finishedRun) })
+	}
+	// A Router's run end sends the notices held while it ran
+	// (assistant_notices.go).
+	if finishedRun != "" && s.mgr != nil && s.studioID != "" && s.router() {
+		s.mgr.assistantGo(func() { s.mgr.assistantDeliverNotices(s.owner, s.studioID, false) })
+	}
+	// The account's own assistant: its items' runs report, its own run end
+	// sends the notices held meanwhile (super_assistant_work.go).
+	if finishedRun != "" && s.mgr != nil && s.studioID != "" {
+		s.mgr.assistantGo(func() { s.mgr.superRunEnded(s, finishedRun) })
+	}
 
 	if err != nil {
 		s.hub.Publish(Event{Type: EvError, Error: "failed to persist session: " + err.Error()})
@@ -955,6 +1553,8 @@ func (s *Session) finish() {
 		s.syncStudioCapabilitiesAtIdle()
 	}
 	s.resumeShellNotifications()
+	// A review of the changes asked for while this run went (code_review.go).
+	s.startQueuedCodeReview()
 }
 
 func (s *Session) persistMessagesLocked(msgs []llm.Message) error {
@@ -979,9 +1579,10 @@ func (s *Session) persistMessagesLocked(msgs []llm.Message) error {
 func (s *Session) recordCostLocked(msgs []llm.Message) error {
 	nextRecorded := s.recorded
 	st, ok := session.UsageDelta(&nextRecorded, s.agent.Usage(), s.agent.Delegated())
-	if !ok {
+	if !ok && s.pendingDiveTiming == nil {
 		return nil
 	}
+	st.DiveTiming = s.pendingDiveTiming
 	// A snapshot rather than a delta, so it is attached here rather than threaded
 	// through UsageDelta; see the matching note in main.go.
 	comp := session.Compose(msgs, s.agent.OverheadTokens())
@@ -991,7 +1592,11 @@ func (s *Session) recordCostLocked(msgs []llm.Message) error {
 	if err := s.store.AppendStats(st); err != nil {
 		return err
 	}
+	s.pendingDiveTiming = nil
 	s.recorded = nextRecorded
+	// In a group conversation the same figure goes to the room's ledger,
+	// against whoever started the run.
+	s.roomSpendLocked(st)
 	return nil
 }
 
@@ -1023,7 +1628,9 @@ func (s *Session) RewindPreview(messageID string) (changes []FileChange, availab
 		return nil, false, errMessageUnknown
 	}
 	changes, available = s.shadow.Preview(point)
-	return changes, available, nil
+	// What a rewind of this conversation would restore: its own folder's
+	// files (rewind_scope.go).
+	return s.scopedChanges(changes), available, nil
 }
 
 // Rewind abandons the branch from a user message onwards: the message itself,
@@ -1052,9 +1659,9 @@ func (s *Session) RewindPreview(messageID string) (changes []FileChange, availab
 // paths narrows a file restore to a subset. Empty means the whole checkpoint.
 func (s *Session) Rewind(messageID string, mode RewindMode, paths []string) error {
 	switch mode {
-	case RewindChat, RewindFiles, RewindBoth:
+	case RewindChat, RewindFiles, RewindBoth, RewindTurn, RewindTurnFile, RewindRedo:
 	default:
-		return fmt.Errorf("%w: %q (want chat, files or both)", errRewindMode, mode)
+		return fmt.Errorf("%w: %q (want chat, files, both, turn or redo)", errRewindMode, mode)
 	}
 	k, ok := s.hub.UserMessageOrdinal(messageID)
 	if !ok {
@@ -1081,12 +1688,45 @@ func (s *Session) Rewind(messageID string, mode RewindMode, paths []string) erro
 		s.mu.Unlock()
 		return errMessageUnknown
 	}
+	if mode == RewindTurn || mode == RewindRedo || mode == RewindTurnFile {
+		// A turn's own files taken back, or put back (turn_undo.go): the
+		// files only, like a "files" rewind, and nothing below applies for
+		// the same reason.
+		undone, kept, err := false, false, error(nil)
+		switch {
+		case s.shadow == nil:
+			err = errFilesUnavailable
+			if mode == RewindRedo {
+				err = errRedoUnavailable
+			}
+		case mode == RewindRedo:
+			err = s.redoTurnFilesLocked(k, messageID)
+		case mode == RewindTurnFile:
+			err = s.restoreTurnReviewLocked(messageID, paths, false, true, nil)
+		default:
+			var abs []string
+			if abs, err = s.folderPaths(paths); err == nil {
+				kept, err = s.undoTurnLocked(k, messageID, abs)
+				undone = err == nil
+			}
+		}
+		if err == nil {
+			s.touch()
+		}
+		s.mu.Unlock()
+		if err == nil && mode != RewindTurnFile {
+			s.hub.Publish(Event{Type: EvTurnFiles, MessageID: messageID, Undone: undone, Restorable: kept})
+		}
+		return err
+	}
 	if mode == RewindFiles || mode == RewindBoth {
 		if s.shadow == nil {
 			s.mu.Unlock()
 			return errFilesUnavailable
 		}
-		if err := s.shadow.RestorePaths(point, paths); err != nil {
+		// The conversation's own folder, not the whole workspace the
+		// checkpoints cover (rewind_scope.go).
+		if err := s.restoreFilesLocked(point, paths); err != nil {
 			s.mu.Unlock()
 			if errors.Is(err, errNoCheckpoint) {
 				return errFilesUnavailable
@@ -1100,7 +1740,7 @@ func (s *Session) Rewind(messageID string, mode RewindMode, paths []string) erro
 		// correct. Touching them here would be the bug this early return exists
 		// to avoid — SetMessages on an unchanged history would re-append the
 		// whole branch on the next finish().
-		s.lastUsed = time.Now()
+		s.touch()
 		s.mu.Unlock()
 		return nil
 	}
@@ -1111,6 +1751,10 @@ func (s *Session) Rewind(messageID string, mode RewindMode, paths []string) erro
 	history := s.store.TimedMessages("")
 	promptHistory := s.store.PromptTimedMessages("")
 	usage, delegated := s.store.UsageTotals()
+	usage = withDiagramRepairSpend(usage, s.store.Path())
+	// Undo records after the fork point went with the turns they were about.
+	undone, restorable, _ := s.store.TurnUndos("")
+	reviews := s.store.TurnReviews()
 	msgs := make([]llm.Message, 0, len(promptHistory))
 	for _, t := range promptHistory {
 		msgs = append(msgs, t.Message)
@@ -1122,10 +1766,12 @@ func (s *Session) Rewind(messageID string, mode RewindMode, paths []string) erro
 	// UsageDelta would re-record the surviving turns' tokens as a delta.
 	s.persisted = len(msgs)
 	s.recorded = session.Recorded{Usage: usage, Delegated: delegated}
-	s.lastUsed = time.Now()
+	s.touch()
 	// The tool view followed the surviving branch (a Skill loaded or a tool
 	// selected after the rewind point is gone with it), and so does its cost.
 	s.hub.SetOverhead(s.agent.OverheadBreakdown())
+	// A recap describes the branch being left, like the chips Reset drops.
+	s.recapOutdatedLocked()
 	s.mu.Unlock()
 
 	// The fork does NOT sweep the uploads only the abandoned branch
@@ -1138,6 +1784,8 @@ func (s *Session) Rewind(messageID string, mode RewindMode, paths []string) erro
 	// Reset before publishing, so the event only ever meets rebuilt state.
 	s.hub.Reset(history, usage)
 	s.hub.SetCompactions(s.store.Compactions(""))
+	s.hub.SetTurnFiles(undone, restorable)
+	s.hub.seedTurnReviews(reviews)
 	if s.hub.HasCompactions() {
 		s.hub.EstimateContext(newContextPrompt(msgs, s.agent.OverheadTokens()))
 	}
@@ -1153,11 +1801,11 @@ func (s *Session) Rewind(messageID string, mode RewindMode, paths []string) erro
 // mutations while snapshots remain readable. The commit hook persists the checkpoint
 // before Agent swaps context; failures leave both the transcript and context unchanged.
 func (s *Session) Compact(ctx context.Context) (agent.CompactResult, error) {
-	return s.compact(ctx, 0, "")
+	return s.compact(ctx, 0, "", compactManual)
 }
 
 func (s *Session) CompactWithInstructions(ctx context.Context, instructions string) (agent.CompactResult, error) {
-	return s.compact(ctx, 0, instructions)
+	return s.compact(ctx, 0, instructions, compactManual)
 }
 
 // CompactAuto is the pre-run check's shape: the same summary of the head plus a
@@ -1165,11 +1813,31 @@ func (s *Session) CompactWithInstructions(ctx context.Context, instructions stri
 // automatic path keeps one — the /compact button is a trade a person chose, a
 // threshold is not, and the automatic path errs on keeping more.
 func (s *Session) CompactAuto(ctx context.Context) (agent.CompactResult, error) {
-	return s.compact(ctx, agent.CompactKeepRecent, "")
+	return s.compact(ctx, agent.CompactKeepRecent, "", compactBeforeRun)
 }
 
-func (s *Session) compact(ctx context.Context, keep int64, instructions string) (agent.CompactResult, error) {
-	s.mu.Lock()
+// compact is the one body behind the entry points. kind says who asked: a
+// person, or the threshold, and for the threshold at which of its two moments.
+// It changes nothing about what is done. It is carried so the interface can say
+// which it was, and so a compaction in the gap after a run can be told from the
+// others while it holds the session (idle_compact.go).
+//
+// Once the reservation is taken, the compaction is announced (compact_start)
+// and whatever happens next — a checkpoint, a refusal to replace anything, a
+// cancellation, a failure to save — ends with exactly one compact_end. The
+// returns before the reservation announce nothing: nothing started.
+func (s *Session) compact(ctx context.Context, keep int64, instructions string, kind compactKind) (res agent.CompactResult, err error) {
+	return s.compactAimed(ctx, keep, instructions, kind, nil)
+}
+
+// compactAimed is compact, with the message the person aimed it at when they
+// did (compact_at.go); aim is nil for every other compaction, and the body is
+// then exactly what it was.
+func (s *Session) compactAimed(ctx context.Context, keep int64, instructions string, kind compactKind, aim *compactAim) (res agent.CompactResult, err error) {
+	auto := kind != compactManual
+	if err := s.lockAfterRunEnd(ctx); err != nil {
+		return agent.CompactResult{}, err
+	}
 	if s.closing {
 		s.mu.Unlock()
 		return agent.CompactResult{}, ErrNotFound
@@ -1203,17 +1871,74 @@ func (s *Session) compact(ctx context.Context, keep int64, instructions string) 
 		return agent.CompactResult{}, err
 	}
 	a := s.agent
+	if aim != nil {
+		// Where the message is in the model's context, before anything is
+		// reserved or announced: a message that cannot be found is the
+		// request's fault, and nothing started.
+		if err := s.resolveAimLocked(aim); err != nil {
+			releaseActivation()
+			s.mu.Unlock()
+			return agent.CompactResult{}, err
+		}
+		ctx = withUsageKind(ctx, "compact_"+string(aim.scope))
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
-	s.compacting, s.compactCancel, s.compactDone = true, cancel, done
+	s.setCompactionLocked(cancel, done)
+	s.idle.running, s.idle.stopped = kind == compactIdleGap, false
 	releaseActivation()
 	s.mu.Unlock()
+
+	before := a.Messages()
+	beforeTokens := llm.EstimateTokens(before)
+	startedAt := time.Now().UnixMilli()
+	running := CompactRun{Auto: auto, Idle: kind == compactIdleGap, StartedAt: startedAt, BeforeTokens: beforeTokens, PromptTokens: a.PromptTokens()}
+	if auto {
+		running.Threshold = a.CompactThreshold()
+	}
+	started := running
+	s.hub.Publish(Event{Type: EvCompactStart, Compact: &started})
+	// applied is whether the context was replaced. It is not "err == nil": a
+	// compaction whose cost could not be recorded afterwards still happened.
+	applied := false
 	defer func() {
 		cancel()
 		s.mu.Lock()
-		s.compacting, s.compactCancel, s.compactDone = false, nil, nil
+		s.setCompactionLocked(nil, nil)
+		s.idle.running = false
+		// A compaction a person asked for that replaced the context closes the
+		// breaker, as an automatic one that succeeds does where it is counted
+		// (prepare, idle_compact.go). The breaker is open because the
+		// summariser failed three times running; the person pressing the
+		// button and getting a summary is the news that it works again, and
+		// without this the conversation stayed without automatic compaction
+		// until the server forgot the session. A manual attempt that fails
+		// moves nothing: the person saw it fail, and it says nothing new about
+		// the automatic path.
+		if applied && !auto {
+			s.compactFails = 0
+		}
 		close(done)
 		s.mu.Unlock()
+		// After the reservation is released, so that an interface which sends
+		// the next message the moment it hears the end is not refused.
+		ended := running
+		ended.FinishedAt = time.Now().UnixMilli()
+		ended.OK, ended.OmittedTurns = applied, res.OmittedTurns
+		// Said only when the trial form of the summarising call was in play
+		// (agent.Experiments.SummaryPrefix); the default says nothing new.
+		if res.SummaryForm == agent.SummaryPrefix || res.DiscardedReplies > 0 {
+			ended.SummaryForm, ended.DiscardedReplies = res.SummaryForm, res.DiscardedReplies
+		}
+		if applied {
+			ended.AfterTokens = res.AfterTokens
+		} else {
+			ended.Reason = compactFailureReason(err)
+			if err != nil {
+				ended.Error = err.Error()
+			}
+		}
+		s.hub.Publish(Event{Type: EvCompactEnd, Compact: &ended})
 		// Manual compaction does not pass through finish(). It is still an idle
 		// boundary at which a model update deferred during the summary applies.
 		_, _ = s.SyncModelConfig()
@@ -1221,11 +1946,8 @@ func (s *Session) compact(ctx context.Context, keep int64, instructions string) 
 			s.syncStudioCapabilitiesAtIdle()
 		}
 	}()
-	before := a.Messages()
-	beforeTokens := llm.EstimateTokens(before)
-	startedAt := time.Now().UnixMilli()
 	var compaction session.CompactionView
-	res, err := a.CompactWithCommitInstructions(ctx, keep, func(msgs []llm.Message) error {
+	commit := func(msgs []llm.Message) error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if s.closing {
@@ -1234,18 +1956,26 @@ func (s *Session) compact(ctx context.Context, keep int64, instructions string) 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		summary := ""
+		record := session.Compaction{
+			Instructions: instructions,
+			Before:       len(before), BeforeTokens: beforeTokens, AfterTokens: llm.EstimateTokens(msgs),
+			StartedAt: startedAt, FinishedAt: time.Now().UnixMilli(), Messages: msgs,
+		}
 		if len(msgs) > 0 {
-			summary, _ = agent.CompactionContinuationSummary(msgs[0])
+			record.Summary, _ = agent.CompactionContinuationSummary(msgs[0])
+		}
+		if aim != nil {
+			aim.record(&record, msgs)
 		}
 		var err error
-		compaction, err = s.store.AppendCompaction(session.Compaction{
-			Summary: summary, Instructions: instructions,
-			Before: len(before), BeforeTokens: beforeTokens, AfterTokens: llm.EstimateTokens(msgs),
-			StartedAt: startedAt, FinishedAt: time.Now().UnixMilli(), Messages: msgs,
-		})
+		compaction, err = s.store.AppendCompaction(record)
 		return err
-	}, instructions)
+	}
+	if aim != nil {
+		res, err = a.CompactAt(ctx, aim.at, aim.scope, commit, instructions)
+	} else {
+		res, err = a.CompactWithCommitInstructions(ctx, keep, commit, instructions)
+	}
 	s.mu.Lock()
 	msgs := a.Messages()
 	if err != nil {
@@ -1262,14 +1992,44 @@ func (s *Session) compact(ctx context.Context, keep int64, instructions string) 
 	// rather than left for the next finish(): a session compacted and then closed or
 	// evicted would otherwise lose it. The CLI's /compact does the same.
 	costErr := s.recordCostLocked(msgs)
-	s.lastUsed = time.Now()
+	s.touch()
 	// The tool view follows the compacted context: restored Skills keep their
 	// tools, selections whose describe results were summarised are gone.
 	s.hub.SetOverhead(a.OverheadBreakdown())
 	s.mu.Unlock()
 
+	applied = true
 	s.hub.Publish(Event{Type: EvCompacted, Compaction: &compaction, ContextPrompt: newContextPrompt(msgs, a.OverheadTokens())})
 	return res, costErr
+}
+
+// compactFailureReason names why a compaction replaced nothing, as one of the
+// CompactFailed* identifiers. The order matters in one place: a cancelled call
+// often surfaces wrapped in whatever the provider client was doing, so
+// cancellation and timeout are looked for before anything else is read into
+// the error.
+func compactFailureReason(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, context.Canceled), errors.Is(err, ErrNotFound):
+		return CompactFailedCancelled
+	case errors.Is(err, context.DeadlineExceeded):
+		return CompactFailedTimeout
+	case errors.Is(err, agent.ErrNothingToCompact):
+		return CompactFailedNothing
+	case errors.Is(err, agent.ErrNotSmaller):
+		return CompactFailedNotSmaller
+	case errors.Is(err, agent.ErrEmptySummary):
+		return CompactFailedEmpty
+	case errors.Is(err, agent.ErrIncompleteSummary):
+		return CompactFailedIncomplete
+	case errors.Is(err, agent.ErrRaced), errors.Is(err, agent.ErrRunActive):
+		return CompactFailedChanged
+	case llm.IsContextOverflow(err):
+		return CompactFailedTooLarge
+	}
+	return CompactFailedOther
 }
 
 // Steer delivers a message into the run that is in flight. It reports whether
@@ -1279,24 +2039,40 @@ func (s *Session) compact(ctx context.Context, keep int64, instructions string) 
 // at a turn boundary the loop chooses, and putting it on the timeline any earlier
 // would show it in a place the model never saw it.
 func (s *Session) Steer(text string) bool {
+	return s.steerText(text, false)
+}
+
+func (s *Session) steerText(text string, fromPage bool) bool {
 	if strings.TrimSpace(text) == "" {
 		return false
 	}
 	s.mu.Lock()
-	if s.closing || s.compacting {
+	if s.closing || s.compacting || s.active == nil || s.active.computer != nil {
 		s.mu.Unlock()
 		return false
 	}
-	if s.active != nil && s.active.preparing {
-		s.active.steering = append(s.active.steering, llm.UserText(text))
+	message := llm.UserText(text)
+	if fromPage {
+		sentByPerson(&message)
+	}
+	if fromPage && s.active.pageText != nil {
+		message.RequestSuffix = s.webServiceInputSuffix(text)
+	}
+	if s.active.preparing {
+		s.active.steering = append(s.active.steering, message)
 		s.mu.Unlock()
+		s.gate.RunUnattended(false) // a person is here now
 		return true
 	}
-	a := s.agent
-	s.mu.Unlock()
 	// The agent's own lock decides, so there is no window between "is a run
 	// active" and "accept this message".
-	return a.Steer(text)
+	if !s.agent.SteerMessage(message) {
+		s.mu.Unlock()
+		return false
+	}
+	s.mu.Unlock()
+	s.gate.RunUnattended(false) // a person is here now
+	return true
 }
 
 // Cancel stops the current run. It reports whether there was one.
@@ -1312,6 +2088,11 @@ func (s *Session) Cancel() bool {
 	cancelledInput := false
 	if run == nil && s.inboxStarting != "" {
 		cancelledInput = s.cancelStartingInputLocked()
+	}
+	if run == nil && compactCancel != nil {
+		// So that what follows it can tell a stop from a failure: the gap's
+		// compaction and the one before a run both read it.
+		s.idle.stopped = true
 	}
 	s.mu.Unlock()
 	if run == nil {
@@ -1329,17 +2110,25 @@ func (s *Session) Cancel() bool {
 // retained HTTP handler or a late task callback from starting more work while
 // cancellation and persistence are draining.
 func (s *Session) Close() {
-	s.close(true)
+	s.close(true, false)
+}
+
+// closeStopping is Close when the server is stopping (Manager.Close): a run
+// that is going is interrupted rather than stopped. What waits for a person
+// stays waiting on disk, and the conversation says after the restart that the
+// restart cut the run off, as it would had the process been killed.
+func (s *Session) closeStopping() {
+	s.close(true, true)
 }
 
 // Constructors that were never published have no ownership of the shared
 // transcript or conversation-wide Office identity. Release their private
 // resources without impersonating the registered instance's final close.
 func (s *Session) closeUnpublished() {
-	s.close(false)
+	s.close(false, false)
 }
 
-func (s *Session) close(published bool) {
+func (s *Session) close(published, stopping bool) {
 	s.mu.Lock()
 	if s.closeDone != nil {
 		done := s.closeDone
@@ -1355,7 +2144,11 @@ func (s *Session) close(published bool) {
 		s.mgr.officeRevokeSession(s.ID)
 	}
 	if run != nil {
-		run.cancel()
+		if stopping && run.stopWith != nil {
+			run.halt(abortRestart, 0, run.stopWith, errServerStopping)
+		} else {
+			run.cancel()
+		}
 	}
 	if compactCancel != nil {
 		compactCancel()
@@ -1379,13 +2172,14 @@ func (s *Session) close(published bool) {
 		}
 		s.mu.Unlock()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "session %s: failed to persist while closing: %v\n", s.ID, err)
+			sessionLog(s.ID, "").Warn("failed to persist while closing", "err", err)
 		}
 	}
 	s.closeTerminal()
 	if s.nativeBrowser != nil {
 		s.nativeBrowser.Close()
 	}
+	s.releaseRoomLog()
 	s.hub.Close()
 	close(done)
 }
@@ -1442,7 +2236,7 @@ func (s *Session) SetModel(name string) (config.Resolved, error) {
 		if !allowed {
 			return config.Resolved{}, fmt.Errorf("模型 %s 不在此 Agent 允许的模型列表中", cfg.Model)
 		}
-		cfg = applyStudioEffort(cfg)
+		cfg = applyStudioEffortFor(cfg, s.assistant)
 	}
 
 	// Validate the Agent's idle state without changing its current declaration.
@@ -1473,17 +2267,24 @@ func (s *Session) applyModelLocked(cfg config.Resolved) error {
 	if err := s.agent.SetBrowserModelVision(cfg.SeesImages); err != nil {
 		return err
 	}
+	s.installModelLocked(cfg)
+	return nil
+}
+
+// installModelLocked commits a resolved model after its tool policy is ready.
+// The session owns the idle agent or the agent loop's model recovery boundary.
+func (s *Session) installModelLocked(cfg config.Resolved) {
 	s.agent.SetClient(s.client(cfg))
 	s.agent.SetPrice(cfg.Price)
 	s.agent.SetToolOutputBudget(agent.ToolOutputBudgetConfig{ContextWindow: cfg.ContextWindow, MaxOutputTokens: cfg.MaxTokens})
-	// The clearing threshold follows the model: "auto" is half its window, and the
-	// catalogue spans 200K to 1M. A bad spec was rejected at startup, so the error
-	// here can only be an unknown window, which ParseContextEdit answers with "off".
-	editCfg, _ := agent.ParseContextEdit(s.mgr.cfg.ContextEdit, cfg.ContextWindow)
+	// The clearing threshold follows the model's working window and its automatic
+	// compaction point, leaving at most 128K between the two stages. A bad
+	// spec was rejected at startup, so the call cannot fail here; a model that
+	// declares no window gets the working window alone.
+	editCfg, _ := agent.ParseContextEdit(s.mgr.cfg.ContextEdit, cfg.ContextWindow, cfg.WorkingWindow)
 	s.agent.SetContextEdit(editCfg)
-	// The compaction threshold travels with the model for the same reason, with
-	// the same unknown-window fallback to manual.
-	if compactCfg, err := agent.ParseCompactSpec(s.mgr.cfg.Compact, cfg.ContextWindow); err == nil {
+	// The compaction threshold travels with the model for the same reason.
+	if compactCfg, err := agent.ParseCompactSpec(s.mgr.cfg.Compact, cfg.ContextWindow, cfg.WorkingWindow); err == nil {
 		s.agent.SetCompact(compactCfg)
 	}
 	// The gauge measures its bands against the trigger, so it has to move with the
@@ -1493,27 +2294,38 @@ func (s *Session) applyModelLocked(cfg config.Resolved) error {
 	overhead, overheadParts := s.agent.OverheadBreakdown()
 	s.cfg = cfg
 	s.modelConfigPending = false
-	s.lastUsed = time.Now()
+	s.touch()
 
 	// Publish under the same lock: concurrent successful switches must reach
 	// the Hub in commit order, or its model view can regress to an older choice.
 	s.hub.Publish(Event{
 		Type: EvModelChanged, Model: cfg.Model, Provider: cfg.Provider,
-		ContextWindow: cfg.ContextWindow,
-		ClearTrigger:  &trigger, OverheadTokens: &overhead, OverheadBreakdown: overheadParts,
+		ContextWindow: cfg.ContextWindow, WorkingWindow: meterWorkingWindow(cfg.ContextWindow, cfg.WorkingWindow),
+		ClearTrigger: &trigger, OverheadTokens: &overhead, OverheadBreakdown: overheadParts,
 	})
-	return nil
 }
 
 // SetPolicy changes the approval mode and broadcasts it, so a second tab sees the
 // auto-mode banner immediately.
 func (s *Session) SetPolicy(mode Mode, turns int) PolicyState {
+	return s.setPolicyBy(mode, turns, "user")
+}
+
+// setPolicyBy sets the mode and keeps it in the transcript (approval.go): it
+// is session state that outlives an idle eviction and a restart.
+func (s *Session) setPolicyBy(mode Mode, turns int, by string) PolicyState {
 	state := s.policy.Set(mode, turns)
-	s.hub.Publish(Event{Type: EvPolicyChanged, Policy: &state, By: "user"})
-	if mode == ModeAuto {
+	s.persistApprovalMode(mode, turns)
+	s.hub.Publish(Event{Type: EvPolicyChanged, Policy: &state, By: by})
+	switch mode {
+	case ModeAuto:
 		// Cards already on screen predate the switch and would otherwise wait
 		// out the timeout: Decide only gates future calls. Answer them too.
 		s.gate.ApproveAll()
+	case ModePlan:
+		// The cards on screen ask to change something, which plan mode no
+		// longer allows.
+		s.gate.RefuseAll(PlanRefusal)
 	}
 	return state
 }

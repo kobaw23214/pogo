@@ -34,6 +34,43 @@ $env:OTEL_SERVICE_NAME = 'pogo'
 
 导出有界排队、批处理、超时与有限重试；部分成功不重发已接受的 Span；重定向不携带凭据跟随。远端故障只影响导出健康状态。`sampled=00` 仍保留本地事件，但不向 Collector 导出。
 
+### 运行本身的 Span（2026-12-03 起）
+
+配置了 Collector 之后，Web 里的每次运行还会导出三种 Span，名称和属性照 OpenTelemetry 生成式 AI 约定（`invoke_agent`、`chat`、`execute_tool`）：
+
+| Span | 什么时候记 | 类型 | 主要属性 |
+| --- | --- | --- | --- |
+| `invoke_agent {Agent 名}` | 运行结束时 | INTERNAL | `gen_ai.agent.name`、`gen_ai.agent.id`、`gen_ai.conversation.id`、整次运行的 `gen_ai.usage.input_tokens` / `output_tokens` / `cache_read.input_tokens`；`pogo.end_reason`、`pogo.abort_reason`、`pogo.model_calls`、`pogo.tool_calls` |
+| `chat {模型}` | 每次模型请求的回复定稿时 | CLIENT | `gen_ai.request.model`、`gen_ai.provider.name`、这次请求的 token 数（含缓存读取）；`pogo.ttfb_ms`、`pogo.ttft_ms`、`pogo.first_text_ms`、`pogo.usage.reasoning_tokens` |
+| `execute_tool {工具名}` | 每次工具调用结束时 | INTERNAL | `gen_ai.tool.name`、`gen_ai.tool.call.id`、`gen_ai.tool.type` |
+
+三种都带 `pogo.session.id`、`pogo.run.id`、`pogo.agent.id`、`pogo.entrypoint`。结构：运行的 Span 是这次运行里其他所有 Span 的父节点——模型请求、工具调用，以及工具发出的 MCP 调用（配置了 Collector 时，运行开头把运行的 Span 设为后续 Span 的父节点；没配置时 MCP 记录的父 Span 和以前一样）。运行自己的父节点是把 Trace 带进来的调用方（MCP 提交任务时），否则是根节点。
+
+状态：完成的运行是 OK；人按停止的是不设状态（OTLP 的 Unset）；其余结束方式（轮数上限、预算、超时、模型出错等）是 Error，`error.type` 取结束原因的枚举值。工具调用失败是 Error，`error.type` 为 `tool_error`；运行停止时还没结束的工具调用以不设状态记一次。
+
+边界和别的 Span 一样：只有名称、编号、计数、时间和枚举值，不导出提示词、回复、参数、结果、路径和报错原文。计时为 0 的项（比如这次回复没有可见文字）不导出，而不是记成 0。这些 Span 不写本地数据库，没有页面；没配置 Collector 时一个都不产生。命令行模式还没有接上。
+
+代码在 `web/run_trace.go` 和 `observability/agent_spans.go`，测试在 `web/run_trace_test.go`（一次带工具调用的完整运行、失败和被停止的运行、和 MCP 调用的父子关系、服务启动时接上导出器）和 `observability/agent_spans_test.go`（编码、整数和列表属性、不合格的 Span 被丢弃）。
+
+### 运行的日志（2026-12-04 起）
+
+运行驱动（`web/runner.go`）、闸门（`web/gate.go`）和重启后续接（`web/restart_continue.go`）出错时写到服务控制台的那些行，改成了带字段的记录（`log/slog`，`web/runlog.go` 的 `sessionLog`）：每条带 `session`，在一次运行里的还带 `run`，按 `run=…` 就能找出一次运行的所有行。用的是 slog 默认的输出，和控制台别的行在一起，格式是“时间 级别 消息 键=值”，例如 `2026/12/04 03:10:00 WARN could not record the run as going session=… run=… err=…`。这些都是运行中出错时才有的行；服务启动时写的那些行（发布脚本会读其中几行）一行没动。记忆整理的行保持 `session …: memory: …` 的样子，`cmd/assistant-eval` 按它判断一次整理结束。
+
+| 原来 | 现在 |
+| --- | --- |
+| `session <id>: auto-compaction failed (<err>)` | `WARN auto-compaction failed session=<id> err=<err>` |
+| `session <id>: auto-compaction disabled after 3 consecutive failures; the /compact button still works` | `WARN auto-compaction disabled after consecutive failures; the /compact button still works session=<id> failures=3` |
+| `session <id>: could not clear the calls waiting for confirmation: <err>` | `WARN could not clear the calls waiting for confirmation session=<id> run=<run> err=<err>` |
+| `session <id>: could not record the run as going: <err>` | `WARN could not record the run as going session=<id> run=<run> err=<err>` |
+| `session <id>: checkpoint failed: <err>` | `WARN checkpoint failed session=<id> run=<run> err=<err>` |
+| `session <id>: room log: <err>` | `WARN could not add to the room log session=<id> run=<run> err=<err>` |
+| `session <id>: could not record the run as ended: <err>` | `WARN could not record the run as ended session=<id> run=<run> err=<err>` |
+| `session <id>: failed to persist while closing: <err>` | `WARN failed to persist while closing session=<id> err=<err>` |
+| `session <id>.jsonl: could not record the calls waiting for confirmation: <err>`（闸门） | `WARN could not record the calls waiting for confirmation session=<id>.jsonl err=<err>` |
+| 重启续接新加的三行（`aa6baa9b`） | `WARN could not record the tool calls as begun / as done session=<id> [run=<run>] err=<err>`、`WARN could not go on after the restart task_run=<id> session=<id> err=<err>` |
+
+其余写标准错误的地方（核心包里一百多处）还是原来的样子，改到哪里随手换。
+
 ## Token 认证与免认证接入
 
 在“建立（服务端）”页面选择原有的 Token 认证方式：

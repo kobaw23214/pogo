@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { AgentWorkflowDefinition, AgentWorkflowRun } from "@/api/agentWorkflows";
 import type { AgentWorkflowNodeActivity } from './agentWorkflowActivity';
-import { AGENT_WORKFLOW_INPUT as INPUT, AGENT_WORKFLOW_OUTPUT as OUTPUT, agentWorkflowAfterId, agentWorkflowConnectionMove, agentWorkflowStepDisplayStatus, agentWorkflowStepElapsedMs, buildAgentWorkflowGraph, layoutAgentWorkflow, mergeAgentWorkflowPositions, validWorkflowPosition, validWorkflowViewport, workflowCanvasBoundsViewport, workflowCanvasVisibleRect } from "./agentWorkflowGraph";
+import { AGENT_WORKFLOW_INPUT as INPUT, AGENT_WORKFLOW_OUTPUT as OUTPUT, agentWorkflowAfterId, agentWorkflowConnectionMove, agentWorkflowStepDisplayStatus, agentWorkflowStepElapsedMs, arrangeAgentWorkflow, buildAgentWorkflowGraph, layoutAgentWorkflow, mergeAgentWorkflowPositions, validWorkflowPosition, validWorkflowViewport, workflowCanvasBoundsViewport, workflowCanvasVisibleRect } from "./agentWorkflowGraph";
 
 describe('canvas workspace visible area', () => {
   it('excludes the floating header, tools, settings and execution drawer', () => {
@@ -33,6 +33,69 @@ function run(snapshot: AgentWorkflowDefinition): AgentWorkflowRun {
 }
 
 describe("internal workflow canvas projection", () => {
+  it('keeps split branches in forward, uncrossed lanes with space for measured cards', async () => {
+    const ids = ['split', 'a', 'b', 'nextB', 'nextA', 'join'];
+    const def = definition();
+    def.steps = ids.map(id => ({ id, kind: 'agent' }));
+    def.graph = { version: 1, edges: [
+      { source: INPUT, target: 'split' }, { source: 'split', target: 'a' }, { source: 'split', target: 'b' },
+      { source: 'a', target: 'nextA' }, { source: 'b', target: 'nextB' },
+      { source: 'nextA', target: 'join' }, { source: 'nextB', target: 'join' }, { source: 'join', target: OUTPUT },
+    ] };
+    const sizes = { a: { width: 370, height: 360 }, nextB: { width: 280, height: 245 } };
+    const before = JSON.stringify(def);
+    const p = await arrangeAgentWorkflow(def, sizes);
+    expect(await arrangeAgentWorkflow(def, sizes)).toEqual(p);
+    expect(JSON.stringify(def)).toBe(before);
+    expect(Object.keys(p)).toEqual([INPUT, ...ids, OUTPUT]);
+    expect(p.a.x + 370 / 2).toBe(p.b.x + 248 / 2);
+    expect(p.a.y < p.b.y).toBe(p.nextA.y < p.nextB.y);
+    expect(p.a.y + 360 + 40 <= p.b.y || p.b.y + 168 + 40 <= p.a.y).toBe(true);
+    for (const { source, target } of def.graph.edges) {
+      expect(p[target]!.x).toBeGreaterThan(p[source]!.x + (sizes[source as keyof typeof sizes]?.width ?? 248));
+    }
+  });
+
+  it('arranges disconnected draft cards as well as the implicit chain', async () => {
+    const def = definition();
+    const chain = await arrangeAgentWorkflow(def);
+    expect(new Set(Object.values(chain).map(point => point.y)).size).toBe(1);
+    def.graph = { version: 1, edges: [] };
+    const p = await arrangeAgentWorkflow(def, { collect: { width: 0, height: 0 } });
+    expect(Object.keys(p)).toEqual([INPUT, 'collect', 'review', 'report', OUTPUT]);
+    expect(Object.values(p).every(validWorkflowPosition)).toBe(true);
+    const points = Object.values(p);
+    for (const [i, a] of points.entries()) {
+      for (const b of points.slice(i + 1)) {
+        expect(Math.abs(a.x - b.x) >= 248 || Math.abs(a.y - b.y) >= 168).toBe(true);
+      }
+    }
+  });
+
+  it('keeps condition branches in port order when their serialized edge order changes', async () => {
+    const def = definition();
+    def.steps = [{ id: 'decision', kind: 'condition' }, { id: 'no', kind: 'agent' }, { id: 'yes', kind: 'agent' }];
+    def.graph = { version: 1, edges: [
+      { source: INPUT, target: 'decision' }, { source: 'decision', branch: 'false', target: 'no' },
+      { source: 'decision', branch: 'true', target: 'yes' }, { source: 'no', target: OUTPUT }, { source: 'yes', target: OUTPUT },
+    ] };
+    const p = await arrangeAgentWorkflow(def);
+    expect(p.yes.y).toBeLessThan(p.no.y);
+    def.graph.edges.reverse();
+    expect(await arrangeAgentWorkflow(def)).toEqual(p);
+  });
+
+  it('keeps long shortcuts as real edges without expanding the layers of a straight chain', async () => {
+    const def = definition();
+    const straight = await arrangeAgentWorkflow(def);
+    const ids = [INPUT, ...def.steps.map(step => step.id), OUTPUT];
+    def.graph = { version: 1, edges: ids.flatMap((source, index) => ids.slice(index + 1).map(target => ({ source, target }))) };
+    const original = JSON.stringify(def.graph);
+    expect(await arrangeAgentWorkflow(def)).toEqual(straight);
+    expect(JSON.stringify(def.graph)).toBe(original);
+    expect(buildAgentWorkflowGraph({ definition: def }).edges).toHaveLength(def.graph.edges.length);
+  });
+
   it('projects per-item completion and failure counts without attributing an Agent session to the container',()=>{
     const def:AgentWorkflowDefinition={id:'flow',name:'Batch',revision:1,definition_hash:'x',steps:[{id:'batch',kind:'iteration'}]};
     const record:AgentWorkflowRun={id:'run',workflow_id:'flow',agent_id:'a',status:'running',definition:def,steps:[{step_id:'batch',status:'running',repeat:{kind:'iteration',total:3,items:[{index:0,status:'completed'},{index:1,status:'failed'},{index:2,status:'running',session_id:'item-session'}]}}]};
@@ -91,7 +154,10 @@ describe("internal workflow canvas projection", () => {
   it("renders the frozen run graph and status, never the current draft graph or positions", () => {
     const snapshot = definition(), current = definition(), historical = run(snapshot);
     current.steps.push({ id: "newStep", kind: "agent", task: "Added after this run." });
+    current.start_mode = 'dataflow';
+    expect(buildAgentWorkflowGraph({ definition: current }).nodes.find(node => node.id === INPUT)?.data.startMode).toBe('dataflow');
     const graph = buildAgentWorkflowGraph({ definition: current, run: historical, positions: { collect: { x: 9000, y: 9000 } }, updatedIds: ['collect', 'newStep'], editable: true, now: 8000 });
+    expect(graph.nodes.find(node => node.id === INPUT)?.data.startMode).toBe("manual");
     expect(graph.nodes.map(node => node.id)).not.toContain("newStep");
     expect(graph.nodes.find(node => node.id === "collect")).toMatchObject({ position: layoutAgentWorkflow(snapshot).collect, data: { status: "completed", elapsedMs: 3000 } });
     expect(graph.nodes.find(node => node.id === "review")?.data).toMatchObject({ status: "waiting_confirmation", elapsedMs: 3000 });

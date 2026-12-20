@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/yosukeno/pogo/agent"
 	"github.com/yosukeno/pogo/llm"
 	"github.com/yosukeno/pogo/skills"
 	"github.com/yosukeno/pogo/tools"
@@ -185,15 +186,41 @@ func TestStudioFullAccessChangesAnExistingConversationFileBoundary(t *testing.T)
 	if !lastSessionFileResult(t, s).IsError || s.agent != loop {
 		t.Fatal("switching policy replaced the agent or retained sibling access")
 	}
-	systems, _, _, _ := capture.snapshot()
+	// The guidance is session state. The system prompt keeps the guidance the
+	// conversation started with, so its cached prefix survives a policy switch;
+	// each switch reaches the model as a state note that replaces it
+	// (agent/runtime_prompt.go). What a call was told is the newest note, or
+	// the system prompt's when there is none.
+	systems, _, histories, _ := capture.snapshot()
 	if len(systems) != 8 {
 		t.Fatalf("model calls=%d, want 8", len(systems))
 	}
 	for i, full := range []bool{false, false, true, true, true, true, false, false} {
-		if strings.Contains(systems[i], "full access is enabled") != full {
-			t.Fatalf("model call %d used stale file access guidance: %s", i, systems[i])
+		if systems[i] != systems[0] {
+			t.Fatalf("model call %d has a different system prompt from the first", i)
+		}
+		told := currentStateNote(histories[i])
+		if told == "" {
+			told = systems[i]
+		}
+		if !strings.Contains(told, "File access") || strings.Contains(told, "full access is enabled") != full {
+			t.Fatalf("model call %d used stale file access guidance: %q", i, told)
 		}
 	}
+}
+
+// currentStateNote is the session state a request reports: the text of its
+// newest state note, or "" when it carries none.
+func currentStateNote(history []llm.Message) string {
+	note := ""
+	for _, m := range history {
+		// The newest note is the current one; the ones before it have been
+		// reduced to a marker that says nothing of the state.
+		if agent.IsStateNote(m) {
+			note = m.Text()
+		}
+	}
+	return note
 }
 
 func TestStudioFullAccessSurvivesNativeAndSkillRefresh(t *testing.T) {

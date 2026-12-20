@@ -13,7 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -84,12 +84,18 @@ func (m *Manager) visionClient() (llm.Client, error) {
 		ExtraBody:     cfg.ExtraBody,
 		Compatibility: cfg.Compatibility,
 		MaxRetries:    1,
+
+		StreamIdleTimeout:     cfg.StreamIdleTimeout,
+		ResponseHeaderTimeout: cfg.ResponseHeaderTimeout,
 	})
 	if m.visionClients == nil {
 		m.visionClients = map[string]llm.Client{}
 	}
-	m.visionClients[name] = c
-	return c, nil
+	// Shared by every conversation: whose call each one is comes from the
+	// run that made it (withUsageSource).
+	metered := m.metered(c, cfg, usageWhoFrom)
+	m.visionClients[name] = metered
+	return metered, nil
 }
 
 // visionModelName and visionResolve are seams for tests, on the schedDetect
@@ -101,12 +107,12 @@ var (
 
 // attachmentDataURL loads a workspace image and frames it as the one wire form
 // every provider in the catalog accepts.
-func attachmentDataURL(cwd, rel string) (string, error) {
+func attachmentDataURL(files *tools.Files, cwd, rel string) (string, error) {
 	abs, err := attachAbs(cwd, rel)
 	if err != nil {
 		return "", err
 	}
-	data, err := os.ReadFile(abs)
+	data, err := files.ReadFile(abs)
 	if err != nil {
 		return "", err
 	}
@@ -134,7 +140,9 @@ func (m *Manager) visionAsk(ctx context.Context, cwd, ref, question string) (str
 	if err != nil {
 		return "", err
 	}
-	dataURL, err := attachmentDataURL(cwd, ref)
+	files := m.filesFor(cwd)
+	dataURL, err := attachmentDataURL(files, cwd, ref)
+	files.Close()
 	if err != nil {
 		return "", err
 	}
@@ -158,19 +166,30 @@ func (m *Manager) visionAsk(ctx context.Context, cwd, ref, question string) (str
 // The cache key is the content hash, so the same picture re-uploaded anywhere
 // in the session describes once.
 func (m *Manager) describeImage(ctx context.Context, cwd, rel string) (string, bool) {
-	hash, err := attachmentHash(cwd, rel)
+	files := m.filesFor(cwd)
+	defer files.Close()
+	hash, err := attachmentHash(files, cwd, rel)
 	if err != nil {
 		return "", false
 	}
-	cacheDir := filepath.Join(cwd, UploadsDir, attachCacheDir)
-	if raw, err := os.ReadFile(filepath.Join(cacheDir, hash+".txt")); err == nil && len(raw) > 0 {
+	// The cache entry is a name in the workspace: read as the regular file
+	// the host put there, never through a link left under it — which gave
+	// whatever file the link pointed at to the model as the picture's
+	// description, before any helper was asked (uploads_gc.go).
+	cached := path.Join(UploadsDir, attachCacheDir, hash+".txt")
+	if raw, err := readWorkspaceCache(cwd, cached, uploadCacheMaxBytes); err == nil && len(raw) > 0 {
 		return string(raw), true
+	}
+	if strings.HasPrefix(rel, legacyUploadsDir+"/") {
+		if raw, err := readWorkspaceCache(cwd, path.Join(legacyUploadsDir, attachCacheDir, hash+".txt"), uploadCacheMaxBytes); err == nil && len(raw) > 0 {
+			return string(raw), true
+		}
 	}
 	c, err := m.visionClient()
 	if err != nil {
 		return "", false
 	}
-	dataURL, err := attachmentDataURL(cwd, rel)
+	dataURL, err := attachmentDataURL(files, cwd, rel)
 	if err != nil {
 		return "", false
 	}
@@ -180,8 +199,7 @@ func (m *Manager) describeImage(ctx context.Context, cwd, rel string) (string, b
 	if err != nil || strings.TrimSpace(text) == "" {
 		return "", false
 	}
-	_ = os.MkdirAll(cacheDir, 0o755)
-	_ = os.WriteFile(filepath.Join(cacheDir, hash+".txt"), []byte(text), 0o644)
+	_ = writeWorkspaceCache(cwd, cached, []byte(text))
 	return text, true
 }
 
@@ -215,7 +233,9 @@ func (s *Session) imageResolver(ref string) (string, bool) {
 	if !sees {
 		return "", false
 	}
-	url, err := attachmentDataURL(cwd, ref)
+	files := s.filesAt(cwd)
+	url, err := attachmentDataURL(files, cwd, ref)
+	files.Close()
 	if err != nil {
 		return "", false
 	}

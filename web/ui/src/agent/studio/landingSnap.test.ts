@@ -1,109 +1,205 @@
-import { describe, expect, it } from "vitest";
-import { adjacentStoryStop, buildStoryStops, commitsStorySwipe, nearestStoryStop, storyTransitionDuration, type StoryChapter } from "../../components/studio/landingSnapConfig";
+import { readFileSync } from "node:fs";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createRenderer, nextTick, ref, shallowRef } from "vue";
+import { chapterAt, chapters, landingMotionPreferenceKey } from "../../components/studio/landingMotionConfig";
+import { useLandingMotion } from "../../components/studio/useLandingMotion";
 
-const chapters: StoryChapter[] = [
-  { id: "overview", title: "首页", start: 0, end: 1840, cinematic: true, anchors: [
-    { key: "gather", top: 0, label: "聚合" }, { key: "unfold", top: 702.4, label: "拆解" }, { key: "enter", top: 1088.72, label: "穿入" },
-  ] },
-  { id: "capabilities", title: "基座能力", start: 2452, end: 2876, anchors: [{ key: "details", top: 2820, label: "能力详解" }] },
-  { id: "workspace", title: "工作空间", start: 3516, end: 4461, anchors: [
-    { key: "configure", top: 3800, label: "配置能力" }, { key: "execute", top: 4024, label: "推进任务" }, { key: "result", top: 4248, label: "看见结果" },
-  ] },
-  { id: "possibilities", title: "应用场景", start: 5101, end: 5554, anchors: [{ key: "directions", top: 5280, label: "探索应用方向" }] },
-  { id: "begin", title: "开始使用", start: 6194, end: 6194, anchors: [] },
-];
-const stops = buildStoryStops(chapters, 620, 6194);
+const offsets = [0, 800, 1600, 2400, 3200];
 
-describe("five chapters with internal story stops", () => {
-  it("keeps exactly five chapters and three opening poses", () => {
-    expect(new Set(stops.map(stop => stop.chapterId)).size).toBe(5);
-    expect(stops.filter(stop => stop.chapterId === "overview").map(stop => [stop.label, stop.top])).toEqual([
-      ["聚合", 0], ["拆解", 702.4], ["穿入", 1088.72],
-    ]);
+describe("chapter tracking without scroll stops", () => {
+  it("tracks the five sections in document order", () => {
+    const source = readFileSync(new URL("../../components/studio/StudioLanding.vue", import.meta.url), "utf8");
+    const ids = Array.from(source.matchAll(/<section\b[^>]*\bid="([^"]+)"/g), match => match[1]);
+    expect(ids).toEqual(["overview", "capabilities", "workspace", "possibilities", "begin"]);
+    expect(chapters).toEqual(ids);
+    expect(source).not.toMatch(/@(wheel|touchmove|touchstart|pointermove)\b/);
   });
 
-  it("one forward gesture reaches the next pose before changing chapters", () => {
-    expect(adjacentStoryStop(stops, 0, 1)?.id).toBe("overview:unfold");
-    expect(adjacentStoryStop(stops, 702.4, 1)?.id).toBe("overview:enter");
-    expect(adjacentStoryStop(stops, 1088.72, 1)?.chapterId).toBe("capabilities");
+  it("crosses the reading line in both directions at the same position", () => {
+    const at = (top: number) => chapterAt(offsets, top, 800, 3200);
+    const scroll = [0, 511, 512, 1312, 2112, 2912];
+    const expected = ["overview", "overview", "capabilities", "workspace", "possibilities", "begin"];
+    expect(scroll.map(at)).toEqual(expected);
+    expect([...scroll].reverse().map(at)).toEqual([...expected].reverse());
   });
 
-  it("does not park on the opening's empty portal exit", () => {
-    expect(stops.some(stop => stop.top > 1088.72 && stop.top < 2452)).toBe(false);
+  it("reaches even a short final chapter at the bottom, but does not mistake an unmeasured page for the end", () => {
+    expect(chapterAt(offsets, 2797, 800, 2800)).toBe("possibilities");
+    expect(chapterAt(offsets, 2798, 800, 2800)).toBe("begin");
+    expect(chapterAt(offsets, 0, 0, 0)).toBe("overview");
+  });
+});
+
+// Use Vue's actual lifecycle and a native EventTarget with a deterministic
+// frame clock. Rectangles move with the browser's scroll, including a fixed
+// header and an origin away from the top-left corner of the window.
+const renderer = createRenderer<object, object>({
+  createElement: () => ({}), createText: () => ({}), createComment: () => ({}),
+  patchProp() {}, insert() {}, remove() {}, setText() {}, setElementText() {},
+  parentNode: () => null, nextSibling: () => null,
+});
+let dispose: (() => void) | undefined;
+afterEach(() => {
+  dispose?.();
+  dispose = undefined;
+  vi.unstubAllGlobals();
+});
+
+function mount(saved: string | null = null) {
+  const media = Object.assign(new EventTarget(), { matches: false });
+  const win = Object.assign(new EventTarget(), { matchMedia: () => media });
+  const storage = { getItem: vi.fn(() => saved), setItem: vi.fn() };
+  vi.stubGlobal("window", win);
+  vi.stubGlobal("localStorage", storage);
+  const frames = new Map<number, FrameRequestCallback>();
+  let id = 0;
+  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+    frames.set(++id, callback);
+    return id;
+  });
+  vi.stubGlobal("cancelAnimationFrame", (key: number) => frames.delete(key));
+  const tick = () => {
+    const batch = [...frames.values()];
+    frames.clear();
+    batch.forEach(callback => callback(16));
+  };
+  let resize!: () => void;
+  const disconnect = vi.fn();
+  vi.stubGlobal("ResizeObserver", class {
+    constructor(callback: () => void) { resize = callback; }
+    observe() {}
+    disconnect = disconnect;
+  });
+  const root = Object.assign(new EventTarget(), {
+    clientWidth: 1440, clientHeight: 880, scrollHeight: 4080, scrollTop: 0,
+    getBoundingClientRect: vi.fn(() => ({ top: 30, left: 15 })),
+    querySelector: (selector: string) => elements.get(selector),
+    scrollTo: vi.fn(),
+  });
+  const element = (top = 0, left = 0, width = 1440) => ({
+    style: { transform: "", opacity: "" }, offsetHeight: 800,
+    getBoundingClientRect: () => ({ top: 30 + 80 + top - root.scrollTop, left: 15 + left, width }),
+  });
+  const elements = new Map<string, ReturnType<typeof element>>();
+  chapters.forEach((chapter, i) => elements.set("#" + chapter, element(offsets[i])));
+  elements.set(".site-header", { ...element(), offsetHeight: 80 });
+  elements.set(".reading-progress", element());
+  const listen = vi.spyOn(root, "addEventListener");
+  const paused = ref(false);
+  let motion!: ReturnType<typeof useLandingMotion>;
+  const app = renderer.createApp({
+    setup() {
+      motion = useLandingMotion(shallowRef(root as unknown as HTMLElement), paused);
+      return () => null;
+    },
+  });
+  app.mount({});
+  dispose = () => app.unmount();
+  function scroll(top: number) {
+    root.scrollTop = top;
+    root.dispatchEvent(new Event("scroll"));
+  }
+  return { ...motion, paused, root, win, listen, storage, media, frames, tick, scroll, resize, disconnect, elements };
+}
+
+describe("native landing scroll", () => {
+  it("leaves wheel, touch and keyboard gestures to the browser and never snaps after scrolling", () => {
+    const s = mount();
+    expect(s.listen).toHaveBeenCalledWith("scroll", expect.any(Function), { passive: true });
+    for (const event of ["wheel", "touchstart", "touchmove", "touchend", "keydown"]) {
+      for (const target of [s.root, s.win]) {
+        expect(target.dispatchEvent(new Event(event, { cancelable: true }))).toBe(true);
+      }
+    }
+    s.scroll(637);
+    s.tick();
+    expect(s.root.scrollTop).toBe(637);
+    expect(s.chapter.value).toBe("capabilities");
+    expect(s.root.scrollTo).not.toHaveBeenCalled();
+    expect(s.frames.size).toBe(0);
   });
 
-  it("reverses through internal poses and the preceding chapter's final pose", () => {
-    expect(adjacentStoryStop(stops, 2452, -1)?.id).toBe("overview:enter");
-    expect(adjacentStoryStop(stops, 1088.72, -1)?.id).toBe("overview:unfold");
-    expect(adjacentStoryStop(stops, 702.4, -1)?.id).toBe("overview:gather");
+  it("batches scroll reads, caches section positions and updates the progress rail", () => {
+    const s = mount();
+    expect(s.moving.value).toBe(true);
+    const rail = s.elements.get(".reading-progress")!.style;
+    s.scroll(326);
+    s.scroll(800);
+    expect(s.frames.size).toBe(1);
+    s.tick();
+    expect(s.root.getBoundingClientRect).toHaveBeenCalledTimes(1);
+    expect(rail.transform).toBe("scaleX(0.25)");
+    s.resize();
+    s.tick();
+    expect(s.root.getBoundingClientRect).toHaveBeenCalledTimes(2);
+    expect(rail.transform).toBe("scaleX(0.25)");
+    s.scroll(0);
+    s.tick();
+    expect(rail.transform).toBe("scaleX(0)");
   });
 
-  it("an interrupted transition can reverse to its origin", () => {
-    expect(adjacentStoryStop(stops, 420, -1)?.top).toBe(0);
-    expect(adjacentStoryStop(stops, 420, 1)?.top).toBe(702.4);
+  it("uses explicit chapter navigation and follows saved and system preferences", async () => {
+    const s = mount("off");
+    expect(s.storage.getItem).toHaveBeenCalledWith(landingMotionPreferenceKey);
+    expect(s.moving.value).toBe(false);
+    s.go("possibilities");
+    expect(s.root.scrollTo).toHaveBeenLastCalledWith({ top: 2400, behavior: "instant" });
+    s.toggle();
+    await nextTick();
+    s.tick();
+    expect(s.storage.setItem).toHaveBeenCalledWith(landingMotionPreferenceKey, "on");
+    expect(s.moving.value).toBe(true);
+    s.go("capabilities");
+    expect(s.root.scrollTo).toHaveBeenLastCalledWith({ top: 800, behavior: "smooth" });
+    s.media.matches = true;
+    s.media.dispatchEvent(new Event("change"));
+    await nextTick();
+    s.tick();
+    expect(s.moving.value).toBe(false);
+    expect(s.storage.setItem).toHaveBeenCalledTimes(1);
+    s.go("overview");
+    expect(s.root.scrollTo).toHaveBeenLastCalledWith({ top: 0, behavior: "instant" });
   });
 
-  it("retains configuration, execution and result milestones", () => {
-    const labels = stops.filter(stop => stop.chapterId === "workspace").map(stop => stop.label);
-    expect(labels).toEqual(expect.arrayContaining(["配置能力", "推进任务", "看见结果"]));
+  it("opens the atlas instantly without scrolling when motion is disabled", () => {
+    const s = mount("off");
+    s.tick();
+    s.toggleSpread();
+    s.tick();
+    expect(s.spreadOpen.value).toBe(true);
+    s.toggleSpread();
+    s.tick();
+    expect(s.spreadOpen.value).toBe(false);
+    expect(s.root.scrollTo).not.toHaveBeenCalled();
   });
 
-  it.each([200, 320, 620, 900])("every part of tall reading content is reachable with overlap at height %i", readable => {
-    const long: StoryChapter = { id: "reading", title: "阅读", start: 100, end: 5700, anchors: [
-      { key: "a", label: "第一段", top: 360 }, { key: "b", label: "第二段", top: 2400 }, { key: "c", label: "第三段", top: 4200 },
-    ] };
-    const points = buildStoryStops([long], readable, 6000);
-    expect(points[0]!.top).toBe(100);
-    expect(points[points.length - 1]!.top).toBe(5700);
-    points.slice(1).forEach((point, index) => {
-      expect(point.top - points[index]!.top).toBeGreaterThan(0);
-      expect(point.top - points[index]!.top).toBeLessThanOrEqual(readable * 0.8 + 0.001);
-    });
-    expect(new Set(points.map(point => point.id)).size).toBe(points.length);
+  it("keeps the spread enabled on mobile and ultra-wide screens", () => {
+    const s = mount();
+    for (const width of [375,820,2560]) {
+      s.root.clientWidth = width;
+      s.resize();
+      s.tick();
+      expect(s.moving.value).toBe(true);
+    }
   });
 
-  it("adds reading stops when accordion content grows", () => {
-    const narrow = { ...chapters[1]!, start: 0, end: 2600, anchors: [{ key: "details", top: 600, label: "能力详解" }] };
-    const before = buildStoryStops([narrow], 650, 6000);
-    const after = buildStoryStops([{ ...narrow, end: 4100 }], 650, 6000);
-    expect(after.length).toBeGreaterThan(before.length);
-    expect(after[after.length - 1]!.top).toBe(4100);
-  });
-
-  it("clamps a short final page to the actual document end", () => {
-    expect(stops[stops.length - 1]?.top).toBe(6194);
-    expect(adjacentStoryStop(stops, 6194, 1)).toBeUndefined();
-    expect(adjacentStoryStop(stops, 0, -1)).toBeUndefined();
-    expect(buildStoryStops([{ id: "tiny", title: "短页", start: 0, end: 40, anchors: [] }], 620, 0)).toHaveLength(1);
-  });
-
-  it("ignores invalid bounds and missing intent", () => {
-    expect(buildStoryStops(chapters, 0, 6000)).toEqual([]);
-    expect(buildStoryStops([{ ...chapters[0]!, start: Number.NaN }], 620, 6000)).toEqual([]);
-    expect(adjacentStoryStop(stops, Number.NaN, 1)).toBeUndefined();
-    expect(adjacentStoryStop(stops, 400, 0)).toBeUndefined();
-    expect(nearestStoryStop([], 0)).toBe(-1);
-  });
-
-  it("selects a nearby stop after a scrollbar drag without an extra step", () => {
-    expect(stops[nearestStoryStop(stops, 710)]?.id).toBe("overview:unfold");
-    expect(stops[nearestStoryStop(stops, 2449)]?.chapterId).toBe("capabilities");
-  });
-
-  it("uses distinct bounded tempos for internal scenes and chapter changes", () => {
-    expect(storyTransitionDuration(700, 800, false)).toBeCloseTo(0.6);
-    expect(storyTransitionDuration(700, 800, true)).toBeCloseTo(0.905);
-    expect(storyTransitionDuration(6000, 800, true)).toBe(1.15);
-    expect(storyTransitionDuration(-700, 800, false)).toBeCloseTo(0.6);
-    expect(storyTransitionDuration(700, 800, false, true)).toBeCloseTo(0.39);
-    expect(storyTransitionDuration(700, 0, false)).toBe(0);
-  });
-
-  it("a deliberate swipe commits while a small hesitant drag returns", () => {
-    expect(commitsStorySwipe(60, 400)).toBe(true);
-    expect(commitsStorySwipe(-60, 400)).toBe(true);
-    expect(commitsStorySwipe(25, 50)).toBe(true);
-    expect(commitsStorySwipe(25, 500)).toBe(false);
-    expect(commitsStorySwipe(5, 1)).toBe(false);
+  it("pauses for login, catches up on resume and releases listeners and scheduled work on unmount", async () => {
+    const s = mount();
+    s.paused.value = true;
+    await nextTick();
+    s.scroll(1600);
+    expect(s.frames.size).toBe(0);
+    expect(s.chapter.value).toBe("overview");
+    s.paused.value = false;
+    await nextTick();
+    s.tick();
+    expect(s.chapter.value).toBe("workspace");
+    s.scroll(2400);
+    expect(s.frames.size).toBe(1);
+    dispose!();
+    dispose = undefined;
+    expect(s.disconnect).toHaveBeenCalledOnce();
+    s.scroll(3000);
+    expect(s.frames.size).toBe(0);
   });
 });

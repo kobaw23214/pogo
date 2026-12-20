@@ -1,5 +1,6 @@
 <script setup lang="ts">
-// The MCP call-log panel, embedded in SettingsDialog's "服务端" sheet: every
+import { vTip } from "@/components/base/tip";
+// The MCP call-log panel, embedded in the settings' "服务端" sheet (settings/McpServePage.vue): every
 // request that touches /mcp or /sse, one row each, classified by transport
 // and verdict. Three-level progressive disclosure, the shape every network
 // inspector converged on (DevTools/Fiddler; see MCP-日志方案.md):
@@ -17,7 +18,7 @@
 import { onBeforeUnmount, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { ElMessage, ElMessageBox } from "element-plus";
-import { Delete, Refresh } from "@element-plus/icons-vue";
+import { Delete, Refresh } from "@/components/icons/lineIcons";
 import { api } from "@/api/client";
 import type { MCPCallLog, MCPLogOutcome, MCPLogStats } from "@/api/types";
 import JsonTree from "@/components/JsonTree.vue";
@@ -233,7 +234,7 @@ async function copyText(text: string) {
         </div>
         <button v-for="e in logs" :key="e.req_id + e.ts" type="button" role="listitem"
                 class="ml-row" :class="[verdictClass(e), { selected: selected?.req_id === e.req_id }]"
-                :title="verdictClass(e) === 'ok' ? '' : diagLine(e)"
+                v-tip="verdictClass(e) === 'ok' ? '' : diagLine(e)"
                 @click="selected = e">
           <span class="ml-time">{{ fmtTime(e.ts) }}</span>
           <span class="ml-transport" :class="e.transport">
@@ -242,7 +243,7 @@ async function copyText(text: string) {
           <span class="ml-status" :class="verdictClass(e)">{{ e.status }}</span>
           <span class="ml-method">{{ e.tool || e.jsonrpc_method || e.http_method }}</span>
           <span v-if="toolOutcome(e)" class="ml-outcome" :class="toolOutcome(e)"
-                :title="toolOutcome(e) === 'unknown' ? t('mcpLogs.outcomeUnknownHint') : t('mcpLogs.fToolResult')">
+                v-tip="toolOutcome(e) === 'unknown' ? t('mcpLogs.outcomeUnknownHint') : t('mcpLogs.fToolResult')">
             {{ outcomeLabel(toolOutcome(e)) }}
           </span>
           <span class="ml-diag" v-if="e.verdict !== 'ok'">{{ diagLine(e) }}</span>
@@ -335,60 +336,60 @@ async function copyText(text: string) {
 
 <style scoped>
 .ml-panel { display: flex; flex-direction: column; gap: 6px; }
-.ml-stats { color: var(--el-text-color-secondary); font-size: 12px; }
-.ml-dropped { color: var(--el-color-warning); margin-left: 10px; }
+.ml-stats { color: var(--el-text-color-secondary); font-size: 0.75rem; }
+.ml-dropped { color: var(--pg-warning-text); margin-left: 10px; }
 .ml-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.ml-auto { color: var(--el-text-color-secondary); font-size: 12px; }
+.ml-auto { color: var(--el-text-color-secondary); font-size: 0.75rem; }
 .ml-spacer { flex: 1; }
 .ml-body { display: flex; gap: 10px; height: min(52vh, 520px); }
 .ml-list {
   flex: 1.2; overflow-y: auto; border: 1px solid var(--el-border-color-lighter);
-  border-radius: 6px; padding: 4px; min-width: 0;
+  border-radius: var(--pg-radius-tag); padding: 4px; min-width: 0;
 }
 .ml-empty { padding: 16px 8px; text-align: center; }
-.ml-empty-hint { color: var(--el-text-color-secondary); font-size: 12px; }
+.ml-empty-hint { color: var(--el-text-color-secondary); font-size: 0.75rem; }
 .ml-row {
   display: flex; align-items: center; gap: 8px; width: 100%;
   height: 30px; padding: 0 8px; border: none; border-left: 3px solid transparent;
   border-radius: 4px; background: none; cursor: pointer; font: inherit;
-  font-size: 12px; color: var(--el-text-color-primary); text-align: left;
+  font-size: 0.75rem; color: var(--el-text-color-primary); text-align: left;
 }
 .ml-row:hover { background: var(--el-fill-color-light); }
 .ml-row.selected { background: var(--el-fill-color); }
 .ml-row.rejected { border-left-color: var(--el-color-error); }
 .ml-row.error { border-left-color: var(--el-color-error); background: var(--el-color-error-light-9); }
-.ml-row.ok .ml-status { color: var(--el-color-success); }
-.ml-row.rejected .ml-status, .ml-row.error .ml-status { color: var(--el-color-error); font-weight: 700; }
+.ml-row.ok .ml-status { color: var(--pg-success-text); }
+.ml-row.rejected .ml-status, .ml-row.error .ml-status { color: var(--pg-danger-text); font-weight: 700; }
 .ml-time { color: var(--el-text-color-secondary); flex-shrink: 0; font-variant-numeric: tabular-nums; }
 .ml-transport {
-  flex-shrink: 0; font-size: 10px; padding: 0 5px; border-radius: 3px; line-height: 16px;
+  flex-shrink: 0; font-size: var(--pg-font-note); padding: 0 5px; border-radius: 3px; line-height: 1rem;
   border: 1px solid var(--el-border-color);
 }
 .ml-transport.streamable { color: #58a6ff; border-color: #58a6ff66; }
 .ml-transport.sse { color: #d29922; border-color: #d2992266; }
 .ml-status { flex-shrink: 0; width: 28px; text-align: right; }
-.ml-outcome { flex-shrink: 0; font-size: 11px; color: var(--el-text-color-secondary); }
-.ml-outcome.ok { color: var(--el-color-success); }
-.ml-outcome.error { color: var(--el-color-error); }
+.ml-outcome { flex-shrink: 0; font-size: var(--pg-font-note); color: var(--el-text-color-secondary); }
+.ml-outcome.ok { color: var(--pg-success-text); }
+.ml-outcome.error { color: var(--pg-danger-text); }
 .ml-method { font-family: var(--font-mono, monospace); flex-shrink: 1; min-width: 60px; max-width: 200px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ml-diag { color: var(--el-color-error); font-size: 11px; overflow: hidden;
+.ml-diag { color: var(--pg-danger-text); font-size: var(--pg-font-note); overflow: hidden;
   text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .ml-duration { color: var(--el-text-color-secondary); flex-shrink: 0; }
 .ml-size { color: var(--el-text-color-secondary); flex-shrink: 0; width: 48px; text-align: right; }
 .ml-detail {
   flex: 1; overflow-y: auto; border: 1px solid var(--el-border-color-lighter);
-  border-radius: 6px; padding: 10px; min-width: 0;
+  border-radius: var(--pg-radius-tag); padding: 10px; min-width: 0;
 }
 .ml-detail-title { font-weight: 600; margin-bottom: 8px; display: flex; align-items: center; gap: 8px; }
 .ml-reqid { color: var(--el-text-color-secondary); font-weight: 400; }
 .ml-section { margin-bottom: 12px; }
 .ml-section-title {
-  font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em;
+  font-size: var(--pg-font-note); text-transform: uppercase; letter-spacing: 0.05em;
   color: var(--el-text-color-secondary); margin-bottom: 6px;
   border-bottom: 1px solid var(--el-border-color-lighter); padding-bottom: 2px;
 }
-.ml-kv { font-size: 12px; }
+.ml-kv { font-size: 0.75rem; }
 .ml-kv-row { display: flex; justify-content: space-between; padding: 2px 0; gap: 10px; }
 .ml-kv-row span { color: var(--el-text-color-secondary); flex-shrink: 0; }
 .ml-kv-row b { font-weight: 500; word-break: break-all; text-align: right; }
@@ -396,18 +397,18 @@ async function copyText(text: string) {
 .ml-kv-row .sse { color: #d29922; }
 .ml-diagcard {
   border: 1px solid var(--el-color-error-light-5); background: var(--el-color-error-light-9);
-  border-radius: 6px; padding: 8px 10px; font-size: 12px;
+  border-radius: var(--pg-radius-tag); padding: 8px 10px; font-size: 0.75rem;
 }
 .ml-diagrow { display: flex; gap: 8px; padding: 2px 0; }
 .ml-diaglabel { color: var(--el-text-color-secondary); flex-shrink: 0; width: 3em; }
 .ml-raw { margin-top: 8px; }
-.ml-raw-head { display: flex; align-items: center; justify-content: space-between; font-size: 11px;
+.ml-raw-head { display: flex; align-items: center; justify-content: space-between; font-size: var(--pg-font-note);
   color: var(--el-text-color-secondary); }
 .ml-raw pre {
   margin: 4px 0 0; padding: 8px; background: var(--el-fill-color-darker, #1b1b1b);
-  border-radius: 4px; font-size: 11px; white-space: pre-wrap; word-break: break-all;
+  border-radius: 4px; font-size: var(--pg-font-note); white-space: pre-wrap; word-break: break-all;
   max-height: 200px; overflow-y: auto;
 }
-.ml-note { color: var(--el-text-color-secondary); font-size: 12px; }
+.ml-note { color: var(--el-text-color-secondary); font-size: 0.75rem; }
 .mono { font-family: var(--font-mono, ui-monospace, monospace); }
 </style>

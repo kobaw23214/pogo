@@ -1,0 +1,179 @@
+/* Dialogs that rise from the bottom of a phone (ui-details 66, after 13).
+   A dialog asks for it with class="pg-sheet" and modal-class="pg-sheet-modal"
+   (an el-dialog), or `sheet: true` (components/base/confirm.ts, the confirm
+   box); wider than a phone nothing changes. As wide as the window, 560 at
+   most when it is held sideways; a grip at the top; the question at 17, what
+   it means at 14; buttons 48 high, one under another, the likeliest at the
+   top and 取消 at the foot (the dialog writes them in that order); a field 48
+   high at 16, under which a phone's browser does not zoom the page. */
+@media (max-width: 599px) {
+  .pg-sheet-modal .el-overlay-dialog {
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    align-items: center;
+    overflow: hidden;
+  }
+
+  .pg-sheet-modal.is-message-box .el-overlay-message-box {
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    align-items: center;
+    padding: 0;
+
+    &::after {
+      display: none;
+    }
+  }
+
+  .el-dialog.pg-sheet,
+  .el-message-box.pg-sheet {
+    --el-dialog-margin-top: 0;
+    --el-dialog-padding-primary: 16px;
+    --el-messagebox-padding-primary: 16px;
+    flex: none;
+    width: 100% !important;
+    max-width: 560px;
+    max-height: calc(100dvh - 48px);
+    margin: 0 !important;
+    padding: 8px 16px calc(24px + env(safe-area-inset-bottom, 0px));
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    border: 0;
+    border-radius: var(--pg-radius-bubble) var(--pg-radius-bubble) 0 0;
+    box-shadow: var(--pg-shadow-sheet), var(--el-box-shadow);
+
+    /* The grip: the sheet can be told from the page, and pulled. */
+    &::before {
+      content: "";
+      display: block;
+      width: 36px;
+      height: 4px;
+      margin: 0 auto 14px;
+      border-radius: 2px;
+      background: var(--el-border-color);
+    }
+  }
+
+  .el-dialog.pg-sheet {
+    .el-dialog__header {
+      padding-bottom: 6px;
+    }
+
+    .el-dialog__title {
+      font-size: 1.0625rem;
+      line-height: 1.625rem;
+    }
+
+    .el-dialog__body {
+      font-size: var(--pg-font-ui);
+      line-height: var(--pg-line-ui);
+    }
+
+    .el-dialog__footer {
+      flex-direction: column;
+      align-items: stretch;
+      gap: 8px;
+      padding-top: 20px;
+    }
+
+    .el-dialog__footer > .pg-btn {
+      justify-content: center;
+      width: 100%;
+      height: 48px;
+      margin: 0;
+      border-radius: var(--pg-radius-card);
+      font-size: 0.9375rem;
+      line-height: var(--pg-line-ui);
+    }
+
+    .el-input__wrapper,
+    .el-select__wrapper,
+    .el-input-number {
+      min-height: 48px;
+    }
+
+    .el-input__inner,
+    .el-select__selected-item,
+    .el-input-number .el-input__inner {
+      font-size: var(--pg-font-body);
+    }
+  }
+
+  /* The confirm box writes 取消 before the action; standing, the action is
+     on top. Its own 取消 stays a plain word at the foot. */
+  .el-message-box.pg-sheet {
+    .el-message-box__header {
+      padding-bottom: 6px;
+    }
+
+    .el-message-box__title {
+      font-size: 1.0625rem;
+      line-height: 1.625rem;
+    }
+
+    .el-message-box__message p {
+      font-size: var(--pg-font-ui);
+      line-height: var(--pg-line-ui);
+    }
+
+    .el-message-box__btns {
+      flex-direction: column-reverse;
+      align-items: stretch;
+      gap: 8px;
+      padding-top: 20px;
+    }
+
+    .el-message-box__btns .el-button {
+      width: 100%;
+      height: 48px;
+      margin: 0;
+      border-radius: var(--pg-radius-card);
+      font-size: 0.9375rem;
+    }
+
+    .el-message-box__btns .pg-confirm__cancel {
+      --el-button-border-color: transparent;
+      --el-button-bg-color: transparent;
+      --el-button-hover-border-color: transparent;
+      --el-button-text-color: var(--el-text-color-regular);
+    }
+  }
+
+  /* It rises instead of growing in place. */
+  .dialog-fade-enter-active.pg-sheet-modal .el-overlay-dialog,
+  .fade-in-linear-enter-active.pg-sheet-modal .el-overlay-message-box {
+    animation: pg-sheet-in var(--pg-dur-mid) var(--pg-ease);
+  }
+
+  .dialog-fade-leave-active.pg-sheet-modal .el-overlay-dialog,
+  .fade-in-linear-leave-active.pg-sheet-modal .el-overlay-message-box {
+    animation: pg-sheet-out var(--pg-dur-fast) var(--pg-ease);
+  }
+}
+
+@keyframes pg-sheet-in {
+  from {
+    transform: translateY(100%);
+  }
+}
+
+@keyframes pg-sheet-out {
+  to {
+    opacity: 0;
+    transform: translateY(24px);
+  }
+}
+
+@media (max-width: 599px) and (prefers-reduced-motion: reduce) {
+  .dialog-fade-enter-active.pg-sheet-modal .el-overlay-dialog,
+  .fade-in-linear-enter-active.pg-sheet-modal .el-overlay-message-box {
+    animation-name: pg-fade-in !important;
+  }
+
+  .dialog-fade-leave-active.pg-sheet-modal .el-overlay-dialog,
+  .fade-in-linear-leave-active.pg-sheet-modal .el-overlay-message-box {
+    animation-name: pg-fade-out !important;
+  }
+}

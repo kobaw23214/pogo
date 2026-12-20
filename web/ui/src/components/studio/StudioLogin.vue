@@ -1,33 +1,63 @@
 <script setup lang="ts">
 import { useI18n } from "vue-i18n";
 const { t: tr } = useI18n();
-import { nextTick, onBeforeUnmount, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Logo from "@/components/Logo.vue";
+import SignInField from "@/components/SignInField.vue";
+import SignInNote from "@/components/SignInNote.vue";
+import { PgButton } from "@/components/base";
+import { THEMES } from "@/theme";
 import StudioLanding from "./StudioLanding.vue";
 
 // Presentation only: StudioShell remains the owner of both authentication paths.
-const props = defineProps<{ passwordEnabled: boolean; busy: boolean; error: string }>();
+//
+// The dialog is the landing page's own design — its paper, its serif title,
+// the drawing on the left — and only the form in it is the app's (ui-details
+// 43): the field of board 27, one line under it that says where the key comes
+// from and, after a refusal, why and what next, and the button.
+const props = defineProps<{
+  passwordEnabled: boolean;
+  busy: boolean;
+  /** Why the last attempt was refused, as a sentence. Shown under the field. */
+  error: string;
+  /** Start on the access key: the page arrived with one, and it was refused. */
+  preferKey?: boolean;
+}>();
 const emit = defineEmits<{
   submit: [payload: { mode: "password" | "token"; username: string; password: string; accessKey: string }];
   "clear-error": [];
 }>();
+type Field = InstanceType<typeof SignInField>;
 const dialog = ref<HTMLDialogElement | null>(null);
-const usernameInput = ref<HTMLInputElement | null>(null);
-const tokenInput = ref<HTMLInputElement | null>(null);
-const errorMessage = ref<HTMLElement | null>(null);
+const accountField = ref<Field | null>(null);
+const passwordField = ref<Field | null>(null);
+const keyField = ref<Field | null>(null);
 const loginOpen = ref(false);
 const authMode = ref<"password" | "token">("password");
 const username = ref("");
 const password = ref("");
 const accessKey = ref("");
-const showSecret = ref(false);
 const validationError = ref("");
 let opener: HTMLElement | null = null;
 let disposed = false;
 
+// The landing page is always light, whatever skin the workspace wears, so the
+// form's tokens are pinned to Paper for everything inside the dialog.
+const paper = THEMES.find((theme) => theme.id === "paper")!.tokens;
+
+const problem = computed(() => props.error || validationError.value);
+const noteId = computed(() => (problem.value ? "studio-login-problem" : "studio-login-source"));
+
 function focusEntry() {
-  if (authMode.value === "password") usernameInput.value?.focus();
-  else tokenInput.value?.focus();
+  if (authMode.value === "password") accountField.value?.focus();
+  else keyField.value?.focus();
+}
+
+/** Where a refusal puts the cursor: on what was most likely mistyped. */
+function focusRefused() {
+  if (authMode.value === "token") keyField.value?.focus();
+  else if (!username.value.trim()) accountField.value?.focus();
+  else passwordField.value?.focus();
 }
 
 async function openLogin(trigger?: HTMLElement) {
@@ -48,10 +78,15 @@ function onCancel(event: Event) {
   if (props.busy) event.preventDefault();
 }
 
+function conceal() {
+  passwordField.value?.conceal();
+  keyField.value?.conceal();
+}
+
 function onClose() {
   if (disposed) return;
   loginOpen.value = false;
-  showSecret.value = false;
+  conceal();
   password.value = "";
   accessKey.value = "";
   validationError.value = "";
@@ -66,6 +101,7 @@ function onBackdrop(event: MouseEvent) {
 }
 
 function clearError() {
+  if (!validationError.value && !props.error) return;
   validationError.value = "";
   emit("clear-error");
 }
@@ -73,7 +109,7 @@ function clearError() {
 function switchMode(mode: "password" | "token") {
   if (props.busy || (mode === "password" && !props.passwordEnabled)) return;
   authMode.value = mode;
-  showSecret.value = false;
+  conceal();
   clearError();
   void nextTick(focusEntry);
 }
@@ -81,28 +117,49 @@ function switchMode(mode: "password" | "token") {
 function onSubmit() {
   if (props.busy) return;
   clearError();
+  // What is missing is said in the form's own line, in its own words; the
+  // browser's bubble would say it in another voice and another language.
   if (authMode.value === "password" && (!username.value.trim() || !password.value)) {
-    validationError.value = tr('studioManagement.text477');
+    validationError.value = tr("signIn.accountMissing");
+    focusRefused();
     return;
   }
   if (authMode.value === "token" && !accessKey.value.trim()) {
-    validationError.value = tr('studioManagement.text478');
+    validationError.value = tr("signIn.keyMissing");
+    focusRefused();
     return;
   }
   emit("submit", { mode: authMode.value, username: username.value, password: password.value, accessKey: accessKey.value });
 }
 
-watch(() => props.passwordEnabled, (enabled) => {
-  authMode.value = enabled ? "password" : "token";
-  showSecret.value = false;
+watch(() => [props.passwordEnabled, props.preferKey] as const, ([enabled, preferKey]) => {
+  authMode.value = enabled && !preferKey ? "password" : "token";
+  conceal();
 }, { immediate: true });
 
-watch(() => props.error, async (message) => {
-  if (!message) return;
+// A refusal opens the dialog if it is not open — a link's key refused before
+// anything was typed — and leaves what was typed where it is, with the cursor
+// back in the field. It waits for the check to end: a field that is still off
+// cannot take the cursor.
+watch(() => [props.error, props.busy] as const, async ([message, busy]) => {
+  if (!message || busy) return;
   if (!loginOpen.value) await openLogin();
   await nextTick();
-  if (!disposed) errorMessage.value?.focus();
+  if (!disposed) focusRefused();
+}, { immediate: true });
+
+// Someone who arrives here was given a link to a workspace: they came to sign
+// in, not to read about Pogo. The card is open from the start, the
+// introduction behind it and in its own left half; closing the card shows the
+// page, and "进入工作空间" opens it again.
+onMounted(() => {
+  if (!loginOpen.value && window.location.hash !== "#overview") void openLogin();
 });
+
+/** "About Pogo" under the card (walkthrough #13): the card closes and the introduction is the page. */
+function learnMore() {
+  requestClose();
+}
 
 onBeforeUnmount(() => {
   disposed = true;
@@ -113,57 +170,100 @@ onBeforeUnmount(() => {
 <template>
   <div class="studio-login">
     <StudioLanding :login-open="loginOpen" @login="openLogin" />
-    <dialog ref="dialog" class="login-dialog" aria-labelledby="studio-login-title" @cancel="onCancel" @close="onClose" @click="onBackdrop">
+    <dialog ref="dialog" class="login-dialog" :style="paper" aria-labelledby="studio-login-title" @cancel="onCancel" @close="onClose" @click="onBackdrop">
       <button class="dialog-close" type="button" :aria-label="tr('studioManagement.text479')" :disabled="busy" @click="requestClose">×</button>
       <div class="login-art" aria-hidden="true">
         <div class="login-paper art-shell"></div><div class="login-paper-front art-wave"></div>
         <div class="login-art-title" style="white-space:pre-line">{{ tr('studioLandingLabels.nextPossibility') }}<span>{{ tr('studioManagement.text480') }}</span></div>
         <span class="login-art-meta">POGO / {{ tr('studioLandingLabels.foundation') }}</span>
       </div>
-      <form class="login-form" :aria-busy="busy" @submit.prevent="onSubmit">
+      <form class="login-form" novalidate :aria-busy="busy" @submit.prevent="onSubmit">
         <Logo :size="40" class="login-logo" />
         <p class="eyebrow">{{ tr('studioLandingLabels.welcome') }}</p>
         <h2 id="studio-login-title">{{ tr('studioManagement.text481') }}<br>{{ tr('studioManagement.text482') }}</h2>
-        <div v-if="passwordEnabled" class="auth-switch" role="group" :aria-label="tr('studioManagement.text483')">
-          <button type="button" :aria-pressed="authMode === 'password'" :disabled="busy" @click="switchMode('password')">{{ tr('studioManagement.text484') }}</button>
-          <button type="button" :aria-pressed="authMode === 'token'" :disabled="busy" @click="switchMode('token')">{{ tr('studioManagement.text485') }}</button>
+        <div v-if="passwordEnabled" class="auth-switch" role="group" :aria-label="tr('signIn.methods')">
+          <button type="button" :aria-pressed="authMode === 'password'" :disabled="busy" @click="switchMode('password')">{{ tr('signIn.byAccount') }}</button>
+          <button type="button" :aria-pressed="authMode === 'token'" :disabled="busy" @click="switchMode('token')">{{ tr('signIn.byKey') }}</button>
         </div>
-        <p v-else class="login-help">{{ tr('studioManagement.text486') }}</p>
-        <template v-if="authMode === 'password'">
-          <label for="studio-login-username">{{ tr('studioManagement.text487') }}</label>
-          <input id="studio-login-username" ref="usernameInput" v-model="username" type="text" :placeholder="tr('studioManagement.text488')" autocomplete="username" autocapitalize="off" :spellcheck="false" :disabled="busy" required @input="clearError" />
-          <label for="studio-login-password">{{ tr('studioManagement.text489') }}</label>
-          <div class="secret-field">
-            <input id="studio-login-password" v-model="password" :type="showSecret ? 'text' : 'password'" :placeholder="tr('studioManagement.text490')" autocomplete="current-password" :disabled="busy" required @input="clearError" />
-            <button type="button" class="secret-toggle" :aria-label="showSecret ? tr('studioManagement.text491') : tr('studioManagement.text492')" :aria-pressed="showSecret" :disabled="busy" @click="showSecret = !showSecret">{{ showSecret ? tr('studioManagement.text493') : tr('studioManagement.text494') }}</button>
-          </div>
-        </template>
-        <template v-else>
-          <label for="studio-login-token">{{ tr('studioManagement.text485') }}</label>
-          <div class="secret-field">
-            <input id="studio-login-token" ref="tokenInput" v-model="accessKey" :type="showSecret ? 'text' : 'password'" :placeholder="tr('studioManagement.text495')" autocomplete="off" autocapitalize="off" :spellcheck="false" :disabled="busy" required @input="clearError" />
-            <button type="button" class="secret-toggle" :aria-label="showSecret ? tr('studioManagement.text496') : tr('studioManagement.text497')" :aria-pressed="showSecret" :disabled="busy" @click="showSecret = !showSecret">{{ showSecret ? tr('studioManagement.text493') : tr('studioManagement.text494') }}</button>
-          </div>
-        </template>
-        <!-- The error row is always mounted with a reserved one-line height:
-             inserting it on failure used to grow the form and re-center the
-             whole dialog — the "card stutters on click" this exists to kill.
-             Empty state is visibility, not v-if, so no click ever shifts
-             layout; a rare multi-line message may still grow the slot, from
-             a stable base. -->
-        <p
-          ref="errorMessage"
-          class="form-error"
-          :class="{ 'form-error-empty': !error && !validationError }"
-          role="alert"
-          :aria-hidden="!(error || validationError)"
-          tabindex="-1"
-        >{{ error || validationError || '\u00A0' }}</p>
-        <button class="button button-dark login-submit" type="submit" :disabled="busy"><span>{{ busy ? tr('studioManagement.text498') : tr('studioManagement.text372') }}</span><span class="login-arrow" :class="{ 'login-arrow-hidden': busy }" aria-hidden="true">↗</span></button>
+        <p v-else class="login-lead">{{ tr('signIn.keyLead') }}</p>
+        <div class="login-fields">
+          <template v-if="authMode === 'password'">
+            <SignInField id="studio-login-username" ref="accountField" v-model="username" kind="account" :invalid="!!problem" :disabled="busy" :describedby="noteId" @update:model-value="clearError" />
+            <SignInField id="studio-login-password" ref="passwordField" v-model="password" kind="password" :invalid="!!problem" :disabled="busy" :describedby="noteId" @update:model-value="clearError" />
+          </template>
+          <SignInField v-else id="studio-login-token" ref="keyField" v-model="accessKey" kind="key" :invalid="!!problem" :disabled="busy" :describedby="noteId" @update:model-value="clearError" />
+        </div>
+        <SignInNote :kind="authMode === 'token' ? 'key' : 'account'" :problem="problem" source-id="studio-login-source" problem-id="studio-login-problem" />
+        <PgButton class="login-submit" variant="solid" type="submit" block :loading="busy">{{ busy ? tr('signIn.entering') : tr('signIn.enter') }}</PgButton>
         <p class="login-footnote">{{ tr('studioManagement.text499') }}</p>
       </form>
+      <!-- Under the card, on the dimmed page: the way to the introduction. It
+           belongs to the dialog so that it can be reached while the card is
+           open, and is fixed to the window so the card itself is untouched. -->
+      <button class="login-learn" type="button" :disabled="busy" data-testid="studio-login-learn" @click="learnMore">{{ tr('studioEntry.learn') }}</button>
     </dialog>
   </div>
 </template>
 
 <style scoped src="./studioLogin.css"></style>
+
+<!-- The form (ui-details 43). Kept apart from the dialog's own stylesheet
+     because it is written against the app's tokens, and the token rules hold
+     it; the dialog's paper, type and drawing are in studioLogin.css. -->
+<style scoped>
+.login-lead {
+  margin: 24px 0 0;
+  color: var(--el-text-color-secondary);
+  font-size: var(--pg-font-aux);
+  line-height: var(--pg-line-aux);
+}
+
+.login-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-top: 20px;
+}
+
+/* The form's size: the button is as tall as the field it stands under. */
+.pg-btn.login-submit {
+  height: 36px;
+  margin-top: 16px;
+}
+/* Checking: dimmed, and its label says what is happening. */
+.pg-btn.login-submit.is-loading {
+  border-color: var(--el-text-color-placeholder);
+  background: var(--el-text-color-placeholder);
+}
+
+@media (max-width: 600px) {
+  .login-fields {
+    margin-top: 18px;
+  }
+  .pg-btn.login-submit {
+    height: 46px;
+    font-size: var(--pg-font-body);
+  }
+}
+
+/* "About Pogo" (walkthrough #13): a paper chip under the card, at the foot of
+   the window, readable on the dimmed page in every skin. */
+.login-learn {
+  position: fixed;
+  left: 50%;
+  bottom: 20px;
+  transform: translateX(-50%);
+  padding: 6px 14px;
+  border: 0;
+  border-radius: var(--pg-radius-full);
+  background: #f5f5ed;
+  color: #172526;
+  font: inherit;
+  font-size: var(--pg-font-aux);
+  line-height: var(--pg-line-aux);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.login-learn:focus-visible { outline: 2px solid #f5f5ed; outline-offset: 3px; }
+</style>

@@ -448,6 +448,19 @@ func TestShortcutManagementRejectsInvalidRequestsBeforeHost(t *testing.T) {
 	}
 }
 
+func TestShortcutUpdateExplainsInvalidMetadataAndAllowsClearingIcon(t *testing.T) {
+	b := &shortcutManagementFixture{}
+	tool := &ShortcutUpdate{Backend: b}
+	_, err := tool.Execute(context.Background(), json.RawMessage(`{"request_id":"bad_language","expected_revision":0,"id":"card","language":"latex"}`))
+	if err == nil || !strings.Contains(err.Error(), `invalid shortcut metadata: language "latex" is not one of`) || len(b.calls) != 0 {
+		t.Fatal("invalid language was not explained before reaching host", err)
+	}
+	_, err = tool.Execute(context.Background(), json.RawMessage(`{"request_id":"clear_icon","expected_revision":0,"id":"card","icon":""}`))
+	if err != nil || b.calls["update"] != 1 {
+		t.Fatal("empty icon must still clear it", err)
+	}
+}
+
 func TestShortcutMergePreviewAndApprovalClassification(t *testing.T) {
 	b := &shortcutManagementFixture{}
 	tool := &ShortcutMerge{Backend: b}

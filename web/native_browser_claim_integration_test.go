@@ -161,14 +161,19 @@ func TestNativeBrowserRealClaimAndHumanSheets(t *testing.T) {
 		}
 	}
 	claim := map[string]any{"action": "tab", "tab_action": "claim", "target": popup.ID, "context_ref": popup.ContextRef, "control_epoch": popup.ControlEpoch}
-	for _, wrong := range []map[string]any{
-		{"action": "tab", "tab_action": "claim", "target": popup.ID, "context_ref": "ctx_000000000000000000000000", "control_epoch": popup.ControlEpoch},
-		{"action": "tab", "tab_action": "claim", "target": popup.ID, "context_ref": popup.ContextRef, "control_epoch": popup.ControlEpoch + 1},
+	for _, stale := range []struct {
+		contextRef string
+		epoch      int64
+		code       string
+	}{
+		{"ctx_000000000000000000000000", popup.ControlEpoch, "BROWSER_CONTEXT_CHANGED"},
+		{popup.ContextRef, popup.ControlEpoch + 1, "TAB_CONTROL_CHANGED"},
 	} {
-		raw, _ := json.Marshal(wrong)
+		raw, _ := json.Marshal(map[string]any{"action": "tab", "tab_action": "claim", "target": popup.ID, "context_ref": stale.contextRef, "control_epoch": stale.epoch})
 		result, err := browser.Execute(ctx, raw)
-		if err != nil || result.Details.(map[string]any)["ok"] != false || result.Details.(map[string]any)["control"] != nil {
-			t.Fatalf("stale claim granted control: result=%s err=%v", result.Text, err)
+		details, _ := result.Details.(map[string]any)
+		if err == nil || !strings.Contains(result.Text, stale.code) || details["ok"] != false || details["control"] != nil {
+			t.Fatalf("expected stale claim rejection %s: result=%s err=%v", stale.code, result.Text, err)
 		}
 	}
 	claimed := execute(claim)

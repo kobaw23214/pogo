@@ -38,7 +38,7 @@ func TestResultMetadataDoesNotChangeCitationsAfterReopen(t *testing.T) {
 			llm.Message{Role: llm.RoleUser, Content: []llm.Block{{Type: llm.BlockToolResult, ToolUseID: view, Text: res.Text, Details: marshalDetails(res.Details)}}},
 		)
 	}
-	reopened := New(Config{Registry: f.a.registry, Citations: true})
+	reopened := newWithEvidence(Config{Registry: f.a.registry, Citations: true})
 	reopened.SetMessages(history)
 	after, ok := reopened.sources.resultOrigin(f.id)
 	if !ok || after.ambiguous || after.source == nil || after.source.Label != origin.Label || after.source.Hash != origin.Hash {

@@ -11,7 +11,7 @@ vi.mock("vue", async original => ({
   provide: () => {},
   onBeforeUnmount: (cleanup: () => void) => host.cleanups.push(cleanup),
 }));
-vi.mock("vue-i18n", () => ({ useI18n: () => ({ t: (key: string, values?: { message?: string }) => values?.message ? `${key}: ${values.message}` : key }) }));
+vi.mock("vue-i18n", async original => ({ ...await original<typeof import("vue-i18n")>(), useI18n: () => ({ t: (key: string, values?: { message?: string }) => values?.message ? `${key}: ${values.message}` : key, locale: { value: "zh-CN" } }) }));
 vi.mock("@/api/information", () => ({ informationApi: { entry: host.entry, content: host.content } }));
 vi.mock("./InformationOfficeViewer.vue", () => ({ default: defineComponent({
   props: ["entryId", "version", "mode"],
@@ -20,7 +20,7 @@ vi.mock("./InformationOfficeViewer.vue", () => ({ default: defineComponent({
 vi.mock("./InformationShortcutPreview.vue", () => ({ default: defineComponent({ setup: () => () => h("div", { "data-testid": "shortcut-preview" }) }) }));
 vi.mock("./CodeBlock.vue", () => ({ default: defineComponent({ props: ["code", "lang"], setup: props => () => h("pre", { "data-language": props.lang }, props.code) }) }));
 vi.mock("./fileIcons", () => ({ fileIcon: () => "test", folderIcon: "folder" }));
-vi.mock("@iconify/vue", () => ({ Icon: defineComponent({ setup: () => () => h("span") }) }));
+vi.mock("@iconify/vue/offline", () => ({ Icon: defineComponent({ setup: () => () => h("span") }) }));
 
 import InformationEntryDialog from "./InformationEntryDialog.vue";
 

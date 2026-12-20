@@ -6,7 +6,7 @@ web/ui/src/agent/__fixtures__/** -text
 
 # Embedded skill scripts run via shebang; a CRLF checkout turns
 # "#!/opt/venv/bin/python3" into "...python3\r" and the kernel ENOENTs.
-pogo/skills/builtin/** text eol=lf
+skills/builtin/** text eol=lf
 *.py text eol=lf
 
 # Skill contracts are embedded by providers and pinned by their raw-byte digest.

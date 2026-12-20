@@ -1,7 +1,7 @@
 // No SDP, ICE, tokens or pages are emitted. Controlled offer/answer negotiation only.
 import {spawn} from 'node:child_process';
 import {pathToFileURL} from 'node:url';
-const {chromium}=await import(pathToFileURL(process.env.POGO_STREAM_PLAYWRIGHT??'/Users/wangy/Documents/DiscoverAgent/pogo/browser-runtime/node_modules/playwright/index.mjs').href);
+const {chromium}=await import((process.env.POGO_STREAM_PLAYWRIGHT ? pathToFileURL(process.env.POGO_STREAM_PLAYWRIGHT).href : 'playwright'));
 process.umask(0o077);
 const offers=await new Promise((resolve,reject)=>{
  const child=spawn('go',['run','./cmd/codecprobe'],{cwd:new URL('.',import.meta.url),stdio:['ignore','pipe','pipe']});let raw='';

@@ -16,10 +16,11 @@ describe("model context window updates", () => {
     streams.push(stream);
     stream.apply({ type: "snapshot", seq: 1, ts: 1, snapshot: {
       seq: 1, messages: [], results: {}, live: emptyLive(),
-      run: { active: false, model: "known-first", context_window: 128000 },
+      run: { active: false, model: "known-first", context_window: 128000, working_window: 64000 },
       policy: { mode: "standard" }, usage: { input: 999999, output: 0 }, context_tokens: 4567,
     } });
     expect(stream.run.value.context_window).toBe(128000);
+    expect(stream.run.value.working_window).toBe(64000);
     expect(stream.contextEstimated.value).toBe(false);
 
     const unknown: AgentEvent = {
@@ -27,12 +28,12 @@ describe("model context window updates", () => {
       ...(unknownWindow === undefined ? {} : { context_window: unknownWindow }),
     };
     stream.apply(unknown);
-    expect(stream.run.value).toMatchObject({ model: "unknown-window", context_window: 0 });
+    expect(stream.run.value).toMatchObject({ model: "unknown-window", context_window: 0, working_window: 0 });
     expect(stream.contextTokens.value).toBe(4567);
     expect(stream.contextEstimated.value).toBe(true);
 
-    stream.apply({ type: "model_changed", seq: 3, ts: 3, model: "known-again", provider: "fixture", context_window: 256000 });
-    expect(stream.run.value).toMatchObject({ model: "known-again", context_window: 256000 });
+    stream.apply({ type: "model_changed", seq: 3, ts: 3, model: "known-again", provider: "fixture", context_window: 256000, working_window: 200000 });
+    expect(stream.run.value).toMatchObject({ model: "known-again", context_window: 256000, working_window: 200000 });
     expect(stream.contextTokens.value).toBe(4567);
   });
 

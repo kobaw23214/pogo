@@ -142,7 +142,11 @@ func reportSandbox(p SandboxPolicy) {
 			// from inside a command should know why they can see the container.
 			proc = ", /proc shared with the container"
 		}
-		fmt.Fprintf(os.Stderr, "pogo: sandbox on (bubblewrap, %s%s)\n", net, proc)
+		limits := ""
+		if l := ModelCommandLimits(); l.Active() {
+			limits = "; each command at most " + describeLimits(l)
+		}
+		fmt.Fprintf(os.Stderr, "pogo: sandbox on (bubblewrap, %s%s%s)\n", net, proc, limits)
 	}
 }
 
@@ -160,6 +164,13 @@ func wrapCommand(cmd *exec.Cmd) error {
 }
 
 func wrapCommandWithProtection(cmd *exec.Cmd, manifest string) error {
+	return wrapCommandLimited(cmd, manifest, CommandLimits{})
+}
+
+// wrapCommandLimited is wrapCommandWithProtection for a command a model runs:
+// with limits, the supervisor is started first in the sandbox and runs the
+// command under them (command_limits.go).
+func wrapCommandLimited(cmd *exec.Cmd, manifest string, limits CommandLimits) error {
 	protection, err := documentCommandProtection(cmd, manifest)
 	if err != nil {
 		return fmt.Errorf("managed document protection: %w", err)
@@ -193,6 +204,11 @@ func wrapCommandWithProtection(cmd *exec.Cmd, manifest string) error {
 	inner := cmd.Args
 	if len(inner) == 0 {
 		inner = []string{cmd.Path}
+	}
+	// The supervisor is this program, which the sandbox's read-only view of /
+	// shows at its own path.
+	if exe := commandSupervisorExe(); limits.Active() && exe != "" {
+		inner = append(supervisorArgv(exe, limits), inner...)
 	}
 	// The deny scan runs per command rather than once per session: a repository
 	// the command itself just created is exactly the one whose hooks it would
@@ -234,6 +250,8 @@ func annotateSandboxFailure(output string) string {
 	}
 	low := strings.ToLower(output)
 	switch {
+	case hitTaskLimit(output) && commandLimitsForModel().Tasks > 0:
+		return tasksNote(commandLimitsForModel().Tasks)
 	case strings.Contains(low, "read-only file system"):
 		return "\n[sandbox] This command ran in a sandbox where only the working directory, " +
 			"HOME and TMPDIR are writable. Write outputs there instead."

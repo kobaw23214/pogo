@@ -63,6 +63,23 @@ export const starterIconPaths: Record<string, string> = {
 
 export const starterIconNames = Object.keys(starterIconPaths);
 
+/**
+ * Marks that say "this is an AI" and nothing about the task. On an opening
+ * suggestion they are noise: every suggestion goes to the Agent, so a little
+ * robot on each tells them apart from nothing. The generator used to be
+ * offered them and reached for them; it no longer is (studioStarterSystem in
+ * web/studio_starters_generate.go), the picker does not offer them for an
+ * opening suggestion, and a suggestion saved with one is drawn with the mark
+ * for "say this". The names stay valid — a shortcut may still be a robot, and
+ * a file written before 2026-12-03 must keep loading.
+ */
+export const STARTER_ICONS_NOT_FOR_OPENERS: readonly string[] = ["robot", "wand"];
+
+/** The icon an opening suggestion is drawn with: its own, unless that says only "AI". */
+export function openerIconName(name?: string): string | undefined {
+  return name && STARTER_ICONS_NOT_FOR_OPENERS.includes(name) ? "message" : name;
+}
+
 // Renders one icon name as the inline SVG body the Icon component takes, with
 // the shared stroke the whole set is drawn against. Unknown names draw nothing
 // rather than breaking the row.

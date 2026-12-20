@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -38,41 +37,40 @@ type Grep struct {
 	// canonical. See tools.CanonicalRoots.
 	Roots      []string
 	FileAccess *FileAccess
+	// handles: work beneath directory handles (file_ops.go). Set by New.
+	handles bool
 }
 
 type grepArgs struct {
-	Pattern string `json:"pattern" required:"true" description:"Go regular expression, e.g. 'func \\w+Handler' or '(?i)todo'"`
-	Path    string `json:"path,omitempty" description:"File or directory to search (relative or absolute). Defaults to the working directory"`
-	Include string `json:"include,omitempty" description:"Only search files whose name matches this glob, e.g. '*.go'"`
-	Limit   int    `json:"limit,omitempty" description:"Maximum matching lines to return (default 100)"`
+	Pattern       string `json:"pattern" required:"true" description:"Go regular expression, e.g. 'func \\w+Handler' or '(?i)todo'"`
+	Path          string `json:"path,omitempty" description:"File or directory (default working directory)"`
+	Include       string `json:"include,omitempty" description:"Filename glob, e.g. '*.go'"`
+	Limit         int    `json:"limit,omitempty" description:"Maximum matches (default 100)"`
+	IncludeSystem bool   `json:"include_system,omitempty"`
 }
 
 func (*Grep) Name() string { return "grep" }
 
 func (*Grep) Description() string {
-	return fmt.Sprintf(
-		"Search file contents with a Go regular expression. Returns 'path:line:text' for each match, "+
-			"capped at %d matches. Use '(?i)' at the start of the pattern for a case-insensitive search. "+
-			"Binary files, files over %dMB, .git and node_modules are skipped.",
-		DefaultGrepLimit, maxGrepFileBytes>>20)
+	return fmt.Sprintf("Match Go regexes against file contents. Returns path:line:text. Prefix (?i) to ignore case. Skips .git, node_modules, binary files and files over %dMB.", maxGrepFileBytes>>20) + literalPathNote
 }
 
 // ExecutionMode is Parallel: searching is read-only and cannot interfere with a
 // sibling call.
 func (*Grep) ExecutionMode() ExecutionMode { return Parallel }
 
-func (*Grep) InputSchema() map[string]any {
-	return object([]string{"pattern"}, map[string]any{
+func (t *Grep) InputSchema() map[string]any {
+	return searchSchema(object([]string{"pattern"}, map[string]any{
 		"pattern": prop("string", "Go regular expression, e.g. 'func \\w+Handler' or '(?i)todo'"),
-		"path":    prop("string", "File or directory to search (relative or absolute). Defaults to the working directory"),
-		"include": prop("string", "Only search files whose name matches this glob, e.g. '*.go'"),
-		"limit":   prop("number", fmt.Sprintf("Maximum matching lines to return (default %d)", DefaultGrepLimit)),
-	})
+		"path":    prop("string", "File or directory (default working directory)"),
+		"include": prop("string", "Filename glob, e.g. '*.go'"),
+		"limit":   prop("number", fmt.Sprintf("Maximum matches (default %d)", DefaultGrepLimit)),
+	}), t.FileAccess)
 }
 
 // Schema returns the JSON schema for grep tool using reflection.
-func (*Grep) Schema() map[string]any {
-	return GenerateSchema(reflect.TypeOf(grepArgs{}))
+func (t *Grep) Schema() map[string]any {
+	return searchSchema(GenerateSchema(reflect.TypeOf(grepArgs{})), t.FileAccess)
 }
 
 func (t *Grep) Execute(ctx context.Context, raw json.RawMessage) (Result, error) {
@@ -89,8 +87,15 @@ func (t *Grep) Execute(ctx context.Context, raw json.RawMessage) (Result, error)
 		// the model than "no matches found".
 		return Result{}, fmt.Errorf("invalid pattern %q: %w", a.Pattern, err)
 	}
+	var include findGlob
 	if a.Include != "" {
-		if _, err := filepath.Match(a.Include, "probe"); err != nil {
+		if t.FileAccess != nil && t.FileAccess.Workspace != nil && strings.Contains(filepath.ToSlash(a.Include), "/") {
+			include, err = parseFindGlob(a.Include)
+		} else {
+			_, err = filepath.Match(a.Include, "probe")
+			include = findGlob{a.Include}
+		}
+		if err != nil {
 			return Result{}, fmt.Errorf("invalid include %q: %w", a.Include, err)
 		}
 	}
@@ -99,7 +104,9 @@ func (t *Grep) Execute(ctx context.Context, raw json.RawMessage) (Result, error)
 	if err != nil {
 		return Result{}, err
 	}
-	root, err := searchRoot(t.Cwd, a.Path, roots)
+	ops := fileOpsFor(t.handles, t.Cwd, roots, t.FileAccess)
+	defer ops.Close()
+	root, err := searchRootWith(ops, t.Cwd, a.Path, roots)
 	if err != nil {
 		return Result{}, err
 	}
@@ -111,20 +118,19 @@ func (t *Grep) Execute(ctx context.Context, raw json.RawMessage) (Result, error)
 	var lines []string
 	files, skippedBinary := 0, 0
 	limited := false
-	visited, walkCut := walkFiles(root, func(path string, d fs.DirEntry) bool {
+	prune := workspaceSearchPruner(t.FileAccess, root, a.IncludeSystem, include)
+	stats, err := scanFiles(ops, root, prune, func(path string, d fs.DirEntry) bool {
 		if ctx.Err() != nil {
 			return false
 		}
-		if a.Include != "" {
-			if ok, _ := filepath.Match(a.Include, d.Name()); !ok {
-				return true
-			}
+		if len(include) > 0 && !include.matches(root, path, d.Name()) {
+			return true
 		}
 		if info, err := d.Info(); err == nil && info.Size() > maxGrepFileBytes {
 			return true
 		}
 
-		found, binary := grepFile(path, re, limit-len(lines))
+		found, binary := grepFile(ops, path, d, re, limit-len(lines))
 		if binary {
 			skippedBinary++
 			return true
@@ -146,22 +152,25 @@ func (t *Grep) Execute(ctx context.Context, raw json.RawMessage) (Result, error)
 	if ctx.Err() != nil {
 		return Result{}, ctx.Err()
 	}
+	if err != nil {
+		return Result{}, projectPathError("grep", t.Cwd, a.Path, err)
+	}
 
 	details := GrepDetails{
 		Pattern: a.Pattern, Path: a.Path, Include: a.Include,
-		Matches: len(lines), Files: files, Scanned: visited,
-		SkippedBinary: skippedBinary, Truncated: limited || walkCut, LimitHit: limited,
+		Matches: len(lines), Files: files, Scanned: stats.visited,
+		SkippedBinary: skippedBinary, Truncated: limited || stats.truncated, LimitHit: limited,
 	}
 	if len(lines) == 0 {
 		return Result{
-			Text:    fmt.Sprintf("No matches for %q (searched %d entries)", a.Pattern, visited),
+			Text:    fmt.Sprintf("No matches for %q (searched %d entries)", a.Pattern, stats.visited),
 			Details: details,
 		}, nil
 	}
 
 	tr := TruncateHead(strings.Join(lines, "\n"))
 	out := tr.Content
-	if notes := searchNotes(limited, walkCut, tr.Truncated, limit, "matches"); notes != "" {
+	if notes := searchNotes(limited, stats.truncated, tr.Truncated, limit, "matches"); notes != "" {
 		out += "\n\n" + notes
 	}
 	details.Truncated = details.Truncated || tr.Truncated
@@ -176,11 +185,11 @@ type grepMatch struct {
 // grepFile scans one file, returning at most want matches. It reports binary
 // files so the caller can count them rather than emit control characters into the
 // conversation.
-func grepFile(path string, re *regexp.Regexp, want int) (matches []grepMatch, binary bool) {
+func grepFile(ops fileOps, path string, d fs.DirEntry, re *regexp.Regexp, want int) (matches []grepMatch, binary bool) {
 	if want <= 0 {
 		return nil, false
 	}
-	f, err := os.Open(path)
+	f, err := openEntry(ops, path, d)
 	if err != nil {
 		return nil, false
 	}

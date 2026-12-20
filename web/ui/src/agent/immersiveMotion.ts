@@ -1,5 +1,7 @@
 import { nextTick } from "vue";
 import { notifyImmersiveLayout } from "./immersiveViewportMotion";
+import { followEnd } from "./followEnd";
+import { MOTION_STAGE_EASE, MOTION_STAGE_IN_MS, MOTION_STAGE_OUT_MS } from "./motionTokens";
 import "./immersiveMotion.css";
 
 export type ImmersiveMotionPhase = "entering" | "leaving";
@@ -19,7 +21,7 @@ function conversationPosition(chat: HTMLElement) {
   const top = scroller.scrollTop;
   return () => {
     if (!scroller.isConnected) return;
-    if (atBottom) scroller.scrollTop = scroller.scrollHeight;
+    if (atBottom) followEnd(scroller);
     else if (anchor?.isConnected) scroller.scrollTop += anchor.getBoundingClientRect().top - scroller.getBoundingClientRect().top - offset;
     else scroller.scrollTop = top;
   };
@@ -66,7 +68,7 @@ export function createImmersiveMotion(
       return;
     }
     const animated = animate && !document.hidden && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    const duration = animated ? direction === "entering" ? 420 : 340 : 0;
+    const duration = animated ? direction === "entering" ? MOTION_STAGE_IN_MS : MOTION_STAGE_OUT_MS : 0;
     const transitionId = `immersive-${instance}-${serial + 1}`;
     const notify = (value: { phase: "start" | "commit" | "finish"; reason?: "geometry-complete" | "instant" | "cancelled" }) =>
       notifyImmersiveLayout(dock, { ...value, transitionId, direction, animated, duration });
@@ -111,7 +113,7 @@ export function createImmersiveMotion(
             animations.push(element.animate([
               { transform: transform ?? "translate3d(0, 12px, 0)", opacity: start ? 1 : 0 },
               { transform: "none", opacity: 1 },
-            ], { duration, easing: "cubic-bezier(.22, 1, .36, 1)", fill: "both" }));
+            ], { duration, easing: MOTION_STAGE_EASE, fill: "both" }));
           } catch { /* Unsupported compositor animation still commits usable layout. */ }
         }
       }

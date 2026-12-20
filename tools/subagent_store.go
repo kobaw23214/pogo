@@ -441,7 +441,7 @@ func (s *Subagent) runRetained(ctx context.Context, exe string, r *subagentRun, 
 	if err := r.store.write(r.record); err != nil {
 		return r.finish(s, Result{}, err)
 	}
-	spec := childSpec{id: r.record.RunID, dir: s.Cwd, readOnly: r.record.Mode == ModeExplore, model: r.record.Model, modelPinned: true, resume: r.record.Session, contextLease: r.lease}
+	spec := childSpec{id: r.record.RunID, agentID: r.record.AgentID, dir: s.Cwd, readOnly: r.record.Mode == ModeExplore, model: r.record.Model, modelPinned: true, resume: r.record.Session, contextLease: r.lease}
 	preamble := s.exploreNote()
 	if r.record.Mode == ModeEdit {
 		lease, err := acquireEditLease(ctx)
